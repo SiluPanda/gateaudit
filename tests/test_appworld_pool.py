@@ -676,3 +676,51 @@ def test_m3_3_m3_4_m3_7_parallel_isolation_timeout_error_accounting_and_transcri
     p2.close()
     with pytest.raises(PoolClosedError):
         p2.run_episodes_parallel([("dev_fam_000_1", "c_exp", ["x = 1"])])
+
+    # S1-R26 M3 regressions:
+    #   a) Nested loaded-module mutation (`math.r26_leak`) AND host class mutation (`LocalSQLiteWorld.r26_attr`)
+    #      MUST downgrade digest to DB-only AND trigger automatic worker subprocess respawn!
+    with IsolatedAppWorldPool(num_workers=1, backend="local_sqlite") as p_r26:
+        r_mod, _ = p_r26.run_episodes_parallel([
+            ("dev_fam_000_1", "r26_mod_mut", ["api_set.__func__.__globals__['math'].r26_leak = 17"]),
+        ])
+        assert r_mod[0].status == "ok" and r_mod[0].digest_kind == LOCAL_DB_ONLY_DIGEST_VERSION
+        r_mod2, _ = p_r26.run_episodes_parallel([
+            ("dev_fam_000_1", "r26_mod_chk", ["assert 'r26_leak' not in api_set.__func__.__globals__['math'].__dict__"]),
+        ])
+        assert r_mod2[0].status == "ok" and r_mod2[0].worker_pid != r_mod[0].worker_pid
+        assert r_mod2[0].digest_kind == LOCAL_STATE_DIGEST_VERSION
+
+        r_cls, _ = p_r26.run_episodes_parallel([
+            ("dev_fam_000_1", "r26_cls_mut", ["api_set.__self__.__class__.r26_cls_attr = 17"]),
+        ])
+        assert r_cls[0].status == "ok" and r_cls[0].digest_kind == LOCAL_DB_ONLY_DIGEST_VERSION
+        r_cls2, _ = p_r26.run_episodes_parallel([
+            ("dev_fam_000_1", "r26_cls_chk", ["assert 'r26_cls_attr' not in api_set.__self__.__class__.__dict__"]),
+        ])
+        assert r_cls2[0].status == "ok" and r_cls2[0].worker_pid != r_cls[0].worker_pid
+        assert r_cls2[0].digest_kind == LOCAL_STATE_DIGEST_VERSION
+
+    #   b) SQLite triggers (permanent AND TEMP) MUST produce distinct LOCAL_STATE_DIGEST_VERSION digests!
+    with tempfile.TemporaryDirectory() as td_trig:
+        tp_t = pathlib.Path(td_trig)
+        w_t0 = LocalSQLiteWorld("dev_fam_000_1", "r26_t0", tp_t / "f", tp_t / "w")
+        w_t0.execute("api_set('x', '0')")
+        d_t0, k_t0 = w_t0.state_digest_with_kind()
+        w_t0.close()
+        w_t1 = LocalSQLiteWorld("dev_fam_000_1", "r26_t1", tp_t / "f", tp_t / "w")
+        w_t1.execute(
+            "api_set('x', '0'); api_set.__self__.conn.execute("
+            "\"CREATE TRIGGER r26_guard BEFORE INSERT ON kv_store WHEN NEW.key='later' BEGIN SELECT RAISE(ABORT,'blocked'); END\")"
+        )
+        d_t1, k_t1 = w_t1.state_digest_with_kind()
+        w_t1.close()
+        w_t2 = LocalSQLiteWorld("dev_fam_000_1", "r26_t2", tp_t / "f", tp_t / "w")
+        w_t2.execute(
+            "api_set('x', '0'); api_set.__self__.conn.execute("
+            "\"CREATE TEMP TRIGGER r26_tguard BEFORE INSERT ON kv_store WHEN NEW.key='later' BEGIN SELECT RAISE(ABORT,'blocked'); END\")"
+        )
+        d_t2, k_t2 = w_t2.state_digest_with_kind()
+        w_t2.close()
+        assert k_t0 == k_t1 == k_t2 == LOCAL_STATE_DIGEST_VERSION
+        assert len({d_t0, d_t1, d_t2}) == 3

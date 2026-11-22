@@ -669,7 +669,7 @@ def test_s1_r9_mixture_binding_cross_arm_intervention_pairing_and_sub_ulp_ni():
         )
     with pytest.raises(ValueError, match="warm_record and cold_record outcomes/settings/flags disagree"):
         dataclasses.replace(
-            r_int0_ref, cold_record=dataclasses.replace(r_int0_ref.cold_record, winner_cohort_tgc=0.0)
+            r_int0_ref, cold_record=dataclasses.replace(r_int0_ref.cold_record, winner_cohort_tgc=10 / 12)
         )
     # Also verify blinded protected-split interventions work end-to-end in evaluate_hypothesis_X_from_interventions!
     from gateaudit.runner import Phase2ReleaseAuthorization

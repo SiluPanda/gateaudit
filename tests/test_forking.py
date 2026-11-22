@@ -1128,3 +1128,51 @@ def test_s1_r9_roster_hash_step_status_replay_completion_tokens_and_late_branch_
         pool.drain_outstanding_callbacks(2.0)
         assert llm_calls_t[0] == at_ret_calls == s_to_c3.total_llm_calls_issued
         assert c_llm.cancels >= 1
+
+        # S1-R26 M5 regression: line-trace preemption right BEFORE dispatch (`tuple(map(operator.call, ...))`)
+        # MUST NOT invoke llm.generate_from_token_ids after timeout/cancel_active returns!
+        import threading as _thr
+        for pause_substr in ("dispatch_slots[:] =", "if cb_cancelled_box[0]:", "call_results = tuple("):
+            arrived_e = _thr.Event()
+            cancel_done_e = _thr.Event()
+            received_e = _thr.Event()
+            gen_called = [0]
+
+            class _BarrierLLM:
+                def cancel_active(self):
+                    if arrived_e.is_set():
+                        cancel_done_e.set()
+                def generate_from_token_ids(self, **kw):
+                    gen_called[0] += 1
+                    return LLMResponse("done", None, len(kw["token_ids"]), 1, 0, 0.0, (11,))
+
+            import inspect as _insp
+            import gateaudit.forking as _fk_mod
+            src_lines, start_ln = _insp.getsourcelines(_fk_mod._run_subgroup_tree)
+            target_ln = next(
+                start_ln + idx
+                for idx, ln in enumerate(src_lines)
+                if not ln.lstrip().startswith("#") and pause_substr in ln
+            )
+
+            def _trace_fn(frame, event, arg, _tln=target_ln, _arr=arrived_e, _cd=cancel_done_e, _rcv=received_e):
+                if event == "line" and frame.f_code.co_name == "step_cb" and frame.f_lineno == _tln:
+                    _arr.set()
+                    _cd.wait(2.0)
+                    _rcv.wait(2.0)
+                return _trace_fn
+
+            _thr.settrace(_trace_fn)
+            try:
+                r_gap = run_forked_full_task(
+                    pool, task, h_pair, tok, _BarrierLLM(),
+                    experiment_prefix=f"r26_gap_{target_ln}", step_timeout_s=0.12, task_timeout_s=3.0,
+                )
+                received_e.set()
+            finally:
+                _thr.settrace(None)
+            pool.drain_outstanding_callbacks(2.0)
+            assert arrived_e.is_set()
+            assert r_gap.traces[h_pair[0].name].eval_result.status == "timeout"
+            assert gen_called[0] == 0
+            assert r_gap.total_llm_calls_issued == 0

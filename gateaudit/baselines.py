@@ -202,6 +202,8 @@ def _pulse_ext_min_unavoidable_fallbacks(
     while paid < paid_cells and unpulled > 0:
         ws = min(max_batch, paid_cells - paid)
         if ws >= unpulled * eff_n:
+            if n_tasks is not None and eff_n > paid_tasks:
+                return paid_cells + 1
             unpulled_fb = sum(min(c, 2) for c in counts[: m_cur - unpulled]) + unpulled * min(eff_n, 2)
             base_min = max(base_min, unpulled_fb)
             paid = paid_cells
@@ -213,27 +215,49 @@ def _pulse_ext_min_unavoidable_fallbacks(
             counts[s0 + j] = q + (1 if j < r else 0)
         unpulled -= min(unpulled, ws)
         paid += ws
+    if n_tasks is not None and max(counts) > paid_tasks:
+        return paid_cells + 1
     unpulled_fb = sum(min(c, 2) for c in counts)
     base_min = max(base_min, unpulled_fb)
     rem_cells = paid_cells - paid
-    if rem_cells > 0 and n_tasks is not None and paid_tasks < n_tasks and max_batch >= 2:
-        # When paid_tasks < n_tasks, post-waves NEVER spill across arms!
-        # Each full wave of size max_batch >= 2 adds max_batch to one arm.
-        # Arms starting at count == 1 can hold at most (paid_tasks - 1) // max_batch full waves;
-        # arms starting at count >= 2 already contributed 2 to unpulled_fb and hold at most (paid_tasks - c) // max_batch!
-        k_full = rem_cells // max_batch
-        rem_tail = rem_cells % max_batch
-        cap_already2 = sum(max(0, (paid_tasks - c) // max_batch) for c in counts if c >= 2)
-        cap_one_each = max(0, (paid_tasks - 1) // max_batch)
-        leftover_full = max(0, k_full - cap_already2)
-        if leftover_full > 0 and cap_one_each > 0:
-            min_one_arms_hit = (leftover_full + cap_one_each - 1) // cap_one_each
-            base_min = max(base_min, unpulled_fb + min_one_arms_hit)
-        elif leftover_full > 0 and cap_one_each == 0:
-            return paid_cells + 1
-        elif rem_tail > 0 and sum(max(0, paid_tasks - c) for c in counts if c >= 2) < rem_cells:
-            # At least one count==1 arm must absorb >= 1 post cell -> +1 fallback!
-            base_min = max(base_min, unpulled_fb + 1)
+    if rem_cells > 0 and n_tasks is not None:
+        already2 = [c for c in counts if c >= 2]
+        n_one = sum(1 for c in counts if c == 1)
+        if paid_tasks < n_tasks:
+            # When paid_tasks < n_tasks, post-waves NEVER spill across arms!
+            # Exact O(M) necessary-and-sufficient wave-block + tail feasibility over arms starting at c==1:
+            # subset S absorbs k_full waves of size max_batch and one tail of size rem_tail > 0 iff
+            # sum_{i in S} q_i >= k_full + 1, OR (any(r_i >= rem_tail) and sum_{i in S} q_i >= k_full).
+            k_full, rem_tail = divmod(rem_cells, max_batch)
+            q_a2 = sum((paid_tasks - c) // max_batch for c in already2)
+            slack_a2 = any((paid_tasks - c) % max_batch >= rem_tail for c in already2)
+            cap_one = paid_tasks - 1
+            q_one = cap_one // max_batch
+            r_one = cap_one % max_batch
+            min_h: Optional[int] = None
+            for h in range(n_one + 1):
+                q_tot = q_a2 + h * q_one
+                if rem_tail == 0:
+                    ok_h = q_tot >= k_full
+                else:
+                    has_slack = slack_a2 or (h > 0 and r_one >= rem_tail)
+                    ok_h = (q_tot >= k_full + 1) or (has_slack and q_tot >= k_full)
+                if ok_h:
+                    min_h = h
+                    break
+            if min_h is None:
+                return paid_cells + 1
+            base_min = max(base_min, unpulled_fb + min_h)
+        else:
+            # paid_tasks == n_tasks (spilling allowed): check minimum count==1 arms required by total capacity
+            rem_need_one = max(0, rem_cells - sum(paid_tasks - c for c in already2))
+            if rem_need_one > 0:
+                if paid_tasks <= 1:
+                    return paid_cells + 1
+                h_spill = (rem_need_one + (paid_tasks - 2)) // (paid_tasks - 1)
+                if h_spill > n_one:
+                    return paid_cells + 1
+                base_min = max(base_min, unpulled_fb + h_spill)
     if n_tasks is not None:
         exact_min = _exact_wave_min_fb(m_cur, n_tasks, paid_cells, max_batch, paid_tasks, w_cand=0)
         if exact_min == -1:
@@ -288,15 +312,27 @@ def _native_pulse_jointly_feasible(
                 min_fb = post
             else:
                 min_fb = 2 * (post // cap_post) + min(post % cap_post, 2)
-            # Analytic non-spilling post-wave block bound (valid for ANY M!):
+            # Analytic non-spilling post-wave + tail block bound (exact for ANY M & any n_post_waves!):
             if n_tasks is not None and paid_tasks < n_tasks and max_batch >= 2:
-                k_f = post // max_batch
+                k_f, rem_t = divmod(post, max_batch)
                 w_cap_arm = cap_post // max_batch
-                if k_f > 0:
+                r_cap_arm = cap_post % max_batch
+                if k_f == 0:
+                    if cap_post < rem_t:
+                        return False
+                    min_fb = max(min_fb, min(rem_t, 2))
+                else:
                     if w_cap_arm == 0:
                         return False
-                    min_arms_f = (k_f + w_cap_arm - 1) // w_cap_arm
-                    min_fb = max(min_fb, 2 * min_arms_f)
+                    h_full = (k_f + w_cap_arm - 1) // w_cap_arm
+                    if h_full > m_cur:
+                        return False
+                    if rem_t == 0 or (h_full * w_cap_arm >= k_f + 1) or (r_cap_arm >= rem_t):
+                        min_fb = max(min_fb, 2 * h_full)
+                    else:
+                        if h_full + 1 > m_cur:
+                            return False
+                        min_fb = max(min_fb, 2 * h_full + min(rem_t, 2))
         if fallbacks < min_fb:
             return False
         if n_tasks is not None and post > 0:
@@ -474,6 +510,22 @@ class FixedBudgetResult:
                 raise ValueError(
                     f"Contradictory UCB-E FixedBudgetResult: empirical scores must lie in [0, 1], got {scores_f!r}."
                 )
+            if self.paid_tasks == 1 and any(s not in (0.0, 1.0) for s in scores_f):
+                raise ValueError(
+                    f"Contradictory UCB-E FixedBudgetResult: with paid_tasks=1, empirical binary means must be 0.0 or 1.0, got {scores_f!r}."
+                )
+            if self.n_tasks is not None and self.paid_cells == self.n_tasks * m_cur:
+                for s in scores_f:
+                    try:
+                        k_s = round(s * self.n_tasks)
+                        grid_s = k_s / self.n_tasks
+                    except OverflowError as exc:
+                        raise ValueError(f"Overflow verifying UCB-E census grid for n_tasks={self.n_tasks!r}.") from exc
+                    if not (0 <= k_s <= self.n_tasks) or s != grid_s:
+                        raise ValueError(
+                            f"Contradictory full-census UCB-E FixedBudgetResult: score {s!r} is not an exact binary "
+                            f"mean k/{self.n_tasks} ({grid_s!r})."
+                        )
             exp_waves = (self.paid_cells + self.max_executed_batch - 1) // self.max_executed_batch
             if self.paid_waves != exp_waves:
                 raise ValueError(

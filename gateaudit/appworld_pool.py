@@ -44,6 +44,7 @@ import traceback
 import types
 from types import MappingProxyType
 from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Set, Tuple
+import warnings
 
 
 OFFICIAL_SPLIT_COUNTS: Mapping[str, Tuple[int, int]] = MappingProxyType({
@@ -56,22 +57,36 @@ OFFICIAL_SPLIT_COUNTS: Mapping[str, Tuple[int, int]] = MappingProxyType({
 PROTECTED_SPLITS: frozenset[str] = frozenset({"test_normal", "test_challenge"})
 
 # Digest scope identifiers (strictly honest about what each digest establishes):
-# - LOCAL_STATE_DIGEST_VERSION: canonical SQLite DB (kv_store + protected_audit) + Python namespace
-#   value/reference-graph/metadata/container-capacity (__sizeof__) digest for supported types.
+# - LOCAL_STATE_DIGEST_VERSION: canonical SQLite DB (kv_store, protected_audit, sqlite_master &
+#   sqlite_temp_master schema/triggers/views/indexes, extra user tables, connection PRAGMAs, transaction flag)
+#   + Python namespace value/reference-graph/metadata/container-capacity (__sizeof__) digest for supported types.
 #   Explicitly NOT a CPython C-heap/address (id()) / randomized PYTHONHASHSEED / dict-tombstone VM image.
-# - LOCAL_DB_ONLY_DIGEST_VERSION: SQLite DB + step/clock only (used when opaque objects, mutable sets,
-#   or non-deterministic-hash frozensets are present in the Python namespace).
+# - LOCAL_DB_ONLY_DIGEST_VERSION: SQLite DB (rows + schema/triggers/pragmas) + step/clock only (used when
+#   opaque objects, mutable sets, non-deterministic-hash frozensets, or process-global module/class/host
+#   mutations are present; process-global drift also triggers automatic worker subprocess respawn).
 # - APPWORLD_TRANSCRIPT_DIGEST_VERSION: real AppWorld adapter transcript + TGC only (NOT internal state).
 LOCAL_STATE_DIGEST_VERSION = "local_sqlite_state_v2"
 LOCAL_DB_ONLY_DIGEST_VERSION = "local_sqlite_db_only_v2"
 APPWORLD_TRANSCRIPT_DIGEST_VERSION = "appworld_transcript_v1"
 
-# Clean baseline snapshots for detecting process-global module mutations (e.g. `len.__self__.x = 1`
-# mutating `builtins`, `api_sleep.__self__` mutating `time`, or `api_set.__globals__` mutating module state).
+# Clean baseline snapshots for detecting process-global module/class/runtime mutations (e.g.
+# `len.__self__.x = 1`, `api_sleep.__self__.x = 1`, `api_set.__func__.__globals__['math'].x = 1`,
+# `api_set.__self__.__class__.x = 1`, `sys.path.append(...)`, or `os.chdir(...)`).
 _MODULE_IMPORT_BUILTINS_BASELINE: Tuple[Tuple[Any, Any], ...] = tuple(
     (k, v) for k, v in builtins.__dict__.items() if k != "_"
 )
 _MODULE_IMPORT_TIME_BASELINE: Tuple[Tuple[Any, Any], ...] = tuple(time.__dict__.items())
+_DYNAMIC_TEST_DRIVER_MODS: frozenset[str] = frozenset({"__main__", "__mp_main__"})
+
+
+def _should_monitor_module(mname: str, *, include_main: bool) -> bool:
+    if include_main:
+        return True
+    if mname in _DYNAMIC_TEST_DRIVER_MODS:
+        return False
+    if mname in ("pytest", "_pytest", "pluggy") or mname.startswith(("_pytest.", "pytest.", "pluggy.")):
+        return False
+    return True
 
 
 def _dict_items_drifted(
@@ -86,33 +101,112 @@ def _dict_items_drifted(
     return any(ck is not bk or cv is not bv for (ck, cv), (bk, bv) in zip(cur_items, baseline))
 
 
-def _capture_process_globals_baseline() -> Tuple[
-    Tuple[Tuple[Any, Any], ...],
-    Tuple[Tuple[Any, Any], ...],
-    Tuple[Tuple[Any, Any], ...],
-    Tuple[Tuple[Any, Any], ...],
-    Tuple[Tuple[str, str], ...],
+def _snapshot_monitored_modules_and_classes(
+    *, include_main: bool
+) -> Tuple[
+    Tuple[Tuple[str, Any, Tuple[Tuple[Any, Any], ...]], ...],
+    Tuple[Tuple[type, Tuple[Tuple[Any, Any], ...]], ...],
+    Tuple[Tuple[Any, Tuple[Tuple[Any, Any], ...], Any, Any, Tuple[Tuple[Any, Any], ...]], ...],
 ]:
+    mod_snaps: List[Tuple[str, Any, Tuple[Tuple[Any, Any], ...]]] = []
+    seen_cls_ids: Set[int] = set()
+    cls_snaps: List[Tuple[type, Tuple[Tuple[Any, Any], ...]]] = []
+    for mname, mod in list(sys.modules.items()):
+        if not isinstance(mod, types.ModuleType) or not _should_monitor_module(mname, include_main=include_main):
+            continue
+        md = mod.__dict__
+        if mname == "builtins":
+            items = tuple((k, v) for k, v in md.items() if k != "_")
+        elif mname == __name__:
+            items = tuple((k, v) for k, v in md.items() if k != "_PROCESS_ACTIVE_WORLD")
+        else:
+            items = tuple(md.items())
+        mod_snaps.append((mname, mod, items))
+        for _k, v in items:
+            if isinstance(v, type):
+                cid = id(v)
+                if cid not in seen_cls_ids:
+                    seen_cls_ids.add(cid)
+                    cls_snaps.append((v, tuple(v.__dict__.items())))
+    # Also snapshot LocalSQLiteWorld method attributes/defaults/annotations once defined
+    fn_snaps: List[Tuple[Any, Tuple[Tuple[Any, Any], ...], Any, Any, Tuple[Tuple[Any, Any], ...]]] = []
+    lsw = globals().get("LocalSQLiteWorld")
+    if isinstance(lsw, type):
+        for cls_mro in lsw.__mro__:
+            cid = id(cls_mro)
+            if cid not in seen_cls_ids:
+                seen_cls_ids.add(cid)
+                cls_snaps.append((cls_mro, tuple(cls_mro.__dict__.items())))
+        for mname_fn in (
+            "_api_set",
+            "_api_get",
+            "_api_touch_protected",
+            "execute",
+            "evaluate",
+            "state_digest_with_kind",
+            "state_digest",
+            "close",
+        ):
+            fn = lsw.__dict__.get(mname_fn)
+            if isinstance(fn, types.FunctionType):
+                fn_snaps.append((
+                    fn,
+                    tuple(fn.__dict__.items()),
+                    fn.__defaults__,
+                    tuple(fn.__kwdefaults__.items()) if isinstance(fn.__kwdefaults__, dict) else fn.__kwdefaults__,
+                    tuple(fn.__annotations__.items()) if isinstance(fn.__annotations__, dict) else (),
+                ))
+    return tuple(mod_snaps), tuple(cls_snaps), tuple(fn_snaps)
+
+
+def _capture_process_globals_baseline(*, include_main: bool = False) -> Tuple[Any, ...]:
     mod_dict = sys.modules[__name__].__dict__
+    mod_snaps, cls_snaps, fn_snaps = _snapshot_monitored_modules_and_classes(include_main=include_main)
+    try:
+        cwd_snap = os.getcwd()
+    except OSError:
+        cwd_snap = ""
     return (
+        include_main,
         tuple((k, v) for k, v in builtins.__dict__.items() if k != "_"),
         tuple(time.__dict__.items()),
         tuple((k, v) for k, v in mod_dict.items() if k != "_PROCESS_ACTIVE_WORLD"),
         tuple(sys.modules.items()),
         tuple(os.environ.items()),
+        mod_snaps,
+        cls_snaps,
+        fn_snaps,
+        tuple(sys.path),
+        tuple(sys.meta_path),
+        tuple(sys.path_hooks),
+        tuple(sys.argv),
+        cwd_snap,
+        tuple(sqlite3.converters.items()),
+        tuple(sqlite3.adapters.items()),
+        tuple(warnings.filters),
     )
 
 
-def _process_globals_drifted(
-    baseline: Tuple[
-        Tuple[Tuple[Any, Any], ...],
-        Tuple[Tuple[Any, Any], ...],
-        Tuple[Tuple[Any, Any], ...],
-        Tuple[Tuple[Any, Any], ...],
-        Tuple[Tuple[str, str], ...],
-    ],
-) -> bool:
-    b_bl, t_bl, m_bl, sm_bl, env_bl = baseline
+def _process_globals_drifted(baseline: Tuple[Any, ...]) -> bool:
+    (
+        include_main,
+        b_bl,
+        t_bl,
+        m_bl,
+        sm_bl,
+        env_bl,
+        mod_snaps,
+        cls_snaps,
+        fn_snaps,
+        path_bl,
+        meta_path_bl,
+        path_hooks_bl,
+        argv_bl,
+        cwd_bl,
+        sql_conv_bl,
+        sql_adap_bl,
+        warn_bl,
+    ) = baseline
     mod_dict = sys.modules[__name__].__dict__
     if _dict_items_drifted(builtins.__dict__, b_bl, ignore_keys=frozenset({"_"})):
         return True
@@ -128,6 +222,52 @@ def _process_globals_drifted(
         return True
     if tuple(os.environ.items()) != env_bl:
         return True
+    try:
+        cur_cwd = os.getcwd()
+    except OSError:
+        cur_cwd = ""
+    if cur_cwd != cwd_bl:
+        return True
+    if (
+        tuple(sys.path) != path_bl
+        or tuple(sys.meta_path) != meta_path_bl
+        or tuple(sys.path_hooks) != path_hooks_bl
+        or tuple(sys.argv) != argv_bl
+        or tuple(sqlite3.converters.items()) != sql_conv_bl
+        or tuple(sqlite3.adapters.items()) != sql_adap_bl
+        or tuple(warnings.filters) != warn_bl
+    ):
+        return True
+    # Check EVERY monitored module's __dict__ for attribute additions, deletions, or rebindings!
+    for mname, orig_mod, orig_items in mod_snaps:
+        cur_mod = sys.modules.get(mname)
+        if cur_mod is not orig_mod:
+            return True
+        ign = (
+            frozenset({"_"})
+            if mname == "builtins"
+            else (frozenset({"_PROCESS_ACTIVE_WORLD"}) if mname == __name__ else frozenset())
+        )
+        if _dict_items_drifted(cur_mod.__dict__, orig_items, ignore_keys=ign):
+            return True
+    # Check EVERY monitored class's __dict__ for class-level attribute mutations (e.g. LocalSQLiteWorld.x = 1)!
+    for cls_obj, orig_cls_items in cls_snaps:
+        if _dict_items_drifted(cls_obj.__dict__, orig_cls_items):
+            return True
+    # Check LocalSQLiteWorld method __dict__ / defaults / kwdefaults / annotations!
+    for fn_obj, orig_fdict, orig_defs, orig_kwdefs, orig_ann in fn_snaps:
+        if _dict_items_drifted(fn_obj.__dict__, orig_fdict):
+            return True
+        if fn_obj.__defaults__ is not orig_defs:
+            return True
+        cur_kw = tuple(fn_obj.__kwdefaults__.items()) if isinstance(fn_obj.__kwdefaults__, dict) else fn_obj.__kwdefaults__
+        if cur_kw != orig_kwdefs:
+            return True
+        cur_ann = tuple(fn_obj.__annotations__.items()) if isinstance(fn_obj.__annotations__, dict) else ()
+        if len(cur_ann) != len(orig_ann) or any(
+            ck is not bk or cv is not bv for (ck, cv), (bk, bv) in zip(cur_ann, orig_ann)
+        ):
+            return True
     return False
 
 
@@ -857,6 +997,7 @@ class LocalSQLiteWorld:
             shutil.copyfile(base_db, self.db_path)
             os.chmod(self.db_path, 0o600)
             self.conn = sqlite3.connect(str(self.db_path))
+            self._init_conn = self.conn
             self.namespace: Dict[str, Any] = {
                 "__builtins__": {
                     "range": range,
@@ -891,7 +1032,9 @@ class LocalSQLiteWorld:
                 k: self.namespace[k]
                 for k in ("TASK_ID", "CLOCK", "api_set", "api_get", "api_touch_protected", "api_sleep")
             }
-            self._init_globals_baseline = _capture_process_globals_baseline()
+            self._init_globals_baseline = _capture_process_globals_baseline(
+                include_main=(mp.current_process().name != "MainProcess")
+            )
             self._expected_self_attrs: frozenset[str] = frozenset(self.__dict__.keys()) | {
                 "_expected_self_attrs",
                 "db_clone_reset_ms",
@@ -960,14 +1103,80 @@ class LocalSQLiteWorld:
         elapsed_ms = (time.perf_counter() - t0) * 1000.0
         return "\n".join(out_lines), elapsed_ms
 
+    @staticmethod
+    def _canon_sql_val(v: Any) -> Any:
+        if v is None:
+            return ["null"]
+        if type(v) is int:
+            return ["int", hex(v)]
+        if type(v) is float:
+            return ["float", struct.pack(">d", v).hex()]
+        if type(v) is str:
+            return ["str", [ord(ch) for ch in v]]
+        if type(v) is bytes:
+            return ["bytes", v.hex()]
+        return ["other", type(v).__name__, repr(v)]
+
     def state_digest_with_kind(self) -> Tuple[str, str]:
         """Return (sha256_digest, digest_kind); gracefully degrades to DB-only digest if opaque Python objects exist."""
         self._check_open()
         assert self.conn is not None
-        kv_rows = self.conn.execute("SELECT key, value FROM kv_store ORDER BY key").fetchall()
-        prot_rows = self.conn.execute("SELECT key, value FROM protected_audit ORDER BY key").fetchall()
+        kv_rows = [
+            [self._canon_sql_val(v) for v in row]
+            for row in self.conn.execute("SELECT key, value FROM kv_store ORDER BY key").fetchall()
+        ]
+        prot_rows = [
+            [self._canon_sql_val(v) for v in row]
+            for row in self.conn.execute("SELECT key, value FROM protected_audit ORDER BY key").fetchall()
+        ]
+        schema_rows_raw = self.conn.execute(
+            "SELECT type, name, tbl_name, sql FROM sqlite_master ORDER BY type, name, tbl_name, sql"
+        ).fetchall()
+        temp_schema_rows_raw = self.conn.execute(
+            "SELECT type, name, tbl_name, sql FROM sqlite_temp_master ORDER BY type, name, tbl_name, sql"
+        ).fetchall()
+        schema_rows = [[self._canon_sql_val(v) for v in row] for row in schema_rows_raw]
+        temp_schema_rows = [[self._canon_sql_val(v) for v in row] for row in temp_schema_rows_raw]
+        sqlite_pragmas = [
+            int(self.conn.execute("PRAGMA foreign_keys").fetchone()[0]),
+            int(self.conn.execute("PRAGMA recursive_triggers").fetchone()[0]),
+            int(self.conn.execute("PRAGMA ignore_check_constraints").fetchone()[0]),
+            int(self.conn.execute("PRAGMA defer_foreign_keys").fetchone()[0]),
+        ]
+        extra_tables: List[Any] = []
+        for scope_name, raw_rows in (("main", schema_rows_raw), ("temp", temp_schema_rows_raw)):
+            for obj_type, obj_name, _tbl_name, _sql in raw_rows:
+                if (
+                    obj_type == "table"
+                    and isinstance(obj_name, str)
+                    and not obj_name.startswith("sqlite_")
+                    and not (scope_name == "main" and obj_name in ("kv_store", "protected_audit"))
+                ):
+                    quoted_tbl = '"' + obj_name.replace('"', '""') + '"'
+                    tbl_rows = [
+                        [self._canon_sql_val(v) for v in r]
+                        for r in self.conn.execute(f"SELECT * FROM {scope_name}.{quoted_tbl}").fetchall()
+                    ]
+                    tbl_rows.sort()
+                    extra_tables.append([scope_name, [ord(ch) for ch in obj_name], tbl_rows])
+        db_list = [(str(r[1]), str(r[2])) for r in self.conn.execute("PRAGMA database_list").fetchall()]
+        resolved_db_path = os.path.realpath(str(self.db_path))
+        unexpected_attached_dbs = [
+            (db_nm, db_file)
+            for db_nm, db_file in db_list
+            if not (
+                (db_nm == "main" and os.path.realpath(db_file) == resolved_db_path)
+                or (db_nm == "temp" and db_file == "")
+            )
+        ]
+        in_tx = bool(self.conn.in_transaction)
         try:
-            if _process_globals_drifted(self._init_globals_baseline) or not set(self.__dict__.keys()).issubset(self._expected_self_attrs):
+            if (
+                self.conn is not self._init_conn
+                or bool(unexpected_attached_dbs)
+                or _process_globals_drifted(self._init_globals_baseline)
+                or not set(self.__dict__.keys()).issubset(self._expected_self_attrs)
+            ):
                 raise TypeError("Process-global module or host-world state drifted; downgrading to DB-only digest.")
             ref_ids: Dict[int, int] = {}
             active: Set[int] = set()
@@ -1080,6 +1289,11 @@ class LocalSQLiteWorld:
                     "clock": self.frozen_clock,
                     "kv": kv_rows,
                     "protected": prot_rows,
+                    "sqlite_schema": schema_rows,
+                    "sqlite_temp_schema": temp_schema_rows,
+                    "sqlite_pragmas": sqlite_pragmas,
+                    "sqlite_extra_tables": extra_tables,
+                    "sqlite_in_transaction": in_tx,
                     "vars": user_vars,
                     "ns_key_order": ns_key_order,
                     "ns_sizeof": self.namespace.__sizeof__(),
@@ -1103,6 +1317,12 @@ class LocalSQLiteWorld:
                     "clock": self.frozen_clock,
                     "kv": kv_rows,
                     "protected": prot_rows,
+                    "sqlite_schema": schema_rows,
+                    "sqlite_temp_schema": temp_schema_rows,
+                    "sqlite_pragmas": sqlite_pragmas,
+                    "sqlite_extra_tables": extra_tables,
+                    "sqlite_in_transaction": in_tx,
+                    "attached_dbs": [[self._canon_sql_val(n), self._canon_sql_val(f)] for n, f in unexpected_attached_dbs],
                 },
                 sort_keys=True,
             )
@@ -1168,7 +1388,7 @@ def _worker_main(
             resp_q.put({"type": "boot_error", "pid": os.getpid(), "generation": generation, "error": f"Failed to initialize appworld backend: {exc}"})
             return
 
-    worker_clean_baseline = _capture_process_globals_baseline()
+    worker_clean_baseline = _capture_process_globals_baseline(include_main=True)
     boot_ms = (time.perf_counter() - t_boot) * 1000.0
     resp_q.put({"type": "ready", "pid": os.getpid(), "generation": generation, "boot_ms": boot_ms})
 

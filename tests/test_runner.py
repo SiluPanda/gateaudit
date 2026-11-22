@@ -727,7 +727,7 @@ def test_s1_r9_runner_entropy_protected_challenge_phase2_auth_hex_and_full_censu
     assert any("contradicts independent oracle_matrix_commitment_sha256" in f for f in res_wo.invariance_failures)
 
     #   c) Toggling globally_determined=False on a full-census record with oracle_correct=False rejected!
-    with pytest.raises(ValueError, match="Contradictory full-census"):
+    with pytest.raises(ValueError, match="Contradictory full-census|Contradictory SealedCohortRecord"):
         replace(rec_tn_auth, globally_determined=False, oracle_correct_vs_cohort_winner=False)
 
     #   d) RegimeBConfig preserves exact rational margin without float64 rounding or underflow!
@@ -766,7 +766,10 @@ def test_s1_r9_runner_entropy_protected_challenge_phase2_auth_hex_and_full_censu
         )
 
     #   b) Impossible per-task capacity (12 cells / 4 candidates with only 1 paid_task!) rejected!
-    with pytest.raises(ValueError, match="Contradictory full-grid|Impossible SealedCohortRecord"):
+    with pytest.raises(
+        ValueError,
+        match="Contradictory full-grid|Impossible SealedCohortRecord|Impossible deterministic global certificate",
+    ):
         replace(
             res_lazy_full.warm_record,
             paid_cells=12, paid_tasks=1, paid_waves=3, max_executed_batch=4,
@@ -1054,3 +1057,44 @@ def test_s1_r9_runner_entropy_protected_challenge_phase2_auth_hex_and_full_censu
             harness_roster_sha256=ROSTER_SHA, b_cells=4,
         )
     assert spy_b2.touches == 0
+
+    # S1-R26 M7 regressions:
+    #   a) Rank-0 winner with perfect TGC=1.0 cannot lose; rank>0 winner with TGC=0.0 cannot win (runtime & record)!
+    be_ref_bad = SimulatedServingBackend([(1, 0)] * 6, [(1, 0)] * 6, cm)
+    be_ref_bad.aggregate_winner_tgc_and_exact_match = lambda *a: (1.0, False)  # type: ignore[method-assign]
+    with pytest.raises(ValueError, match="Contradictory reference evaluation"):
+        run_sealed_cohort_policy(
+            "dev_r26_ref", dev_c[:6], 2, [0, 1], "A_same_oracle_deterministic", "fixed_atomic_cell",
+            be_ref_bad, harness_roster_sha256=ROSTER_SHA, b_cells=1, audit_seed_provider=lambda _: 19,
+            evaluate_reference=True,
+        )
+    with pytest.raises(ValueError, match="Contradictory SealedCohortRecord reference evaluation"):
+        replace(
+            clean_iv.warm_record,
+            winner=1, tie_ranks=(0, 1, 2, 3),
+            winner_cohort_tgc=0.0, oracle_correct_vs_cohort_winner=True, reference_eval_wall_ms=1.0,
+        )
+    #   b) Strict JSON float fields reject Fraction on SealedCohortRecord!
+    with pytest.raises(ValueError, match="strict finite nonnegative int/float"):
+        replace(clean_iv.warm_record, execution_reported_ms=Fr(5, 2), total_critical_path_ms=Fr(5, 2))
+    #   c) Deterministic global certificate on N=6, M=3, r=0 MUST reject paid_tasks=2 (and paid_tasks=3, paid_cells=6)!
+    rec_det6 = run_sealed_cohort_policy(
+        "dev_r26_det", dev_c[:6], 3, [0, 1, 2], "A_same_oracle_deterministic", "fixed_atomic_cell",
+        SimulatedServingBackend([(1, 0, 0)] * 6, [(1, 0, 0)] * 6, cm),
+        harness_roster_sha256=ROSTER_SHA, b_cells=3, delta=Fr(1, 10**50), audit_seed_provider=lambda _: 19,
+    )
+    assert rec_det6.globally_determined is True and verify_record_route_commit(rec_det6) is True
+    with pytest.raises(ValueError, match="Impossible deterministic global certificate"):
+        replace(rec_det6, paid_cells=6, paid_tasks=2, paid_waves=2, max_executed_batch=3)
+    with pytest.raises(ValueError, match="Impossible deterministic global certificate"):
+        replace(rec_det6, paid_cells=6, paid_tasks=3, paid_waves=2, max_executed_batch=3)
+    #   d) Invalid backend timing_provenance / backend_revision MUST fail BEFORE apply_residency_treatment!
+    for attr_nm, attr_val in (("timing_provenance", "bogus"), ("backend_revision", "")):
+        spy_meta = _SpyBackend([(1, 0)] * 3, [(1, 0)] * 3, cm)
+        setattr(spy_meta, attr_nm, attr_val)
+        with pytest.raises(ValueError):
+            run_same_matrix_residency_intervention(
+                "dev_r26_meta", dev_c[:3], 2, [0, 1], "fixed_full_no_proxy", spy_meta,
+                harness_roster_sha256=ROSTER_SHA,
+            )
+        assert spy_meta.touches == 0

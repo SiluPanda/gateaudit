@@ -496,6 +496,45 @@ def test_m2_4_evaluate_fixed_budget_curve_immutable_and_validates():
         estimated_scores=(1.0, 0.01), zero_denom_fallbacks=2, is_external_adaptation=False, seed=1, n_tasks=32000,
     )
     assert ok_stock_large.paid_cells == 56000
+    # S1-R26 M2 regressions: tail-included O(1) wave-block fallback bound (>32 post-waves!)
+    # N=57, M=4, C=138, T=46, waves=35, B=4 -> 33 full waves + 2-pull tail; 3 arms pack to 45 (<47), forcing 4th arm (fb>=8)!
+    with pytest.raises(ValueError, match="minimum unavoidable n<2 fallbacks 8"):
+        FixedBudgetResult(
+            method="PULSE-ext", winner=0, requested_budget_cells=138, effective_budget_cells=138,
+            paid_cells=138, paid_tasks=46, paid_waves=35, max_executed_batch=4,
+            estimated_scores=(0.0, 0.0, 0.0, 0.0), zero_denom_fallbacks=7,
+            is_external_adaptation=True, seed=0, n_tasks=57,
+        )
+    ok_dev_tail = FixedBudgetResult(
+        method="PULSE-ext", winner=0, requested_budget_cells=138, effective_budget_cells=138,
+        paid_cells=138, paid_tasks=46, paid_waves=35, max_executed_batch=4,
+        estimated_scores=(0.0, 0.0, 0.0, 0.0), zero_denom_fallbacks=8,
+        is_external_adaptation=True, seed=0, n_tasks=57,
+    )
+    assert ok_dev_tail.zero_denom_fallbacks == 8
+    # Symmetric Native-PULSE-adapted tail-spillover case (>32 post-waves: M=3, C=136, T=46, pw=35, B=4, N=56 -> fb>=6)!
+    with pytest.raises(ValueError, match="mathematically infeasible"):
+        FixedBudgetResult(
+            method="Native-PULSE-adapted", winner=0, requested_budget_cells=136, effective_budget_cells=136,
+            paid_cells=136, paid_tasks=46, paid_waves=35, max_executed_batch=4,
+            estimated_scores=(0.0, 0.0, 0.0), zero_denom_fallbacks=5,
+            is_external_adaptation=False, seed=0, n_tasks=56,
+        )
+    ok_nat_tail = FixedBudgetResult(
+        method="Native-PULSE-adapted", winner=0, requested_budget_cells=136, effective_budget_cells=136,
+        paid_cells=136, paid_tasks=46, paid_waves=35, max_executed_batch=4,
+        estimated_scores=(0.0, 0.0, 0.0), zero_denom_fallbacks=6,
+        is_external_adaptation=False, seed=0, n_tasks=56,
+    )
+    assert ok_nat_tail.zero_denom_fallbacks == 6
+    # Non-binary full-census UCB-E means rejected (e.g. (0.875, 0.125) on n_tasks=1):
+    with pytest.raises(ValueError, match="binary"):
+        FixedBudgetResult(
+            method="UCB-E", winner=0, requested_budget_cells=2, effective_budget_cells=2,
+            paid_cells=2, paid_tasks=1, paid_waves=1, max_executed_batch=2,
+            estimated_scores=(0.875, 0.125), zero_denom_fallbacks=0,
+            is_external_adaptation=False, seed=0, n_tasks=1,
+        )
 
 
 def test_tie_broken_argmax_max_first_and_production_pulse_prefix_unbiasedness():

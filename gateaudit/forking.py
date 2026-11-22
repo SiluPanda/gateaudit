@@ -22,10 +22,13 @@ Key systems guarantees:
 from __future__ import annotations
 
 from dataclasses import asdict, dataclass
+import functools
 import hashlib
 import inspect
+import itertools
 import json
 import math
+import operator
 import re
 import threading
 import time
@@ -426,10 +429,9 @@ def _run_subgroup_tree(
 
     # Physical LLM accounting attributed to the leader of this worker run (thread-safe across callback timeout!)
     llm_lock = threading.Lock()
-    run_llm_calls_issued = 0
+    issued_start_log: List[float] = []
     run_llm_calls_completed = 0
     run_llm_calls_failed = 0
-    active_llm_started_ts: Optional[float] = None
     run_prompt_toks = 0
     run_comp_toks = 0
     run_kv_toks = 0
@@ -439,13 +441,13 @@ def _run_subgroup_tree(
         int, int, int, int, float, bool, Optional[int], Optional[int], Optional[int], int, int, int
     ]:
         with llm_lock:
-            issued = run_llm_calls_issued
+            issued = len(issued_start_log)
             completed = run_llm_calls_completed
             failed = run_llm_calls_failed
             outstanding = max(0, issued - completed - failed)
             in_flight_ms = (
-                (time.perf_counter() - active_llm_started_ts) * 1000.0
-                if active_llm_started_ts is not None
+                max(0.0, (time.perf_counter() - issued_start_log[-1]) * 1000.0)
+                if outstanding > 0 and issued_start_log
                 else 0.0
             )
             wall_ms_tot = run_llm_ms + in_flight_ms
@@ -479,18 +481,33 @@ def _run_subgroup_tree(
     term_prompt_count: Optional[int] = None
     term_sum_overflow_count: Optional[int] = None
     cb_cancelled = threading.Event()
+    cb_cancelled_box: List[bool] = [False]
+    dispatch_slots: List[Tuple[Callable[[], Any], ...]] = []
+
+    def _cancel_dispatch_gate() -> None:
+        # Dekker/Peterson cancellation barrier paired with step_cb's atomic C dispatch loop:
+        #   _cancel_dispatch_gate: (T1) cb_cancelled_box[0] = True  ->  (T2) dispatch_slots.clear()
+        #   step_cb:               (S1) dispatch_slots[:] = [pack]  ->  (S2) check cb_cancelled_box[0]
+        #                          ->   (S3) tuple(map(operator.call, itertools.chain.from_iterable(dispatch_slots)))
+        # Under CPython's GIL, (T1 < T2) and (S1 < S2 < S3) guarantee that once _cancel_dispatch_gate()
+        # completes, S3 can NEVER observe dispatch_pack (even under arbitrary line/opcode preemption!),
+        # and inside S3 the transition from reading dispatch_slots to accounting + entering
+        # llm.generate_from_token_ids executes uninterrupted in C with zero Python bytecode boundaries.
+        cb_cancelled_box[0] = True
+        cb_cancelled.set()
+        dispatch_slots.clear()
 
     last_asst = [""]
     last_action = [""]
     pending_live_action: Optional[str] = None
 
     def step_cb(step_idx: int, last_out: str, last_step_ok: bool = True) -> Optional[str]:
-        nonlocal active_group, run_llm_calls_issued, run_llm_calls_completed, run_llm_calls_failed
-        nonlocal active_llm_started_ts, run_prompt_toks, run_comp_toks, run_kv_toks, run_llm_ms
+        nonlocal active_group, run_llm_calls_completed, run_llm_calls_failed
+        nonlocal run_prompt_toks, run_comp_toks, run_kv_toks, run_llm_ms
         nonlocal replay_issued, replay_completed, replay_verified, replay_t_start, replay_t_end
         nonlocal replay_mismatch_msg, term_reason, term_prompt_hash, term_prompt_count, term_sum_overflow_count, pending_live_action
 
-        if cb_cancelled.is_set():
+        if cb_cancelled_box[0] or cb_cancelled.is_set():
             return None
 
         # 1. Process outcome of previous step (verify BOTH structured step_ok AND tool output!)
@@ -585,31 +602,44 @@ def _run_subgroup_tree(
             return None
 
         max_gen_cap = active_group[0].max_generation_tokens
+        prompt_hash = _hash_tokens(ref_rp.token_ids)
+        prompt_len = len(ref_rp.token_ids)
+        gen_fn = llm.generate_from_token_ids
+        gen_kwargs = {
+            "token_ids": ref_rp.token_ids,
+            "rendered_text": ref_rp.rendered_text,
+            "max_generation_tokens": max_gen_cap,
+            "temperature": active_group[0].temperature,
+            "top_p": active_group[0].top_p,
+            "decode_seed": active_group[0].decode_seed,
+        }
         t_gen_start = time.perf_counter()
         resp_reported_ms = 0.0
-        with llm_lock:
-            if cb_cancelled.is_set():
-                return None
-            run_llm_calls_issued += 1
-            active_llm_started_ts = t_gen_start
-        group_prompt_hashes.append(_hash_tokens(ref_rp.token_ids))
-        group_prompt_counts.append(len(ref_rp.token_ids))
+        issued_before = len(issued_start_log)
+        dispatch_pack: Tuple[Callable[[], Any], ...] = (
+            functools.partial(issued_start_log.append, t_gen_start),
+            functools.partial(group_prompt_hashes.append, prompt_hash),
+            functools.partial(group_prompt_counts.append, prompt_len),
+            functools.partial(gen_fn, **gen_kwargs),
+        )
+        # (S1) Arm dispatch slot, then (S2) check cancellation barrier, then (S3) execute C-atomic dispatch.
+        dispatch_slots[:] = [dispatch_pack]
+        if cb_cancelled_box[0]:
+            dispatch_slots.clear()
+            return None
         try:
-            resp = llm.generate_from_token_ids(
-                token_ids=ref_rp.token_ids,
-                rendered_text=ref_rp.rendered_text,
-                max_generation_tokens=max_gen_cap,
-                temperature=active_group[0].temperature,
-                top_p=active_group[0].top_p,
-                decode_seed=active_group[0].decode_seed,
-            )
+            call_results = tuple(map(operator.call, itertools.chain.from_iterable(dispatch_slots)))
+            dispatch_slots.clear()
+            if not call_results:
+                return None
+            resp = call_results[3]
             if type(resp) is not LLMResponse:
                 raise ValueError(f"LLM client must return LLMResponse, got {type(resp).__name__}.")
             resp_reported_ms = float(resp.simulated_or_wall_ms)
-            if resp.prompt_tokens < len(ref_rp.token_ids):
+            if resp.prompt_tokens < prompt_len:
                 raise ValueError(
                     f"LLM underbilled prompt tokens: reported prompt_tokens={resp.prompt_tokens} "
-                    f"< rendered prompt length {len(ref_rp.token_ids)}."
+                    f"< rendered prompt length {prompt_len}."
                 )
             if resp.completion_tokens < 1 or resp.completion_tokens > max_gen_cap:
                 raise ValueError(
@@ -626,20 +656,22 @@ def _run_subgroup_tree(
                     f"LLM reported kv_cached_tokens={resp.kv_cached_tokens} > prompt_tokens={resp.prompt_tokens}."
                 )
         except BaseException:
-            elapsed_fail_ms = (time.perf_counter() - t_gen_start) * 1000.0
-            with llm_lock:
-                run_llm_calls_failed += 1
-                run_llm_ms += max(elapsed_fail_ms, resp_reported_ms)
-                active_llm_started_ts = None
+            dispatch_slots.clear()
+            if len(issued_start_log) > issued_before:
+                elapsed_fail_ms = max(0.0, (time.perf_counter() - t_gen_start) * 1000.0)
+                with llm_lock:
+                    run_llm_calls_failed += 1
+                    run_llm_ms += max(elapsed_fail_ms, resp_reported_ms)
             raise
-        elapsed_ok_ms = (time.perf_counter() - t_gen_start) * 1000.0
+        elapsed_ok_ms = max(0.0, (time.perf_counter() - t_gen_start) * 1000.0)
         with llm_lock:
             run_llm_calls_completed += 1
-            active_llm_started_ts = None
             run_prompt_toks += resp.prompt_tokens
             run_comp_toks += resp.completion_tokens
             run_kv_toks += resp.kv_cached_tokens
             run_llm_ms += max(elapsed_ok_ms, resp.simulated_or_wall_ms)
+        if cb_cancelled_box[0]:
+            return None
         if len(active_group) > 1:
             counters["shared_llm_generations"] += 1
 
@@ -663,8 +695,7 @@ def _run_subgroup_tree(
     cancel_fn = getattr(llm, "cancel_active", None)
 
     def _on_cb_timeout() -> None:
-        with llm_lock:
-            cb_cancelled.set()
+        _cancel_dispatch_gate()
         if callable(cancel_fn):
             cancel_fn()
 
@@ -691,8 +722,7 @@ def _run_subgroup_tree(
     try:
         eval_res = pool.run_interactive_session(**session_kwargs)
     except Exception as exc:
-        with llm_lock:
-            cb_cancelled.set()
+        _cancel_dispatch_gate()
         if replay_t_start is not None:
             end_t = replay_t_end if replay_t_end is not None else time.perf_counter()
             replay_ms = (end_t - replay_t_start) * 1000.0
@@ -760,8 +790,7 @@ def _run_subgroup_tree(
             partial_receipt=partial,
         ) from exc
     finally:
-        with llm_lock:
-            cb_cancelled.set()
+        _cancel_dispatch_gate()
         if replay_t_start is not None:
             end_t = replay_t_end if replay_t_end is not None else time.perf_counter()
             replay_ms = (end_t - replay_t_start) * 1000.0
