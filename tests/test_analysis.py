@@ -661,7 +661,10 @@ def test_s1_r9_mixture_binding_cross_arm_intervention_pairing_and_sub_ulp_ni():
     with pytest.raises(ValueError, match="warm_record and cold_record outcomes/settings/flags disagree"):
         dataclasses.replace(
             r_int0_ref, cold_record=dataclasses.replace(
-                r_int0_ref.cold_record, used_statistical_elimination=not r_int0_ref.cold_record.used_statistical_elimination
+                r_int0_ref.cold_record,
+                globally_determined=False,
+                determined_among_survivors=True,
+                used_statistical_elimination=True,
             )
         )
     with pytest.raises(ValueError, match="warm_record and cold_record outcomes/settings/flags disagree"):

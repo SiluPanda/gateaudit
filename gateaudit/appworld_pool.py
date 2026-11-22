@@ -54,6 +54,13 @@ OFFICIAL_SPLIT_COUNTS: Mapping[str, Tuple[int, int]] = MappingProxyType({
 
 PROTECTED_SPLITS: frozenset[str] = frozenset({"test_normal", "test_challenge"})
 
+# Digest scope identifiers (strictly honest about what each digest establishes):
+# - LOCAL_STATE_DIGEST_VERSION: canonical SQLite DB (kv_store + protected_audit) + Python namespace
+#   value/reference-graph/metadata/container-capacity (__sizeof__) digest for supported types.
+#   Explicitly NOT a CPython C-heap/address (id()) / randomized PYTHONHASHSEED / dict-tombstone VM image.
+# - LOCAL_DB_ONLY_DIGEST_VERSION: SQLite DB + step/clock only (used when opaque objects, mutable sets,
+#   or non-deterministic-hash frozensets are present in the Python namespace).
+# - APPWORLD_TRANSCRIPT_DIGEST_VERSION: real AppWorld adapter transcript + TGC only (NOT internal state).
 LOCAL_STATE_DIGEST_VERSION = "local_sqlite_state_v2"
 LOCAL_DB_ONLY_DIGEST_VERSION = "local_sqlite_db_only_v2"
 APPWORLD_TRANSCRIPT_DIGEST_VERSION = "appworld_transcript_v1"
@@ -445,7 +452,7 @@ def _canonicalize_builtins_mapping(
             if (detached_initial_builtins is not None and b_map is detached_initial_builtins)
             else "custom_builtins_dict"
         )
-        return [tag, b_rid, b_items]
+        return [tag, b_rid, b_map.__sizeof__(), b_items]
     return _canonicalize_value(b_map, ref_ids, active, root_namespace, keepalive, reserved_val_ids, detached_initial_builtins)
 
 
@@ -462,12 +469,15 @@ def _canonicalize_value(
     Canonically serialize supported Python namespace values independent of memory/process addresses,
     preserving full reference/alias graph topology (including reserved roots like TASK_ID/CLOCK,
     namespace keys, code/function metadata, closure tuples & cells, and immutable/mutable aliases),
-    exact IEEE-754 64-bit float bit patterns, exact live frozenset iteration order when element hashes
-    are deterministic, nested code objects, defaults, kwdefaults, docstrings, function globals, and
-    closure cells. Explicitly raises TypeError (downgrading cleanly to DB-only digest) on unsupported
-    objects, ALL mutable sets (whose CPython `so->finger` pop cursor and internal hash-table capacity
-    are unobservable via `iter()` yet alter future `pop()`/`add()` behavior), and frozensets of size
-    >= 2 whose live iteration order depends on memory addresses or PYTHONHASHSEED.
+    exact IEEE-754 64-bit float bit patterns, container allocation sizes (`__sizeof__()` on list/dict/
+    frozenset), exact live frozenset iteration order when ALL element hashes are deterministic,
+    nested code objects, defaults, kwdefaults, docstrings, function globals, and closure cells.
+    Explicitly raises TypeError (downgrading cleanly to DB-only digest) on unsupported objects,
+    ALL mutable sets (unobservable CPython `so->finger` pop cursor and hash-table capacity), and
+    ANY non-empty frozenset containing an element whose hash depends on memory address or PYTHONHASHSEED.
+    Scope note: establishes canonical Python value/identity/capacity equivalence, NOT a CPython C-runtime
+    VM image (code branching on raw `id()`, randomized `PYTHONHASHSEED`, or unobservable pre-resize
+    `dict` internal tombstone counts is explicitly outside any pure-Python digest's scope).
     """
     # Only true Python singletons (None, True, False) bypass object-identity tracking.
     if val is None or type(val) is bool:
@@ -543,24 +553,27 @@ def _canonicalize_value(
         out = [
             "list",
             rid,
+            val.__sizeof__(),
             [_canonicalize_value(x, ref_ids, active, root_namespace, keepalive, reserved_val_ids, detached_initial_builtins) for x in val],
         ]
         active.remove(oid)
         return out
     if type(val) is frozenset:
-        if len(val) >= 2 and not all(_has_deterministic_hash(x) for x in val):
+        # ANY non-empty frozenset (including singletons!) containing a seed/address-dependent hash element
+        # has a seed/address-dependent `hash(fs)` across processes -> downgrade cleanly to DB-only!
+        if len(val) >= 1 and not all(_has_deterministic_hash(x) for x in val):
             raise TypeError(
-                "Frozenset of >= 2 elements with address/seed-dependent hash cannot be deterministically canonicalized."
+                "Non-empty frozenset with address/seed-dependent element hash cannot be deterministically canonicalized."
             )
         rid = len(ref_ids)
         ref_ids[oid] = rid
         if keepalive is not None:
             keepalive.append(val)
         active.add(oid)
-        # Preserve EXACT live iteration order (observable via list(fs)/next(iter(fs)))!
+        # Preserve EXACT live iteration order AND hash-table capacity (__sizeof__)!
         items = [_canonicalize_value(x, ref_ids, active, root_namespace, keepalive, reserved_val_ids, detached_initial_builtins) for x in val]
         active.remove(oid)
-        return ["frozenset", rid, items]
+        return ["frozenset", rid, val.__sizeof__(), items]
     if type(val) is set:
         # CPython mutable sets carry unobservable C-level internal state (so->finger pop() cursor and
         # hash-table capacity/tombstones, even when empty) that alters future pop()/add() behavior!
@@ -572,7 +585,7 @@ def _canonicalize_value(
         if keepalive is not None:
             keepalive.append(val)
         active.add(oid)
-        # Preserve exact Python 3.7+ dict insertion order (observable via list(d)/iter(d))!
+        # Preserve exact Python 3.7+ dict insertion order AND allocation capacity (__sizeof__)!
         items = [
             [
                 _canonicalize_value(k, ref_ids, active, root_namespace, keepalive, reserved_val_ids, detached_initial_builtins),
@@ -581,7 +594,7 @@ def _canonicalize_value(
             for k, v in val.items()
         ]
         active.remove(oid)
-        return ["dict", rid, items]
+        return ["dict", rid, val.__sizeof__(), items]
     if isinstance(val, types.CellType):
         rid = len(ref_ids)
         ref_ids[oid] = rid
@@ -648,7 +661,7 @@ def _canonicalize_value(
                             _canonicalize_value(gv, ref_ids, active, root_namespace, keepalive, reserved_val_ids, detached_initial_builtins),
                         ])
                 active.remove(gid)
-                fn_globals = ["custom_globals", g_rid, g_items]
+                fn_globals = ["custom_globals", g_rid, g.__sizeof__(), g_items]
         fn_builtins = _canonicalize_builtins_mapping(
             getattr(val, "__builtins__", None),
             ref_ids,
@@ -781,6 +794,7 @@ class LocalSQLiteWorld:
             self._initial_builtins_dict: Dict[str, Any] = self.namespace["__builtins__"]
             self._initial_builtins_snapshot: Dict[str, Any] = dict(self._initial_builtins_dict)
             self._initial_builtins_keys: List[str] = list(self._initial_builtins_dict.keys())
+            self._initial_builtins_sizeof: int = self._initial_builtins_dict.__sizeof__()
             self._initial_builtins_key_by_eq: Dict[str, str] = {k: k for k in self._initial_builtins_keys}
             self._initial_ns_keys: List[str] = list(self.namespace.keys())
             self._initial_reserved: Dict[str, Any] = {
@@ -905,6 +919,7 @@ class LocalSQLiteWorld:
                 # replacement str keys via `__builtins__.clear(); __builtins__.update(...)`)!
                 builtins_unchanged = (
                     len(cur_b_keys) == len(self._initial_builtins_keys)
+                    and cur_b.__sizeof__() == self._initial_builtins_sizeof
                     and all(
                         ck is ik and cur_b[ck] is self._initial_builtins_snapshot[ik]
                         for ck, ik in zip(cur_b_keys, self._initial_builtins_keys)
@@ -971,6 +986,12 @@ class LocalSQLiteWorld:
                     "protected": prot_rows,
                     "vars": user_vars,
                     "ns_key_order": ns_key_order,
+                    "ns_sizeof": self.namespace.__sizeof__(),
+                    "builtins_sizeof": (
+                        self.namespace["__builtins__"].__sizeof__()
+                        if type(self.namespace.get("__builtins__")) is dict
+                        else None
+                    ),
                     "deleted_reserved": deleted_reserved,
                     "builtins_delta": builtins_delta,
                 },

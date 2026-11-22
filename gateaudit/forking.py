@@ -611,13 +611,14 @@ def _run_subgroup_tree(
                 run_llm_ms += max(elapsed_fail_ms, resp_reported_ms)
                 active_llm_started_ts = None
             raise
+        elapsed_ok_ms = (time.perf_counter() - t_gen_start) * 1000.0
         with llm_lock:
             run_llm_calls_completed += 1
             active_llm_started_ts = None
             run_prompt_toks += resp.prompt_tokens
             run_comp_toks += resp.completion_tokens
             run_kv_toks += resp.kv_cached_tokens
-            run_llm_ms += resp.simulated_or_wall_ms
+            run_llm_ms += max(elapsed_ok_ms, resp.simulated_or_wall_ms)
         if len(active_group) > 1:
             counters["shared_llm_generations"] += 1
 
@@ -1279,7 +1280,7 @@ def verify_fork_equivalence(
             ):
                 inconclusive.append(
                     f"{name}: digest scope ({ti.eval_result.digest_kind} vs {tf.eval_result.digest_kind}) "
-                    f"does not establish full Python+DB state equivalence"
+                    f"does not establish canonical Python+DB state equivalence ({LOCAL_STATE_DIGEST_VERSION})"
                 )
 
             i_dig_ok = type(ti.eval_result.digest) is str and bool(_sha256_pat.match(ti.eval_result.digest))
@@ -1546,17 +1547,32 @@ def verify_fork_equivalence(
                             type(tr_s.prompt_tokens_total) is not int
                             or type(tr_s.completion_tokens_total) is not int
                             or type(tr_s.kv_cached_tokens_total) is not int
+                            or type(tr_s.completed_prompt_tokens_total) is not int
+                            or type(tr_s.completed_completion_tokens_total) is not int
+                            or type(tr_s.completed_kv_cached_tokens_total) is not int
                             or tr_s.prompt_tokens_total < min_live_p
                             or (exp_live_llm == 0 and tr_s.prompt_tokens_total != 0)
                             or tr_s.completion_tokens_total != exp_live_c
                             or not (0 <= tr_s.kv_cached_tokens_total <= tr_s.prompt_tokens_total)
+                            or tr_s.completed_prompt_tokens_total != tr_s.prompt_tokens_total
+                            or tr_s.completed_completion_tokens_total != tr_s.completion_tokens_total
+                            or tr_s.completed_kv_cached_tokens_total != tr_s.kv_cached_tokens_total
                         ):
                             inconclusive.append(
-                                f"{name} ({side_lbl}): invalid/underbilled LLM token totals "
-                                f"(prompt={tr_s.prompt_tokens_total} vs min={min_live_p}, "
-                                f"comp={tr_s.completion_tokens_total} vs exp={exp_live_c}, kv={tr_s.kv_cached_tokens_total})"
+                                f"{name} ({side_lbl}): invalid/underbilled or mismatched LLM token totals "
+                                f"(prompt={tr_s.prompt_tokens_total}/{tr_s.completed_prompt_tokens_total} vs min={min_live_p}, "
+                                f"comp={tr_s.completion_tokens_total}/{tr_s.completed_completion_tokens_total} vs exp={exp_live_c}, "
+                                f"kv={tr_s.kv_cached_tokens_total}/{tr_s.completed_kv_cached_tokens_total})"
                             )
                 cfg_h = roster_by_name[name]
+                if any(
+                    type(pc) is not int or pc < 1 or pc > cfg_h.admissible_prompt_tokens
+                    for pc in tr_s.prompt_token_counts
+                ):
+                    inconclusive.append(
+                        f"{name} ({side_lbl}): prompt_token_counts {tr_s.prompt_token_counts} "
+                        f"violates committed roster admissible_prompt_tokens={cfg_h.admissible_prompt_tokens}"
+                    )
                 if (
                     type(tr_s.max_generation_tokens) is not int
                     or tr_s.max_generation_tokens != cfg_h.max_generation_tokens
@@ -1624,15 +1640,22 @@ def verify_fork_equivalence(
                         f"{name} ({side_lbl}): inconsistent summarizer counters vs compaction_events"
                     )
                 else:
+                    if tr_s.compaction_events and cfg_h.strategy != "working_memory":
+                        inconclusive.append(
+                            f"{name} ({side_lbl}): non-working_memory harness strategy={cfg_h.strategy!r} "
+                            f"cannot record compaction_events"
+                        )
                     if any(
                         type(ev.prompt_tokens) is not int
                         or ev.prompt_tokens < 1
+                        or ev.prompt_tokens > cfg_h.max_summarizer_input_tokens
                         or type(ev.completion_tokens) is not int
                         or ev.completion_tokens < 1
                         for ev in tr_s.compaction_events
                     ):
                         inconclusive.append(
-                            f"{name} ({side_lbl}): compaction_events contains non-positive or non-int token counts"
+                            f"{name} ({side_lbl}): compaction_events contains non-positive, non-int, or "
+                            f"over-cap prompt_tokens (cap={cfg_h.max_summarizer_input_tokens})"
                         )
                     else:
                         exp_sp = sum(ev.prompt_tokens for ev in tr_s.compaction_events)

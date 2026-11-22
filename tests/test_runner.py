@@ -936,3 +936,26 @@ def test_s1_r9_runner_entropy_protected_challenge_phase2_auth_hex_and_full_censu
     raw_bad_wall["controller_wall_ms"] = 0.0
     raw_bad_wall["total_critical_path_ms"] = 0.0
     assert verify_serialized_record_route_commit(raw_bad_wall) is False
+
+    # S1-R21 M7 regressions:
+    #   a) Regime-A full census MUST reject reference winner_cohort_tgc contradicting committed full matrix!
+    class LyingUtilityFullBackend(SimulatedServingBackend):
+        def aggregate_winner_tgc_and_exact_match(self, tasks, tie_ranks, winner):
+            return 0.0, True
+
+    with pytest.raises(ValueError, match="contradicts exact full-census matrix TGC"):
+        run_sealed_cohort_policy(
+            "dev_lie_tgc", dev_c[:3], 4, [0, 1, 2, 3], "A_same_oracle_deterministic", "fixed_full_no_proxy",
+            LyingUtilityFullBackend([(1, 0, 0, 0)] * 3, [(1, 0, 0, 0)] * 3, cm),
+            harness_roster_sha256=ROSTER_SHA, b_cells=4, evaluate_reference=True,
+        )
+    #   b) Serialized verifier MUST enforce complete closed ledger schema (reject omitted n_families,
+    #      omitted timing block, impossible physical counters, and extra smuggled keys)!
+    raw_ok = _serialize_sealed_record_allowlist(clean_iv.warm_record)
+    assert verify_serialized_record_route_commit(raw_ok) is True
+    assert verify_serialized_record_route_commit({k: v for k, v in raw_ok.items() if k != "n_families"}) is False
+    assert verify_serialized_record_route_commit(
+        {k: v for k, v in raw_ok.items() if k not in ("stage0_wall_ms", "stage1_wall_ms", "p1_reported_ms", "execution_reported_ms", "controller_wall_ms", "total_critical_path_ms")}
+    ) is False
+    assert verify_serialized_record_route_commit({**raw_ok, "paid_cells": 0, "paid_waves": -100}) is False
+    assert verify_serialized_record_route_commit({**raw_ok, "extra_smuggled": 1}) is False

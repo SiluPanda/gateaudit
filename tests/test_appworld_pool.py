@@ -396,6 +396,34 @@ def test_m3_3_m3_4_m3_7_parallel_isolation_timeout_error_accounting_and_transcri
         db2.close()
         assert k_db1 == k_db2 == LOCAL_STATE_DIGEST_VERSION and d_db1 != d_db2
 
+        # S1-R21 M3 regressions:
+        #   a) Container allocation capacity (__sizeof__) on frozenset/dict/list MUST distinguish states!
+        for tag_a, tag_b, setup_a, setup_b in (
+            ("fs_cap_a", "fs_cap_b", "fs = len.__self__.frozenset(range(5))", "fs = len.__self__.frozenset(set(range(5)))"),
+            ("dict_cap_a", "dict_cap_b", "d = {}", "d = {0: 0}; del d[0]"),
+            ("list_cap_a", "list_cap_b", "d = [0]", "d = []; d.append(0)"),
+        ):
+            wa = LocalSQLiteWorld("dev_fam_000_1", tag_a, tp / "f", tp / "w")
+            wa.execute(setup_a)
+            da, ka = wa.state_digest_with_kind()
+            wa.close()
+            wb = LocalSQLiteWorld("dev_fam_000_1", tag_b, tp / "f", tp / "w")
+            wb.execute(setup_b)
+            db_, kb = wb.state_digest_with_kind()
+            wb.close()
+            assert ka == kb == LOCAL_STATE_DIGEST_VERSION and da != db_
+        #   b) Seed/address-dependent SINGLETON frozensets cleanly downgrade to DB-only (while empty frozenset() stays canonical)!
+        for tag_f, val_f, exp_kind in (
+            ("fs_empty", frozenset(), LOCAL_STATE_DIGEST_VERSION),
+            ("fs_str1", frozenset(["alpha"]), LOCAL_DB_ONLY_DIGEST_VERSION),
+            ("fs_nan1", frozenset([float("nan")]), LOCAL_DB_ONLY_DIGEST_VERSION),
+        ):
+            wf = LocalSQLiteWorld("dev_fam_000_1", tag_f, tp / "f", tp / "w")
+            wf.namespace["fs"] = val_f
+            _, kf = wf.state_digest_with_kind()
+            wf.close()
+            assert kf == exp_kind
+
         #   2) Equal-valued immutable aliases (`a is b` vs distinct objects for int/str/bytes) -> distinct digests!
         ia_w = LocalSQLiteWorld("dev_fam_000_1", "ia", tp / "f", tp / "w")
         ia_w.execute("a = int('1000000000000000001'); b = a")

@@ -836,3 +836,74 @@ def test_s1_r9_roster_hash_step_status_replay_completion_tokens_and_late_branch_
         assert pr_tta.completed_prompt_tokens_incurred == tta_llm.prompt0 > 0
         assert pr_tta.completed_completion_tokens_incurred == 2
         pool.drain_outstanding_callbacks(2.0)
+
+        # S1-R21 M5 regressions:
+        #   a) Over-context prompt_token_counts (> admissible_prompt_tokens) under unchanged frozen roster -> inconclusive!
+        frozen_r = make_default_full_harnesses()
+        frozen_sums = {frozen_r[3].name: make_mock_test_summarizer(tok)}
+        ind_frz = run_independent_full_task(
+            pool, task, frozen_r, tok, MockDeterministicLLM(lambda *_: ("done", None)),
+            summarizers=frozen_sums, experiment_prefix="r21_frzi",
+        )
+        frk_frz = run_forked_full_task(
+            pool, task, frozen_r, tok, MockDeterministicLLM(lambda *_: ("done", None)),
+            summarizers=frozen_sums, experiment_prefix="r21_frzf",
+        )
+        assert verify_fork_equivalence(ind_frz, frk_frz, expected_roster=frozen_r).equivalent
+
+        def _over_ctx(summ):
+            return dataclasses.replace(
+                summ,
+                traces={
+                    nm: dataclasses.replace(
+                        t,
+                        prompt_token_counts=(40000,),
+                        prompt_tokens_total=(40000 if t.llm_calls_attributed else 0),
+                        completed_prompt_tokens_total=(40000 if t.llm_calls_attributed else 0),
+                    )
+                    for nm, t in summ.traces.items()
+                },
+            )
+
+        rep_octx = verify_fork_equivalence(_over_ctx(ind_frz), _over_ctx(frk_frz), expected_roster=frozen_r)
+        assert rep_octx.verdict == "inconclusive" and any("admissible_prompt_tokens" in r for r in rep_octx.inconclusive_reasons)
+
+        #   b) Over-cap C3 summarizer prompt_tokens (> max_summarizer_input_tokens) -> inconclusive!
+        over_sum_cap = h_c3_pair[1].max_summarizer_input_tokens + 1
+        ev0_over = dataclasses.replace(ind_c3_ok.traces["C3_cmp"].compaction_events[0], prompt_tokens=over_sum_cap)
+        def _over_sum(summ):
+            tc = summ.traces["C3_cmp"]
+            evs = (ev0_over,) + tc.compaction_events[1:]
+            return dataclasses.replace(
+                summ,
+                traces={
+                    **summ.traces,
+                    "C3_cmp": dataclasses.replace(
+                        tc, compaction_events=evs, summarizer_prompt_tokens=sum(e.prompt_tokens for e in evs)
+                    ),
+                },
+            )
+
+        rep_osum = verify_fork_equivalence(_over_sum(ind_c3_ok), _over_sum(frk_c3_ok), expected_roster=h_c3_pair)
+        assert rep_osum.verdict == "inconclusive" and any("over-cap prompt_tokens" in r for r in rep_osum.inconclusive_reasons)
+
+        #   c) Negative/mismatched completed_prompt_tokens_total -> inconclusive!
+        ind_bad_sub = dataclasses.replace(
+            ind_frz,
+            traces={
+                **ind_frz.traces,
+                frozen_r[0].name: dataclasses.replace(ind_frz.traces[frozen_r[0].name], completed_prompt_tokens_total=-5),
+            },
+        )
+        assert verify_fork_equivalence(ind_bad_sub, frk_frz, expected_roster=frozen_r).verdict == "inconclusive"
+
+        #   d) Delayed successful LLM reporting 0.0ms MUST be charged at least observed wall latency!
+        class SlowZeroReportLLM:
+            def generate_from_token_ids(self, **kw):
+                _t.sleep(0.03)
+                return LLMResponse("done", None, len(kw["token_ids"]), 2, 0, 0.0, (1, 2))
+
+        ind_slow = run_independent_full_task(
+            pool, task, h_pair, tok, SlowZeroReportLLM(), experiment_prefix="r21_slow0",
+        )
+        assert all(t.llm_simulated_or_wall_ms >= 20.0 for t in ind_slow.traces.values())
