@@ -625,6 +625,41 @@ def test_m2_4_evaluate_fixed_budget_curve_immutable_and_validates():
                     zero_denom_fallbacks=_fb, is_external_adaptation=_e, seed=s, n_tasks=None,
                 ),
             )
+    # S1-R30 M2 closure regressions:
+    #   a) Exact BFS & unified B<M / non-spillover / arbitrary-size M=2 UCB-E pull-count feasibility!
+    for C30, t30, B30, N30, sc30 in (
+        (64, 57, 16, 57, (1 / 3, 1 / 3, 0.0, 0.0)),
+        (12, 4, 3, 57, (1 / 3, 1 / 3, 1 / 3, 1 / 3)),
+        (6, 3, 2, 4, (0.5, 0.5, 0.5)),
+        (1542, 800, 3, 1000, (1 / 3, 1 / 3)),
+        (4101, 2100, 3, 2200, (1 / 3, 1 / 3)),
+    ):
+        with pytest.raises(ValueError, match="empirical binary mean"):
+            FixedBudgetResult(
+                method="UCB-E", winner=0, requested_budget_cells=C30, effective_budget_cells=C30,
+                paid_cells=C30, paid_tasks=t30, paid_waves=(C30 + B30 - 1) // B30, max_executed_batch=B30,
+                estimated_scores=sc30, zero_denom_fallbacks=0, is_external_adaptation=False, seed=0, n_tasks=N30,
+            )
+    #   b) Full-census strict winner (zero 1e-12 slop at N=10^13) AND exact Fraction grid acceptance at N=2^53+1!
+    N_huge = 10**13
+    N_53 = (1 << 53) + 1
+    k_53 = 3695790604386561
+    for m_h in ("UCB-E", "PULSE-ext", "Native-PULSE-adapted"):
+        is_ext = (m_h == "PULSE-ext")
+        with pytest.raises(ValueError, match="Contradictory full-census"):
+            FixedBudgetResult(
+                method=m_h, winner=0, requested_budget_cells=2 * N_huge, effective_budget_cells=2 * N_huge,
+                paid_cells=2 * N_huge, paid_tasks=N_huge, paid_waves=N_huge, max_executed_batch=2,
+                estimated_scores=(0.0, 1 / N_huge), zero_denom_fallbacks=(2 * N_huge if is_ext else 0),
+                is_external_adaptation=is_ext, seed=0, n_tasks=N_huge,
+            )
+        ok_53 = FixedBudgetResult(
+            method=m_h, winner=0, requested_budget_cells=2 * N_53, effective_budget_cells=2 * N_53,
+            paid_cells=2 * N_53, paid_tasks=N_53, paid_waves=1, max_executed_batch=2 * N_53,
+            estimated_scores=(k_53 / N_53, 0.0), zero_denom_fallbacks=(2 * N_53 if is_ext else 0),
+            is_external_adaptation=is_ext, seed=0, n_tasks=N_53,
+        )
+        assert ok_53.winner == 0
 
 
 def test_tie_broken_argmax_max_first_and_production_pulse_prefix_unbiasedness():

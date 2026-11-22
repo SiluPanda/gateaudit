@@ -457,6 +457,7 @@ class FullExecutionReceipt:
         _validate_finite_nonneg(self.reported_elapsed_ms, "reported_elapsed_ms", allow_fraction=False)
         if type(self.post_exec_cache) is not CacheResidencySnapshot or self.post_exec_cache.phase != "post_exec":
             raise ValueError("post_exec_cache must be CacheResidencySnapshot with phase='post_exec'.")
+        self.post_exec_cache.__post_init__()
         if type(self.outcome_digest_sha256) is not str or not _SHA256_RE.match(self.outcome_digest_sha256):
             raise ValueError("outcome_digest_sha256 must be a strict 64-hex SHA-256 digest.")
         if type(self.full_census_verified) is not bool:
@@ -750,19 +751,24 @@ class SealedCohortRecord:
         if self.winner_cohort_tgc is not None:
             tgc_f = _validate_unit_float(self.winner_cohort_tgc, "winner_cohort_tgc", allow_fraction=False)
             if self.regime == "A_same_oracle_deterministic":
-                try:
-                    k_near = round(tgc_f * self.n_tasks)
-                    grid_val = k_near / self.n_tasks
-                except OverflowError as exc:
-                    raise ValueError(
-                        f"Overflow verifying Regime-A TGC grid for n_tasks={self.n_tasks!r}."
-                    ) from exc
-                if not (0 <= k_near <= self.n_tasks) or tgc_f != grid_val:
+                k_est = round(Fr(tgc_f) * self.n_tasks)
+                matched_k: Optional[int] = None
+                for kc in (k_est - 1, k_est, k_est + 1):
+                    if 0 <= kc <= self.n_tasks:
+                        try:
+                            if (kc / self.n_tasks) == tgc_f:
+                                matched_k = kc
+                                break
+                        except OverflowError as exc:
+                            raise ValueError(
+                                f"Overflow verifying Regime-A TGC grid for n_tasks={self.n_tasks!r}."
+                            ) from exc
+                if matched_k is None:
                     raise ValueError(
                         f"Impossible Regime-A winner_cohort_tgc={tgc_f!r} for n_tasks={self.n_tasks}: "
-                        f"mean of {self.n_tasks} binary task outcomes must equal exact k/{self.n_tasks} ({grid_val!r})."
+                        f"mean of {self.n_tasks} binary task outcomes must equal exact k/{self.n_tasks}."
                     )
-                k_tgc_ref = k_near
+                k_tgc_ref = matched_k
         if self.oracle_correct_vs_cohort_winner is not None and type(self.oracle_correct_vs_cohort_winner) is not bool:
             raise ValueError("oracle_correct_vs_cohort_winner must be None or strict bool.")
         if tgc_f is not None:
@@ -979,7 +985,8 @@ class SealedCohortRecord:
                 )
 
         if self.final_action == "row_poll":
-            fw_rows = min(self.n_tasks, self.b_cells // self.n_candidates)
+            fw_rows_full = self.b_cells // self.n_candidates
+            fw_rows = min(self.n_tasks, fw_rows_full)
             fw_cells = fw_rows * self.n_candidates
             # Wave 1 opens fw_rows full rows of M cells; every additional non-completion row opens >= 2
             # surviving candidates (and >= 1 cell even under chunked survivor completion)!
@@ -998,6 +1005,17 @@ class SealedCohortRecord:
                     f"paid_cells >= {min_total_row_cells}, got paid_tasks={self.paid_tasks}, "
                     f"paid_cells={self.paid_cells}, paid_waves={self.paid_waves}, max_executed_batch={self.max_executed_batch}."
                 )
+            if not self.used_completion and self.paid_waves >= 2 and fw_rows_full >= 1:
+                min_mid_cells = min((self.b_cells // s) * s for s in range(2, self.n_candidates + 1))
+                min_w_cells = fw_rows_full * self.n_candidates + (self.paid_waves - 2) * min_mid_cells + 2
+                min_w_rows = (self.paid_waves - 1) * fw_rows_full + 1
+                if fw_rows < fw_rows_full or self.paid_cells < min_w_cells or self.paid_tasks < min_w_rows:
+                    raise ValueError(
+                        f"Impossible SealedCohortRecord wave capacity for final_action='row_poll' "
+                        f"(N={self.n_tasks}, M={self.n_candidates}, b_cells={self.b_cells}, used_completion=False): "
+                        f"paid_waves={self.paid_waves} requires paid_cells >= {min_w_cells} and paid_tasks >= {min_w_rows}, "
+                        f"got paid_cells={self.paid_cells}, paid_tasks={self.paid_tasks}."
+                    )
         elif self.final_action == "cell_poll":
             fw_cells = min(self.b_cells, self.n_tasks * self.n_candidates)
             fw_min_tasks = (fw_cells + self.n_candidates - 1) // self.n_candidates
@@ -1013,9 +1031,19 @@ class SealedCohortRecord:
                     f"{fw_cells} cells (>= {fw_min_tasks} tasks), got paid_tasks={self.paid_tasks}, "
                     f"paid_cells={self.paid_cells}, paid_waves={self.paid_waves}, max_executed_batch={self.max_executed_batch}."
                 )
+            if not self.used_completion:
+                exp_waves_nc = (self.paid_cells + self.b_cells - 1) // self.b_cells
+                if self.paid_waves != exp_waves_nc or (self.paid_waves >= 2 and self.max_executed_batch != self.b_cells):
+                    raise ValueError(
+                        f"Impossible SealedCohortRecord wave capacity for final_action='cell_poll' "
+                        f"(N={self.n_tasks}, M={self.n_candidates}, b_cells={self.b_cells}, used_completion=False): "
+                        f"non-completion cell_poll requires paid_waves == ceil(paid_cells/b_cells)={exp_waves_nc}, "
+                        f"got paid_waves={self.paid_waves}, max_executed_batch={self.max_executed_batch}."
+                    )
         elif self.final_action == "lazy_row":
             assert self.p1_wave1_positive_units is not None
-            fw_rows = min(self.p1_wave1_positive_units, self.b_cells // self.n_candidates)
+            fw_rows_full = self.b_cells // self.n_candidates
+            fw_rows = min(self.p1_wave1_positive_units, fw_rows_full)
             fw_cells = fw_rows * self.n_candidates
             extra_rows = max(0, self.paid_tasks - fw_rows)
             min_total_row_cells = fw_cells + (extra_rows if self.used_completion else 2 * extra_rows)
@@ -1033,6 +1061,17 @@ class SealedCohortRecord:
                     f"paid_cells >= {min_total_row_cells}, got paid_tasks={self.paid_tasks}, "
                     f"paid_cells={self.paid_cells}, paid_waves={self.paid_waves}, max_executed_batch={self.max_executed_batch}."
                 )
+            if not self.used_completion and self.paid_waves >= 2 and fw_rows_full >= 1:
+                min_mid_cells = min((self.b_cells // s) * s for s in range(2, self.n_candidates + 1))
+                min_w_cells = fw_rows_full * self.n_candidates + (self.paid_waves - 2) * min_mid_cells + 2
+                min_w_rows = (self.paid_waves - 1) * fw_rows_full + 1
+                if fw_rows < fw_rows_full or self.paid_cells < min_w_cells or self.paid_tasks < min_w_rows:
+                    raise ValueError(
+                        f"Impossible SealedCohortRecord wave capacity for final_action='lazy_row' "
+                        f"(N={self.n_tasks}, M={self.n_candidates}, b_cells={self.b_cells}, used_completion=False): "
+                        f"paid_waves={self.paid_waves} requires paid_cells >= {min_w_cells} and paid_tasks >= {min_w_rows}, "
+                        f"got paid_cells={self.paid_cells}, paid_tasks={self.paid_tasks}."
+                    )
         elif self.final_action == "atomic_cell":
             assert self.p1_wave1_positive_units is not None
             fw_cells = min(self.b_cells, self.p1_wave1_positive_units)
@@ -1050,6 +1089,15 @@ class SealedCohortRecord:
                     f"got paid_tasks={self.paid_tasks}, paid_cells={self.paid_cells}, "
                     f"paid_waves={self.paid_waves}, max_executed_batch={self.max_executed_batch}."
                 )
+            if not self.used_completion:
+                exp_waves_nc = (self.paid_cells + self.b_cells - 1) // self.b_cells
+                if self.paid_waves != exp_waves_nc or (self.paid_waves >= 2 and self.max_executed_batch != self.b_cells):
+                    raise ValueError(
+                        f"Impossible SealedCohortRecord wave capacity for final_action='atomic_cell' "
+                        f"(N={self.n_tasks}, M={self.n_candidates}, b_cells={self.b_cells}, used_completion=False): "
+                        f"non-completion atomic_cell requires paid_waves == ceil(paid_cells/b_cells)={exp_waves_nc}, "
+                        f"got paid_waves={self.paid_waves}, max_executed_batch={self.max_executed_batch}."
+                    )
         if self.predicted_post_p1_residency is not None:
             f_pred = _validate_unit_float(
                 self.predicted_post_p1_residency, "predicted_post_p1_residency", allow_fraction=False
@@ -1105,12 +1153,14 @@ class SealedCohortRecord:
             _validate_finite_nonneg(self.reference_eval_wall_ms, "reference_eval_wall_ms", allow_fraction=False)
         if type(self.pre_p1_cache) is not CacheResidencySnapshot or self.pre_p1_cache.phase != "pre_p1":
             raise ValueError("pre_p1_cache must be exact CacheResidencySnapshot(phase='pre_p1').")
-        if self.post_p1_cache is not None and (
-            type(self.post_p1_cache) is not CacheResidencySnapshot or self.post_p1_cache.phase != "post_p1"
-        ):
-            raise ValueError("post_p1_cache must be None or exact CacheResidencySnapshot(phase='post_p1').")
+        self.pre_p1_cache.__post_init__()
+        if self.post_p1_cache is not None:
+            if type(self.post_p1_cache) is not CacheResidencySnapshot or self.post_p1_cache.phase != "post_p1":
+                raise ValueError("post_p1_cache must be None or exact CacheResidencySnapshot(phase='post_p1').")
+            self.post_p1_cache.__post_init__()
         if type(self.post_exec_cache) is not CacheResidencySnapshot or self.post_exec_cache.phase != "post_exec":
             raise ValueError("post_exec_cache must be exact CacheResidencySnapshot(phase='post_exec').")
+        self.post_exec_cache.__post_init__()
 
 
 class CohortExecutionBackend:
@@ -1679,7 +1729,11 @@ def verify_record_route_commit(rec: SealedCohortRecord) -> bool:
     """Independently recompute and verify `rec.route_commit_sha256` solely from exported record fields."""
     if type(rec) is not SealedCohortRecord:
         raise TypeError(f"Expected exact SealedCohortRecord, got {type(rec).__name__}.")
-    return verify_serialized_record_route_commit(_serialize_sealed_record_allowlist(rec))
+    try:
+        raw = _serialize_sealed_record_allowlist(rec)
+    except (TypeError, ValueError, OverflowError):
+        return False
+    return verify_serialized_record_route_commit(raw)
 
 
 def _run_sealed_cohort_policy_internal(
@@ -2595,6 +2649,7 @@ class ResidencyInterventionResult:
                 or w_r.ordered_task_manifest_sha256 != c_r.ordered_task_manifest_sha256
                 or w_r.harness_roster_sha256 != c_r.harness_roster_sha256
                 or w_r.p1_matrix_sha256 != c_r.p1_matrix_sha256
+                or w_r.p1_wave1_positive_units != c_r.p1_wave1_positive_units
                 or w_r.outcome_digest_sha256 != c_r.outcome_digest_sha256
                 or w_r.winner != c_r.winner
                 or w_r.winner_cohort_tgc != c_r.winner_cohort_tgc
@@ -2968,6 +3023,11 @@ def run_same_matrix_residency_intervention(
         )
     if w_rec.p1_matrix_sha256 != c_rec.p1_matrix_sha256:
         obs_failures.append("P1 proxy matrix digest mismatch across residency states")
+    if w_rec.p1_wave1_positive_units != c_rec.p1_wave1_positive_units:
+        obs_failures.append(
+            f"p1_wave1_positive_units mismatch across residency states: "
+            f"warm={w_rec.p1_wave1_positive_units} != cold={c_rec.p1_wave1_positive_units}"
+        )
     if w_rec.outcome_digest_sha256 != c_rec.outcome_digest_sha256:
         obs_failures.append("returned cell outcome / full-matrix digest mismatch across residency states")
     if batch_outcomes["warm"] != batch_outcomes["cold"]:
@@ -3135,12 +3195,14 @@ def run_same_matrix_residency_intervention(
 def _serialize_cache_snapshot_allowlist(snap: CacheResidencySnapshot) -> Dict[str, Any]:
     if type(snap) is not CacheResidencySnapshot:
         raise TypeError(f"Expected exact CacheResidencySnapshot, got {type(snap).__name__}.")
+    # Re-validate nested snapshot invariants before export (rejects post-construction bool/Fraction corruption!)
+    snap.__post_init__()
     return {
         "phase": snap.phase,
-        "estimated_task_residency": float(snap.estimated_task_residency),
-        "global_prefix_hit_tokens": int(snap.global_prefix_hit_tokens),
-        "task_specific_hit_tokens": int(snap.task_specific_hit_tokens),
-        "task_specific_miss_tokens": int(snap.task_specific_miss_tokens),
+        "estimated_task_residency": snap.estimated_task_residency,
+        "global_prefix_hit_tokens": snap.global_prefix_hit_tokens,
+        "task_specific_hit_tokens": snap.task_specific_hit_tokens,
+        "task_specific_miss_tokens": snap.task_specific_miss_tokens,
         "cache_counter_scope": snap.cache_counter_scope,
     }
 

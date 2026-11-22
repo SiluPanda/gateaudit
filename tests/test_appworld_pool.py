@@ -966,3 +966,75 @@ def test_m3_3_m3_4_m3_7_parallel_isolation_timeout_error_accounting_and_transcri
             assert _ap30._deep_process_globals_digest(include_main=False) != bl30
         finally:
             del _ap30._r30_box, _ap30._r30_slot, _ap30._r30_alias
+
+        #   c) bytearray subclass buffer, defaultdict.default_factory, deque.maxlen, set pop-cursor,
+        #      SQLite total_changes, max_page_count, and registered SQL function hooks!
+        import collections as _col30
+        class _ByteSub30(bytearray):
+            pass
+        _ap30._r30_bsub = _ByteSub30(b"a")
+        _ap30._r30_dd = _col30.defaultdict(int)
+        _ap30._r30_dq = [_col30.deque([1], maxlen=1)]
+        try:
+            bl30c = _ap30._deep_process_globals_digest(include_main=False)
+            _ap30._r30_bsub[0] = 98
+            assert _ap30._deep_process_globals_digest(include_main=False) != bl30c
+            _ap30._r30_bsub[0] = 97
+            _ap30._r30_dd.default_factory = str
+            assert _ap30._deep_process_globals_digest(include_main=False) != bl30c
+            _ap30._r30_dd.default_factory = int
+            _ap30._r30_dq[0] = _col30.deque([1], maxlen=2)
+            assert _ap30._deep_process_globals_digest(include_main=False) != bl30c
+        finally:
+            del _ap30._r30_bsub, _ap30._r30_dd, _ap30._r30_dq
+
+    #   d) Worker-level process-global set pop-cursor mutation downgrades to DB-only AND respawns worker!
+    with IsolatedAppWorldPool(num_workers=1, backend="local_sqlite") as p_set30:
+        r_set1, _ = p_set30.run_episodes_parallel([
+            ("dev_fam_000_1", "r30_set1", [
+                "s = api_set.__func__.__globals__['hashlib'].algorithms_available; v = s.pop(); s.add(v)"
+            ]),
+        ])
+        assert r_set1[0].status == "ok" and r_set1[0].digest_kind == LOCAL_DB_ONLY_DIGEST_VERSION
+        r_set2, _ = p_set30.run_episodes_parallel([("dev_fam_000_1", "r30_set2", ["x = 1"])])
+        assert r_set2[0].status == "ok" and r_set2[0].worker_pid != r_set1[0].worker_pid
+        assert r_set2[0].digest_kind == LOCAL_STATE_DIGEST_VERSION
+
+    #   e) SQLite total_changes, max_page_count distinguish full digests; custom create_function downgrades to DB-only!
+    with tempfile.TemporaryDirectory(dir="/tmp") as td30s:
+        tp30s = pathlib.Path(td30s)
+        w_tc1 = LocalSQLiteWorld("dev_fam_000_1", "r30_tc1", tp30s / "f", tp30s / "w")
+        try:
+            w_tc1.conn.execute("UPDATE main.kv_store SET value=value"); w_tc1.conn.commit()
+            d_tc1, k_tc1 = w_tc1.state_digest_with_kind()
+        finally:
+            w_tc1.close()
+        w_tc2 = LocalSQLiteWorld("dev_fam_000_1", "r30_tc2", tp30s / "f", tp30s / "w")
+        try:
+            w_tc2.conn.execute("UPDATE main.kv_store SET value=value"); w_tc2.conn.execute("UPDATE main.kv_store SET value=value"); w_tc2.conn.commit()
+            d_tc2, k_tc2 = w_tc2.state_digest_with_kind()
+        finally:
+            w_tc2.close()
+        assert k_tc1 == k_tc2 == LOCAL_STATE_DIGEST_VERSION and d_tc1 != d_tc2
+
+        w_mp1 = LocalSQLiteWorld("dev_fam_000_1", "r30_mp1", tp30s / "f", tp30s / "w")
+        try:
+            w_mp1.conn.execute("PRAGMA max_page_count=20")
+            d_mp1, k_mp1 = w_mp1.state_digest_with_kind()
+        finally:
+            w_mp1.close()
+        w_mp2 = LocalSQLiteWorld("dev_fam_000_1", "r30_mp2", tp30s / "f", tp30s / "w")
+        try:
+            w_mp2.conn.execute("PRAGMA max_page_count=30")
+            d_mp2, k_mp2 = w_mp2.state_digest_with_kind()
+        finally:
+            w_mp2.close()
+        assert k_mp1 == k_mp2 == LOCAL_STATE_DIGEST_VERSION and d_mp1 != d_mp2
+
+        w_fn = LocalSQLiteWorld("dev_fam_000_1", "r30_fn", tp30s / "f", tp30s / "w")
+        try:
+            w_fn.conn.create_function("audit_fn", 1, len)
+            _, k_fn = w_fn.state_digest_with_kind()
+        finally:
+            w_fn.close()
+        assert k_fn == LOCAL_DB_ONLY_DIGEST_VERSION

@@ -184,13 +184,15 @@ def _deep_process_globals_digest(
     *,
     include_main: bool,
     ignore_obj_ids: frozenset[int] = frozenset(),
+    out_set_ids: Optional[Set[int]] = None,
 ) -> str:
     """
     Deep unbounded-depth (cycle-checked, fail-closed node-budgeted) structural digest of monitored
-    loaded modules in sys.modules, covering nested containers (dict/dict-subclasses, list, tuple,
-    deque, set, frozenset, bytearray, array), classes & __bases__ & nested classes, function/method/
-    property/descriptor metadata, closures, detached function __globals__, functools.partial, and
-    custom instance __dict__ / __slots__ with exact type-name tags (distinguishing int(0) vs bool(False)).
+    loaded modules in sys.modules, covering nested containers (dict/defaultdict/dict-subclasses,
+    MappingProxyType, list, tuple, deque with maxlen, set/frozenset in iteration order + __sizeof__,
+    bytes/bytearray/str/int/float subclasses, memoryview, array, slice), classes & __bases__ & nested
+    classes, function/method/property/descriptor metadata, closures, detached function __globals__,
+    functools.partial, and custom instance __dict__ / __slots__ with exact type-name tags.
     """
     h = hashlib.blake2b(digest_size=24)
     seen: Dict[int, int] = {}
@@ -272,28 +274,59 @@ def _deep_process_globals_digest(
             keepalive.append(obj)
             h.update(b"T")
             h.update(t.__qualname__.encode("utf-8", "surrogatepass"))
-            if t is int:
-                blen = max(1, (obj.bit_length() + 8) // 8)
+            if isinstance(obj, int):
+                iv = int(obj)
+                blen = max(1, (iv.bit_length() + 8) // 8)
                 h.update(b"I")
                 h.update(blen.to_bytes(4, "little"))
-                h.update(obj.to_bytes(blen, "little", signed=True))
-            elif t is float:
+                h.update(iv.to_bytes(blen, "little", signed=True))
+                if t is not int:
+                    _push_instance_state(obj, t, stack)
+            elif isinstance(obj, float):
                 h.update(b"F")
-                h.update(struct.pack(">d", obj))
-            elif t is str:
-                eb = obj.encode("utf-8", "surrogatepass")
+                h.update(struct.pack(">d", float(obj)))
+                if t is not float:
+                    _push_instance_state(obj, t, stack)
+            elif isinstance(obj, str):
+                eb = str(obj).encode("utf-8", "surrogatepass")
                 h.update(b"S")
                 h.update(len(eb).to_bytes(4, "little"))
                 h.update(eb)
-            elif t is bytes:
+                if t is not str:
+                    _push_instance_state(obj, t, stack)
+            elif isinstance(obj, bytes):
+                b_raw = bytes(obj)
                 h.update(b"Y")
-                h.update(len(obj).to_bytes(4, "little"))
-                h.update(obj)
-            elif t is bytearray:
+                h.update(len(b_raw).to_bytes(4, "little"))
+                h.update(b_raw)
+                if t is not bytes:
+                    _push_instance_state(obj, t, stack)
+            elif isinstance(obj, bytearray):
                 b_obj = bytes(obj)
                 h.update(b"A")
                 h.update(len(b_obj).to_bytes(4, "little"))
+                h.update(obj.__sizeof__().to_bytes(8, "little"))
                 h.update(b_obj)
+                if t is not bytearray:
+                    _push_instance_state(obj, t, stack)
+            elif isinstance(obj, memoryview):
+                h.update(b"V")
+                try:
+                    mv_b = obj.tobytes()
+                except ValueError:
+                    h.update(b"R")
+                else:
+                    h.update(len(mv_b).to_bytes(4, "little"))
+                    h.update(mv_b)
+                    h.update(str(obj.format).encode("utf-8", "surrogatepass"))
+                    h.update(b"1" if obj.readonly else b"0")
+                    stack.append(obj.shape)
+                    stack.append(obj.strides)
+            elif isinstance(obj, slice):
+                h.update(b"SL")
+                stack.append(obj.start)
+                stack.append(obj.stop)
+                stack.append(obj.step)
             elif isinstance(obj, array.array):
                 b_arr = obj.tobytes()
                 h.update(b"a")
@@ -355,26 +388,44 @@ def _deep_process_globals_digest(
             elif isinstance(obj, dict):
                 h.update(b"d")
                 h.update(len(obj).to_bytes(4, "little"))
+                h.update(obj.__sizeof__().to_bytes(8, "little"))
+                if isinstance(obj, collections.defaultdict):
+                    h.update(b"DF")
+                    stack.append(obj.default_factory)
                 for k, v in obj.items():
                     stack.append(v)
                     stack.append(k)
                 if t is not dict:
                     _push_instance_state(obj, t, stack)
+            elif isinstance(obj, types.MappingProxyType):
+                h.update(b"MP")
+                h.update(len(obj).to_bytes(4, "little"))
+                for k, v in obj.items():
+                    stack.append(v)
+                    stack.append(k)
             elif isinstance(obj, (list, tuple, collections.deque)):
                 h.update(b"l")
                 h.update(len(obj).to_bytes(4, "little"))
+                if isinstance(obj, list):
+                    h.update(obj.__sizeof__().to_bytes(8, "little"))
+                elif isinstance(obj, collections.deque):
+                    ml = obj.maxlen
+                    if ml is None:
+                        h.update(b"DN")
+                    else:
+                        h.update(b"DM")
+                        h.update(int(ml).to_bytes(8, "little", signed=True))
                 for item in obj:
                     stack.append(item)
                 if t not in (list, tuple, collections.deque):
                     _push_instance_state(obj, t, stack)
             elif isinstance(obj, (set, frozenset)):
+                if isinstance(obj, set) and out_set_ids is not None:
+                    out_set_ids.add(oid)
                 h.update(b"s")
                 h.update(len(obj).to_bytes(4, "little"))
-                try:
-                    ordered_s = sorted(obj, key=lambda x: (type(x).__qualname__, repr(x)))
-                except Exception:
-                    ordered_s = list(obj)
-                for item in ordered_s:
+                h.update(obj.__sizeof__().to_bytes(8, "little"))
+                for item in obj:
                     stack.append(item)
                 if t not in (set, frozenset):
                     _push_instance_state(obj, t, stack)
@@ -450,7 +501,12 @@ def _capture_process_globals_baseline(
         cwd_snap = os.getcwd()
     except OSError:
         cwd_snap = ""
-    deep_dig = _deep_process_globals_digest(include_main=include_main, ignore_obj_ids=ignore_obj_ids)
+    baseline_set_ids: Set[int] = set()
+    deep_dig = _deep_process_globals_digest(
+        include_main=include_main,
+        ignore_obj_ids=ignore_obj_ids,
+        out_set_ids=baseline_set_ids,
+    )
     return (
         include_main,
         tuple((k, v) for k, v in builtins.__dict__.items() if k != "_"),
@@ -472,6 +528,7 @@ def _capture_process_globals_baseline(
         random.getstate(),
         (sys.getrecursionlimit(), sys.get_int_max_str_digits(), sys.getswitchinterval()),
         deep_dig,
+        frozenset(baseline_set_ids),
     )
 
 
@@ -501,6 +558,7 @@ def _process_globals_drifted(
         rng_bl,
         sys_limits_bl,
         deep_dig_bl,
+        _baseline_set_ids,
     ) = baseline
     mod_dict = sys.modules[__name__].__dict__
     if _dict_items_drifted(builtins.__dict__, b_bl, ignore_keys=frozenset({"_"})):
@@ -1255,6 +1313,70 @@ def compute_appworld_transcript_digest(task_id: str, outputs: Sequence[str], tgc
     return hashlib.sha256(payload.encode("utf-8")).hexdigest()
 
 
+_SET_MUTATING_METHOD_NAMES: FrozenSet[str] = frozenset({
+    "pop",
+    "add",
+    "remove",
+    "discard",
+    "clear",
+    "update",
+    "difference_update",
+    "intersection_update",
+    "symmetric_difference_update",
+})
+_UNBOUND_SET_MUTATORS = frozenset({
+    set.pop,
+    set.add,
+    set.remove,
+    set.discard,
+    set.clear,
+    set.update,
+    set.difference_update,
+    set.intersection_update,
+    set.symmetric_difference_update,
+})
+
+
+class _TrackedSQLiteConnection(sqlite3.Connection):
+    """sqlite3.Connection subclass recording opaque custom SQL hook registrations."""
+
+    def __init__(self, *args: Any, **kwargs: Any) -> None:
+        super().__init__(*args, **kwargs)
+        self._custom_hooks_registered: bool = False
+
+    def create_function(self, *args: Any, **kwargs: Any) -> Any:
+        self._custom_hooks_registered = True
+        return super().create_function(*args, **kwargs)
+
+    def create_aggregate(self, *args: Any, **kwargs: Any) -> Any:
+        self._custom_hooks_registered = True
+        return super().create_aggregate(*args, **kwargs)
+
+    def create_window_function(self, *args: Any, **kwargs: Any) -> Any:
+        self._custom_hooks_registered = True
+        return super().create_window_function(*args, **kwargs)
+
+    def create_collation(self, *args: Any, **kwargs: Any) -> Any:
+        self._custom_hooks_registered = True
+        return super().create_collation(*args, **kwargs)
+
+    def set_authorizer(self, *args: Any, **kwargs: Any) -> Any:
+        self._custom_hooks_registered = True
+        return super().set_authorizer(*args, **kwargs)
+
+    def set_progress_handler(self, *args: Any, **kwargs: Any) -> Any:
+        self._custom_hooks_registered = True
+        return super().set_progress_handler(*args, **kwargs)
+
+    def set_trace_callback(self, *args: Any, **kwargs: Any) -> Any:
+        self._custom_hooks_registered = True
+        return super().set_trace_callback(*args, **kwargs)
+
+    def enable_load_extension(self, *args: Any, **kwargs: Any) -> Any:
+        self._custom_hooks_registered = True
+        return super().enable_load_extension(*args, **kwargs)
+
+
 class LocalSQLiteWorld:
     """
     Trusted-test-only local sandbox mirroring AppWorld's single-active-world-per-process hazard:
@@ -1315,9 +1437,14 @@ class LocalSQLiteWorld:
             self.db_path = run_dir / "world.sqlite3"
             shutil.copyfile(base_db, self.db_path)
             os.chmod(self.db_path, 0o600)
-            self.conn = sqlite3.connect(str(self.db_path))
+            self.conn = sqlite3.connect(str(self.db_path), factory=_TrackedSQLiteConnection)
             self._init_conn = self.conn
             self._init_isolation_level = self.conn.isolation_level
+            self._init_sqlite_functions = sorted(
+                r for r in self.conn.execute("PRAGMA function_list").fetchall() if r[0] != "like"
+            )
+            self._init_sqlite_collations = sorted(self.conn.execute("PRAGMA collation_list").fetchall())
+            self._process_set_mutated: bool = False
             self.namespace: Dict[str, Any] = {
                 "__builtins__": {
                     "range": range,
@@ -1359,6 +1486,7 @@ class LocalSQLiteWorld:
                     include_main=(mp.current_process().name != "MainProcess")
                 )
             )
+            self._baseline_set_ids: FrozenSet[int] = self._init_globals_baseline[-1]
             self._expected_self_attrs: frozenset[str] = frozenset(self.__dict__.keys()) | {
                 "_expected_self_attrs",
                 "db_clone_reset_ms",
@@ -1417,10 +1545,28 @@ class LocalSQLiteWorld:
             out_lines.append(" ".join(str(a) for a in args))
 
         self.namespace["print"] = _capture_print
+        prev_prof = sys.getprofile()
+        set_ids = self._baseline_set_ids
+
+        def _set_mutation_profiler(frame: Any, event: str, arg: Any) -> None:
+            if event == "c_call":
+                slf = getattr(arg, "__self__", None)
+                if slf is not None:
+                    if id(slf) in set_ids and getattr(arg, "__name__", "") in _SET_MUTATING_METHOD_NAMES:
+                        self._process_set_mutated = True
+                elif arg in _UNBOUND_SET_MUTATORS:
+                    self._process_set_mutated = True
+            if prev_prof is not None:
+                prev_prof(frame, event, arg)
+
+        sys.setprofile(_set_mutation_profiler)
         try:
             # Unified globals/locals namespace so `a=2; def f(): return 2*a; print(f())` works natively!
             exec(compile(code, f"<step_{self.step_count + 1}>", "exec"), self.namespace, self.namespace)
         finally:
+            if sys.getprofile() is not _set_mutation_profiler:
+                self._process_set_mutated = True
+            sys.setprofile(prev_prof)
             if self.namespace.get("print") is _capture_print:
                 del self.namespace["print"]
             self.step_count += 1
@@ -1485,6 +1631,7 @@ class LocalSQLiteWorld:
         # because SQLite resets PRAGMA defer_foreign_keys=1 at the end of an implicit transaction
         # outside explicit BEGIN; restore it in finally so state_digest_with_kind() is side-effect-free!
         in_tx = bool(self.conn.in_transaction)
+        conn_total_changes = int(self.conn.total_changes)
         defer_fk_val = int(self.conn.execute("PRAGMA defer_foreign_keys").fetchone()[0])
         last_rowid, last_changes = self.conn.execute("SELECT last_insert_rowid(), changes()").fetchone()
         sql_complete = True
@@ -1531,11 +1678,27 @@ class LocalSQLiteWorld:
                 int(self.conn.execute("PRAGMA synchronous").fetchone()[0]),
                 int(self.conn.execute("PRAGMA temp_store").fetchone()[0]),
                 int(self.conn.execute("PRAGMA writable_schema").fetchone()[0]),
+                int(self.conn.execute("PRAGMA max_page_count").fetchone()[0]),
+                int(self.conn.execute("PRAGMA auto_vacuum").fetchone()[0]),
+                int(self.conn.execute("PRAGMA cache_size").fetchone()[0]),
+                int(self.conn.execute("PRAGMA checkpoint_fullfsync").fetchone()[0]),
+                int(self.conn.execute("PRAGMA fullfsync").fetchone()[0]),
+                int(self.conn.execute("PRAGMA wal_autocheckpoint").fetchone()[0]),
+                int(self.conn.execute("PRAGMA analysis_limit").fetchone()[0]),
+                int(self.conn.execute("PRAGMA hard_heap_limit").fetchone()[0]),
+                int(self.conn.execute("PRAGMA soft_heap_limit").fetchone()[0]),
                 self._canon_sql_val(self.conn.execute("PRAGMA encoding").fetchone()[0]),
                 int(self.conn.execute("SELECT ('a' LIKE 'A')").fetchone()[0]),
+                self._canon_sql_val(conn_total_changes),
                 self._canon_sql_val(last_rowid),
                 self._canon_sql_val(last_changes),
             ]
+            if (
+                getattr(self.conn, "_custom_hooks_registered", False)
+                or sorted(r for r in self.conn.execute("PRAGMA function_list").fetchall() if r[0] != "like") != self._init_sqlite_functions
+                or sorted(self.conn.execute("PRAGMA collation_list").fetchall()) != self._init_sqlite_collations
+            ):
+                sql_complete = False
             extra_tables: List[Any] = []
             for scope_name, raw_rows in (("main", schema_rows_raw), ("temp", temp_schema_rows_raw)):
                 for obj_type, obj_name, _tbl_name, _sql in raw_rows:
@@ -1607,6 +1770,7 @@ class LocalSQLiteWorld:
                 or self.conn.isolation_level != self._init_isolation_level
                 or not sql_complete
                 or bool(unexpected_attached_dbs)
+                or self._process_set_mutated
                 or _process_globals_drifted(self._init_globals_baseline)
                 or not set(self.__dict__.keys()).issubset(self._expected_self_attrs)
             ):
@@ -1845,6 +2009,7 @@ def _worker_main(
             return
 
         if cmd == "abort_session":
+            abort_set_mut = bool(getattr(active_world, "_process_set_mutated", False))
             if active_world is not None:
                 try:
                     active_world.close()
@@ -1855,7 +2020,7 @@ def _worker_main(
             active_session_meta = None
             resp_q.put({
                 "type": "session_aborted", "cmd": cmd, "req_id": req_id, "generation": generation,
-                "pid": os.getpid(), "worker_dirty": _process_globals_drifted(worker_clean_baseline),
+                "pid": os.getpid(), "worker_dirty": abort_set_mut or _process_globals_drifted(worker_clean_baseline),
             })
             continue
 
@@ -1948,6 +2113,7 @@ def _worker_main(
                 digest = ""
                 digest_kind = "none"
             finally:
+                ep_set_mut = bool(getattr(active_world, "_process_set_mutated", False))
                 if active_world is not None:
                     try:
                         active_world.close()
@@ -1975,7 +2141,7 @@ def _worker_main(
                 "recoverable_step_errors": step_errors,
                 "error": fatal_err,
                 "worker_finished_ts": t_finished,
-                "worker_dirty": _process_globals_drifted(worker_clean_baseline),
+                "worker_dirty": ep_set_mut or _process_globals_drifted(worker_clean_baseline),
                 "timing": {
                     "fixture_load_ms": fixture_ms,
                     "db_clone_reset_ms": reset_ms,
@@ -2093,6 +2259,7 @@ def _worker_main(
                 continue
             te = time.perf_counter()
             eval_ms: Optional[float] = None
+            eval_set_mut = bool(getattr(active_world, "_process_set_mutated", False))
             try:
                 if backend == "local_sqlite":
                     try:
@@ -2115,7 +2282,7 @@ def _worker_main(
                     "tgc_pass": tgc_pass, "collateral_intact": collateral_intact,
                     "digest": digest, "digest_kind": digest_kind,
                     "eval_tgc_ms": eval_ms, "error": None, "backend_timed_out": False,
-                    "worker_dirty": _process_globals_drifted(worker_clean_baseline),
+                    "worker_dirty": eval_set_mut or _process_globals_drifted(worker_clean_baseline),
                 })
             except TimeoutError:
                 resp_q.put({
@@ -2123,7 +2290,7 @@ def _worker_main(
                     "pid": os.getpid(), "task_id": task_id, "experiment_name": experiment_name,
                     "tgc_pass": None, "collateral_intact": None, "digest": "", "digest_kind": "none",
                     "eval_tgc_ms": eval_ms, "error": traceback.format_exc(), "backend_timed_out": True,
-                    "worker_dirty": _process_globals_drifted(worker_clean_baseline),
+                    "worker_dirty": eval_set_mut or _process_globals_drifted(worker_clean_baseline),
                 })
             except Exception:
                 resp_q.put({
@@ -2131,7 +2298,7 @@ def _worker_main(
                     "pid": os.getpid(), "task_id": task_id, "experiment_name": experiment_name,
                     "tgc_pass": None, "collateral_intact": None, "digest": "", "digest_kind": "none",
                     "eval_tgc_ms": eval_ms, "error": traceback.format_exc(), "backend_timed_out": False,
-                    "worker_dirty": _process_globals_drifted(worker_clean_baseline),
+                    "worker_dirty": eval_set_mut or _process_globals_drifted(worker_clean_baseline),
                 })
             finally:
                 if active_world is not None:

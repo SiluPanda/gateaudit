@@ -2605,6 +2605,7 @@ def evaluate_hypothesis_X_from_interventions(
             or w_r.ordered_task_manifest_sha256 != c_r.ordered_task_manifest_sha256
             or w_r.harness_roster_sha256 != c_r.harness_roster_sha256
             or w_r.p1_matrix_sha256 != c_r.p1_matrix_sha256
+            or w_r.p1_wave1_positive_units != c_r.p1_wave1_positive_units
             or w_r.outcome_digest_sha256 != c_r.outcome_digest_sha256
             or w_r.winner != c_r.winner
             or w_r.winner_cohort_tgc != c_r.winner_cohort_tgc

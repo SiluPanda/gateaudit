@@ -555,17 +555,23 @@ class HarnessContextBuilder:
         self.total_summarizer_observed_wall_ms: float = 0.0
         self.total_summarizer_reported_wall_ms: float = 0.0
         self._active_summarizer_started_ts: Optional[float] = None
+        self._in_flight_sum_entries: List[Tuple[int, List[float]]] = []
         self._dispatch_gate: Optional[Tuple[Any, ...]] = None
 
     def summarizer_usage_snapshot(self) -> Dict[str, Any]:
         """Thread-safe snapshot of summarizer call accounting (including any in-flight call)."""
         with self._summ_lock:
-            issued = self.total_summarizer_calls_issued
+            pending = list(self._in_flight_sum_entries)
+            pending_cnt = len(pending)
+            pending_min_sent = sum(ent[0] for ent in pending)
+            now_ts = time.perf_counter()
+            pending_ms = sum((now_ts - ent[1][0]) * 1000.0 for ent in pending if ent[1])
+            issued = self.total_summarizer_calls_issued + pending_cnt
             completed = self.total_summarizer_calls_completed
             failed = self.total_summarizer_calls_failed
             outstanding = max(0, issued - completed - failed)
-            in_flight_ms = (
-                (time.perf_counter() - self._active_summarizer_started_ts) * 1000.0
+            in_flight_ms = pending_ms + (
+                (now_ts - self._active_summarizer_started_ts) * 1000.0
                 if self._active_summarizer_started_ts is not None
                 else 0.0
             )
@@ -577,7 +583,7 @@ class HarnessContextBuilder:
                 "failed": failed,
                 "outstanding": outstanding,
                 "has_unknown_usage": unknown,
-                "min_sent_prompt_tokens": self.total_summarizer_min_sent_prompt_tokens,
+                "min_sent_prompt_tokens": self.total_summarizer_min_sent_prompt_tokens + pending_min_sent,
                 "prompt_tokens": None if unknown else self.total_summarizer_prompt_tokens,
                 "completion_tokens": None if unknown else self.total_summarizer_completion_tokens,
                 "completed_prompt_tokens": self.completed_summarizer_prompt_tokens,
@@ -755,19 +761,15 @@ class HarnessContextBuilder:
                         or time.perf_counter() >= cur_perf_deadline
                     ):
                         raise _TurnDispatchCancelled()
-                    t_sum0_box: List[Optional[float]] = [None]
-
-                    def _begin_sum_accounting() -> None:
-                        t_now = time.perf_counter()
-                        t_sum0_box[0] = t_now
-                        with self._summ_lock:
-                            self.total_summarizer_calls += 1
-                            self.total_summarizer_calls_issued += 1
-                            self.total_summarizer_min_sent_prompt_tokens += rendered_req_tokens
-                            self._active_summarizer_started_ts = t_now
-
+                    in_flight_ts: List[float] = []
+                    in_flight_entry: Tuple[int, List[float]] = (rendered_req_tokens, in_flight_ts)
+                    # 100% pure-C dispatch pack (ZERO Python bytecode between the 4-way gate check
+                    # and entering `self.summarizer`): records start timestamp and publishes in-flight
+                    # entry via C builtins `list.extend`/`list.append` immediately before entering
+                    # `self.summarizer`, eliminating any pre-dispatch pause window!
                     sum_pack = (
-                        _begin_sum_accounting,
+                        functools.partial(in_flight_ts.extend, map(operator.call, (time.perf_counter,))),
+                        functools.partial(self._in_flight_sum_entries.append, in_flight_entry),
                         functools.partial(
                             self.summarizer,
                             PINNED_SUMMARIZER_PROMPT,
@@ -805,10 +807,15 @@ class HarnessContextBuilder:
                         sum_slots.clear()
                     except BaseException:
                         sum_slots.clear()
-                        if t_sum0_box[0] is not None:
-                            elapsed_sum_ms = (time.perf_counter() - t_sum0_box[0]) * 1000.0
+                        if in_flight_ts:
+                            elapsed_sum_ms = (time.perf_counter() - in_flight_ts[0]) * 1000.0
                             with self._summ_lock:
+                                if in_flight_entry in self._in_flight_sum_entries:
+                                    self._in_flight_sum_entries.remove(in_flight_entry)
+                                self.total_summarizer_calls += 1
+                                self.total_summarizer_calls_issued += 1
                                 self.total_summarizer_calls_failed += 1
+                                self.total_summarizer_min_sent_prompt_tokens += rendered_req_tokens
                                 self.total_summarizer_wall_ms += elapsed_sum_ms
                                 self.total_summarizer_observed_wall_ms += elapsed_sum_ms
                                 self._active_summarizer_started_ts = None
@@ -818,9 +825,16 @@ class HarnessContextBuilder:
                         raise
                     if not sum_res:
                         raise _TurnDispatchCancelled()
-                    assert t_sum0_box[0] is not None
-                    t_sum0 = t_sum0_box[0]
-                    s_out = sum_res[1]
+                    assert in_flight_ts
+                    t_sum0 = in_flight_ts[0]
+                    with self._summ_lock:
+                        if in_flight_entry in self._in_flight_sum_entries:
+                            self._in_flight_sum_entries.remove(in_flight_entry)
+                        self.total_summarizer_calls += 1
+                        self.total_summarizer_calls_issued += 1
+                        self.total_summarizer_min_sent_prompt_tokens += rendered_req_tokens
+                        self._active_summarizer_started_ts = t_sum0
+                    s_out = sum_res[2]
                 else:
                     t_sum0 = time.perf_counter()
                     with self._summ_lock:

@@ -1182,3 +1182,36 @@ def test_s1_r9_runner_entropy_protected_challenge_phase2_auth_hex_and_full_censu
     )
     with pytest.raises(ValueError, match="row floor"):
         replace(rec_m2_r30, paid_cells=7, paid_tasks=4, paid_waves=4, max_executed_batch=2)
+
+    # S1-R30 M7 closure regressions:
+    #   a) Non-completion wave capacity rejects inflated paid_waves across ALL 4 purchase actions!
+    dev_12 = make_synthetic_appworld_split("dev")[:12]
+    mat_12 = tuple((1, 0) for _ in dev_12)
+    for arm_w30 in ("fixed_row_poll", "fixed_lazy_row", "fixed_cell_poll", "fixed_atomic_cell"):
+        rec_w30 = run_sealed_cohort_policy(
+            f"dev_w30_{arm_w30}", dev_12, 2, [0, 1], "A_same_oracle_deterministic", arm_w30,
+            SimulatedServingBackend(mat_12, mat_12, cm),
+            harness_roster_sha256=ROSTER_SHA, b_cells=4, delta=Fr(1, 10**40), audit_seed_provider=lambda _: 38,
+        )
+        assert rec_w30.used_completion is False and rec_w30.paid_waves == 3
+        with pytest.raises(ValueError, match="wave capacity"):
+            replace(rec_w30, paid_waves=4)
+    #   b) Post-construction corrupted nested CacheResidencySnapshot (bool / Fraction) rejected by
+    #      replace(), verify_record_route_commit() -> False, and write_sealed_ledger_jsonl() -> ValueError!
+    import copy as _cp30
+    for c_fld, c_val in (
+        ("estimated_task_residency", False),
+        ("estimated_task_residency", Fr(0)),
+        ("global_prefix_hit_tokens", True),
+        ("task_specific_hit_tokens", Fr(1, 2)),
+    ):
+        bad_c30 = _cp30.copy(rec_m2_r30.pre_p1_cache)
+        object.__setattr__(bad_c30, c_fld, c_val)
+        with pytest.raises(ValueError):
+            replace(rec_m2_r30, pre_p1_cache=bad_c30)
+        mut_rec30 = _cp30.copy(rec_m2_r30)
+        object.__setattr__(mut_rec30, "pre_p1_cache", bad_c30)
+        assert verify_record_route_commit(mut_rec30) is False
+        with tempfile.TemporaryDirectory(dir="/tmp") as td_w30:
+            with pytest.raises(ValueError):
+                write_sealed_ledger_jsonl(pathlib.Path(td_w30) / "bad.jsonl", [mut_rec30])

@@ -1079,3 +1079,26 @@ def test_s1_r9_mixture_binding_cross_arm_intervention_pairing_and_sub_ulp_ni():
             per_arm_point_ratio_exact=None,
             per_arm_simultaneous_ci_exact=None,
         )
+
+    # 25. S1-R30 M7/M8 closure regression: warm/cold p1_wave1_positive_units mismatch rejected by
+    #     ResidencyInterventionResult AND evaluate_hypothesis_X_from_interventions!
+    import copy as _cp30a
+    from gateaudit.runner import CommittedRouteRecord as _CRR30, _compute_route_commit_hash as _crh30, _serialize_sealed_record_allowlist as _ser30
+    cold_bad30 = dataclasses.replace(r_int0.cold_record, p1_wave1_positive_units=r_int0.cold_record.p1_wave1_positive_units - 1)
+    raw_bad30 = _ser30(cold_bad30)
+    d_bad30 = {f.name: raw_bad30[f.name] for f in dataclasses.fields(_CRR30) if f.name in raw_bad30 and f.name != "route_commit_sha256"}
+    d_bad30.update(
+        manifest_version="gateaudit_route_manifest_v3",
+        pre_p1_residency=cold_bad30.pre_p1_cache.estimated_task_residency,
+        post_p1_residency=cold_bad30.post_p1_cache.estimated_task_residency if cold_bad30.post_p1_cache else None,
+    )
+    cold_rehash30 = dataclasses.replace(cold_bad30, route_commit_sha256=_crh30(d_bad30))
+    with pytest.raises(ValueError, match="outcomes/settings/flags disagree"):
+        dataclasses.replace(r_int0, cold_record=cold_rehash30)
+    r_int0_mut = _cp30a.copy(r_int0)
+    object.__setattr__(r_int0_mut, "cold_record", cold_rehash30)
+    with pytest.raises(ValueError, match="outcomes/settings/flags disagree|warm/cold records do not match"):
+        evaluate_hypothesis_X_from_interventions(
+            [r_int0_mut, r_int1], [a_9500, a_int1], {"c0": Fr(1, 2), "c1": Fr(1, 2)},
+            prespecified_manifest_sha256=x_int_plan_sha, n_bootstrap=100,
+        )

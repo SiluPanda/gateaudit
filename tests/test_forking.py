@@ -1455,3 +1455,50 @@ def test_s1_r9_roster_hash_step_status_replay_completion_tokens_and_late_branch_
             th_ls.join(3.0)
         p_r30s.drain_outstanding_callbacks(2.0)
         assert late_sum_calls == [] and res_holder30[0].total_summarizer_calls == 0
+
+    #   c) Pure-C C3 summarizer dispatch gate on unmodified default C0-C3 roster: pausing right before
+    #      `sum_res = tuple(...)` produces 0 summarizer calls & 0 late entries, while pausing on entry to
+    #      `summarizer` records exact 1 billed in-flight call on BOTH stock and custom Python clocks!
+    import inspect as _insp30
+    from gateaudit.harnesses import HarnessContextBuilder as _HCB30
+    _bnp_lines, _bnp_start = _insp30.getsourcelines(_HCB30.build_next_prompt)
+    _sum_tuple_ln = _bnp_start + next(i for i, l in enumerate(_bnp_lines) if "sum_res = tuple(map(" in l)
+    for _cust_clk in (False, True):
+        for _mode30 in ("pre_gate", "in_sum"):
+            _hs30 = make_default_full_harnesses()
+            _ev30 = _thr.Event()
+            _rl30 = _thr.Event()
+            _seq30 = []
+            def _sum_cb30(*args):
+                _seq30.append("entered")
+                if _mode30 == "in_sum":
+                    _ev30.set()
+                    _rl30.wait(3.0)
+                return make_mock_test_summarizer(tok)(*args)
+            def _tr_c3(_fr, _ev, _ag):
+                if _mode30 == "pre_gate" and _ev == "line" and _fr.f_code is _HCB30.build_next_prompt.__code__ and _fr.f_lineno == _sum_tuple_ln and not _ev30.is_set():
+                    _ev30.set()
+                    _rl30.wait(3.0)
+                return _tr_c3
+            with IsolatedAppWorldPool(
+                num_workers=1, backend="local_sqlite",
+                **({"clock": lambda: _t.perf_counter()} if _cust_clk else {}),
+            ) as _p30c:
+                if _mode30 == "pre_gate":
+                    _thr.settrace(_tr_c3)
+                try:
+                    _res30c = run_forked_full_task(
+                        _p30c, task, _hs30, tok,
+                        MockDeterministicLLM(lambda ids, pr, s: ("work", "print('v'*1800)")),
+                        {h.name: _sum_cb30 for h in _hs30}, experiment_prefix="r30_c3g", step_timeout_s=0.18,
+                    )
+                finally:
+                    _rl30.set()
+                    _thr.settrace(None)
+                assert _p30c.drain_outstanding_callbacks(3.0) == 0 and _ev30.is_set()
+                assert _res30c.traces[_hs30[3].name].eval_result.status == "timeout"
+                if _mode30 == "pre_gate":
+                    assert _seq30 == [] and _res30c.total_summarizer_calls == 0
+                else:
+                    assert _seq30 == ["entered"] and _res30c.total_summarizer_calls == 1
+                    assert _res30c.traces[_hs30[3].name].has_unknown_summarizer_usage is True
