@@ -413,6 +413,9 @@ def test_s1_r12_summarize_records_rejects_impossible_max_executed_batch():
         {"determined_among_survivors": False},
         {"relies_on_statistical_elimination": True},
         {"relies_on_statistical_elimination": "yes"},
+        {"globally_determined": False, "winner": 1},  # relies_on_statistical_elimination=False requires winner==true_winner!
+        {"globally_determined": False, "determined_among_survivors": False, "relies_on_statistical_elimination": True,
+         "paid_cells": 0, "paid_tasks": 0, "paid_waves": 0},  # zero purchases cannot rely on statistical elimination!
     ):
         with pytest.raises(ValueError):
             summarize_records_direct([{**base_gd, **bad_upd}])

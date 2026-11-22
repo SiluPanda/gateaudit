@@ -826,10 +826,17 @@ class LocalSQLiteWorld:
             ref_ids: Dict[int, int] = {}
             active: Set[int] = set()
             keepalive: List[Any] = []
-            # Register ALL non-singleton initial reserved roots (TASK_ID, CLOCK, api_* functions, etc.)
-            # BEFORE canonicalizing user variables so aliasing any reserved root (`x = TASK_ID`) is
-            # strictly distinguished from an equal-but-distinct copy (`x = (' ' + TASK_ID)[1:]`)!
-            reserved_val_ids: Dict[int, str] = {}
+            # Register ALL non-singleton initial reserved roots (root globals namespace, root builtins
+            # mapping, std builtins.__dict__, TASK_ID, CLOCK, api_* functions, and initial builtin
+            # keys/values) BEFORE canonicalizing user variables so aliasing ANY root container or
+            # value (`x = __builtins__` vs `x = dict(__builtins__)`, `x = f.__globals__` vs clone,
+            # `x = TASK_ID` vs copy) is strictly distinguished in the unified identity graph!
+            reserved_val_ids: Dict[int, str] = {
+                id(self.namespace): "__root_namespace__",
+                id(self._initial_builtins_dict): "__initial_builtins_dict__",
+                id(builtins.__dict__): "__std_builtins_dict__",
+            }
+            keepalive.extend([self.namespace, self._initial_builtins_dict, builtins.__dict__])
             for rk in sorted(self._initial_reserved.keys()):
                 rv = self._initial_reserved[rk]
                 if rv is not None and type(rv) is not bool:

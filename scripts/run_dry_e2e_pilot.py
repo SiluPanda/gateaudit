@@ -277,10 +277,14 @@ def main() -> int:
             _require(parsed["timing_provenance"] == "simulated_model", "Wrong timing provenance")
             _require(verify_serialized_record_route_commit(parsed) is True, "Serialized route commit failed")
             read_cohort_ids.append(parsed["cohort_id"])
-        expected_ids = [rec.cohort_id for rec in sealed_records]
+        planned_ids = [f"tn_cohort_{idx:02d}" for idx in range(8)]
         _require(
-            len(read_cohort_ids) == 8 and read_cohort_ids == expected_ids,
-            f"Sealed ledger round-trip mismatch: read {len(read_cohort_ids)} records ({read_cohort_ids}) vs expected 8 ({expected_ids})",
+            cohort_ids == planned_ids and [rec.cohort_id for rec in sealed_records] == planned_ids,
+            f"Emitted sealed cohort_ids mismatch planned IDs: emitted={[rec.cohort_id for rec in sealed_records]} vs planned={planned_ids}",
+        )
+        _require(
+            len(read_cohort_ids) == 8 and read_cohort_ids == planned_ids,
+            f"Sealed ledger round-trip mismatch: read {len(read_cohort_ids)} records ({read_cohort_ids}) vs planned 8 ({planned_ids})",
         )
 
     # Same-matrix residency intervention check on dev subset

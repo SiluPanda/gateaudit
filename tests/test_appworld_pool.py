@@ -387,6 +387,9 @@ def test_m3_3_m3_4_m3_7_parallel_isolation_timeout_error_accounting_and_transcri
             ("r18_bc_a", "def f(): return 1\nx = f.__code__.co_code", "r18_bc_b", "def f(): return 1\nx = (b' ' + f.__code__.co_code)[1:]"),
             ("r18_fn_a", "def long_fn_name_xyz(): return 1\nx = long_fn_name_xyz.__name__", "r18_fn_b", "def long_fn_name_xyz(): return 1\nx = (' ' + long_fn_name_xyz.__name__)[1:]"),
             ("r18_nk_a", "long_ns_key_xyz = 1\ndef _g(): pass\nx = [k for k in _g.__globals__ if k == 'long_ns_key_xyz'][0]", "r18_nk_b", "long_ns_key_xyz = 1\ndef _g(): pass\nx = (' ' + 'long_ns_key_xyz')[1:]"),
+            # S1-R19 M3 regressions: root __builtins__ alias vs dict copy & root __globals__ alias vs self-ref clone!
+            ("r19_bi_a", "x = __builtins__", "r19_bi_b", "x = dict(__builtins__)"),
+            ("r19_gl_a", "def _g(): pass\nx = _g.__globals__", "r19_gl_b", "def _g(): pass\nx = {k: v for k, v in _g.__globals__.items() if k != 'print'}; x['x'] = x"),
         ):
             wa = LocalSQLiteWorld("dev_fam_000_1", tag_a, tp / "f", tp / "w")
             wa.execute(code_a)

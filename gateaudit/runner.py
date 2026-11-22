@@ -169,23 +169,26 @@ def compute_intervention_trace_envelope_sha256(
     cell_trace_digests_sha256: Mapping[Tuple[int, int], str],
     outcome_digest_sha256: str,
     ordered_batch_coords: Tuple[Tuple[Tuple[int, int], ...], ...] = (),
+    oracle_matrix_commitment_sha256: Optional[str] = None,
 ) -> str:
     """
     Cryptographic Merkle-envelope binding the backend run-level trace digest, the complete sorted
-    per-cell trace digest map, the sealed outcome digest, AND the exact ordered wave coordinate
-    sequence into `execution_trace_digest_sha256` so editing any cell trace digest OR altering
-    blinded wave order without recomputing the envelope is cryptographically detected!
+    per-cell trace digest map, the sealed outcome digest, the exact ordered wave coordinate
+    sequence, AND the oracle_matrix_commitment_sha256 into `execution_trace_digest_sha256` so
+    editing ANY cell trace digest, wave order, or blinded oracle commitment without recomputing
+    the envelope is cryptographically detected!
     """
     cell_rows = [[i, c, cell_trace_digests_sha256[(i, c)]] for (i, c) in sorted(cell_trace_digests_sha256.keys())]
     cell_root = hashlib.sha256(json.dumps(cell_rows, separators=(",", ":"), allow_nan=False).encode("utf-8")).hexdigest()
     coord_rows = [[[i, c] for (i, c) in batch] for batch in ordered_batch_coords]
     coords_root = hashlib.sha256(json.dumps(coord_rows, separators=(",", ":"), allow_nan=False).encode("utf-8")).hexdigest()
     payload = {
-        "envelope_version": "gateaudit_intervention_trace_v2",
+        "envelope_version": "gateaudit_intervention_trace_v3",
         "backend_trace_digest_sha256": backend_trace_digest_sha256,
         "cell_traces_root_sha256": cell_root,
         "ordered_batch_coords_root_sha256": coords_root,
         "outcome_digest_sha256": outcome_digest_sha256,
+        "oracle_matrix_commitment_sha256": oracle_matrix_commitment_sha256,
     }
     return hashlib.sha256(json.dumps(payload, sort_keys=True, separators=(",", ":"), allow_nan=False).encode("utf-8")).hexdigest()
 
@@ -1922,6 +1925,14 @@ class ResidencyInterventionResult:
             raise ValueError("warm_record and cold_record must be exact SealedCohortRecord instances.")
         self.warm_record.__post_init__()
         self.cold_record.__post_init__()
+        if not verify_record_route_commit(self.warm_record) or not verify_record_route_commit(self.cold_record):
+            raise ValueError(
+                "Contradictory ResidencyInterventionResult: warm_record or cold_record failed route-commit verification."
+            )
+        if self.warm_record.model_fingerprint_sha256 != self.cold_record.model_fingerprint_sha256:
+            raise ValueError(
+                "Contradictory ResidencyInterventionResult: warm_record and cold_record model_fingerprint_sha256 disagree."
+            )
         _validate_unit_float(self.achieved_warm_residency, "achieved_warm_residency")
         _validate_unit_float(self.achieved_cold_residency, "achieved_cold_residency")
         # Reconcile claimed achieved residency directly against sealed cache observations!
@@ -2102,6 +2113,7 @@ class ResidencyInterventionResult:
                 cell_trace_digests_sha256=self.cell_trace_digests_sha256,
                 outcome_digest_sha256=w_r.outcome_digest_sha256,
                 ordered_batch_coords=self.ordered_batch_coords,
+                oracle_matrix_commitment_sha256=self.oracle_matrix_commitment_sha256,
             )
             if self.execution_trace_digest_sha256 != exp_env:
                 raise ValueError(
@@ -2529,6 +2541,7 @@ def run_same_matrix_residency_intervention(
             cell_trace_digests_sha256=common_cell_traces,
             outcome_digest_sha256=w_rec.outcome_digest_sha256,
             ordered_batch_coords=matched_coords,
+            oracle_matrix_commitment_sha256=common_oracle_sha,
         )
 
     effective_audit_seed: Optional[int] = None if policy_arm == "fixed_full_no_proxy" else audit_seed

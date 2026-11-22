@@ -324,6 +324,9 @@ class ForkExecutionPartialReceipt:
     llm_calls_failed: int = 0
     llm_calls_outstanding: int = 0
     has_unknown_usage: bool = False
+    completed_prompt_tokens_incurred: int = 0
+    completed_completion_tokens_incurred: int = 0
+    completed_kv_cached_tokens_incurred: int = 0
 
 
 class ForkExecutionError(RuntimeError):
@@ -650,6 +653,10 @@ def _run_subgroup_tree(
             issued_snap, completed_snap, failed_snap, outstanding_snap,
             llm_ms_snap, unknown_llm, _, _, _,
         ) = _snapshot_llm_accounting()
+        with llm_lock:
+            known_branch_prompt_toks = run_prompt_toks
+            known_branch_comp_toks = run_comp_toks
+            known_branch_kv_toks = run_kv_toks
         b_part = builders[active_group[0].name]
         b_part_sum = b_part.summarizer_usage_snapshot()
         all_sum_snaps = [b.summarizer_usage_snapshot() for b in run_builders.values()]
@@ -659,6 +666,9 @@ def _run_subgroup_tree(
         tot_llm_calls = issued_snap + sum(t.llm_calls_attributed for t in completed_traces)
         tot_llm_ms = llm_ms_snap + sum(t.llm_simulated_or_wall_ms for t in completed_traces)
         tot_rep_ms = replay_ms + sum(t.fork_replay_ms for t in completed_traces)
+        known_tot_p = known_branch_prompt_toks + sum((t.prompt_tokens_total or 0) for t in completed_traces)
+        known_tot_c = known_branch_comp_toks + sum((t.completion_tokens_total or 0) for t in completed_traces)
+        known_tot_kv = known_branch_kv_toks + sum((t.kv_cached_tokens_total or 0) for t in completed_traces)
         any_unknown = (
             unknown_llm
             or any(s["has_unknown_usage"] for s in all_sum_snaps)
@@ -687,6 +697,9 @@ def _run_subgroup_tree(
             llm_calls_failed=failed_snap,
             llm_calls_outstanding=outstanding_snap,
             has_unknown_usage=any_unknown,
+            completed_prompt_tokens_incurred=known_tot_p,
+            completed_completion_tokens_incurred=known_tot_c,
+            completed_kv_cached_tokens_incurred=known_tot_kv,
         )
         raise ForkExecutionError(
             f"Forked branch {leader_h.name} on {task.task_id} aborted: {exc}",
@@ -1231,11 +1244,13 @@ def verify_fork_equivalence(
                 or tf.eval_result.timed_out is not False
                 or ti.eval_result.error is not None
                 or tf.eval_result.error is not None
+                or ti.eval_result.callback_still_running is not False
+                or tf.eval_result.callback_still_running is not False
             ):
                 inconclusive.append(
-                    f"{name}: contradictory ok status with timed_out/error "
-                    f"(indep=({ti.eval_result.timed_out!r}, {ti.eval_result.error!r}), "
-                    f"forked=({tf.eval_result.timed_out!r}, {tf.eval_result.error!r}))"
+                    f"{name}: contradictory ok status with timed_out/error/callback_still_running "
+                    f"(indep=({ti.eval_result.timed_out!r}, {ti.eval_result.error!r}, {ti.eval_result.callback_still_running!r}), "
+                    f"forked=({tf.eval_result.timed_out!r}, {tf.eval_result.error!r}, {tf.eval_result.callback_still_running!r}))"
                 )
                 continue
 
@@ -1543,8 +1558,28 @@ def verify_fork_equivalence(
                     inconclusive.append(
                         f"{name} ({side_lbl}): actions count {n_act} exceeds committed roster max_steps={cfg_h.max_steps}"
                     )
+                if tr_s.terminal_reason == "step_limit_reached" and n_act != cfg_h.max_steps:
+                    inconclusive.append(
+                        f"{name} ({side_lbl}): terminal_reason='step_limit_reached' requires actions==max_steps "
+                        f"({cfg_h.max_steps}), got {n_act}"
+                    )
+                ev_t = tr_s.eval_result.timing
+                eval_timing_ok = (
+                    _is_valid_nonneg_ms(ev_t.controller_wall_ms)
+                    and all(
+                        v is None or _is_valid_nonneg_ms(v)
+                        for v in (
+                            ev_t.fixture_load_ms,
+                            ev_t.db_clone_reset_ms,
+                            ev_t.tool_exec_ms,
+                            ev_t.eval_tgc_ms,
+                            ev_t.worker_service_ms,
+                        )
+                    )
+                )
                 if (
-                    not _is_valid_nonneg_ms(tr_s.fork_replay_ms)
+                    not eval_timing_ok
+                    or not _is_valid_nonneg_ms(tr_s.fork_replay_ms)
                     or not _is_valid_nonneg_ms(tr_s.llm_simulated_or_wall_ms)
                     or not _is_valid_nonneg_ms(tr_s.summarizer_wall_ms)
                     or (tr_s.fork_replay_issued == 0 and float(tr_s.fork_replay_ms) != 0.0)
@@ -1552,7 +1587,7 @@ def verify_fork_equivalence(
                     inconclusive.append(
                         f"{name} ({side_lbl}): invalid negative/non-finite timing counters "
                         f"(replay_ms={tr_s.fork_replay_ms!r}, llm_ms={tr_s.llm_simulated_or_wall_ms!r}, "
-                        f"sum_ms={tr_s.summarizer_wall_ms!r})"
+                        f"sum_ms={tr_s.summarizer_wall_ms!r}, world_wall_ms={ev_t.controller_wall_ms!r})"
                     )
                 if tr_s.has_unknown_llm_usage or tr_s.has_unknown_summarizer_usage:
                     inconclusive.append(

@@ -856,3 +856,35 @@ def test_s1_r9_mixture_binding_cross_arm_intervention_pairing_and_sub_ulp_ni():
     #     c) Forging HypothesisXResult.intervention_receipts_verified=True without 64-hex digest rejected!
     with pytest.raises(ValueError, match="intervention_receipts_digest_sha256"):
         dataclasses.replace(xx, evidence_kind="same_matrix_intervention", intervention_receipts_verified=True)
+
+    # 16. S1-R19 M8 regressions:
+    #     a) Non-64-hex commitment digests (e.g. "not-a-digest") rejected by constructors AND confirmatory gate!
+    for obj_d in (bf_full, ut_ok, hh_ok):
+        with pytest.raises(ValueError, match="64-hex SHA-256"):
+            dataclasses.replace(obj_d, weights_sha256="not-a-digest")
+    bf_nd, ut_nd, hh_nd = dataclasses.replace(bf_full), dataclasses.replace(ut_ok), dataclasses.replace(hh_ok)
+    for o in (bf_nd, ut_nd, hh_nd):
+        object.__setattr__(o, "weights_sha256", "not-a-digest")
+    d_nd = evaluate_confirmatory_preregistered_decision(ConfirmatoryStudyBundle(
+        regime_b_best_fixed=bf_nd, regime_b_utility=ut_nd, hypothesis_H=hh_nd, hypothesis_X=xx,
+        required_fixed_menu=frozenset(full_menu.keys()), dev_screen_manifest_sha256=SHA_DUMMY,
+        integrity_invariance_passed=True, dev_separation_and_proxy_passed=True,
+        committed_regime_b_margin=Fr(1, 100),
+    ))
+    assert d_nd.precedence_row == 1 and d_nd.authorize_gpu_expansion is False
+    assert "invalid_locked_weights_digest_across_best_fixed_utility_H" in d_nd.hold_reasons
+    #     b) Intervention X receipts digest binds elapsed critical-path timings (changing costs changes digest)!
+    x_int_a = evaluate_hypothesis_X_from_interventions(
+        [r_int0, r_int1], [a_9500, a_int1], {"c0": Fr(1, 2), "c1": Fr(1, 2)},
+        prespecified_manifest_sha256=x_int_plan_sha, n_bootstrap=100,
+    )
+    be12_alt = SimulatedServingBackend(
+        be12._cheap, be12._full, ServingCostModel(200.0, 40000.0, 200.0, 500.0, 50.0)
+    )
+    r_int0_alt = run_same_matrix_residency_intervention("c0", dev_t[:12], 4, [3, 0, 1, 2], "fixed_lazy_row", be12_alt, harness_roster_sha256=roster_sha)
+    a_int0_alt = run_same_matrix_residency_intervention("c0", dev_t[:12], 4, [3, 0, 1, 2], "fixed_atomic_cell", be12_alt, harness_roster_sha256=roster_sha)
+    x_int_b = evaluate_hypothesis_X_from_interventions(
+        [r_int0_alt, r_int1], [a_int0_alt, a_int1], {"c0": Fr(1, 2), "c1": Fr(1, 2)},
+        prespecified_manifest_sha256=x_int_plan_sha, n_bootstrap=100,
+    )
+    assert x_int_a.intervention_receipts_digest_sha256 != x_int_b.intervention_receipts_digest_sha256

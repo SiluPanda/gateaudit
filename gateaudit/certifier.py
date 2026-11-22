@@ -1287,14 +1287,19 @@ def summarize_records_direct(records: Iterable[Dict[str, Any]]) -> Dict[Tuple[in
                 raise ValueError(
                     f"Invalid record relies_on_statistical_elimination={relies_stat!r}."
                 )
+        if paid_cells == 0:
+            if glob_det is True or det_surv is True or relies_stat is True:
+                raise ValueError(
+                    f"Contradictory zero-cell record flags: paid_cells=0 cannot set "
+                    f"globally_determined={glob_det}, determined_among_survivors={det_surv}, "
+                    f"or relies_on_statistical_elimination={relies_stat}."
+                )
         if glob_det is True:
             if winner != true_winner:
                 raise ValueError(
                     f"Contradictory record: globally_determined=True requires winner==true_winner "
                     f"(got winner={winner}, true_winner={true_winner})."
                 )
-            if paid_cells == 0:
-                raise ValueError("Contradictory record: globally_determined=True with paid_cells=0.")
             if early_cert:
                 raise ValueError(
                     "Contradictory record: globally_determined=True cannot set early_certificate=True."
@@ -1307,6 +1312,11 @@ def summarize_records_direct(records: Iterable[Dict[str, Any]]) -> Dict[Tuple[in
                 raise ValueError(
                     "Contradictory record: globally_determined=True cannot set relies_on_statistical_elimination=True."
                 )
+        if relies_stat is False and winner != true_winner:
+            raise ValueError(
+                f"Contradictory record: relies_on_statistical_elimination=False (pure deterministic stopping) "
+                f"requires winner==true_winner (got winner={winner}, true_winner={true_winner})."
+            )
         if early_cert:
             if det_surv is True:
                 raise ValueError(

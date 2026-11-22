@@ -732,3 +732,49 @@ def test_s1_r9_roster_hash_step_status_replay_completion_tokens_and_late_branch_
             traces={k: dataclasses.replace(t, eval_result=dataclasses.replace(t.eval_result, timed_out=True)) for k, t in frk_rep_ok.traces.items()},
         )
         assert verify_fork_equivalence(ok_to_ind, ok_to_frk).verdict == "inconclusive"
+
+        # S1-R19 M5 regressions:
+        #   a) step_limit_reached after < max_steps, negative underlying controller_wall_ms, and
+        #      ok status with callback_still_running=True MUST return inconclusive!
+        ind_sl = dataclasses.replace(
+            ind_rep_ok,
+            traces={k: dataclasses.replace(t, terminal_reason="step_limit_reached", actions=(), tool_outputs=(), step_statuses=(), assistant_outputs=(), prompt_token_hashes=(), prompt_token_counts=(), completion_token_hashes=(), completion_token_counts=(), terminal_prompt_token_hash="a" * 64, eval_result=dataclasses.replace(t.eval_result, attempted_steps=0, completed_steps=0, recoverable_step_errors=()), llm_calls_attributed=0, llm_calls_issued=0, llm_calls_completed=0, prompt_tokens_total=0, completion_tokens_total=0, kv_cached_tokens_total=0) for k, t in ind_rep_ok.traces.items()},
+            total_llm_calls=0, total_llm_calls_issued=0, total_llm_calls_completed=0,
+        )
+        frk_sl = dataclasses.replace(
+            ind_sl, mode="forked", schedule_mode="recursive_tree_fork_sequential_replay",
+            traces={k: dataclasses.replace(t, shared_worker_leader=("C0" if k != "C0" else None)) for k, t in ind_sl.traces.items()},
+        )
+        assert verify_fork_equivalence(ind_sl, frk_sl, expected_roster=h_pair).verdict == "inconclusive"
+        neg_ctrl_ind = dataclasses.replace(
+            ind_rep_ok,
+            traces={k: dataclasses.replace(t, eval_result=dataclasses.replace(t.eval_result, timing=dataclasses.replace(t.eval_result.timing, controller_wall_ms=-1.0))) for k, t in ind_rep_ok.traces.items()},
+        )
+        assert verify_fork_equivalence(neg_ctrl_ind, frk_rep_ok).verdict == "inconclusive"
+        cb_run_ind = dataclasses.replace(
+            ind_rep_ok,
+            traces={k: dataclasses.replace(t, eval_result=dataclasses.replace(t.eval_result, callback_still_running=True)) for k, t in ind_rep_ok.traces.items()},
+        )
+        assert verify_fork_equivalence(cb_run_ind, frk_rep_ok).verdict == "inconclusive"
+        #   b) Aborting branch retains completed_prompt_tokens_incurred / completed_completion_tokens_incurred
+        #      subtotal from prior successful call(s) alongside has_unknown_usage=True!
+        class SecondCallOverCapLLM(MockDeterministicLLM):
+            def __init__(self, fn):
+                super().__init__(fn)
+                self._n = 0
+            def generate_from_token_ids(self, **kw):
+                self._n += 1
+                if self._n == 2:
+                    kw["max_generation_tokens"] += 1
+                return super().generate_from_token_ids(**kw)
+
+        with pytest.raises(ForkExecutionError) as exc_sub:
+            run_forked_full_task(
+                pool, task, h_pair, tok,
+                SecondCallOverCapLLM(lambda ids, pr, s: ("step1", "print('ok')") if "ok" not in pr else ("x" * (4 * (cap_h + 1)), None)),
+                experiment_prefix="r19_sub",
+            )
+        pr_sub = exc_sub.value.partial_receipt
+        assert pr_sub.llm_calls_issued == 2 and pr_sub.llm_calls_completed == 1 and pr_sub.llm_calls_failed == 1
+        assert pr_sub.has_unknown_usage is True
+        assert pr_sub.completed_prompt_tokens_incurred > 0 and pr_sub.completed_completion_tokens_incurred > 0

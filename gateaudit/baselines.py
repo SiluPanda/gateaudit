@@ -112,11 +112,26 @@ class FixedBudgetResult:
         elif self.method == "PULSE-ext":
             if not self.is_external_adaptation:
                 raise ValueError("Contradictory PULSE-ext FixedBudgetResult: is_external_adaptation must be True.")
-            # PULSE-ext has no warmup; every first draw has n=0 < 2 -> predictable_beta() MUST fall back >= 1 time!
-            if self.zero_denom_fallbacks < 1:
+            # Tight mathematical lower bound for PULSE-ext unavoidable n < 2 fallbacks:
+            # First min(paid_cells, M) pulls hit unpulled arms (n=0). Any remaining pulls beyond M
+            # require at least ceil((paid_cells - M) / (N - 1)) arms to receive a 2nd pull (n=1).
+            n_known: Optional[int] = (
+                self.n_tasks
+                if _is_strict_int(self.n_tasks) and self.n_tasks >= 1
+                else (self.paid_tasks if self.effective_budget_cells < self.requested_budget_cells else None)
+            )
+            if self.paid_cells <= m_cur:
+                min_pulse_fb = self.paid_cells
+            elif n_known is not None and n_known >= 2:
+                extra_pulls = self.paid_cells - m_cur
+                min_second = (extra_pulls + (n_known - 2)) // (n_known - 1)
+                min_pulse_fb = m_cur + min_second
+            else:
+                min_pulse_fb = m_cur + 1
+            if self.zero_denom_fallbacks < min_pulse_fb:
                 raise ValueError(
                     f"Contradictory PULSE-ext FixedBudgetResult: zero_denom_fallbacks={self.zero_denom_fallbacks} "
-                    f"is impossible with paid_cells={self.paid_cells} >= 1 (first draw always has n < 2)."
+                    f"< minimum unavoidable n<2 fallbacks {min_pulse_fb} for paid_cells={self.paid_cells}, M={m_cur}, N={n_known}."
                 )
         elif self.method == "Native-PULSE-adapted":
             if self.is_external_adaptation:
@@ -1460,6 +1475,21 @@ def evaluate_fixed_budget_curve(
                             raise ValueError(
                                 f"Contradictory full-census {expected_method} FixedBudgetResult at budget={req_b_i}: "
                                 f"paid all N*M={expected_N * expected_M} cells yet returned winner={r_i.winner} != true_winner={true_winner}."
+                            )
+                if expected_method == "PULSE-ext":
+                    if eff_b_i <= expected_M:
+                        min_fb_i = eff_b_i
+                    elif expected_N >= 2:
+                        extra_i = eff_b_i - expected_M
+                        min_fb_i = expected_M + ((extra_i + (expected_N - 2)) // (expected_N - 1))
+                    else:
+                        min_fb_i = eff_b_i
+                    for r_i in grp_results:
+                        if r_i.zero_denom_fallbacks < min_fb_i:
+                            raise ValueError(
+                                f"Contradictory PULSE-ext FixedBudgetResult at budget={req_b_i}: "
+                                f"zero_denom_fallbacks={r_i.zero_denom_fallbacks} < minimum unavoidable "
+                                f"{min_fb_i} for paid_cells={eff_b_i}, M={expected_M}, N={expected_N}."
                             )
         else:
             for req_b_i, eff_b_i, _ in all_curve_points:

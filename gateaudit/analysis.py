@@ -492,6 +492,20 @@ class BestFixedComparisonResult:
             or len(set(self.cohort_ids)) != len(self.cohort_ids)
         ):
             raise ValueError("Contradictory BestFixedComparisonResult cohort_ids (must be unique non-empty strings matching n_cohorts >= 2).")
+        for d_name, d_val in (
+            ("weights_sha256", self.weights_sha256),
+            ("strata_sha256", self.strata_sha256),
+            ("prospective_costs_sha256", self.prospective_costs_sha256),
+            ("locked_menu_sha256", self.locked_menu_sha256),
+        ):
+            if type(d_val) is not str or not _SHA256_RE.match(d_val):
+                raise ValueError(f"BestFixedComparisonResult.{d_name} must be a valid 64-hex SHA-256 string, got {d_val!r}.")
+        for opt_name, opt_val in (
+            ("family_partition_sha256", self.family_partition_sha256),
+            ("locked_menu_oracle_min_sha256", self.locked_menu_oracle_min_sha256),
+        ):
+            if opt_val is not None and (type(opt_val) is not str or not _SHA256_RE.match(opt_val)):
+                raise ValueError(f"BestFixedComparisonResult.{opt_name} must be None or a valid 64-hex SHA-256 string, got {opt_val!r}.")
         if self.family_disjointness_verified:
             if (
                 not isinstance(self.cohort_family_digests, Mapping)
@@ -1090,6 +1104,16 @@ class UtilityNoninferiorityResult:
             or len(set(self.cohort_ids)) != len(self.cohort_ids)
         ):
             raise ValueError("Contradictory UtilityNoninferiorityResult cohort_ids (must be unique non-empty strings matching n_cohorts >= 2).")
+        for d_name, d_val in (
+            ("weights_sha256", self.weights_sha256),
+            ("strata_sha256", self.strata_sha256),
+        ):
+            if type(d_val) is not str or not _SHA256_RE.match(d_val):
+                raise ValueError(f"UtilityNoninferiorityResult.{d_name} must be a valid 64-hex SHA-256 string, got {d_val!r}.")
+        if self.family_partition_sha256 is not None and (
+            type(self.family_partition_sha256) is not str or not _SHA256_RE.match(self.family_partition_sha256)
+        ):
+            raise ValueError(f"UtilityNoninferiorityResult.family_partition_sha256 must be None or 64-hex SHA-256, got {self.family_partition_sha256!r}.")
         if not (
             isinstance(self.point_delta_exact, Fr)
             and isinstance(self.ci_low_exact, Fr)
@@ -1313,6 +1337,20 @@ class HypothesisHResult:
             or len(set(self.cohort_ids)) != len(self.cohort_ids)
         ):
             raise ValueError("Contradictory HypothesisHResult cohort_ids (must be unique non-empty strings matching n_cohorts >= 2).")
+        for d_name, d_val in (
+            ("weights_sha256", self.weights_sha256),
+            ("strata_sha256", self.strata_sha256),
+            ("prospective_costs_sha256", self.prospective_costs_sha256),
+        ):
+            if type(d_val) is not str or not _SHA256_RE.match(d_val):
+                raise ValueError(f"HypothesisHResult.{d_name} must be a valid 64-hex SHA-256 string, got {d_val!r}.")
+        for opt_name, opt_val in (
+            ("family_partition_sha256", self.family_partition_sha256),
+            ("locked_menu_sha256", self.locked_menu_sha256),
+            ("oracle_costs_sha256", self.oracle_costs_sha256),
+        ):
+            if opt_val is not None and (type(opt_val) is not str or not _SHA256_RE.match(opt_val)):
+                raise ValueError(f"HypothesisHResult.{opt_name} must be None or a valid 64-hex SHA-256 string, got {opt_val!r}.")
         if not (
             isinstance(self.regret_diff_ci_high_exact, Fr)
             and isinstance(self.min_relative_reduction_exact, Fr)
@@ -2180,6 +2218,7 @@ def evaluate_hypothesis_X_from_interventions(
             cell_trace_digests_sha256=iv.cell_trace_digests_sha256,
             outcome_digest_sha256=w_r.outcome_digest_sha256,
             ordered_batch_coords=getattr(iv, "ordered_batch_coords", ()),
+            oracle_matrix_commitment_sha256=iv.oracle_matrix_commitment_sha256,
         )
         if iv.execution_trace_digest_sha256 != expected_env:
             raise ValueError(
@@ -2429,19 +2468,33 @@ def evaluate_hypothesis_X_from_interventions(
     if len(all_revs) != 1:
         raise ValueError(f"Mixed backend_revision across row vs. atomic intervention receipts: {sorted(all_revs)}.")
     prov = next(iter(all_provs))
-    receipts_digest = _sha256_json([
-        {
-            "cohort_id": c,
-            "oracle_sha": by_cid_r[c].oracle_matrix_commitment_sha256,
-            "row_trace_env": by_cid_r[c].execution_trace_digest_sha256,
-            "atom_trace_env": by_cid_a[c].execution_trace_digest_sha256,
-            "row_warm_commit": by_cid_r[c].warm_record.route_commit_sha256,
-            "row_cold_commit": by_cid_r[c].cold_record.route_commit_sha256,
-            "atom_warm_commit": by_cid_a[c].warm_record.route_commit_sha256,
-            "atom_cold_commit": by_cid_a[c].cold_record.route_commit_sha256,
-        }
-        for c in cids
-    ])
+    rev = next(iter(all_revs))
+    if not isinstance(weights, Mapping) or set(weights.keys()) != set(cids):
+        raise ValueError("weights keys must match intervention cohort_ids exactly.")
+    w_exact_map = {c: _validate_positive_fr(weights[c], f"weights[{c!r}]") for c in cids}
+    receipts_digest = _sha256_json({
+        "digest_version": "gateaudit_x_intervention_receipts_v2",
+        "timing_provenance": prov,
+        "backend_revision": rev,
+        "cohorts": [
+            {
+                "cohort_id": c,
+                "weight": _fr_str(w_exact_map[c]),
+                "oracle_sha": by_cid_r[c].oracle_matrix_commitment_sha256,
+                "row_trace_env": by_cid_r[c].execution_trace_digest_sha256,
+                "atom_trace_env": by_cid_a[c].execution_trace_digest_sha256,
+                "row_warm_commit": by_cid_r[c].warm_record.route_commit_sha256,
+                "row_cold_commit": by_cid_r[c].cold_record.route_commit_sha256,
+                "atom_warm_commit": by_cid_a[c].warm_record.route_commit_sha256,
+                "atom_cold_commit": by_cid_a[c].cold_record.route_commit_sha256,
+                "row_warm_ms": _fr_str(_validate_positive_fr(by_cid_r[c].warm_record.total_critical_path_ms, "row_warm_ms")),
+                "row_cold_ms": _fr_str(_validate_positive_fr(by_cid_r[c].cold_record.total_critical_path_ms, "row_cold_ms")),
+                "atom_warm_ms": _fr_str(_validate_positive_fr(by_cid_a[c].warm_record.total_critical_path_ms, "atom_warm_ms")),
+                "atom_cold_ms": _fr_str(_validate_positive_fr(by_cid_a[c].cold_record.total_critical_path_ms, "atom_cold_ms")),
+            }
+            for c in cids
+        ],
+    })
 
     return _evaluate_hypothesis_X_impl(
         evidence_kind="same_matrix_intervention",
@@ -2722,24 +2775,43 @@ def evaluate_confirmatory_preregistered_decision(bundle: ConfirmatoryStudyBundle
     if ut.regime != "B_deployment_normal":
         reasons.append(f"utility_wrong_regime({ut.regime})")
 
-    # 3. Exact cross-component identity: cohorts, LOCKED WEIGHTS, STRATA, FAMILY PARTITION, PROSPECTIVE & MENU!
+    # 3. Exact cross-component identity AND valid 64-hex SHA-256 format for ALL commitments!
+    def _is_sha256(val: Any) -> bool:
+        return type(val) is str and bool(_SHA256_RE.match(val))
+
     if bf.cohort_ids != ut.cohort_ids or bf.cohort_ids != hh.cohort_ids:
         reasons.append("mismatched_cohort_sets_across_best_fixed_utility_H")
-    if bf.weights_sha256 != ut.weights_sha256 or bf.weights_sha256 != hh.weights_sha256:
+    if not (_is_sha256(bf.weights_sha256) and _is_sha256(ut.weights_sha256) and _is_sha256(hh.weights_sha256)):
+        reasons.append("invalid_locked_weights_digest_across_best_fixed_utility_H")
+    elif bf.weights_sha256 != ut.weights_sha256 or bf.weights_sha256 != hh.weights_sha256:
         reasons.append("mismatched_locked_weights_across_best_fixed_utility_H")
-    if bf.strata_sha256 != ut.strata_sha256 or bf.strata_sha256 != hh.strata_sha256:
+    if not (_is_sha256(bf.strata_sha256) and _is_sha256(ut.strata_sha256) and _is_sha256(hh.strata_sha256)):
+        reasons.append("invalid_strata_digest_across_best_fixed_utility_H")
+    elif bf.strata_sha256 != ut.strata_sha256 or bf.strata_sha256 != hh.strata_sha256:
         reasons.append("mismatched_strata_across_best_fixed_utility_H")
     if not (bf.family_disjointness_verified and ut.family_disjointness_verified and hh.family_disjointness_verified):
         reasons.append("unverified_family_disjointness")
+    elif not (
+        _is_sha256(bf.family_partition_sha256)
+        and _is_sha256(ut.family_partition_sha256)
+        and _is_sha256(hh.family_partition_sha256)
+    ):
+        reasons.append("invalid_family_partition_digest_across_best_fixed_utility_H")
     elif (
-        bf.family_partition_sha256 is None
-        or bf.family_partition_sha256 != ut.family_partition_sha256
+        bf.family_partition_sha256 != ut.family_partition_sha256
         or bf.family_partition_sha256 != hh.family_partition_sha256
     ):
         reasons.append("mismatched_family_partition_across_best_fixed_utility_H")
-    if bf.prospective_costs_sha256 != hh.prospective_costs_sha256:
+    if not (_is_sha256(bf.prospective_costs_sha256) and _is_sha256(hh.prospective_costs_sha256)):
+        reasons.append("invalid_prospective_costs_digest_between_best_fixed_and_H")
+    elif bf.prospective_costs_sha256 != hh.prospective_costs_sha256:
         reasons.append("mismatched_prospective_costs_between_best_fixed_and_H")
-    if hh.locked_menu_sha256 is None or bf.locked_menu_sha256 != hh.locked_menu_sha256:
+    if not (_is_sha256(bf.locked_menu_sha256) and _is_sha256(hh.locked_menu_sha256)):
+        if hh.locked_menu_sha256 is None:
+            reasons.append("mismatched_locked_menu_between_best_fixed_and_H")
+        else:
+            reasons.append("invalid_locked_menu_digest_between_best_fixed_and_H")
+    elif bf.locked_menu_sha256 != hh.locked_menu_sha256:
         reasons.append("mismatched_locked_menu_between_best_fixed_and_H")
     if xx.evidence_kind == "native_regime_a":
         if not xx.family_disjointness_verified:

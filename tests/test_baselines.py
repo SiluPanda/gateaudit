@@ -361,6 +361,13 @@ def test_m2_4_evaluate_fixed_budget_curve_immutable_and_validates():
             paid_cells=4, paid_tasks=2, paid_waves=1, max_executed_batch=4,
             estimated_scores=(1.0, 0.0), zero_denom_fallbacks=0, is_external_adaptation=True, seed=0,
         )
+    # S1-R19 M2 regression: 2x3 PULSE-ext census has 6 unavoidable n<2 fallbacks; accepting 1 MUST fail!
+    with pytest.raises(ValueError, match="minimum unavoidable"):
+        FixedBudgetResult(
+            method="PULSE-ext", winner=0, requested_budget_cells=6, effective_budget_cells=6,
+            paid_cells=6, paid_tasks=2, paid_waves=2, max_executed_batch=3,
+            estimated_scores=(1.0, 0.5, 0.0), zero_denom_fallbacks=1, is_external_adaptation=True, seed=0, n_tasks=2,
+        )
     with pytest.raises(ValueError, match="Native-PULSE-adapted"):
         FixedBudgetResult(
             method="Native-PULSE-adapted", winner=0, requested_budget_cells=4, effective_budget_cells=4,

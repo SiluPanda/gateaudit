@@ -895,3 +895,12 @@ def test_s1_r9_runner_entropy_protected_challenge_phase2_auth_hex_and_full_censu
             harness_roster_sha256=ROSTER_SHA, b_cells=4, release_authorization=tn_auth,
             blind_release_mode=True, evaluate_reference=False,
         )
+
+    # S1-R19 M7 regressions:
+    #   a) Blinded protected lazy intervention buying all N*M cells MUST reject oracle_matrix_commitment_sha256 substitution!
+    forged_prot_ora = ("0" if prot_iv.oracle_matrix_commitment_sha256[0] != "0" else "1") * 64
+    with pytest.raises(ValueError, match="compute_intervention_trace_envelope_sha256"):
+        replace(prot_iv, oracle_matrix_commitment_sha256=forged_prot_ora)
+    #   b) Embedded warm/cold route-commit tampering MUST be caught directly in ResidencyInterventionResult.__post_init__!
+    with pytest.raises(ValueError, match="route-commit verification"):
+        replace(clean_iv, cold_record=replace(clean_iv.cold_record, route_commit_sha256="0" * 64))
