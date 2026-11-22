@@ -831,6 +831,40 @@ def test_m2_4_evaluate_fixed_budget_curve_immutable_and_validates():
     from gateaudit.baselines import _mult_sum_feasible as _msf36
     assert _msf36([(0, 5_000_015_000, 1_000_003), (0, 5_000_165_000, 1_000_033)], 1, 0, 65, 1_500_000) is False
 
+    # S1-R37 M2 closure regressions:
+    #   a) Exact near-tie UCB-E winner selection (eps=0.0) never rejects legitimate ~1e-12 partial empirical gap!
+    from gateaudit.baselines import _two_var_interval_diophantine_feasible as _dioph37
+    # Fast synthetic near-tie: arm 0 has 199_999/200_000, arm 1 has 200_000/200_001? Use exact small construction:
+    # Instead verify _tie_broken_argmax_float(..., eps=0.0) AND direct run_ucbe_fixed_budget with a 1e-13 separation:
+    assert _tie_broken_argmax_float([999_999 / 1_000_000, 1_000_000 / 1_000_001], (0, 1), eps=0.0) == 1
+    #   b) Long-tail M=17, C=20, B=2, T=4 impossible UCB-E scores (0.5, 0.5, 0*15) rejected by DP/BFS cap 64!
+    with pytest.raises(ValueError, match="not jointly realizable"):
+        FixedBudgetResult(
+            method="UCB-E", winner=0, paid_cells=20, paid_tasks=4, paid_waves=10,
+            max_executed_batch=2, requested_budget_cells=20, effective_budget_cells=20,
+            estimated_scores=(0.5, 0.5) + (0.0,) * 15,
+            is_external_adaptation=False, zero_denom_fallbacks=0, seed=37, n_tasks=100,
+        )
+    #   c) Exact O(log m) 2-variable interval Diophantine rejects unreachable large-N gap (D=10^6, C=70_000_500_000)!
+    assert _dioph37(0, 70_000_000_000, 1_000_000, 0, 70_000_070_000, 1_000_001, 70_000_495_000, 70_000_500_000) is False
+    assert _dioph37(0, 70_000_000_000, 1_000_000, 0, 70_000_070_000, 1_000_001, 70_000_000_000, 70_000_070_000) is True
+    assert _msf36([(0, 70_000_000_000, 1_000_000), (0, 70_000_070_000, 1_000_001)], 1, 0, 5000, 70_000_500_000) is False
+    _c37 = 70_000_500_000
+    _n37 = _c37
+    _sc37 = (1e-6, 9.99999000001e-7, 0.0)
+    _part37 = FixedBudgetResult(
+        "UCB-E", 0, _c37, _n37 - 2, _c37, 1, _c37, _c37, _sc37, False, 0, 0, _n37
+    )
+    _full37 = FixedBudgetResult(
+        "UCB-E", 2, 3 * _n37, _n37, 3 * _n37, 1, 3 * _n37, 3 * _n37,
+        (70_000 / _n37, 70_000 / _n37, (_n37 - 5_000) / _n37), False, 0, 0, _n37
+    )
+    with pytest.raises(ValueError, match="Inconsistent UCB-E curve scores"):
+        evaluate_fixed_budget_curve(
+            [_c37, 3 * _n37], [0], 2,
+            lambda b, s: _part37 if b == _c37 else _full37,
+        )
+
 
 def test_tie_broken_argmax_max_first_and_production_pulse_prefix_unbiasedness():
     # S1-R2 polish: [1.5e-12, 0.75e-12, 0.0] with ranks (2, 1, 0) must NOT pick candidate 2 (> eps below max!)

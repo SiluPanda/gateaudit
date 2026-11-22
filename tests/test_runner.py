@@ -1370,3 +1370,34 @@ def test_s1_r9_runner_entropy_protected_challenge_phase2_auth_hex_and_full_censu
             globally_determined=False, determined_among_survivors=False,
             early_certificate=True, used_completion=False, used_statistical_elimination=True,
         )
+
+    # S1-R37 M7 closure regressions:
+    #   a) used_completion=True requires at least one deterministic pairwise dominance (paid_cells >= N and
+    #      2*paid_tasks >= N) on ALL FOUR sampling actions!
+    for arm37 in ("fixed_row_poll", "fixed_lazy_row", "fixed_cell_poll", "fixed_atomic_cell"):
+        rec37 = run_sealed_cohort_policy(
+            f"dev_r37_{arm37}", dev_57, 4, [0, 1, 2, 3], "A_same_oracle_deterministic", arm37,
+            SimulatedServingBackend([(1, 0, 0, 0)] * 57, [(1, 0, 0, 0)] * 57, cm),
+            harness_roster_sha256=ROSTER_SHA, b_cells=16, audit_seed_provider=lambda _: 71,
+        )
+        with pytest.raises(ValueError, match="Impossible completion certificate"):
+            replace(
+                rec37,
+                paid_cells=17, paid_tasks=5, paid_waves=2, max_executed_batch=16,
+                used_completion=True, globally_determined=False, determined_among_survivors=False,
+                used_statistical_elimination=True, early_certificate=False,
+            )
+    #   b) M=2 with determined_among_survivors=True MUST have globally_determined=True across all 4 actions!
+    for arm37_m2 in ("fixed_row_poll", "fixed_lazy_row", "fixed_cell_poll", "fixed_atomic_cell"):
+        rec37_m2 = run_sealed_cohort_policy(
+            f"dev_r37m2_{arm37_m2}", dev_9, 2, [0, 1], "A_same_oracle_deterministic", arm37_m2,
+            SimulatedServingBackend([(1, 0)] * 9, [(1, 0)] * 9, cm),
+            harness_roster_sha256=ROSTER_SHA, b_cells=4, audit_seed_provider=lambda _: 71,
+        )
+        with pytest.raises(ValueError, match="M=2 candidates"):
+            replace(
+                rec37_m2,
+                paid_cells=10, paid_tasks=5, paid_waves=3, max_executed_batch=4,
+                used_completion=False, globally_determined=False, determined_among_survivors=True,
+                used_statistical_elimination=True, early_certificate=False,
+            )

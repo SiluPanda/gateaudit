@@ -1610,3 +1610,38 @@ def test_s1_r9_roster_hash_step_status_replay_completion_tokens_and_late_branch_
         )
         rep36_tm = verify_fork_equivalence(ind36_ov, frk36_ov_miss, expected_roster=ro_r32)
         assert rep36_tm.verdict == "inconclusive" and rep36_tm.mismatches == ()
+
+        # S1-R37 M5 closure regression: deleted, None, non-tuple, or unhashable hash fields on either side
+        # (prompt/completion/terminal/compaction) MUST classify cleanly as verdict='inconclusive' without raising!
+        for bad_h37 in (None, 123, ["unhashable"], (["unhashable"],)):
+            frk37_ph = dataclasses.replace(
+                frk32,
+                traces={**frk32.traces, "C0": dataclasses.replace(frk32.traces["C0"], prompt_token_hashes=bad_h37)},
+            )
+            assert verify_fork_equivalence(ind32, frk37_ph, expected_roster=ro_r32).verdict == "inconclusive"
+            frk37_ch = dataclasses.replace(
+                frk32,
+                traces={**frk32.traces, "C0": dataclasses.replace(frk32.traces["C0"], completion_token_hashes=bad_h37)},
+            )
+            assert verify_fork_equivalence(ind32, frk37_ch, expected_roster=ro_r32).verdict == "inconclusive"
+            frk37_th = dataclasses.replace(
+                frk32,
+                traces={**frk32.traces, "C0": dataclasses.replace(frk32.traces["C0"], terminal_prompt_token_hash=bad_h37)},
+            )
+            assert verify_fork_equivalence(ind32, frk37_th, expected_roster=ro_r32).verdict == "inconclusive"
+            frk37_ev = dataclasses.replace(
+                frk32,
+                traces={
+                    **frk32.traces,
+                    "C3": dataclasses.replace(
+                        frk32.traces["C3"],
+                        compaction_events=(dataclasses.replace(ev36, completion_token_hash=bad_h37),)
+                        + frk32.traces["C3"].compaction_events[1:],
+                    ),
+                },
+            )
+            assert verify_fork_equivalence(ind32, frk37_ev, expected_roster=ro_r32).verdict == "inconclusive"
+        tr37_del = dataclasses.replace(frk32.traces["C0"])
+        object.__delattr__(tr37_del, "prompt_token_hashes")
+        frk37_del = dataclasses.replace(frk32, traces={**frk32.traces, "C0": tr37_del})
+        assert verify_fork_equivalence(ind32, frk37_del, expected_roster=ro_r32).verdict == "inconclusive"

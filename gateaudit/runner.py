@@ -842,6 +842,13 @@ class SealedCohortRecord:
                     f"paid_tasks={self.paid_tasks} requires paid_cells >= {min_det_cells}, got {self.paid_cells}."
                 )
         elif self.determined_among_survivors:
+            # For M == 2, `_ScoreBounds.exact_winner_among` requires >= 2 survivors = ALL candidates,
+            # so any deterministic survivor winner IS globally determined!
+            if self.n_candidates == 2:
+                raise ValueError(
+                    "Contradictory SealedCohortRecord: with M=2 candidates, determined_among_survivors=True "
+                    "implies globally_determined=True (got globally_determined=False)."
+                )
             # `_ScoreBounds.exact_winner_among` requires >= 2 survivors, so winner deterministically
             # dominates at least one distinct rival `a != winner`: w_win + l_a >= N + I(tie_ranks[a] < r_win).
             # Across all rivals, the tightest minimum threshold is N (if r_win < M - 1) or N + 1 (if r_win == M - 1).
@@ -854,6 +861,23 @@ class SealedCohortRecord:
                     f"n_tasks={self.n_tasks}, M={self.n_candidates}, winner_tie_rank={r_win_s}, "
                     f"paid_tasks={self.paid_tasks}, paid_cells={self.paid_cells}, w_cap={w_cap_s} "
                     f"cannot satisfy w_win + l_a >= {min_surv_pair}."
+                )
+        if self.used_completion:
+            # Every exit of `_chunked_survivor_completion` with `did_complete=True` makes ZERO fresh
+            # statistical latches; it terminates ONLY after at least one deterministic pairwise dominance
+            # `c > a` (`w_c + l_a >= N`, hence `2 * paid_tasks >= N` and `paid_cells >= N`)!
+            # Moreover, for M == 2 any pairwise dominance immediately establishes `globally_determined=True`.
+            if self.n_candidates == 2 and not self.globally_determined:
+                raise ValueError(
+                    "Contradictory SealedCohortRecord: with M=2 candidates, used_completion=True "
+                    "requires globally_determined=True and determined_among_survivors=True."
+                )
+            if 2 * self.paid_tasks < self.n_tasks or self.paid_cells < self.n_tasks:
+                raise ValueError(
+                    f"Impossible completion certificate: used_completion=True on n_tasks={self.n_tasks}, "
+                    f"M={self.n_candidates} requires at least one deterministic pairwise dominance "
+                    f"(paid_cells >= {self.n_tasks} and 2*paid_tasks >= {self.n_tasks}), "
+                    f"got paid_cells={self.paid_cells}, paid_tasks={self.paid_tasks}."
                 )
         is_full_action = self.final_action in ("full_forked_no_proxy", "complete_full")
         is_full_grid = self.paid_cells == self.n_tasks * self.n_candidates

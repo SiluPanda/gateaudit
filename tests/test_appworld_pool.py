@@ -1308,3 +1308,118 @@ def test_m3_3_m3_4_m3_7_parallel_isolation_timeout_error_accounting_and_transcri
         p36_clk._send_if_no_outstanding_callbacks = _delayed_send36
         r36_clk, _ = p36_clk.run_episodes_parallel([("dev_fam_000_1", "r36_clk", ["api_sleep(0.08)"])], episode_timeout_s=0.04)
         assert r36_clk[0].status == "timeout" and r36_clk[0].timed_out is True
+
+    # S1-R37 M3 closure regressions:
+    #   a) decimal.getcontext().prec drift downgrades to DB-only & respawns (next episode sees default prec=28);
+    #      clean episodes keep local_sqlite_state_v2 and reuse worker PID!
+    with IsolatedAppWorldPool(num_workers=1, backend="local_sqlite") as p37_dec:
+        r37_c1, _ = p37_dec.run_episodes_parallel([("dev_fam_000_1", "r37_c1", ["x = 1 + 1"])])
+        r37_c2, _ = p37_dec.run_episodes_parallel([("dev_fam_000_1", "r37_c2", ["x = 2 + 2"])])
+        assert r37_c1[0].digest_kind == LOCAL_STATE_DIGEST_VERSION
+        assert r37_c2[0].digest_kind == LOCAL_STATE_DIGEST_VERSION
+        assert r37_c1[0].worker_pid == r37_c2[0].worker_pid
+        r37_dm, _ = p37_dec.run_episodes_parallel([
+            ("dev_fam_000_1", "r37_dm", ["api_set.__func__.__globals__['decimal'].getcontext().prec = 7"]),
+        ])
+        assert r37_dm[0].status == "ok" and r37_dm[0].digest_kind == LOCAL_DB_ONLY_DIGEST_VERSION
+        r37_dn, _ = p37_dec.run_episodes_parallel([
+            ("dev_fam_000_1", "r37_dn", ["assert api_set.__func__.__globals__['decimal'].getcontext().prec == 28"]),
+        ])
+        assert r37_dn[0].status == "ok" and r37_dn[0].worker_pid != r37_dm[0].worker_pid
+        assert r37_dn[0].digest_kind == LOCAL_STATE_DIGEST_VERSION
+    #   b) Readable SQLite page_count / freelist_count distinguishes same-rows/same-schema DBs under full digest!
+    with tempfile.TemporaryDirectory(dir="/tmp") as td37:
+        tp37 = pathlib.Path(td37)
+        w37_a = LocalSQLiteWorld("dev_fam_000_1", "r37_pg_a", tp37 / "f", tp37 / "w")
+        try:
+            d37_a, k37_a = w37_a.state_digest_with_kind()
+        finally:
+            w37_a.close()
+        w37_b = LocalSQLiteWorld("dev_fam_000_1", "r37_pg_b", tp37 / "f", tp37 / "w")
+        try:
+            ver37 = w37_b.conn.execute("PRAGMA main.schema_version").fetchone()[0]
+            w37_b.conn.execute("CREATE TABLE _r37_tmp(x)")
+            w37_b.conn.execute("DROP TABLE _r37_tmp")
+            w37_b.conn.execute(f"PRAGMA main.schema_version={ver37}")
+            d37_b, k37_b = w37_b.state_digest_with_kind()
+        finally:
+            w37_b.close()
+        assert k37_a == k37_b == LOCAL_STATE_DIGEST_VERSION and d37_a != d37_b
+    #   c) Bound C method hidden list, global sqlite3.Connection, pre-warmed lru_cache & re._cache poison detected;
+    #      custom Fraction-subclass itertools.count incurs ZERO __repr__ calls during deep digest!
+    import fnmatch as _fnm37, re as _re37
+    from fractions import Fraction as _Fr37
+    _repr_hits37 = [0]
+    class _SpyFr37(_Fr37):
+        def __repr__(self):
+            _repr_hits37[0] += 1
+            return super().__repr__()
+    _ap31._r37_cnt = _it33.count(_SpyFr37(1, 3), _SpyFr37(1, 2))
+    _ap31._r37_hidden_append = [].append
+    _ap31._r37_global_sql = _sq32.connect(":memory:")
+    try:
+        bl37_g = _ap31._capture_process_globals_baseline(include_main=False)
+        assert not _ap31._process_globals_drifted(bl37_g)
+        assert _repr_hits37[0] == 0
+        _ap31._r37_hidden_append(99)
+        assert _ap31._process_globals_drifted(bl37_g)
+        _ap31._r37_hidden_append.__self__.clear()
+        assert not _ap31._process_globals_drifted(bl37_g)
+        _ap31._r37_global_sql.execute("CREATE TABLE t37(v)")
+        assert _ap31._process_globals_drifted(bl37_g)
+    finally:
+        _ap31._r37_global_sql.close()
+        del _ap31._r37_cnt, _ap31._r37_hidden_append, _ap31._r37_global_sql
+    _fnm37.fnmatchcase("a", "R37_PAT")
+    _re_snap37 = dict(_re37._cache)
+    _re2_snap37 = dict(getattr(_re37, "_cache2", {}))
+    bl37_lru = _ap31._capture_process_globals_baseline(include_main=False)
+    try:
+        _old_rc37 = _re37.compile
+        _always37 = _old_rc37(".*")
+        _re37.compile = lambda pat: _always37
+        _fnm37._compile_pattern.cache_clear()
+        _fnm37.fnmatchcase("a", "R37_PAT")
+        _re37.compile = _old_rc37
+        assert _ap31._process_globals_drifted(bl37_lru)
+    finally:
+        _fnm37._compile_pattern.cache_clear()
+        _re37._cache.clear()
+        _re37._cache.update(_re_snap37)
+        getattr(_re37, "_cache2", {}).clear()
+        getattr(_re37, "_cache2", {}).update(_re2_snap37)
+    #   d) Cancel thread is registered atomically BEFORE .start() so a second pool refuses overlap under custom clock!
+    _ent_c37 = threading.Event()
+    _rel_c37 = threading.Event()
+    _rel_cb37 = threading.Event()
+    with (
+        IsolatedAppWorldPool(
+            num_workers=1, backend="local_sqlite", callback_drain_timeout_s=0.01,
+            clock=lambda: time.perf_counter() + 1_000_000.0,
+        ) as p37_a,
+        IsolatedAppWorldPool(num_workers=1, backend="local_sqlite", callback_drain_timeout_s=0.01) as p37_b,
+    ):
+        def _slow_cb37(s, o):
+            _rel_cb37.wait(5.0)
+            return None
+        def _slow_cancel37():
+            _rel_cb37.set()
+            _ent_c37.set()
+            _rel_c37.wait(5.0)
+        _t_sess37 = threading.Thread(
+            target=lambda: p37_a.run_interactive_session(
+                0, "dev_fam_000_1", "r37_cancel", _slow_cb37,
+                max_steps=1, step_timeout_s=0.05, on_callback_timeout=_slow_cancel37,
+            )
+        )
+        _t_sess37.start()
+        try:
+            assert _ent_c37.wait(2.0)
+            time.sleep(0.02)
+            with pytest.raises(PoolUnavailableError, match="timed-out callback thread"):
+                p37_b.run_episodes_parallel([("dev_fam_000_1", "r37_overlap", ["x = 1"])])
+        finally:
+            _rel_c37.set()
+            _rel_cb37.set()
+            _t_sess37.join(timeout=3.0)
+            p37_a.drain_outstanding_callbacks(2.0)

@@ -418,6 +418,65 @@ def _two_var_diophantine_feasible(
     return first_n0 <= R
 
 
+def _min_k_mod_interval(a: int, m: int, l: int, r: int) -> Optional[int]:
+    """Exact O(log m) smallest integer k >= 0 with l <= (k * a) % m <= r, for 0 <= l <= r < m."""
+    if l == 0:
+        return 0
+    a %= m
+    if a == 0:
+        return None
+    k_direct = (l + a - 1) // a
+    if k_direct * a <= r:
+        return k_direct
+    q_min = _min_k_mod_interval(m % a, a, (-r) % a, (-l) % a)
+    if q_min is None:
+        return None
+    return (q_min * m + l + a - 1) // a
+
+
+def _two_var_interval_diophantine_feasible(
+    lo0: int, hi0: int, d0: int, lo1: int, hi1: int, d1: int, L: int, R: int
+) -> bool:
+    """
+    Exact O(log min(d0, d1)) check: exists n0 in [lo0, hi0] (d0 | n0), n1 in [lo1, hi1] (d1 | n1)
+    with L <= n0 + n1 <= R (for arbitrary integer magnitudes and interval widths!).
+    """
+    if L > R or lo0 > hi0 or lo1 > hi1:
+        return False
+    A = (hi0 - lo0) // d0
+    B = (hi1 - lo1) // d1
+    L_s = L - lo0 - lo1
+    R_s = R - lo0 - lo1
+    if R_s < 0 or L_s > A * d0 + B * d1:
+        return False
+    L_s = max(0, L_s)
+    R_s = min(A * d0 + B * d1, R_s)
+    g = math.gcd(d0, d1)
+    L_g = (L_s + g - 1) // g
+    R_g = R_s // g
+    if L_g > R_g:
+        return False
+    s0 = d0 // g
+    s1 = d1 // g
+    if s0 > s1:
+        s0, s1, A, B = s1, s0, B, A
+    # Now 1 <= s0 <= s1 and gcd(s0, s1) == 1. Bound b in [b_min, b_max]:
+    b_min = max(0, (L_g - A * s0 + s1 - 1) // s1)
+    b_max = min(B, R_g // s1)
+    if b_min > b_max:
+        return False
+    width = R_g - L_g
+    if width >= s0 - 1:
+        return True
+    L_p = L_g - b_min * s1
+    s_lo = L_p % s0
+    s_hi = (L_p + width) % s0
+    if s_lo == 0 or s_lo > s_hi:
+        return True
+    k_min = _min_k_mod_interval(s1 % s0, s0, s_lo, s_hi)
+    return k_min is not None and k_min <= (b_max - b_min)
+
+
 def _mult_sum_feasible(
     steps: Sequence[Tuple[int, int, int]],
     ones_count: int,
@@ -605,34 +664,13 @@ def _mult_sum_feasible(
                 if _two_var_diophantine_feasible(lo0, hi0, st0, lo1, hi1, st1, lo_rem - p_sum):
                     return True
             return False
-        # ones_count > 0: need x0 + x1 in [L_p, R_p] where L_p = lo_rem - p_sum, R_p = hi_rem - p_sum
-        cnt0 = (hi0 - lo0) // st0 + 1
-        cnt1 = (hi1 - lo1) // st1 + 1
-        if min(cnt0, cnt1) <= 65536:
-            if cnt1 < cnt0:
-                lo0, hi0, st0, lo1, hi1, st1 = lo1, hi1, st1, lo0, hi0, st0
-            for p_sum in partial:
-                lp = max(lo0 + lo1, lo_rem - p_sum)
-                rp = min(hi0 + hi1, hi_rem - p_sum)
-                if lp > rp:
-                    continue
-                x0_lo = max(lo0, lp - hi1)
-                x0_lo = ((x0_lo + st0 - 1) // st0) * st0
-                x0_hi = min(hi0, rp - lo1)
-                for x0 in range(x0_lo, x0_hi + 1, st0):
-                    l1 = max(lo1, lp - x0)
-                    r1 = min(hi1, rp - x0)
-                    if l1 <= r1 and ((l1 + st1 - 1) // st1) * st1 <= r1:
-                        return True
-            return False
-        if (hi_rem - lo_rem) <= 4096:
-            for p_sum in partial:
-                lp = max(lo0 + lo1, lo_rem - p_sum)
-                rp = min(hi0 + hi1, hi_rem - p_sum)
-                for tv in range(lp, rp + 1):
-                    if _two_var_diophantine_feasible(lo0, hi0, st0, lo1, hi1, st1, tv):
-                        return True
-            return False
+        # ones_count > 0: exact O(log min(st0, st1)) 2-variable interval Diophantine leaf!
+        for p_sum in partial:
+            lp = max(lo0 + lo1, lo_rem - p_sum)
+            rp = min(hi0 + hi1, hi_rem - p_sum)
+            if lp <= rp and _two_var_interval_diophantine_feasible(lo0, hi0, st0, lo1, hi1, st1, lp, rp):
+                return True
+        return False
     return True
 
 
@@ -961,8 +999,8 @@ def _ucbe_scores_jointly_feasible(
     arm_hi = tuple(arm_hi_mut)
 
     # 3. Exact reachable-state BFS whenever N is known and the wave-state graph fits within 4096 states
-    #    (governed by `max_states=4096`, covering small/dev/saturated M up to 16 including long 2-arm waves!).
-    if eff_n_tasks is not None and m_cur <= 16 and paid_waves <= 2048:
+    #    (governed by `max_states=4096`, covering small/dev/saturated M up to 64 including long 2-arm waves!).
+    if eff_n_tasks is not None and m_cur <= 64 and paid_waves <= 2048:
         reach = _ucbe_reachable_states_bounded(m_cur, eff_n_tasks, paid_cells, max_batch, max_states=4096)
         if reach is not None:
             for st in reach:
@@ -1094,7 +1132,7 @@ def _ucbe_scores_jointly_feasible(
                         if _check_bv_tuple(bvs_cand):
                             return True
                 return False
-            elif m_cur <= 16 and n_full <= 512:
+            elif m_cur <= 64 and n_full <= 512:
                 # Unified exact bitmask DP over the exact 2- or 3-value `init_counts` multiset
                 # (handles BOTH B >= M and B < M for M <= 16, e.g. M=9..16 with B=2!).
                 val_cnts = collections.Counter(init_counts)
@@ -1945,7 +1983,7 @@ def run_ucbe_fixed_budget(
     if all(obs_cnt[c] == N for c in range(M)):
         winner = exact_winner(obs_sum, tr_snap)
     else:
-        winner = _tie_broken_argmax_float(final_ests, tr_snap)
+        winner = _tie_broken_argmax_float(final_ests, tr_snap, eps=0.0)
 
     return FixedBudgetResult(
         method="UCB-E",

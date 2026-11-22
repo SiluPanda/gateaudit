@@ -423,3 +423,15 @@ def test_s1_r9_exact_fraction_validation_and_pricing():
         cm.predict_full_forked_wall_exact(1, 2, 2, 0.5, per_task_cold_setup_ms=(10.0, 20.0))
     with pytest.raises(ValueError, match="must equal N"):
         cm.predict_full_forked_wall_exact(1, 2, 2, 0.5, per_task_residency=(0.5, 0.5))
+    # 12. S1-R37 M6 nit regression: predict_wave_sequence_wall_exact requires opened_task_indices whenever
+    #     per_task_* vectors are supplied AND validates ALL entries of both vectors (including unselected slots)!
+    with pytest.raises(ValueError, match="opened_task_indices is required"):
+        cm.predict_wave_sequence_wall_exact((1,), 1, 0.0, per_task_cold_setup_ms=(30.0, 20.0), per_task_residency=(0.0,))
+    with pytest.raises(ValueError, match="per_task_cold_setup_ms"):
+        cm.predict_wave_sequence_wall_exact(
+            (1,), 1, 0.0, opened_task_indices=(0,), per_task_cold_setup_ms=(30.0, float("nan")),
+        )
+    with pytest.raises(ValueError, match="per_task_residency"):
+        cm.predict_wave_sequence_wall_exact(
+            (1,), 1, 0.0, opened_task_indices=(0,), per_task_residency=(0.5, 1.5),
+        )

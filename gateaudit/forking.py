@@ -1279,27 +1279,38 @@ def _reconstruct_expected_fork_tree(
         step = start_step
         pending: List[Tuple[List[str], int]] = []
 
+        def _safe_hash_key(val: Any, ctx_lbl: str) -> Any:
+            if val is None or type(val) is str:
+                return val
+            shared_inconsistencies.append(f"malformed/unhashable token hash on {ctx_lbl}")
+            return ("__invalid_hash__", id(val))
+
         while True:
             idx = step - 1
-            buckets_order: List[Tuple[bool, Optional[str], Optional[str], Optional[int], Optional[int]]] = []
-            buckets: Dict[Tuple[bool, Optional[str], Optional[str], Optional[int], Optional[int]], List[str]] = {}
+            buckets_order: List[Tuple[bool, Optional[str], Any, Optional[int], Optional[int]]] = []
+            buckets: Dict[Tuple[bool, Optional[str], Any, Optional[int], Optional[int]], List[str]] = {}
             for nm in active:
                 tr = traces[nm]
-                if idx < len(tr.prompt_token_hashes):
-                    sig: Tuple[bool, Optional[str], Optional[str], Optional[int], Optional[int]] = (
+                p_hashes = getattr(tr, "prompt_token_hashes", None)
+                if not isinstance(p_hashes, tuple):
+                    shared_inconsistencies.append(f"{nm}: missing or non-tuple prompt_token_hashes")
+                    p_hashes = ()
+                if idx < len(p_hashes):
+                    sig: Tuple[bool, Optional[str], Any, Optional[int], Optional[int]] = (
                         False,
                         None,
-                        tr.prompt_token_hashes[idx],
+                        _safe_hash_key(p_hashes[idx], f"{nm}.prompt_token_hashes[{idx}]"),
                         tr.max_generation_tokens,
                         None,
                     )
                 else:
                     # Match runtime partition key EXACTLY: terminal buckets partition by terminal reason,
                     # terminal prompt token hash/count, AND terminal_summarizer_overflow_input_tokens!
+                    t_hash = getattr(tr, "terminal_prompt_token_hash", None)
                     sig = (
                         True,
                         tr.terminal_reason,
-                        tr.terminal_prompt_token_hash,
+                        _safe_hash_key(t_hash, f"{nm}.terminal_prompt_token_hash"),
                         tr.terminal_prompt_token_count,
                         tr.terminal_summarizer_overflow_input_tokens,
                     )
@@ -1315,21 +1326,26 @@ def _reconstruct_expected_fork_tree(
 
             ref_nm = active[0]
             ref = traces[ref_nm]
-            if idx >= len(ref.prompt_token_hashes):
+            ref_p_hashes = getattr(ref, "prompt_token_hashes", None)
+            if not isinstance(ref_p_hashes, tuple) or idx >= len(ref_p_hashes):
                 break
             if len(active) > 1:
                 shared_llm += 1
+                ref_c_hashes = getattr(ref, "completion_token_hashes", None)
                 for fol_nm in active[1:]:
                     ftr = traces[fol_nm]
+                    ftr_c_hashes = getattr(ftr, "completion_token_hashes", None)
                     if (
-                        idx >= len(ftr.assistant_outputs)
+                        not isinstance(ftr_c_hashes, tuple)
+                        or not isinstance(ref_c_hashes, tuple)
+                        or idx >= len(ftr.assistant_outputs)
                         or idx >= len(ref.assistant_outputs)
-                        or idx >= len(ftr.completion_token_hashes)
-                        or idx >= len(ref.completion_token_hashes)
+                        or idx >= len(ftr_c_hashes)
+                        or idx >= len(ref_c_hashes)
                         or idx >= len(ftr.completion_token_counts)
                         or idx >= len(ref.completion_token_counts)
                         or ftr.assistant_outputs[idx] != ref.assistant_outputs[idx]
-                        or ftr.completion_token_hashes[idx] != ref.completion_token_hashes[idx]
+                        or ftr_c_hashes[idx] != ref_c_hashes[idx]
                         or ftr.completion_token_counts[idx] != ref.completion_token_counts[idx]
                         or (idx < len(ftr.actions)) != (idx < len(ref.actions))
                     ):
@@ -1367,7 +1383,7 @@ def _reconstruct_expected_fork_tree(
             ftr_end = traces[follower]
             if (
                 ftr_end.terminal_reason != ref_end.terminal_reason
-                or ftr_end.terminal_prompt_token_hash != ref_end.terminal_prompt_token_hash
+                or getattr(ftr_end, "terminal_prompt_token_hash", None) != getattr(ref_end, "terminal_prompt_token_hash", None)
                 or ftr_end.terminal_prompt_token_count != ref_end.terminal_prompt_token_count
                 or ftr_end.terminal_summarizer_overflow_input_tokens != ref_end.terminal_summarizer_overflow_input_tokens
                 or ftr_end.eval_result.tgc_pass != ref_end.eval_result.tgc_pass
@@ -1611,9 +1627,13 @@ def verify_fork_equivalence(
                         if tf.shared_worker_leader is not None:
                             mismatches.append(f"{name}: root branch cannot delegate shared_worker_leader={tf.shared_worker_leader!r}")
                     else:
+                        tf_ph = getattr(tf, "prompt_token_hashes", None)
+                        root_ph = getattr(root_tf, "prompt_token_hashes", None)
                         if (
                             tf.shared_worker_leader != root_name
-                            or tf.prompt_token_hashes != root_tf.prompt_token_hashes
+                            or not isinstance(tf_ph, tuple)
+                            or not isinstance(root_ph, tuple)
+                            or tf_ph != root_ph
                             or tf.terminal_reason != root_tf.terminal_reason
                             or tf.actions != root_tf.actions
                         ):
@@ -1639,13 +1659,30 @@ def verify_fork_equivalence(
                                 or ldr_name == name
                                 or ldr.shared_worker_leader is not None
                                 or ldr.fork_step != tf.fork_step
-                                or ldr.prompt_token_hashes != tf.prompt_token_hashes
                                 or ldr.actions != tf.actions
                                 or (ri, rc, rv) != (0, 0, 0)
                             ):
                                 mismatches.append(
                                     f"{name}: invalid shared_worker_leader={ldr_name!r} replay delegation"
                                 )
+                            else:
+                                ldr_ph = getattr(ldr, "prompt_token_hashes", None)
+                                tf_ph_l = getattr(tf, "prompt_token_hashes", None)
+                                if not isinstance(ldr_ph, tuple) or not isinstance(tf_ph_l, tuple):
+                                    inconclusive.append(
+                                        f"{name}: missing/malformed prompt_token_hashes on shared_worker_leader delegation"
+                                    )
+                                elif any(
+                                    type(a) is str and _sha256_pat.match(a) and type(b) is str and _sha256_pat.match(b) and a != b
+                                    for a, b in zip(ldr_ph, tf_ph_l)
+                                ):
+                                    mismatches.append(
+                                        f"{name}: invalid shared_worker_leader={ldr_name!r} replay delegation"
+                                    )
+                                elif ldr_ph != tf_ph_l:
+                                    inconclusive.append(
+                                        f"{name}: incomplete/malformed prompt_token_hashes on shared_worker_leader delegation"
+                                    )
                         else:
                             exp_comp = sum(1 for ok in tf.step_statuses[:req_prefix] if ok)
                             if ri != req_prefix or rv != req_prefix or rc != exp_comp:
@@ -1702,67 +1739,83 @@ def verify_fork_equivalence(
             def _is_valid_sha256_tok(tok_h: Any) -> bool:
                 return type(tok_h) is str and bool(_sha256_pat.match(tok_h))
 
-            has_unprovided_tok = False
-            has_conflicting_tok = False
-            for h_i, h_f in zip(ti.completion_token_hashes, tf.completion_token_hashes):
-                if _is_valid_sha256_tok(h_i) and _is_valid_sha256_tok(h_f):
-                    if h_i != h_f:
-                        has_conflicting_tok = True
-                else:
-                    has_unprovided_tok = True
-            if has_conflicting_tok:
-                mismatches.append(f"{name}: generated completion_token_hashes differ")
-            if has_unprovided_tok:
-                inconclusive.append(f"{name}: LLM client did not provide valid generated completion_token_ids")
-            elif len(ti.completion_token_hashes) != len(tf.completion_token_hashes):
-                inconclusive.append(
-                    f"{name}: missing generated completion_token_hashes on one side "
-                    f"({len(ti.completion_token_hashes)} vs {len(tf.completion_token_hashes)})"
-                )
+            _MISSING_HASH_ATTR = object()
+            ti_ch = getattr(ti, "completion_token_hashes", _MISSING_HASH_ATTR)
+            tf_ch = getattr(tf, "completion_token_hashes", _MISSING_HASH_ATTR)
+            if not isinstance(ti_ch, tuple) or not isinstance(tf_ch, tuple):
+                inconclusive.append(f"{name}: missing or non-tuple completion_token_hashes")
+            else:
+                has_unprovided_tok = False
+                has_conflicting_tok = False
+                for h_i, h_f in zip(ti_ch, tf_ch):
+                    if _is_valid_sha256_tok(h_i) and _is_valid_sha256_tok(h_f):
+                        if h_i != h_f:
+                            has_conflicting_tok = True
+                    else:
+                        has_unprovided_tok = True
+                if has_conflicting_tok:
+                    mismatches.append(f"{name}: generated completion_token_hashes differ")
+                if has_unprovided_tok:
+                    inconclusive.append(f"{name}: LLM client did not provide valid generated completion_token_ids")
+                elif len(ti_ch) != len(tf_ch):
+                    inconclusive.append(
+                        f"{name}: missing generated completion_token_hashes on one side "
+                        f"({len(ti_ch)} vs {len(tf_ch)})"
+                    )
             if ti.actions != tf.actions:
                 mismatches.append(f"{name}: actions differ")
             if ti.tool_outputs != tf.tool_outputs:
                 mismatches.append(f"{name}: tool_outputs differ")
             if ti.step_statuses != tf.step_statuses:
                 mismatches.append(f"{name}: structured step_statuses differ")
-            has_unprovided_prompt_tok = False
-            has_conflicting_prompt_tok = False
-            for ph_i, ph_f in zip(ti.prompt_token_hashes, tf.prompt_token_hashes):
-                if _is_valid_sha256_tok(ph_i) and _is_valid_sha256_tok(ph_f):
-                    if ph_i != ph_f:
-                        has_conflicting_prompt_tok = True
-                else:
-                    has_unprovided_prompt_tok = True
-            if has_conflicting_prompt_tok:
-                mismatches.append(f"{name}: prompt_token_hashes differ")
-            if has_unprovided_prompt_tok:
-                inconclusive.append(f"{name}: missing or malformed prompt_token_hashes")
-            elif len(ti.prompt_token_hashes) != len(tf.prompt_token_hashes):
-                inconclusive.append(
-                    f"{name}: missing prompt_token_hashes on one side "
-                    f"({len(ti.prompt_token_hashes)} vs {len(tf.prompt_token_hashes)})"
-                )
+            ti_ph = getattr(ti, "prompt_token_hashes", _MISSING_HASH_ATTR)
+            tf_ph_v = getattr(tf, "prompt_token_hashes", _MISSING_HASH_ATTR)
+            if not isinstance(ti_ph, tuple) or not isinstance(tf_ph_v, tuple):
+                inconclusive.append(f"{name}: missing or non-tuple prompt_token_hashes")
+            else:
+                has_unprovided_prompt_tok = False
+                has_conflicting_prompt_tok = False
+                for ph_i, ph_f in zip(ti_ph, tf_ph_v):
+                    if _is_valid_sha256_tok(ph_i) and _is_valid_sha256_tok(ph_f):
+                        if ph_i != ph_f:
+                            has_conflicting_prompt_tok = True
+                    else:
+                        has_unprovided_prompt_tok = True
+                if has_conflicting_prompt_tok:
+                    mismatches.append(f"{name}: prompt_token_hashes differ")
+                if has_unprovided_prompt_tok:
+                    inconclusive.append(f"{name}: missing or malformed prompt_token_hashes")
+                elif len(ti_ph) != len(tf_ph_v):
+                    inconclusive.append(
+                        f"{name}: missing prompt_token_hashes on one side "
+                        f"({len(ti_ph)} vs {len(tf_ph_v)})"
+                    )
 
             # Require complete, valid 64-hex prompt & completion token digests AND reconcile
             # trajectory lengths against world step counts, terminal_reason, and physical LLM counters!
             for side_lbl, tr_s in (("indep", ti), ("forked", tf)):
                 n_gen = len(tr_s.assistant_outputs)
                 n_act = len(tr_s.actions)
+                s_ch = getattr(tr_s, "completion_token_hashes", _MISSING_HASH_ATTR)
+                s_ph = getattr(tr_s, "prompt_token_hashes", _MISSING_HASH_ATTR)
                 if (
-                    len(tr_s.completion_token_counts) != n_gen
-                    or len(tr_s.completion_token_hashes) != n_gen
-                    or len(tr_s.prompt_token_hashes) != n_gen
+                    not isinstance(s_ch, tuple)
+                    or not isinstance(s_ph, tuple)
+                    or len(tr_s.completion_token_counts) != n_gen
+                    or len(s_ch) != n_gen
+                    or len(s_ph) != n_gen
                     or any(type(c) is not int or c < 1 for c in tr_s.completion_token_counts)
                 ):
                     inconclusive.append(
                         f"{name} ({side_lbl}): incomplete token-evidence lengths "
                         f"(outputs={n_gen}, counts={len(tr_s.completion_token_counts)}, "
-                        f"comp_hashes={len(tr_s.completion_token_hashes)}, prompt_hashes={len(tr_s.prompt_token_hashes)})"
+                        f"comp_hashes={len(s_ch) if isinstance(s_ch, tuple) else 'invalid'}, "
+                        f"prompt_hashes={len(s_ph) if isinstance(s_ph, tuple) else 'invalid'})"
                     )
                 else:
-                    if any(type(h) is not str or not _sha256_pat.match(h) for h in tr_s.prompt_token_hashes):
+                    if any(type(h) is not str or not _sha256_pat.match(h) for h in s_ph):
                         inconclusive.append(f"{name} ({side_lbl}): missing or malformed 64-hex prompt_token_hashes")
-                    if any(type(h) is not str or not _sha256_pat.match(h) for h in tr_s.completion_token_hashes):
+                    if any(type(h) is not str or not _sha256_pat.match(h) for h in s_ch):
                         inconclusive.append(f"{name} ({side_lbl}): missing or malformed 64-hex completion_token_hashes")
                 if n_act > n_gen or n_act != len(tr_s.tool_outputs) or n_act != len(tr_s.step_statuses):
                     inconclusive.append(f"{name} ({side_lbl}): inconsistent action/tool/status trajectory lengths")
@@ -1786,13 +1839,14 @@ def verify_fork_equivalence(
                         f"({tr_s.eval_result.attempted_steps!r}/{tr_s.eval_result.completed_steps!r}/{len(tr_s.eval_result.recoverable_step_errors)})"
                     )
                 cfg_h = roster_by_name[name]
+                s_th = getattr(tr_s, "terminal_prompt_token_hash", _MISSING_HASH_ATTR)
                 if tr_s.terminal_reason == "agent_done":
                     if n_gen != n_act + 1:
                         inconclusive.append(
                             f"{name} ({side_lbl}): terminal_reason='agent_done' requires n_generations={n_act + 1}, got {n_gen}"
                         )
                     if (
-                        tr_s.terminal_prompt_token_hash is not None
+                        s_th is not None
                         or tr_s.terminal_prompt_token_count is not None
                         or tr_s.terminal_summarizer_overflow_input_tokens is not None
                     ):
@@ -1804,7 +1858,7 @@ def verify_fork_equivalence(
                         inconclusive.append(
                             f"{name} ({side_lbl}): terminal_reason='step_limit_reached' requires n_generations={n_act}, got {n_gen}"
                         )
-                    if tr_s.terminal_prompt_token_hash != _hash_tokens(()):
+                    if s_th != _hash_tokens(()):
                         inconclusive.append(
                             f"{name} ({side_lbl}): terminal_reason='step_limit_reached' requires empty terminal_prompt_token_hash"
                         )
@@ -1822,7 +1876,7 @@ def verify_fork_equivalence(
                         inconclusive.append(
                             f"{name} ({side_lbl}): terminal_reason='context_overflow' requires n_generations={n_act}, got {n_gen}"
                         )
-                    if type(tr_s.terminal_prompt_token_hash) is not str or not _sha256_pat.match(tr_s.terminal_prompt_token_hash):
+                    if type(s_th) is not str or not _sha256_pat.match(s_th):
                         inconclusive.append(
                             f"{name} ({side_lbl}): terminal_reason='context_overflow' requires valid 64-hex terminal_prompt_token_hash"
                         )
@@ -1841,7 +1895,7 @@ def verify_fork_equivalence(
                         inconclusive.append(
                             f"{name} ({side_lbl}): terminal_reason='compaction_overflow' requires n_generations={n_act}, got {n_gen}"
                         )
-                    if type(tr_s.terminal_prompt_token_hash) is not str or not _sha256_pat.match(tr_s.terminal_prompt_token_hash):
+                    if type(s_th) is not str or not _sha256_pat.match(s_th):
                         inconclusive.append(
                             f"{name} ({side_lbl}): terminal_reason='compaction_overflow' requires valid 64-hex terminal_prompt_token_hash"
                         )
@@ -2053,6 +2107,7 @@ def verify_fork_equivalence(
                     max_compacted_turn = 0
                     ev_struct_bad = False
                     for ev in tr_s.compaction_events:
+                        ev_cth = getattr(ev, "completion_token_hash", _MISSING_HASH_ATTR)
                         if (
                             type(ev.event_id) is not str
                             or not ev.event_id
@@ -2069,11 +2124,11 @@ def verify_fork_equivalence(
                             )
                             or ev.compacted_turn_indices[-1] > (ev.step_index - 1) - cfg_h.compaction_keep_recent
                             or (
-                                ev.completion_token_hash is not None
+                                ev_cth is not None
                                 and (
-                                    type(ev.completion_token_hash) is not str
-                                    or len(ev.completion_token_hash) != 64
-                                    or any(ch not in "0123456789abcdef" for ch in ev.completion_token_hash)
+                                    type(ev_cth) is not str
+                                    or len(ev_cth) != 64
+                                    or any(ch not in "0123456789abcdef" for ch in ev_cth)
                                 )
                             )
                         ):
@@ -2143,7 +2198,8 @@ def verify_fork_equivalence(
 
             if ti.terminal_reason != tf.terminal_reason:
                 mismatches.append(f"{name}: terminal_reason {ti.terminal_reason} != {tf.terminal_reason}")
-            th_i, th_f = ti.terminal_prompt_token_hash, tf.terminal_prompt_token_hash
+            th_i = getattr(ti, "terminal_prompt_token_hash", _MISSING_HASH_ATTR)
+            th_f = getattr(tf, "terminal_prompt_token_hash", _MISSING_HASH_ATTR)
             if th_i is None and th_f is None:
                 pass
             elif _is_valid_sha256_tok(th_i) and _is_valid_sha256_tok(th_f):
@@ -2170,7 +2226,8 @@ def verify_fork_equivalence(
                 has_unprovided_sum = False
                 has_conflicting_sum = False
                 for ev_i, ev_f in zip(ti.compaction_events, tf.compaction_events):
-                    sh_i, sh_f = ev_i.completion_token_hash, ev_f.completion_token_hash
+                    sh_i = getattr(ev_i, "completion_token_hash", _MISSING_HASH_ATTR)
+                    sh_f = getattr(ev_f, "completion_token_hash", _MISSING_HASH_ATTR)
                     if _is_valid_sha256_tok(sh_i) and _is_valid_sha256_tok(sh_f):
                         if sh_i != sh_f:
                             has_conflicting_sum = True

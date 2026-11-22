@@ -1302,3 +1302,29 @@ def test_s1_r9_mixture_binding_cross_arm_intervention_pairing_and_sub_ulp_ni():
     )
     with pytest.raises(ValueError, match="lies outside CI"):
         dataclasses.replace(ut36_a30, ci_low=0.26, ci_high=0.27, ci_low_exact=Fr(26, 100), ci_high_exact=Fr(27, 100))
+    # 32. S1-R37 M8 closure regressions:
+    #     a) HypothesisHResult rejects regret_diff_exact > regret_diff_ci_high_exact even when regret_diff_ci_low_exact=None!
+    with pytest.raises(ValueError, match="outside CI"):
+        dataclasses.replace(
+            hh_ok,
+            regret_diff_ci_low_exact=None,
+            regret_diff_ci_high_exact=hh_ok.regret_diff_exact - Fr(1, 10**80),
+        )
+    #     b) Released memoryview substituted into H/X receipt boolean flags yields clean Row-1 HOLD (never ValueError)!
+    _rmv37 = memoryview(b"x")
+    _rmv37.release()
+    for _attr37, _fld37 in (
+        ("hypothesis_H", "oracle_derived_from_menu"),
+        ("hypothesis_X", "is_constructed_only"),
+        ("hypothesis_X", "intervention_receipts_verified"),
+    ):
+        kw37 = dict(
+            integrity_invariance_passed=True, dev_separation_and_proxy_passed=True,
+            regime_b_best_fixed=_cp30a.copy(bf), regime_b_utility=_cp30a.copy(ut_ok),
+            hypothesis_H=_cp30a.copy(hh_ok), hypothesis_X=_cp30a.copy(xx),
+            dev_screen_manifest_sha256="a" * 64, committed_regime_b_margin=Fr(1, 100),
+            required_fixed_menu=frozenset({"fixed_lazy_row", "fixed_atomic_cell", "fixed_full_no_proxy"}),
+        )
+        object.__setattr__(kw37[_attr37], _fld37, _rmv37)
+        dec37 = evaluate_confirmatory_preregistered_decision(ConfirmatoryStudyBundle(**kw37))
+        assert dec37.precedence_row == 1 and dec37.authorize_gpu_expansion is False

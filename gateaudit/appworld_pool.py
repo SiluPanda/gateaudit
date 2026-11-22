@@ -27,8 +27,10 @@ import array
 import builtins
 import collections
 import collections.abc
+import contextvars
 import ctypes
 from dataclasses import dataclass
+import decimal
 import functools
 import gc
 import hashlib
@@ -42,6 +44,7 @@ import os
 import pathlib
 import queue as std_queue
 import random
+import re
 import shutil
 import sqlite3
 import struct
@@ -275,6 +278,9 @@ def _has_overridden_builtin_collation(conn: sqlite3.Connection) -> bool:
     return invoked or row != (1, 1, 1, 1, 1, 1, 0)
 
 
+_LRU_CACHE_WRAPPER_TYPE = type(functools.lru_cache(maxsize=1)(lambda: None))
+
+
 def _deep_process_globals_digest(
     *,
     include_main: bool,
@@ -446,8 +452,31 @@ def _deep_process_globals_digest(
                     _push_instance_state(obj, t, stack)
             elif lsw_cls is not None and isinstance(obj, lsw_cls):
                 h.update(b"W")
-            elif isinstance(obj, (sqlite3.Connection, sqlite3.Cursor)):
+            elif isinstance(obj, sqlite3.Connection):
+                h.update(b"SQLC")
+                try:
+                    h.update(int(obj.total_changes).to_bytes(8, "little", signed=True))
+                    h.update(b"1" if obj.in_transaction else b"0")
+                    iso_s = str(obj.isolation_level).encode("utf-8", "surrogatepass")
+                    h.update(len(iso_s).to_bytes(4, "little"))
+                    h.update(iso_s)
+                    for _pr_c in ("data_version", "schema_version", "user_version", "page_count", "freelist_count"):
+                        rows_c = obj.execute(f"PRAGMA main.{_pr_c}").fetchall()
+                        stack.append(tuple(rows_c))
+                    stack.append(
+                        tuple(obj.execute("SELECT type, name, tbl_name, sql FROM sqlite_master ORDER BY 1,2,3,4").fetchall())
+                    )
+                except Exception:
+                    h.update(b"ERR")
+                _push_instance_state(obj, t, stack)
+            elif isinstance(obj, sqlite3.Cursor):
                 h.update(b"Q")
+                try:
+                    c_conn = obj.connection
+                    if c_conn is not None and id(c_conn) not in ignore_obj_ids:
+                        stack.append(c_conn)
+                except Exception:
+                    pass
             elif isinstance(obj, types.ModuleType):
                 if obj is not mod:
                     h.update(b"m")
@@ -458,10 +487,6 @@ def _deep_process_globals_digest(
                     if mname == "builtins" and k == "_":
                         continue
                     if mname == __name__ and k in ("_PROCESS_ACTIVE_WORLD", "_PROCESS_OUTSTANDING_CALLBACKS"):
-                        continue
-                    if mname == "linecache" and k == "cache":
-                        continue
-                    if mname == "re" and k in ("_cache", "_cache2"):
                         continue
                     if mname == "threading" and k in ("_active", "_limbo", "_dangling"):
                         continue
@@ -566,6 +591,40 @@ def _deep_process_globals_digest(
                 h.update(b"b")
                 stack.append(obj.__func__)
                 stack.append(obj.__self__)
+            elif isinstance(obj, (types.BuiltinMethodType, types.MethodWrapperType)):
+                h.update(b"BM")
+                nm_bm = getattr(obj, "__name__", "")
+                h.update(str(nm_bm).encode("utf-8", "surrogatepass"))
+                slf_bm = getattr(obj, "__self__", None)
+                if slf_bm is not None and not isinstance(slf_bm, types.ModuleType):
+                    stack.append(slf_bm)
+            elif isinstance(obj, _LRU_CACHE_WRAPPER_TYPE):
+                h.update(b"LRU")
+                try:
+                    ci_lru = obj.cache_info()
+                    h.update(
+                        f"{ci_lru.misses}:{ci_lru.maxsize}:{ci_lru.currsize}".encode("ascii")
+                    )
+                except Exception:
+                    pass
+                # Walk C-internal cached keys & values exposed via tp_traverse (gc.get_referents)
+                # so poisoning even a pre-populated lru_cache (same misses/currsize!) is detected.
+                for lru_ref in gc.get_referents(obj):
+                    if lru_ref is not t:
+                        stack.append(lru_ref)
+                stack.append(getattr(obj, "__wrapped__", None))
+                _push_instance_state(obj, t, stack)
+            elif isinstance(obj, re.Pattern):
+                h.update(b"RE")
+                stack.append(obj.pattern)
+                h.update(int(obj.flags).to_bytes(8, "little", signed=True))
+            elif isinstance(obj, (operator.methodcaller, operator.attrgetter, operator.itemgetter)):
+                h.update(b"OP")
+                try:
+                    stack.append(obj.__reduce__())
+                except Exception:
+                    pass
+                _push_instance_state(obj, t, stack)
             elif isinstance(obj, functools.partial):
                 h.update(b"P")
                 stack.append(obj.func)
@@ -602,7 +661,40 @@ def _deep_process_globals_digest(
                 _push_instance_state(obj, t, stack)
             elif isinstance(obj, itertools.count):
                 h.update(b"IC")
-                h.update(repr(obj).encode("utf-8", "surrogatepass"))
+                # Use C-level itertools.count.__reduce__(obj) rather than repr(obj) so custom numeric
+                # subclasses never have __repr__ invoked during side-effect-free state observation,
+                # while suppressing Python 3.12's itertools pickle DeprecationWarning WITHOUT mutating
+                # warnings.filters.__sizeof__() or leaving __warningregistry__ drift on this module!
+                _ign_ic = ("ignore", None, DeprecationWarning, None, 0)
+                _mod_g_ic = globals()
+                _had_wreg_ic = "__warningregistry__" in _mod_g_ic
+                _orig_wreg_ic: Any = (
+                    dict(_mod_g_ic["__warningregistry__"])
+                    if _had_wreg_ic and isinstance(_mod_g_ic["__warningregistry__"], dict)
+                    else None
+                )
+                _had_wf_ic = bool(warnings.filters)
+                _orig_w0_ic: Any = warnings.filters[0] if _had_wf_ic else None
+                if _had_wf_ic:
+                    warnings.filters[0] = _ign_ic
+                else:
+                    warnings.filters.append(_ign_ic)
+                try:
+                    stack.append(itertools.count.__reduce__(obj))
+                except Exception:
+                    pass
+                finally:
+                    if _had_wf_ic:
+                        warnings.filters[0] = _orig_w0_ic
+                    else:
+                        warnings.filters.clear()
+                    if not _had_wreg_ic:
+                        _mod_g_ic.pop("__warningregistry__", None)
+                    elif _orig_wreg_ic is not None and isinstance(_mod_g_ic.get("__warningregistry__"), dict):
+                        _wreg_ic = _mod_g_ic["__warningregistry__"]
+                        if _wreg_ic != _orig_wreg_ic:
+                            _wreg_ic.clear()
+                            _wreg_ic.update(_orig_wreg_ic)
                 if t is not itertools.count:
                     _push_instance_state(obj, t, stack)
             elif isinstance(obj, range):
@@ -652,8 +744,7 @@ def _deep_process_globals_digest(
                 c_reduce = getattr(t, "__reduce__", None)
                 if c_reduce is not object.__reduce__ and isinstance(c_reduce, types.MethodDescriptorType):
                     is_itertools = t.__module__ == "itertools"
-                    _swapped_w = False
-                    _orig_w0: Any = None
+                    _ign_it: Any = ("ignore", None, DeprecationWarning, None, 0)
                     _mod_g = globals()
                     _had_wreg = is_itertools and ("__warningregistry__" in _mod_g)
                     _orig_wreg_snap: Any = (
@@ -661,10 +752,13 @@ def _deep_process_globals_digest(
                         if _had_wreg and isinstance(_mod_g["__warningregistry__"], dict)
                         else None
                     )
-                    if is_itertools and warnings.filters:
-                        _orig_w0 = warnings.filters[0]
-                        warnings.filters[0] = ("ignore", None, DeprecationWarning, None, 0)
-                        _swapped_w = True
+                    _had_wf_it = is_itertools and bool(warnings.filters)
+                    _orig_w0_it: Any = warnings.filters[0] if _had_wf_it else None
+                    if is_itertools:
+                        if _had_wf_it:
+                            warnings.filters[0] = _ign_it
+                        else:
+                            warnings.filters.append(_ign_it)
                     try:
                         red = c_reduce(obj)
                         stack.append(red)
@@ -672,9 +766,11 @@ def _deep_process_globals_digest(
                     except Exception:
                         reduced_ok = False
                     finally:
-                        if _swapped_w:
-                            warnings.filters[0] = _orig_w0
                         if is_itertools:
+                            if _had_wf_it:
+                                warnings.filters[0] = _orig_w0_it
+                            else:
+                                warnings.filters.clear()
                             if not _had_wreg:
                                 _mod_g.pop("__warningregistry__", None)
                             elif _orig_wreg_snap is not None and isinstance(_mod_g.get("__warningregistry__"), dict):
@@ -708,6 +804,32 @@ def _snapshot_stdio_and_sqlite_process_state() -> Tuple[Any, ...]:
         hard_hl = int(mem_c.execute("PRAGMA hard_heap_limit").fetchone()[0])
     finally:
         mem_c.close()
+    dctx = decimal.getcontext()
+    dec_snap = (
+        dctx.prec,
+        dctx.rounding,
+        dctx.Emin,
+        dctx.Emax,
+        dctx.capitals,
+        dctx.clamp,
+        tuple(sorted((k.__name__, bool(v)) for k, v in dctx.traps.items())),
+        tuple(sorted((k.__name__, bool(v)) for k, v in dctx.flags.items())),
+    )
+    cv_items: List[Tuple[Any, ...]] = []
+    for cv_var, cv_val in contextvars.copy_context().items():
+        if isinstance(cv_val, (int, float, str, bytes, bool, type(None))):
+            cv_val_rep: Any = (type(cv_val), cv_val)
+        elif isinstance(cv_val, decimal.Context):
+            cv_val_rep = (
+                "decimal.Context",
+                cv_val.prec, cv_val.rounding, cv_val.Emin, cv_val.Emax, cv_val.capitals, cv_val.clamp,
+                tuple(sorted((k.__name__, bool(v)) for k, v in cv_val.traps.items())),
+                tuple(sorted((k.__name__, bool(v)) for k, v in cv_val.flags.items())),
+            )
+        else:
+            cv_val_rep = (type(cv_val), id(cv_val))
+        cv_items.append((cv_var.name, id(cv_var), cv_val_rep))
+    cv_items.sort(key=lambda x: (x[0], x[1]))
     hooks_snap = (
         id(sys.gettrace()),
         id(sys.getprofile()),
@@ -720,6 +842,8 @@ def _snapshot_stdio_and_sqlite_process_state() -> Tuple[Any, ...]:
         id(sys.displayhook),
         id(warnings.showwarning),
         id(warnings.formatwarning),
+        dec_snap,
+        tuple(cv_items),
     )
     return stdio_snap, soft_hl, hard_hl, hooks_snap
 
@@ -729,6 +853,16 @@ def _capture_process_globals_baseline(
     include_main: bool = False,
     ignore_obj_ids: frozenset[int] = frozenset(),
 ) -> Tuple[Any, ...]:
+    # Pre-warm pathlib's read-only OS case-sensitivity cache (without touching fnmatch) and
+    # sample stdio/sqlite/decimal/contextvars state before taking the deep module digest so
+    # clean Path operations or first-time decimal context access never trigger false drift.
+    _is_cs = getattr(pathlib, "_is_case_sensitive", None)
+    if callable(_is_cs):
+        try:
+            _is_cs(os.path)
+        except Exception:
+            pass
+    stdio_sql_snap = _snapshot_stdio_and_sqlite_process_state()
     mod_dict = sys.modules[__name__].__dict__
     mod_snaps, cls_snaps, fn_snaps = _snapshot_monitored_modules_and_classes(include_main=include_main)
     try:
@@ -761,7 +895,7 @@ def _capture_process_globals_baseline(
         tuple(warnings.filters),
         random.getstate(),
         (sys.getrecursionlimit(), sys.get_int_max_str_digits(), sys.getswitchinterval()),
-        _snapshot_stdio_and_sqlite_process_state(),
+        stdio_sql_snap,
         deep_dig,
         frozenset(baseline_set_ids),
     )
@@ -2035,10 +2169,12 @@ class LocalSQLiteWorld:
                 "cell_size_check",
                 "checkpoint_fullfsync",
                 "count_changes",
+                "data_version",
                 "default_cache_size",
                 "empty_result_callbacks",
                 "encoding",
                 "foreign_keys",
+                "freelist_count",
                 "full_column_names",
                 "fullfsync",
                 "hard_heap_limit",
@@ -2046,9 +2182,11 @@ class LocalSQLiteWorld:
                 "journal_mode",
                 "journal_size_limit",
                 "legacy_alter_table",
+                "lock_proxy_file",
                 "locking_mode",
                 "max_page_count",
                 "mmap_size",
+                "page_count",
                 "page_size",
                 "query_only",
                 "read_uncommitted",
@@ -2060,6 +2198,7 @@ class LocalSQLiteWorld:
                 "soft_heap_limit",
                 "synchronous",
                 "temp_store",
+                "temp_store_directory",
                 "threads",
                 "trusted_schema",
                 "user_version",
@@ -3050,14 +3189,22 @@ class IsolatedAppWorldPool:
                             pass
 
                     c_thr = threading.Thread(target=_run_close_cancel, daemon=True)
-                    c_thr.start()
+                    c_entry = (c_thr, exp_nm, tid, self._clock())
+                    with self._lock:
+                        with _PROCESS_CB_LOCK:
+                            _PROCESS_OUTSTANDING_CALLBACKS.append(c_entry)
+                            self._outstanding_callbacks.append(c_entry)
+                            c_thr.start()
                     c_thr.join(timeout=0.01)
-                    if c_thr.is_alive():
-                        c_entry = (c_thr, exp_nm, tid, self._clock())
+                    if not c_thr.is_alive():
                         with self._lock:
                             with _PROCESS_CB_LOCK:
-                                _PROCESS_OUTSTANDING_CALLBACKS.append(c_entry)
-                                self._outstanding_callbacks.append(c_entry)
+                                _PROCESS_OUTSTANDING_CALLBACKS[:] = [
+                                    e for e in _PROCESS_OUTSTANDING_CALLBACKS if e[0] is not c_thr
+                                ]
+                                self._outstanding_callbacks[:] = [
+                                    e for e in self._outstanding_callbacks if e[0] is not c_thr
+                                ]
         try:
             # Drain for the full callback_drain_timeout_s (not truncated to 0.2s!) so normal
             # timed-out callbacks finish before close() returns; any truly hung callback stays
@@ -3604,14 +3751,24 @@ class IsolatedAppWorldPool:
                                     pass
 
                             cancel_thr = threading.Thread(target=_run_cancel, daemon=True)
-                            cancel_thr.start()
+                            cancel_entry = (cancel_thr, experiment_name, task_id, self._clock())
+                            # Atomically register cancel_thr in BOTH global and local registries BEFORE
+                            # starting it so no replacement pool can ever overlap with a live cancel hook!
+                            with self._lock:
+                                with _PROCESS_CB_LOCK:
+                                    _PROCESS_OUTSTANDING_CALLBACKS.append(cancel_entry)
+                                    self._outstanding_callbacks.append(cancel_entry)
+                                    cancel_thr.start()
                             cancel_thr.join(timeout=0.01)
-                            if cancel_thr.is_alive():
-                                cancel_entry = (cancel_thr, experiment_name, task_id, self._clock())
+                            if not cancel_thr.is_alive():
                                 with self._lock:
                                     with _PROCESS_CB_LOCK:
-                                        _PROCESS_OUTSTANDING_CALLBACKS.append(cancel_entry)
-                                        self._outstanding_callbacks.append(cancel_entry)
+                                        _PROCESS_OUTSTANDING_CALLBACKS[:] = [
+                                            e for e in _PROCESS_OUTSTANDING_CALLBACKS if e[0] is not cancel_thr
+                                        ]
+                                        self._outstanding_callbacks[:] = [
+                                            e for e in self._outstanding_callbacks if e[0] is not cancel_thr
+                                        ]
                             cb_thread.join(timeout=0.005)
                             still_running = cb_thread.is_alive()
                         return WorldEvalResult(

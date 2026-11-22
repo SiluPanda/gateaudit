@@ -1659,9 +1659,8 @@ class HypothesisHResult:
                     f"Contradictory HypothesisHResult exact relative_regret_reduction "
                     f"({self.relative_regret_reduction_exact} != {exp_rel_ex})."
                 )
-            if (
-                self.regret_diff_ci_low_exact is not None
-                and not (self.regret_diff_ci_low_exact <= rd_ex <= self.regret_diff_ci_high_exact)
+            if rd_ex > self.regret_diff_ci_high_exact or (
+                self.regret_diff_ci_low_exact is not None and self.regret_diff_ci_low_exact > rd_ex
             ):
                 raise ValueError(
                     f"Contradictory HypothesisHResult: regret_diff_exact={rd_ex} outside CI "
@@ -2906,8 +2905,8 @@ def _evaluate_decision_precedence_internal(
             outcome="engineering_hold",
             authorize_gpu_expansion=False,
             retain_regime_a_characterization=False,
-            constructed_crossover_explicitly_labeled=bool(constructed_only_X),
-            is_confirmatory_eligible=bool(confirmatory_eligible),
+            constructed_crossover_explicitly_labeled=(constructed_only_X is True),
+            is_confirmatory_eligible=(confirmatory_eligible is True),
             hold_reasons=tuple(hold_reasons),
             summary="Engineering hold / stop before expansion: " + "; ".join(hold_reasons),
         )
@@ -3268,7 +3267,7 @@ def evaluate_confirmatory_preregistered_decision(bundle: ConfirmatoryStudyBundle
         or xx.atom_side_atomic_cell_cost_exact is None
     ):
         reasons.append("X_missing_exact_side_cost_or_ci_receipts")
-    if not hh.oracle_derived_from_menu:
+    if hh.oracle_derived_from_menu is not True:
         reasons.append("H_oracle_not_derived_from_locked_menu")
     if (
         type(bf.locked_menu_oracle_min_sha256) is not str
@@ -3278,7 +3277,7 @@ def evaluate_confirmatory_preregistered_decision(bundle: ConfirmatoryStudyBundle
         or bf.locked_menu_oracle_min_sha256 != hh.oracle_costs_sha256
     ):
         reasons.append("H_oracle_costs_mismatch_locked_menu_minima")
-    if not xx.prespecified_signs_committed or xx.prespecified_manifest_sha256 is None:
+    if xx.prespecified_signs_committed is not True or xx.prespecified_manifest_sha256 is None:
         reasons.append("X_signs_not_precommitted")
     else:
         try:
@@ -3290,7 +3289,7 @@ def evaluate_confirmatory_preregistered_decision(bundle: ConfirmatoryStudyBundle
         except Exception:
             reasons.append("X_sign_plan_invalid")
     if xx.evidence_kind == "same_matrix_intervention" and (
-        not xx.intervention_receipts_verified
+        xx.intervention_receipts_verified is not True
         or type(xx.intervention_receipts_digest_sha256) is not str
         or not _SHA256_RE.match(xx.intervention_receipts_digest_sha256)
     ):
