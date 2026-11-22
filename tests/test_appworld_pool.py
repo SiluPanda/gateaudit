@@ -376,6 +376,16 @@ def test_m3_3_m3_4_m3_7_parallel_isolation_timeout_error_accounting_and_transcri
         dl_b, kl_b = _run_dig("\ndef f(): return 1", "lineno2")
         assert kl_a == kl_b == LOCAL_STATE_DIGEST_VERSION and dl_a != dl_b
 
+        # S1-R16 M3 regressions:
+        #   a) Aliased vs distinct NaN objects (`y in [x]` -> True vs False) MUST emit distinct full-state digests!
+        dn_a, kn_a = _run_dig("x = float('nan'); y = x; history = [x]", "nan_alias")
+        dn_b, kn_b = _run_dig("x = float('nan'); y = float('nan'); history = [x]", "nan_distinct")
+        assert kn_a == kn_b == LOCAL_STATE_DIGEST_VERSION and dn_a != dn_b
+        #   b) Aliased vs distinct tuple identity MUST emit distinct full-state digests!
+        dt_a, kt_a = _run_dig("a = tuple([1, 2]); b = a", "tup_alias")
+        dt_b, kt_b = _run_dig("a = tuple([1, 2]); b = tuple([1, 2])", "tup_distinct")
+        assert kt_a == kt_b == LOCAL_STATE_DIGEST_VERSION and dt_a != dt_b
+
         dd1, kd1 = _run_dig("def f(): return 1\nf.__doc__ = 'doc_a'", "doc1")
         dd2, kd2 = _run_dig("def f(): return 1\nf.__doc__ = 'doc_b'", "doc2")
         assert kd1 == kd2 == LOCAL_STATE_DIGEST_VERSION and dd1 != dd2

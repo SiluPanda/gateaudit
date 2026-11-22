@@ -654,13 +654,13 @@ def test_s1_r9_mixture_binding_cross_arm_intervention_pairing_and_sub_ulp_ni():
     r_int0_ref = run_same_matrix_residency_intervention(
         "c0", dev_t[:12], 4, [3, 0, 1, 2], "fixed_lazy_row", be12, harness_roster_sha256=roster_sha, evaluate_reference=True,
     )
-    with pytest.raises(ValueError, match="warm_record and cold_record outcomes/flags disagree"):
+    with pytest.raises(ValueError, match="warm_record and cold_record outcomes/settings/flags disagree"):
         dataclasses.replace(
             r_int0_ref, cold_record=dataclasses.replace(
                 r_int0_ref.cold_record, used_statistical_elimination=not r_int0_ref.cold_record.used_statistical_elimination
             )
         )
-    with pytest.raises(ValueError, match="warm_record and cold_record outcomes/flags disagree"):
+    with pytest.raises(ValueError, match="warm_record and cold_record outcomes/settings/flags disagree"):
         dataclasses.replace(
             r_int0_ref, cold_record=dataclasses.replace(r_int0_ref.cold_record, winner_cohort_tgc=0.0)
         )
@@ -692,3 +692,88 @@ def test_s1_r9_mixture_binding_cross_arm_intervention_pairing_and_sub_ulp_ni():
         n_bootstrap=100,
     )
     assert x_tn.intervention_receipts_verified is True
+
+    # 13. S1-R16 M8 regressions:
+    #     a) Duplicate cohort IDs (4 unique cohorts padded to 6) MUST be rejected at construction AND
+    #        even if mutated post-init MUST NOT bypass the >= 6 independent cohorts gate!
+    c4 = ("a", "b", "c", "d")
+    w4 = {c: Fr(1, 4) for c in c4}
+    fm4 = {c: (f"{c}_fam",) for c in c4}
+    st4 = {c: ("left" if i < 2 else "right") for i, c in enumerate(c4)}
+    menu4 = {
+        "fixed_lazy_row": {c: (8 if i < 2 else 20) for i, c in enumerate(c4)},
+        "fixed_atomic_cell": {c: (20 if i < 2 else 8) for i, c in enumerate(c4)},
+        "fixed_full_no_proxy": {c: 25 for c in c4},
+    }
+    bf4 = evaluate_policy_vs_best_fixed(
+        c4, {c: 10 for c in c4}, menu4, w4, cohort_family_ids=fm4, cohort_strata=st4,
+        timing_provenance="measured_wall", n_bootstrap=100, seed=10,
+    )
+    ut4 = check_regime_b_utility_noninferiority(
+        c4, {c: Fr(1, 2) for c in c4}, {c: Fr(1, 2) for c in c4}, w4,
+        cohort_family_ids=fm4, cohort_strata=st4, timing_provenance="measured_wall", n_bootstrap=100, seed=11,
+    )
+    hh4 = evaluate_hypothesis_H_from_menu(
+        c4, {c: 10 for c in c4}, {c: 14 for c in c4}, menu4, w4,
+        cohort_family_ids=fm4, cohort_strata=st4, timing_provenance="measured_wall", n_bootstrap=100, seed=12,
+    )
+    xx4 = evaluate_hypothesis_X(
+        evidence_kind="native_regime_a",
+        row_wins_cohort_ids=c4[:2], row_wins_lazy_row_costs={c: 8 for c in c4[:2]},
+        row_wins_atomic_cell_costs={c: 10 for c in c4[:2]}, row_wins_weights={c: Fr(1, 2) for c in c4[:2]},
+        row_wins_family_ids={c: fm4[c] for c in c4[:2]},
+        atom_wins_cohort_ids=c4[2:], atom_wins_lazy_row_costs={c: 10 for c in c4[2:]},
+        atom_wins_atomic_cell_costs={c: 8 for c in c4[2:]}, atom_wins_weights={c: Fr(1, 2) for c in c4[2:]},
+        atom_wins_family_ids={c: fm4[c] for c in c4[2:]},
+        timing_provenance="measured_wall",
+        prespecified_manifest_sha256=compute_x_sign_plan_sha256("native_regime_a", c4[:2], c4[2:]),
+        n_bootstrap=100, seed=13,
+    )
+    dup6 = c4 + ("a", "b")
+    for obj_i in (bf4, ut4, hh4):
+        with pytest.raises(ValueError, match="unique non-empty strings"):
+            dataclasses.replace(obj_i, cohort_ids=dup6, n_cohorts=6)
+    bf4_f, ut4_f, hh4_f = dataclasses.replace(bf4), dataclasses.replace(ut4), dataclasses.replace(hh4)
+    for o in (bf4_f, ut4_f, hh4_f):
+        object.__setattr__(o, "cohort_ids", dup6)
+        object.__setattr__(o, "n_cohorts", 6)
+    d_dup = evaluate_confirmatory_preregistered_decision(ConfirmatoryStudyBundle(
+        regime_b_best_fixed=bf4_f, regime_b_utility=ut4_f, hypothesis_H=hh4_f, hypothesis_X=xx4,
+        required_fixed_menu=frozenset(menu4.keys()), dev_screen_manifest_sha256=SHA_DUMMY,
+        integrity_invariance_passed=True, dev_separation_and_proxy_passed=True,
+        committed_regime_b_margin=Fr(1, 100),
+    ))
+    assert d_dup.precedence_row == 1 and d_dup.authorize_gpu_expansion is False
+    assert "duplicate_cohort_ids_in_study_receipts" in d_dup.hold_reasons
+
+    #     b) Unequal residency treatments laundered via achieved_warm/cold_residency OR mismatched
+    #        warm/cold delta settings MUST be rejected!
+    r_6020 = run_same_matrix_residency_intervention(
+        "c0", dev_t[:12], 4, [3, 0, 1, 2], "fixed_lazy_row", be12,
+        harness_roster_sha256=roster_sha, warm_residency=0.6, cold_residency=0.2,
+    )
+    a_9500 = run_same_matrix_residency_intervention(
+        "c0", dev_t[:12], 4, [3, 0, 1, 2], "fixed_atomic_cell", be12,
+        harness_roster_sha256=roster_sha, warm_residency=0.95, cold_residency=0.0,
+    )
+    with pytest.raises(ValueError, match="disagrees with sealed cache snapshots"):
+        dataclasses.replace(a_9500, achieved_warm_residency=0.6, achieved_cold_residency=0.2)
+    a_laundered = dataclasses.replace(a_9500)
+    object.__setattr__(a_laundered, "achieved_warm_residency", 0.6)
+    object.__setattr__(a_laundered, "achieved_cold_residency", 0.2)
+    with pytest.raises(ValueError, match="disagrees with sealed cache snapshots"):
+        evaluate_hypothesis_X_from_interventions(
+            [r_6020, r_int1], [a_laundered, a_int1], {"c0": Fr(1, 2), "c1": Fr(1, 2)},
+            prespecified_manifest_sha256=x_int_plan_sha, n_bootstrap=100,
+        )
+    #     And warm/cold different audit settings (delta 1/20 vs 1/10) rejected!
+    from gateaudit.runner import run_sealed_cohort_policy
+    alt_cold = run_sealed_cohort_policy(
+        "c0_cold", dev_t[:12], 4, [3, 0, 1, 2], "A_same_oracle_deterministic", "fixed_lazy_row",
+        be12, harness_roster_sha256=roster_sha, delta=Fr(1, 10), audit_seed_provider=lambda _: r_int0.audit_seed,
+    )
+    with pytest.raises(ValueError, match="outcomes/settings/flags disagree|disagrees with sealed cache snapshots"):
+        dataclasses.replace(
+            r_int0, cold_record=alt_cold,
+            warm_to_cold_delta_ms=alt_cold.total_critical_path_ms - r_int0.warm_record.total_critical_path_ms,
+        )

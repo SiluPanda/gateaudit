@@ -168,19 +168,23 @@ def compute_intervention_trace_envelope_sha256(
     backend_trace_digest_sha256: str,
     cell_trace_digests_sha256: Mapping[Tuple[int, int], str],
     outcome_digest_sha256: str,
+    ordered_batch_coords: Tuple[Tuple[Tuple[int, int], ...], ...] = (),
 ) -> str:
     """
     Cryptographic Merkle-envelope binding the backend run-level trace digest, the complete sorted
-    per-cell trace digest map, and the sealed outcome digest into `execution_trace_digest_sha256`
-    so editing any cell trace digest (even identically on both arms) without recomputing the
-    envelope is cryptographically detected!
+    per-cell trace digest map, the sealed outcome digest, AND the exact ordered wave coordinate
+    sequence into `execution_trace_digest_sha256` so editing any cell trace digest OR altering
+    blinded wave order without recomputing the envelope is cryptographically detected!
     """
     cell_rows = [[i, c, cell_trace_digests_sha256[(i, c)]] for (i, c) in sorted(cell_trace_digests_sha256.keys())]
     cell_root = hashlib.sha256(json.dumps(cell_rows, separators=(",", ":"), allow_nan=False).encode("utf-8")).hexdigest()
+    coord_rows = [[[i, c] for (i, c) in batch] for batch in ordered_batch_coords]
+    coords_root = hashlib.sha256(json.dumps(coord_rows, separators=(",", ":"), allow_nan=False).encode("utf-8")).hexdigest()
     payload = {
-        "envelope_version": "gateaudit_intervention_trace_v1",
+        "envelope_version": "gateaudit_intervention_trace_v2",
         "backend_trace_digest_sha256": backend_trace_digest_sha256,
         "cell_traces_root_sha256": cell_root,
+        "ordered_batch_coords_root_sha256": coords_root,
         "outcome_digest_sha256": outcome_digest_sha256,
     }
     return hashlib.sha256(json.dumps(payload, sort_keys=True, separators=(",", ":"), allow_nan=False).encode("utf-8")).hexdigest()
@@ -672,12 +676,14 @@ class SealedCohortRecord:
                 or self.paid_waves > self.paid_cells
                 or self.max_executed_batch < 1
                 or self.max_executed_batch > self.paid_cells
+                or self.max_executed_batch > self.b_cells
                 or self.paid_cells < self.max_executed_batch + (self.paid_waves - 1)
                 or self.paid_waves * self.max_executed_batch < self.paid_cells
             ):
                 raise ValueError(
                     f"Impossible SealedCohortRecord physical counters: cells={self.paid_cells}, "
-                    f"tasks={self.paid_tasks}, waves={self.paid_waves}, max_batch={self.max_executed_batch}."
+                    f"tasks={self.paid_tasks}, waves={self.paid_waves}, max_batch={self.max_executed_batch}, "
+                    f"b_cells={self.b_cells}."
                 )
         if self.predicted_post_p1_residency is not None:
             f_pred = _validate_unit_float(self.predicted_post_p1_residency, "predicted_post_p1_residency")
@@ -687,6 +693,30 @@ class SealedCohortRecord:
             "execution_reported_ms", "controller_wall_ms", "total_critical_path_ms",
         ):
             _validate_finite_nonneg(getattr(self, fname), fname)
+        # Reconcile total_critical_path_ms against single-domain provenance components!
+        if self.timing_provenance == "measured_wall":
+            if not math.isclose(
+                float(self.total_critical_path_ms), float(self.controller_wall_ms), rel_tol=1e-9, abs_tol=1e-9
+            ):
+                raise ValueError(
+                    f"Contradictory SealedCohortRecord measured_wall timing: total_critical_path_ms="
+                    f"{self.total_critical_path_ms} != controller_wall_ms={self.controller_wall_ms}."
+                )
+            if float(self.controller_wall_ms) + 1e-6 < float(self.stage0_wall_ms) + float(self.stage1_wall_ms):
+                raise ValueError(
+                    f"Contradictory SealedCohortRecord measured_wall timing: controller_wall_ms="
+                    f"{self.controller_wall_ms} < stage0_wall_ms + stage1_wall_ms "
+                    f"({self.stage0_wall_ms + self.stage1_wall_ms})."
+                )
+        else:
+            exp_sim_total = float(self.p1_reported_ms) + float(self.execution_reported_ms)
+            if not math.isclose(
+                float(self.total_critical_path_ms), exp_sim_total, rel_tol=1e-9, abs_tol=1e-9
+            ):
+                raise ValueError(
+                    f"Contradictory SealedCohortRecord simulated_model timing: total_critical_path_ms="
+                    f"{self.total_critical_path_ms} != p1_reported_ms + execution_reported_ms ({exp_sim_total})."
+                )
         if self.reference_eval_wall_ms is not None:
             _validate_finite_nonneg(self.reference_eval_wall_ms, "reference_eval_wall_ms")
         if type(self.pre_p1_cache) is not CacheResidencySnapshot or self.pre_p1_cache.phase != "pre_p1":
@@ -1813,7 +1843,7 @@ class ResidencyInterventionResult:
     cohort_id: str
     policy_arm: str
     execution_order: Tuple[str, str]
-    audit_seed: int
+    audit_seed: Optional[int]
     achieved_warm_residency: float
     achieved_cold_residency: float
     warm_record: SealedCohortRecord
@@ -1842,8 +1872,14 @@ class ResidencyInterventionResult:
             raise ValueError(f"Unsupported intervention policy_arm {self.policy_arm!r}.")
         if self.execution_order not in (("warm", "cold"), ("cold", "warm")):
             raise ValueError(f"Invalid execution_order {self.execution_order!r}.")
-        if not _is_strict_int(self.audit_seed) or self.audit_seed < 0:
-            raise ValueError(f"audit_seed must be nonnegative strict int, got {self.audit_seed!r}.")
+        if self.policy_arm == "fixed_full_no_proxy":
+            if self.audit_seed is not None:
+                raise ValueError(
+                    f"fixed_full_no_proxy full census uses no random sampling; audit_seed must be None, got {self.audit_seed!r}."
+                )
+        else:
+            if not _is_strict_int(self.audit_seed) or self.audit_seed < 0:
+                raise ValueError(f"audit_seed must be nonnegative strict int, got {self.audit_seed!r}.")
         for bname in (
             "observed_path_invariance_verified",
             "full_matrix_invariance_verified",
@@ -1858,12 +1894,46 @@ class ResidencyInterventionResult:
         self.cold_record.__post_init__()
         _validate_unit_float(self.achieved_warm_residency, "achieved_warm_residency")
         _validate_unit_float(self.achieved_cold_residency, "achieved_cold_residency")
+        # Reconcile claimed achieved residency directly against sealed cache observations!
+        rec_warm_cache = (
+            self.warm_record.post_p1_cache
+            if self.warm_record.post_p1_cache is not None
+            else self.warm_record.pre_p1_cache
+        )
+        rec_cold_cache = (
+            self.cold_record.post_p1_cache
+            if self.cold_record.post_p1_cache is not None
+            else self.cold_record.pre_p1_cache
+        )
+        if not math.isclose(
+            float(self.achieved_warm_residency),
+            float(rec_warm_cache.estimated_task_residency),
+            rel_tol=1e-9,
+            abs_tol=1e-9,
+        ) or not math.isclose(
+            float(self.achieved_cold_residency),
+            float(rec_cold_cache.estimated_task_residency),
+            rel_tol=1e-9,
+            abs_tol=1e-9,
+        ):
+            raise ValueError(
+                f"Contradictory ResidencyInterventionResult: claimed achieved residency "
+                f"({self.achieved_warm_residency}, {self.achieved_cold_residency}) disagrees with sealed "
+                f"cache snapshots ({rec_warm_cache.estimated_task_residency}, {rec_cold_cache.estimated_task_residency})."
+            )
         if self.invariance_scope not in ("full_oracle_matrix", "observed_path_only", "score_only_unverified_trace"):
             raise ValueError(f"Invalid invariance_scope {self.invariance_scope!r}.")
         if not isinstance(self.invariance_failures, tuple) or any(
             type(f) is not str or not f for f in self.invariance_failures
         ):
             raise ValueError("invariance_failures must be a tuple of non-empty strings.")
+        # Protected test splits MUST NEVER expose per-task raw binary labels in public intervention results!
+        if self.warm_record.is_protected_test or self.cold_record.is_protected_test:
+            if not self.outcomes_blinded or self.ordered_batch_outcomes != ():
+                raise ValueError(
+                    "Protected test split ResidencyInterventionResult MUST set outcomes_blinded=True "
+                    "and ordered_batch_outcomes=() (per-task test labels may not be exposed)."
+                )
         if self.outcomes_blinded:
             if not (self.warm_record.is_protected_test and self.cold_record.is_protected_test):
                 raise ValueError("outcomes_blinded=True is only permitted for protected test splits.")
@@ -1932,6 +2002,12 @@ class ResidencyInterventionResult:
                 or w_r.regime != c_r.regime
                 or w_r.timing_provenance != c_r.timing_provenance
                 or w_r.backend_revision != c_r.backend_revision
+                or w_r.stage0_action != c_r.stage0_action
+                or w_r.final_action != c_r.final_action
+                or (w_r.n_tasks, w_r.n_families, w_r.n_candidates, w_r.tie_ranks)
+                != (c_r.n_tasks, c_r.n_families, c_r.n_candidates, c_r.tie_ranks)
+                or (w_r.delta_rational, w_r.eta_rational, w_r.b_cells, w_r.use_family_blocks)
+                != (c_r.delta_rational, c_r.eta_rational, c_r.b_cells, c_r.use_family_blocks)
                 or w_r.ordered_task_manifest_sha256 != c_r.ordered_task_manifest_sha256
                 or w_r.harness_roster_sha256 != c_r.harness_roster_sha256
                 or w_r.p1_matrix_sha256 != c_r.p1_matrix_sha256
@@ -1957,7 +2033,7 @@ class ResidencyInterventionResult:
                 )
             ):
                 raise ValueError(
-                    "Contradictory ResidencyInterventionResult: warm_record and cold_record outcomes/flags disagree."
+                    "Contradictory ResidencyInterventionResult: warm_record and cold_record outcomes/settings/flags disagree."
                 )
             if type(self.backend_trace_digest_sha256) is not str or not _SHA256_RE.match(self.backend_trace_digest_sha256):
                 raise ValueError(
@@ -1987,6 +2063,7 @@ class ResidencyInterventionResult:
                 backend_trace_digest_sha256=self.backend_trace_digest_sha256,
                 cell_trace_digests_sha256=self.cell_trace_digests_sha256,
                 outcome_digest_sha256=w_r.outcome_digest_sha256,
+                ordered_batch_coords=self.ordered_batch_coords,
             )
             if self.execution_trace_digest_sha256 != exp_env:
                 raise ValueError(
@@ -2054,6 +2131,7 @@ class ResidencyInterventionResult:
                         or len(self.ordered_batch_outcomes) != w_r.paid_waves
                         or max_b_obs != w_r.max_executed_batch
                         or _hash_revealed_outcomes(self.ordered_batch_outcomes) != w_r.outcome_digest_sha256
+                        or self.ordered_batch_coords != tuple(tuple(ck for ck, _ in b) for b in self.ordered_batch_outcomes)
                     ):
                         raise ValueError(
                             "Contradictory ResidencyInterventionResult: ordered_batch_outcomes disagrees with "
@@ -2383,6 +2461,11 @@ def run_same_matrix_residency_intervention(
         if require_full_matrix_commitment:
             all_failures.append("observed_path_only: backend provided no independent oracle_matrix_commitment_sha256 for unqueried cells")
 
+    # ALWAYS withhold raw binary per-task test labels on protected splits (regardless of blind_release_mode)!
+    should_blind_outcomes = split_name in PROTECTED_SPLITS
+    matched_batches = batch_outcomes["warm"] if batch_outcomes["warm"] == batch_outcomes["cold"] else ()
+    matched_coords = tuple(tuple(coord for coord, _val in batch) for batch in matched_batches)
+
     inv_ok = (full_ok if require_full_matrix_commitment else obs_ok) and has_trace_digests and has_complete_cell_traces and (not oracle_contradiction)
     delta_ms = (c_rec.total_critical_path_ms - w_rec.total_critical_path_ms) if inv_ok else None
     envelope_trace_sha: Optional[str] = None
@@ -2391,18 +2474,16 @@ def run_same_matrix_residency_intervention(
             backend_trace_digest_sha256=common_trace_sha,
             cell_trace_digests_sha256=common_cell_traces,
             outcome_digest_sha256=w_rec.outcome_digest_sha256,
+            ordered_batch_coords=matched_coords,
         )
 
-    # Blind raw binary per-task outcomes on protected test splits when blind_release_mode=True!
-    should_blind_outcomes = (split_name in PROTECTED_SPLITS) and bool(blind_release_mode)
-    matched_batches = batch_outcomes["warm"] if batch_outcomes["warm"] == batch_outcomes["cold"] else ()
-    matched_coords = tuple(tuple(coord for coord, _val in batch) for batch in matched_batches)
+    effective_audit_seed: Optional[int] = None if policy_arm == "fixed_full_no_proxy" else audit_seed
 
     return ResidencyInterventionResult(
         cohort_id=clean_cohort_id,
         policy_arm=policy_arm,
         execution_order=order,
-        audit_seed=audit_seed,
+        audit_seed=effective_audit_seed,
         achieved_warm_residency=achieved["warm"],
         achieved_cold_residency=achieved["cold"],
         warm_record=w_rec,

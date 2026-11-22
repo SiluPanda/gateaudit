@@ -469,8 +469,24 @@ class BestFixedComparisonResult:
     def __post_init__(self) -> None:
         if type(self) is not BestFixedComparisonResult:
             raise TypeError("BestFixedComparisonResult subclasses are not permitted.")
-        if not isinstance(self.cohort_ids, tuple) or self.n_cohorts != len(self.cohort_ids) or self.n_cohorts < 2:
-            raise ValueError("Contradictory BestFixedComparisonResult cohort count.")
+        if (
+            not isinstance(self.cohort_ids, tuple)
+            or self.n_cohorts != len(self.cohort_ids)
+            or self.n_cohorts < 2
+            or any(type(c) is not str or not c for c in self.cohort_ids)
+            or len(set(self.cohort_ids)) != len(self.cohort_ids)
+        ):
+            raise ValueError("Contradictory BestFixedComparisonResult cohort_ids (must be unique non-empty strings matching n_cohorts >= 2).")
+        if self.family_disjointness_verified:
+            if (
+                not isinstance(self.cohort_family_digests, Mapping)
+                or set(self.cohort_family_digests.keys()) != set(self.cohort_ids)
+                or len(set(self.cohort_family_digests.values())) != len(self.cohort_ids)
+                or any(type(v) is not str or not _SHA256_RE.match(v) for v in self.cohort_family_digests.values())
+                or type(self.family_partition_sha256) is not str
+                or not _SHA256_RE.match(self.family_partition_sha256)
+            ):
+                raise ValueError("Contradictory BestFixedComparisonResult family_disjointness_verified vs cohort_family_digests.")
         if not (
             isinstance(self.ci_low_exact, Fr)
             and isinstance(self.point_ratio_exact, Fr)
@@ -1014,8 +1030,14 @@ class UtilityNoninferiorityResult:
     def __post_init__(self) -> None:
         if type(self) is not UtilityNoninferiorityResult:
             raise TypeError("UtilityNoninferiorityResult subclasses are not permitted.")
-        if not isinstance(self.cohort_ids, tuple) or self.n_cohorts != len(self.cohort_ids) or self.n_cohorts < 2:
-            raise ValueError("Contradictory UtilityNoninferiorityResult cohort count.")
+        if (
+            not isinstance(self.cohort_ids, tuple)
+            or self.n_cohorts != len(self.cohort_ids)
+            or self.n_cohorts < 2
+            or any(type(c) is not str or not c for c in self.cohort_ids)
+            or len(set(self.cohort_ids)) != len(self.cohort_ids)
+        ):
+            raise ValueError("Contradictory UtilityNoninferiorityResult cohort_ids (must be unique non-empty strings matching n_cohorts >= 2).")
         if not (
             isinstance(self.point_delta_exact, Fr)
             and isinstance(self.ci_low_exact, Fr)
@@ -1226,8 +1248,14 @@ class HypothesisHResult:
     def __post_init__(self) -> None:
         if type(self) is not HypothesisHResult:
             raise TypeError("HypothesisHResult subclasses are not permitted.")
-        if not isinstance(self.cohort_ids, tuple) or self.n_cohorts != len(self.cohort_ids) or self.n_cohorts < 2:
-            raise ValueError("Contradictory HypothesisHResult cohort count.")
+        if (
+            not isinstance(self.cohort_ids, tuple)
+            or self.n_cohorts != len(self.cohort_ids)
+            or self.n_cohorts < 2
+            or any(type(c) is not str or not c for c in self.cohort_ids)
+            or len(set(self.cohort_ids)) != len(self.cohort_ids)
+        ):
+            raise ValueError("Contradictory HypothesisHResult cohort_ids (must be unique non-empty strings matching n_cohorts >= 2).")
         if not (
             isinstance(self.regret_diff_ci_high_exact, Fr)
             and isinstance(self.min_relative_reduction_exact, Fr)
@@ -1565,11 +1593,30 @@ class HypothesisXResult:
             raise ValueError("Contradictory HypothesisXResult.is_constructed_only.")
         if self.prespecified_signs_committed != (self.prespecified_manifest_sha256 is not None):
             raise ValueError("Contradictory HypothesisXResult.prespecified_signs_committed.")
-        if self.n_row_wins_cohorts != len(self.row_wins_cohort_ids) or self.n_atom_wins_cohorts != len(self.atom_wins_cohort_ids):
-            raise ValueError("Contradictory HypothesisXResult cohort counts.")
+        if (
+            not isinstance(self.row_wins_cohort_ids, tuple)
+            or not isinstance(self.atom_wins_cohort_ids, tuple)
+            or self.n_row_wins_cohorts != len(self.row_wins_cohort_ids)
+            or self.n_atom_wins_cohorts != len(self.atom_wins_cohort_ids)
+            or self.n_row_wins_cohorts < 2
+            or self.n_atom_wins_cohorts < 2
+            or any(type(c) is not str or not c for c in self.row_wins_cohort_ids)
+            or any(type(c) is not str or not c for c in self.atom_wins_cohort_ids)
+            or len(set(self.row_wins_cohort_ids)) != len(self.row_wins_cohort_ids)
+            or len(set(self.atom_wins_cohort_ids)) != len(self.atom_wins_cohort_ids)
+        ):
+            raise ValueError("Contradictory HypothesisXResult cohort_ids (must be unique non-empty strings matching counts >= 2).")
         if self.evidence_kind == "native_regime_a":
             if set(self.row_wins_cohort_ids).intersection(set(self.atom_wins_cohort_ids)):
                 raise ValueError("Contradictory native_regime_a HypothesisXResult: overlapping cohort IDs.")
+        if self.family_disjointness_verified:
+            x_all_cids = set(self.row_wins_cohort_ids) | set(self.atom_wins_cohort_ids)
+            if (
+                not isinstance(self.cohort_family_digests, Mapping)
+                or set(self.cohort_family_digests.keys()) != x_all_cids
+                or any(type(v) is not str or not _SHA256_RE.match(v) for v in self.cohort_family_digests.values())
+            ):
+                raise ValueError("Contradictory HypothesisXResult family_disjointness_verified vs cohort_family_digests.")
         if not (
             isinstance(self.row_side_rel_saving_exact, Fr)
             and isinstance(self.atom_side_rel_saving_exact, Fr)
@@ -1967,11 +2014,12 @@ def evaluate_hypothesis_X_from_interventions(
             backend_trace_digest_sha256=iv.backend_trace_digest_sha256,
             cell_trace_digests_sha256=iv.cell_trace_digests_sha256,
             outcome_digest_sha256=w_r.outcome_digest_sha256,
+            ordered_batch_coords=getattr(iv, "ordered_batch_coords", ()),
         )
         if iv.execution_trace_digest_sha256 != expected_env:
             raise ValueError(
                 f"{expected_arm} intervention on {iv.cohort_id!r}: execution_trace_digest_sha256 does not match "
-                f"cell_trace_digests_sha256 envelope (per-cell trace digests tampered!)."
+                f"cell_trace_digests_sha256/ordered_batch_coords envelope (trace or wave order tampered!)."
             )
         # Cryptographically bind purchased_cells to outcome_digest_sha256 via ordered_batch_outcomes
         # (or verify blinded protected-split coordinate structure when outcomes_blinded=True)!
@@ -2098,6 +2146,12 @@ def evaluate_hypothesis_X_from_interventions(
             or w_r.regime != c_r.regime
             or w_r.timing_provenance != c_r.timing_provenance
             or w_r.backend_revision != c_r.backend_revision
+            or w_r.stage0_action != c_r.stage0_action
+            or w_r.final_action != c_r.final_action
+            or (w_r.n_tasks, w_r.n_families, w_r.n_candidates, w_r.tie_ranks)
+            != (c_r.n_tasks, c_r.n_families, c_r.n_candidates, c_r.tie_ranks)
+            or (w_r.delta_rational, w_r.eta_rational, w_r.b_cells, w_r.use_family_blocks)
+            != (c_r.delta_rational, c_r.eta_rational, c_r.b_cells, c_r.use_family_blocks)
             or w_r.ordered_task_manifest_sha256 != c_r.ordered_task_manifest_sha256
             or w_r.harness_roster_sha256 != c_r.harness_roster_sha256
             or w_r.p1_matrix_sha256 != c_r.p1_matrix_sha256
@@ -2123,6 +2177,15 @@ def evaluate_hypothesis_X_from_interventions(
             )
         ):
             raise ValueError(f"{expected_arm} intervention on {iv.cohort_id!r} warm/cold records do not match.")
+        rec_w_res = (w_r.post_p1_cache if w_r.post_p1_cache is not None else w_r.pre_p1_cache).estimated_task_residency
+        rec_c_res = (c_r.post_p1_cache if c_r.post_p1_cache is not None else c_r.pre_p1_cache).estimated_task_residency
+        if (
+            not math.isclose(float(iv.achieved_warm_residency), float(rec_w_res), rel_tol=1e-9, abs_tol=1e-9)
+            or not math.isclose(float(iv.achieved_cold_residency), float(rec_c_res), rel_tol=1e-9, abs_tol=1e-9)
+        ):
+            raise ValueError(
+                f"{expected_arm} intervention on {iv.cohort_id!r}: claimed achieved residency disagrees with sealed cache snapshots."
+            )
         if iv.achieved_warm_residency <= iv.achieved_cold_residency:
             raise ValueError(f"{expected_arm} intervention on {iv.cohort_id!r} lacks positive warm > cold residency contrast.")
         return auth_scores
@@ -2595,6 +2658,15 @@ def evaluate_confirmatory_preregistered_decision(bundle: ConfirmatoryStudyBundle
         reasons.append("same_matrix_X_missing_verified_intervention_receipts")
     if type(bundle.dev_screen_manifest_sha256) is not str or not _SHA256_RE.match(bundle.dev_screen_manifest_sha256):
         reasons.append("missing_or_invalid_dev_screen_manifest_sha256")
+    distinct_bf_cids = set(bf.cohort_ids)
+    if (
+        len(distinct_bf_cids) != len(bf.cohort_ids)
+        or len(set(ut.cohort_ids)) != len(ut.cohort_ids)
+        or len(set(hh.cohort_ids)) != len(hh.cohort_ids)
+        or len(set(xx.row_wins_cohort_ids)) != len(xx.row_wins_cohort_ids)
+        or len(set(xx.atom_wins_cohort_ids)) != len(xx.atom_wins_cohort_ids)
+    ):
+        reasons.append("duplicate_cohort_ids_in_study_receipts")
 
     conf_eligible = len(reasons) == 0
 
@@ -2607,7 +2679,7 @@ def evaluate_confirmatory_preregistered_decision(bundle: ConfirmatoryStudyBundle
         integrity_invariance_passed=bundle.integrity_invariance_passed,
         regime_b_utility_matched=ut.passed,
         dev_separation_and_proxy_passed=bundle.dev_separation_and_proxy_passed,
-        n_independent_cohorts=bf.n_cohorts,
+        n_independent_cohorts=len(distinct_bf_cids),
         constructed_only_X=xx.is_constructed_only,
         confirmatory_eligible=conf_eligible,
         extra_hold_reasons=reasons,

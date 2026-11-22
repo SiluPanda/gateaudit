@@ -419,25 +419,34 @@ def _canonicalize_value(
     """
     if val is None or type(val) in (bool, int, str):
         return [type(val).__name__, val]
-    if type(val) is float:
-        if math.isnan(val):
-            return ["float", "NaN"]
-        if math.isinf(val):
-            return ["float", "Inf" if val > 0 else "-Inf"]
-        return ["float", repr(val)]
     if type(val) is bytes:
         return ["bytes", hashlib.sha256(val).hexdigest()]
     if isinstance(val, types.CodeType):
         return _canonicalize_code(val, ref_ids, active, root_namespace)
-    if type(val) is tuple:
-        return ["tuple", [_canonicalize_value(x, ref_ids, active, root_namespace) for x in val]]
 
+    # Track object identity / aliasing for ALL container, function, and float objects (including
+    # float('nan'), tuple, and frozenset — since `y in [x]` and `a is b` observe object identity!).
     oid = id(val)
     if oid in active:
         return ["cycle", ref_ids[oid]]
     if oid in ref_ids:
         return ["alias", ref_ids[oid]]
 
+    if type(val) is float:
+        rid = len(ref_ids)
+        ref_ids[oid] = rid
+        if math.isnan(val):
+            return ["float", rid, "NaN"]
+        if math.isinf(val):
+            return ["float", rid, "Inf" if val > 0 else "-Inf"]
+        return ["float", rid, repr(val)]
+    if type(val) is tuple:
+        rid = len(ref_ids)
+        ref_ids[oid] = rid
+        active.add(oid)
+        out = ["tuple", rid, [_canonicalize_value(x, ref_ids, active, root_namespace) for x in val]]
+        active.remove(oid)
+        return out
     if type(val) is list:
         rid = len(ref_ids)
         ref_ids[oid] = rid
@@ -446,14 +455,20 @@ def _canonicalize_value(
         active.remove(oid)
         return out
     if type(val) is frozenset:
+        rid = len(ref_ids)
+        ref_ids[oid] = rid
+        active.add(oid)
         pairs = [
             (json.dumps(_canonicalize_value(x, dict(ref_ids), set(active), root_namespace), sort_keys=True), x)
             for x in val
         ]
         pairs.sort(key=lambda p: p[0])
         if any(pairs[i][0] == pairs[i + 1][0] for i in range(len(pairs) - 1)):
+            active.remove(oid)
             raise TypeError("Ambiguous equal-key objects in frozenset cannot be uniquely canonicalized.")
-        return ["frozenset", [_canonicalize_value(x, ref_ids, active, root_namespace) for _, x in pairs]]
+        items = [_canonicalize_value(x, ref_ids, active, root_namespace) for _, x in pairs]
+        active.remove(oid)
+        return ["frozenset", rid, items]
     if type(val) is set:
         rid = len(ref_ids)
         ref_ids[oid] = rid

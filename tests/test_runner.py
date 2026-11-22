@@ -826,3 +826,38 @@ def test_s1_r9_runner_entropy_protected_challenge_phase2_auth_hex_and_full_censu
     ):
         with pytest.raises(ValueError):
             replace(clean_iv, **bad_kw)
+
+    # S1-R16 M7 regressions:
+    #   a) Legitimate fixed_full_no_proxy residency intervention (audit_seed=None) MUST succeed cleanly!
+    full_iv = run_same_matrix_residency_intervention(
+        "dev_full_iv", dev_c[:3], 4, [0, 1, 2, 3], "fixed_full_no_proxy",
+        SimulatedServingBackend(zeros_3x4, zeros_3x4, cm),
+        harness_roster_sha256=ROSTER_SHA, b_cells=4, audit_seed=120,
+    )
+    assert full_iv.invariance_verified is True and full_iv.full_matrix_invariance_verified is True
+    assert full_iv.audit_seed is None
+
+    #   b) Protected test_normal intervention MUST withhold raw labels EVEN when blind_release_mode=False!
+    prot_iv_nb = run_same_matrix_residency_intervention(
+        "tn_nonblind", tn_tasks3, 4, [0, 1, 2, 3], "fixed_lazy_row",
+        SimulatedServingBackend(zeros_3x4, zeros_3x4, cm),
+        harness_roster_sha256=ROSTER_SHA, b_cells=4, audit_seed=120,
+        blind_release_mode=False, release_authorization=tn_auth,
+    )
+    assert prot_iv_nb.invariance_verified is True and prot_iv_nb.outcomes_blinded is True
+    assert prot_iv_nb.ordered_batch_outcomes == ()
+
+    #   c) Reversing blinded ordered_batch_coords MUST fail Merkle trace-envelope verification!
+    assert len(prot_iv.ordered_batch_coords) >= 2
+    with pytest.raises(ValueError, match="compute_intervention_trace_envelope_sha256"):
+        replace(prot_iv, ordered_batch_coords=tuple(reversed(prot_iv.ordered_batch_coords)))
+
+    #   d) Claimed achieved_warm/cold_residency MUST reconcile against sealed cache snapshots!
+    with pytest.raises(ValueError, match="disagrees with sealed cache snapshots"):
+        replace(clean_iv, achieved_warm_residency=0.51, achieved_cold_residency=0.11)
+
+    #   e) SealedCohortRecord MUST reject max_executed_batch > b_cells AND fabricated total_critical_path_ms!
+    with pytest.raises(ValueError, match="Impossible SealedCohortRecord physical counters"):
+        replace(clean_iv.warm_record, paid_waves=1, max_executed_batch=clean_iv.warm_record.paid_cells)
+    with pytest.raises(ValueError, match="Contradictory SealedCohortRecord simulated_model timing"):
+        replace(clean_iv.warm_record, total_critical_path_ms=1.0)

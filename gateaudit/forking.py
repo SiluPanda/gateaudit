@@ -219,6 +219,8 @@ class BranchExecutionTrace:
     has_unknown_summarizer_usage: bool = False
     summarizer_min_sent_prompt_tokens: int = 0
     shared_worker_leader: Optional[str] = None
+    prompt_token_counts: Tuple[int, ...] = ()
+    terminal_prompt_token_hash: Optional[str] = None
 
     @property
     def fork_replay_steps(self) -> int:
@@ -348,6 +350,7 @@ def _run_subgroup_tree(
     slot_cursor: List[int],
     all_builders: Optional[Dict[str, HarnessContextBuilder]] = None,
     task_timeout_s: Optional[float] = None,
+    prefix_prompt_counts: Tuple[int, ...] = (),
 ) -> None:
     """
     Execute a subgroup of harnesses sharing an identical prefix history & pre-advanced builders:
@@ -368,6 +371,7 @@ def _run_subgroup_tree(
     active_group: List[HarnessConfig] = list(subgroup)
     group_turns: List[Tuple[str, str, str, bool]] = list(prefix_turns)
     group_prompt_hashes: List[str] = list(prefix_prompt_hashes)
+    group_prompt_counts: List[int] = list(prefix_prompt_counts)
     group_comp_hashes: List[str] = list(prefix_comp_hashes)
     group_comp_counts: List[int] = list(prefix_comp_counts)
     group_asst_outputs: List[str] = list(prefix_assistant_outputs)
@@ -378,6 +382,7 @@ def _run_subgroup_tree(
             Tuple[HarnessConfig, ...],
             Tuple[Tuple[str, str, str, bool], ...],
             Tuple[str, ...],
+            Tuple[int, ...],
             Tuple[str, ...],
             Tuple[int, ...],
             Tuple[str, ...],
@@ -431,6 +436,7 @@ def _run_subgroup_tree(
     actual_replay_outputs: List[str] = []
     actual_replay_statuses: List[bool] = []
     term_reason = "agent_done"
+    term_prompt_hash: Optional[str] = None
 
     last_asst = [""]
     last_action = [""]
@@ -440,7 +446,7 @@ def _run_subgroup_tree(
         nonlocal active_group, run_llm_calls_issued, run_llm_calls_completed, run_llm_calls_failed
         nonlocal active_llm_started_ts, run_prompt_toks, run_comp_toks, run_kv_toks, run_llm_ms
         nonlocal replay_issued, replay_completed, replay_verified, replay_t_start, replay_t_end
-        nonlocal replay_mismatch_msg, term_reason, pending_live_action
+        nonlocal replay_mismatch_msg, term_reason, term_prompt_hash, pending_live_action
 
         # 1. Process outcome of previous step (verify BOTH structured step_ok AND tool output!)
         if step_idx > 1 and (step_idx - 1) <= n_prefix:
@@ -497,21 +503,24 @@ def _run_subgroup_tree(
             stay_group = buckets[buckets_order[0]]
             snap_turns = tuple(group_turns)
             snap_hashes = tuple(group_prompt_hashes)
+            snap_pcounts = tuple(group_prompt_counts)
             snap_chashes = tuple(group_comp_hashes)
             snap_ccounts = tuple(group_comp_counts)
             snap_asst = tuple(group_asst_outputs)
             for sig in buckets_order[1:]:
                 pending_forks.append(
-                    (tuple(buckets[sig]), snap_turns, snap_hashes, snap_chashes, snap_ccounts, snap_asst, step_idx)
+                    (tuple(buckets[sig]), snap_turns, snap_hashes, snap_pcounts, snap_chashes, snap_ccounts, snap_asst, step_idx)
                 )
             active_group = stay_group
 
         ref_rp = rps[active_group[0].name]
         if ref_rp.is_terminal:
             term_reason = ref_rp.terminal_reason or "step_limit_reached"
+            term_prompt_hash = _hash_tokens(ref_rp.token_ids)
             return None
 
         group_prompt_hashes.append(_hash_tokens(ref_rp.token_ids))
+        group_prompt_counts.append(len(ref_rp.token_ids))
         t_gen_start = time.perf_counter()
         with llm_lock:
             run_llm_calls_issued += 1
@@ -525,6 +534,17 @@ def _run_subgroup_tree(
                 top_p=active_group[0].top_p,
                 decode_seed=active_group[0].decode_seed,
             )
+            if type(resp) is not LLMResponse:
+                raise ValueError(f"LLM client must return LLMResponse, got {type(resp).__name__}.")
+            if resp.prompt_tokens < len(ref_rp.token_ids):
+                raise ValueError(
+                    f"LLM underbilled prompt tokens: reported prompt_tokens={resp.prompt_tokens} "
+                    f"< rendered prompt length {len(ref_rp.token_ids)}."
+                )
+            if resp.kv_cached_tokens > resp.prompt_tokens:
+                raise ValueError(
+                    f"LLM reported kv_cached_tokens={resp.kv_cached_tokens} > prompt_tokens={resp.prompt_tokens}."
+                )
         except BaseException:
             elapsed_fail_ms = (time.perf_counter() - t_gen_start) * 1000.0
             with llm_lock:
@@ -675,6 +695,7 @@ def _run_subgroup_tree(
             tool_outs_t = tuple(o for (_, _, o, _) in group_turns)
             statuses_t = tuple(st for (_, _, _, st) in group_turns)
     hashes_t = tuple(group_prompt_hashes)
+    pcounts_t = tuple(group_prompt_counts)
     comp_hashes_t = tuple(group_comp_hashes)
     comp_counts_t = tuple(group_comp_counts)
     asst_t = tuple(group_asst_outputs)
@@ -727,6 +748,8 @@ def _run_subgroup_tree(
         summarizer_calls_outstanding=lead_sum["outstanding"],
         has_unknown_summarizer_usage=lead_sum["has_unknown_usage"],
         summarizer_min_sent_prompt_tokens=lead_sum["min_sent_prompt_tokens"],
+        prompt_token_counts=pcounts_t,
+        terminal_prompt_token_hash=term_prompt_hash,
     )
 
     # Any followers that remained 100% identical to active_group[0] through termination reuse the logical trace
@@ -773,10 +796,12 @@ def _run_subgroup_tree(
             has_unknown_summarizer_usage=f_sum["has_unknown_usage"],
             summarizer_min_sent_prompt_tokens=f_sum["min_sent_prompt_tokens"],
             shared_worker_leader=active_group[0].name,
+            prompt_token_counts=pcounts_t,
+            terminal_prompt_token_hash=term_prompt_hash,
         )
 
     # Recurse sequentially onto every forked sibling subgroup with their LIVE preserved builders!
-    for child_group, c_turns, c_hashes, c_chashes, c_ccounts, c_asst, f_step in pending_forks:
+    for child_group, c_turns, c_hashes, c_pcounts, c_chashes, c_ccounts, c_asst, f_step in pending_forks:
         _run_subgroup_tree(
             pool=pool,
             task=task,
@@ -796,6 +821,7 @@ def _run_subgroup_tree(
             slot_cursor=slot_cursor,
             all_builders=run_builders,
             task_timeout_s=task_timeout_s,
+            prefix_prompt_counts=c_pcounts,
         )
 
 
@@ -995,7 +1021,8 @@ def _reconstruct_expected_fork_tree(
                 if idx < len(tr.prompt_token_hashes):
                     sig: Tuple[bool, Optional[str], Optional[str]] = (False, None, tr.prompt_token_hashes[idx])
                 else:
-                    sig = (True, tr.terminal_reason, None)
+                    # Match runtime line 489 EXACTLY: terminal buckets also partition by terminal prompt token IDs!
+                    sig = (True, tr.terminal_reason, tr.terminal_prompt_token_hash)
                 if sig not in buckets:
                     buckets_order.append(sig)
                     buckets[sig] = []
@@ -1305,15 +1332,32 @@ def verify_fork_equivalence(
                         inconclusive.append(
                             f"{name} ({side_lbl}): terminal_reason='agent_done' requires n_generations={n_act + 1}, got {n_gen}"
                         )
+                    if tr_s.terminal_prompt_token_hash is not None:
+                        inconclusive.append(
+                            f"{name} ({side_lbl}): terminal_reason='agent_done' cannot carry terminal_prompt_token_hash"
+                        )
                 elif tr_s.terminal_reason in ("step_limit_reached", "context_overflow", "compaction_overflow"):
                     if n_gen != n_act:
                         inconclusive.append(
                             f"{name} ({side_lbl}): terminal_reason={tr_s.terminal_reason!r} requires n_generations={n_act}, got {n_gen}"
                         )
+                    if type(tr_s.terminal_prompt_token_hash) is not str or not _sha256_pat.match(tr_s.terminal_prompt_token_hash):
+                        inconclusive.append(
+                            f"{name} ({side_lbl}): terminal_reason={tr_s.terminal_reason!r} requires valid 64-hex terminal_prompt_token_hash"
+                        )
                 else:
                     inconclusive.append(f"{name} ({side_lbl}): unexpected terminal_reason={tr_s.terminal_reason!r} for ok trace")
 
-                # Anchor per-branch physical LLM counters against recorded live generations!
+                if (
+                    len(tr_s.prompt_token_counts) != n_gen
+                    or any(type(c) is not int or c < 1 for c in tr_s.prompt_token_counts)
+                ):
+                    inconclusive.append(
+                        f"{name} ({side_lbl}): incomplete or invalid prompt_token_counts "
+                        f"(len={len(tr_s.prompt_token_counts)} vs outputs={n_gen})"
+                    )
+
+                # Anchor per-branch physical LLM counters AND billed token totals against recorded live generations!
                 lc_vals = (
                     tr_s.llm_calls_attributed,
                     tr_s.llm_calls_issued,
@@ -1325,8 +1369,10 @@ def verify_fork_equivalence(
                     inconclusive.append(f"{name} ({side_lbl}): invalid negative/non-int LLM call counters {lc_vals!r}")
                 else:
                     if side_lbl == "indep":
+                        prefix_gens = 0
                         exp_live_llm = n_gen
                     elif tr_s.shared_worker_leader is not None:
+                        prefix_gens = n_gen
                         exp_live_llm = 0
                     else:
                         prefix_gens = 0 if tr_s.fork_step is None else (tr_s.fork_step - 1)
@@ -1344,6 +1390,23 @@ def verify_fork_equivalence(
                             f"completed={tr_s.llm_calls_completed}, failed={tr_s.llm_calls_failed}, "
                             f"outstanding={tr_s.llm_calls_outstanding}; expected live={exp_live_llm})"
                         )
+                    elif len(tr_s.prompt_token_counts) == n_gen and len(tr_s.completion_token_counts) == n_gen:
+                        min_live_p = sum(tr_s.prompt_token_counts[prefix_gens:]) if exp_live_llm > 0 else 0
+                        exp_live_c = sum(tr_s.completion_token_counts[prefix_gens:]) if exp_live_llm > 0 else 0
+                        if (
+                            type(tr_s.prompt_tokens_total) is not int
+                            or type(tr_s.completion_tokens_total) is not int
+                            or type(tr_s.kv_cached_tokens_total) is not int
+                            or tr_s.prompt_tokens_total < min_live_p
+                            or (exp_live_llm == 0 and tr_s.prompt_tokens_total != 0)
+                            or tr_s.completion_tokens_total != exp_live_c
+                            or not (0 <= tr_s.kv_cached_tokens_total <= tr_s.prompt_tokens_total)
+                        ):
+                            inconclusive.append(
+                                f"{name} ({side_lbl}): invalid/underbilled LLM token totals "
+                                f"(prompt={tr_s.prompt_tokens_total} vs min={min_live_p}, "
+                                f"comp={tr_s.completion_tokens_total} vs exp={exp_live_c}, kv={tr_s.kv_cached_tokens_total})"
+                            )
                 if (
                     tr_s.summarizer_calls != tr_s.summarizer_calls_issued
                     or tr_s.summarizer_calls_failed != 0
@@ -1357,6 +1420,10 @@ def verify_fork_equivalence(
 
             if ti.terminal_reason != tf.terminal_reason:
                 mismatches.append(f"{name}: terminal_reason {ti.terminal_reason} != {tf.terminal_reason}")
+            if ti.terminal_prompt_token_hash != tf.terminal_prompt_token_hash:
+                mismatches.append(f"{name}: terminal_prompt_token_hash differs")
+            if ti.prompt_token_counts != tf.prompt_token_counts:
+                mismatches.append(f"{name}: prompt_token_counts differ")
             if _logical_compaction_signature(ti.compaction_events) != _logical_compaction_signature(tf.compaction_events):
                 mismatches.append(f"{name}: logical compaction_events differ")
             if (

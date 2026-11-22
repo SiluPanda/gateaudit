@@ -532,6 +532,45 @@ def test_s1_r9_roster_hash_step_status_replay_completion_tokens_and_late_branch_
             )
             assert rep_llm.verdict == "inconclusive" and rep_llm.equivalent is False
 
+        # S1-R16 M5 regressions:
+        #   l) Genuine C2 terminal context_overflow fork on frozen roster MUST certify "equivalent"
+        #      (terminal_prompt_token_hash preserves runtime terminal-bucket partitioning)!
+        from gateaudit.harnesses import make_default_full_harnesses
+        frozen_roster = make_default_full_harnesses()
+        def _overflow_policy(ids, prompt, seed):
+            n_done = prompt.count("MARK_DONE")
+            return "take turn", ("print('x' * 35000)" if n_done == 4 else "print('MARK_DONE')")
+        sm_c3 = {frozen_roster[-1].name: make_mock_test_summarizer(tok)}
+        ind_ov = run_independent_full_task(
+            pool, task, frozen_roster, tok, MockDeterministicLLM(_overflow_policy),
+            summarizers=sm_c3, experiment_prefix="r16_ov_i",
+        )
+        frk_ov = run_forked_full_task(
+            pool, task, frozen_roster, tok, MockDeterministicLLM(_overflow_policy),
+            summarizers=sm_c3, experiment_prefix="r16_ov_f",
+        )
+        rep_ov = verify_fork_equivalence(ind_ov, frk_ov)
+        assert rep_ov.verdict == "equivalent" and rep_ov.equivalent is True
+        assert frk_ov.traces["C2_observation_masking"].fork_step == 6
+        assert frk_ov.traces["C2_observation_masking"].fork_replay_verified == 5
+
+        #   m) LLM client underbilling prompt_tokens=0 on a nonempty rendered prompt MUST fail closed!
+        class UnderbillPromptLLM(MockDeterministicLLM):
+            def generate_from_token_ids(self, *args, **kw):
+                r = super().generate_from_token_ids(*args, **kw)
+                return dataclasses.replace(r, prompt_tokens=0, kv_cached_tokens=0)
+
+        with pytest.raises(ForkExecutionError, match="underbilled prompt tokens"):
+            run_independent_full_task(
+                pool, task, h_pair, tok, UnderbillPromptLLM(lambda ids, p, s: ("done", None)),
+                experiment_prefix="r16_ub_i",
+            )
+        #   And hand-edited zero prompt_tokens_total on an ok trace with live calls MUST NOT certify equivalent!
+        c0_zero_pt = dataclasses.replace(frk_rep_ok.traces["C0"], prompt_tokens_total=0, kv_cached_tokens_total=0)
+        assert verify_fork_equivalence(
+            ind_rep_ok, dataclasses.replace(frk_rep_ok, traces={**frk_rep_ok.traces, "C0": c0_zero_pt})
+        ).verdict == "inconclusive"
+
         #    c) Timed-out prefix replay MUST NOT copy unexecuted expected prefix outputs/statuses!
         class TimeoutFirstReplayWrapper:
             def __init__(self, inner):

@@ -333,3 +333,31 @@ def test_s1_r9_exact_fraction_validation_and_pricing():
     )
     assert tm_a.canonical_law_sha256 == tm_b.canonical_law_sha256
     assert tm_a.cheap_pattern_probs == tm_b.cheap_pattern_probs
+
+    # 6. S1-R16 M6 regressions:
+    #    a) Direct ConditionalBitTransitionModel rejects exact positive Fr(1, 10**400) underflowing to 0.0!
+    tiny_fr = Fr(1, 10**400)
+    dist_tiny_fr = ((pats2[0], tiny_fr), (pats2[1], Fr(1, 3)), (pats2[2], Fr(1, 3)), (pats2[3], Fr(1, 3) - tiny_fr))
+    with pytest.raises(ValueError, match="underflows to 0.0"):
+        ConditionalBitTransitionModel(
+            M=2, n_dev_tasks=4, transitions={u: dist_a for u in pats2},
+            cheap_pattern_probs=dist_tiny_fr, dev_family_blocks=(), dev_fingerprint_sha256="a" * 64,
+        )
+    with pytest.raises(ValueError, match="underflows to 0.0"):
+        ConditionalBitTransitionModel(
+            M=2, n_dev_tasks=4, transitions={u: dist_tiny_fr for u in pats2},
+            cheap_pattern_probs=dist_a, dev_family_blocks=(), dev_fingerprint_sha256="a" * 64,
+        )
+    #    b) Direct ConditionalBitTransitionModel rejects non-64-hex dev_fingerprint_sha256 AND
+    #       dev_family_blocks row count contradicting n_dev_tasks!
+    with pytest.raises(ValueError, match="64-hex"):
+        ConditionalBitTransitionModel(
+            M=2, n_dev_tasks=3, transitions={u: dist_a for u in pats2},
+            cheap_pattern_probs=dist_a, dev_family_blocks=(), dev_fingerprint_sha256="not-a-sha256",
+        )
+    blk3 = (((0, 0), (1, 1)), ((0, 0), (1, 1)), ((0, 0), (1, 1)))
+    with pytest.raises(ValueError, match="Contradictory dev_family_blocks"):
+        ConditionalBitTransitionModel(
+            M=2, n_dev_tasks=1, transitions={u: dist_a for u in pats2},
+            cheap_pattern_probs=dist_a, dev_family_blocks=(blk3, blk3), dev_fingerprint_sha256="a" * 64,
+        )

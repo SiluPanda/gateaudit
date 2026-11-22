@@ -20,9 +20,12 @@ import hashlib
 import json
 import math
 import random
+import re
 import time
 from types import MappingProxyType
-from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
+from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple, Union
+
+_SHA256_RE = re.compile(r"\A[0-9a-f]{64}\Z")
 
 from gateaudit.certifier import (
     _is_strict_binary,
@@ -313,7 +316,7 @@ def _validate_bitvector(row: Any, M: int, label: str) -> Tuple[int, ...]:
 
 
 def _normalize_and_validate_cdf_dist(
-    probs_by_pat: Mapping[Tuple[int, ...], float],
+    probs_by_pat: Mapping[Tuple[int, ...], Union[float, Fr]],
     all_pats: Tuple[Tuple[int, ...], ...],
     label: str,
     *,
@@ -322,17 +325,30 @@ def _normalize_and_validate_cdf_dist(
 ) -> Tuple[Tuple[Tuple[int, ...], float], ...]:
     """
     Order-invariantly normalize a discrete distribution over `all_pats` via exact rational summation
-    and verify every positive bin is strictly reachable by `rng.random()` in float64 `[0.0, 1.0)`.
+    and verify every exact-positive bin is strictly reachable by `rng.random()` in float64 `[0.0, 1.0)`.
     """
     # Exact Fr sum is associative and 100% independent of caller input ordering!
-    tot_fr = sum((Fr(probs_by_pat[v]) for v in all_pats), Fr(0))
+    exact_by_pat: Dict[Tuple[int, ...], Fr] = {
+        v: (probs_by_pat[v] if isinstance(probs_by_pat[v], Fr) else Fr(probs_by_pat[v]))
+        for v in all_pats
+    }
+    tot_fr = sum(exact_by_pat.values(), Fr(0))
     if tot_fr <= 0:
         raise ValueError(f"{label} probabilities must sum to a positive total, got 0.")
     if require_unit_sum:
         tot_f = float(tot_fr)
         if not math.isfinite(tot_f) or abs(tot_f - 1.0) > 1e-6:
             raise ValueError(f"{label} probabilities must sum to 1.0, got {tot_f}.")
-    norm_dist = tuple((v, float(Fr(probs_by_pat[v]) / tot_fr)) for v in all_pats)
+    norm_dist_list: List[Tuple[Tuple[int, ...], float]] = []
+    for v in all_pats:
+        p_ex = exact_by_pat[v]
+        p_f = float(p_ex / tot_fr)
+        if p_ex > 0 and p_f <= 0.0:
+            raise ValueError(
+                f"{label}[{v}] positive probability {p_ex} underflows to 0.0 in float64 (unsampleable)."
+            )
+        norm_dist_list.append((v, p_f))
+    norm_dist = tuple(norm_dist_list)
     pos_indices = [idx for idx, (_, p) in enumerate(norm_dist) if p > 0.0]
     if not pos_indices:
         raise ValueError(f"{label} has no positive probability mass.")
@@ -390,8 +406,8 @@ class ConditionalBitTransitionModel:
         all_pats_set = set(all_pats)
         if not _is_strict_int(self.n_dev_tasks) or self.n_dev_tasks < 1:
             raise ValueError(f"n_dev_tasks must be positive strict int, got {self.n_dev_tasks!r}.")
-        if type(self.dev_fingerprint_sha256) is not str or not self.dev_fingerprint_sha256:
-            raise ValueError("dev_fingerprint_sha256 must be non-empty strict str.")
+        if type(self.dev_fingerprint_sha256) is not str or not _SHA256_RE.match(self.dev_fingerprint_sha256):
+            raise ValueError("dev_fingerprint_sha256 must be a valid lowercase 64-hex SHA-256 string.")
         if not isinstance(self.transitions, Mapping):
             raise ValueError("transitions must be a Mapping.")
 
@@ -407,7 +423,7 @@ class ConditionalBitTransitionModel:
             if isinstance(raw_dist, (str, bytes)):
                 raise ValueError(f"transitions[{u}] must be a sequence of (target, prob) pairs.")
             dist_items = tuple(raw_dist)
-            seen_targets: Dict[Tuple[int, ...], float] = {}
+            seen_targets: Dict[Tuple[int, ...], Fr] = {}
             for item in dist_items:
                 if not isinstance(item, (tuple, list)) or len(item) != 2:
                     raise ValueError(f"transitions[{u}] entries must be (target, prob) pairs.")
@@ -415,7 +431,7 @@ class ConditionalBitTransitionModel:
                 tv = _validate_bitvector(target, self.M, f"transitions[{u}] target")
                 if tv in seen_targets:
                     raise ValueError(f"Duplicate target {tv} in transitions[{u}].")
-                pf = _validate_finite_nonneg(prob, f"transitions[{u}][{tv}] prob")
+                pf = _validate_exact_nonneg_fr(prob, f"transitions[{u}][{tv}] prob")
                 seen_targets[tv] = pf
             if set(seen_targets.keys()) != all_pats_set:
                 raise ValueError(f"transitions[{u}] must cover the complete {{0, 1}}^{self.M} target support.")
@@ -427,7 +443,7 @@ class ConditionalBitTransitionModel:
         if isinstance(self.cheap_pattern_probs, (str, bytes)):
             raise ValueError("cheap_pattern_probs must be a sequence of (pattern, prob) pairs.")
         raw_cp = tuple(self.cheap_pattern_probs)
-        seen_cp: Dict[Tuple[int, ...], float] = {}
+        seen_cp: Dict[Tuple[int, ...], Fr] = {}
         for item in raw_cp:
             if not isinstance(item, (tuple, list)) or len(item) != 2:
                 raise ValueError("cheap_pattern_probs entries must be (pattern, prob) pairs.")
@@ -435,7 +451,7 @@ class ConditionalBitTransitionModel:
             pv = _validate_bitvector(pat, self.M, "cheap_pattern_probs key")
             if pv in seen_cp:
                 raise ValueError(f"Duplicate pattern {pv} in cheap_pattern_probs.")
-            pf = _validate_finite_nonneg(prob, "cheap_pattern_probs val")
+            pf = _validate_exact_nonneg_fr(prob, "cheap_pattern_probs val")
             seen_cp[pv] = pf
         if set(seen_cp.keys()) != all_pats_set:
             raise ValueError(f"cheap_pattern_probs must cover the complete {{0, 1}}^{self.M} support.")
@@ -462,6 +478,11 @@ class ConditionalBitTransitionModel:
                 f_row = _validate_bitvector(pair[1], self.M, f"dev_family_blocks[{b_idx}][{r_idx}].full")
                 clean_blk.append((c_row, f_row))
             frozen_blocks.append(tuple(clean_blk))
+        if frozen_blocks and sum(len(blk) for blk in frozen_blocks) != self.n_dev_tasks:
+            raise ValueError(
+                f"Contradictory dev_family_blocks: {sum(len(blk) for blk in frozen_blocks)} rows "
+                f"disagrees with n_dev_tasks={self.n_dev_tasks}."
+            )
 
         # Deeply freeze EVERY container so post-construction mutation is impossible!
         object.__setattr__(self, "transitions", MappingProxyType(frozen_trans))
