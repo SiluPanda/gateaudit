@@ -280,6 +280,55 @@ def _has_overridden_builtin_collation(conn: sqlite3.Connection) -> bool:
 
 
 _LRU_CACHE_WRAPPER_TYPE = type(functools.lru_cache(maxsize=1)(lambda: None))
+_LOCK_TYPE = type(threading.Lock())
+_RLOCK_TYPE = type(threading.RLock())
+_ALL_READABLE_SQLITE_PRAGMAS: Tuple[str, ...] = (
+    "analysis_limit",
+    "application_id",
+    "auto_vacuum",
+    "automatic_index",
+    "busy_timeout",
+    "cache_size",
+    "cache_spill",
+    "cell_size_check",
+    "checkpoint_fullfsync",
+    "count_changes",
+    "data_version",
+    "default_cache_size",
+    "empty_result_callbacks",
+    "encoding",
+    "foreign_keys",
+    "freelist_count",
+    "full_column_names",
+    "fullfsync",
+    "hard_heap_limit",
+    "ignore_check_constraints",
+    "journal_mode",
+    "journal_size_limit",
+    "legacy_alter_table",
+    "lock_proxy_file",
+    "locking_mode",
+    "max_page_count",
+    "mmap_size",
+    "page_count",
+    "page_size",
+    "query_only",
+    "read_uncommitted",
+    "recursive_triggers",
+    "reverse_unordered_selects",
+    "schema_version",
+    "secure_delete",
+    "short_column_names",
+    "soft_heap_limit",
+    "synchronous",
+    "temp_store",
+    "temp_store_directory",
+    "threads",
+    "trusted_schema",
+    "user_version",
+    "wal_autocheckpoint",
+    "writable_schema",
+)
 
 
 def _deep_process_globals_digest(
@@ -464,24 +513,51 @@ def _deep_process_globals_digest(
                 h.update(obj.typecode.encode("ascii"))
                 h.update(len(b_arr).to_bytes(4, "little"))
                 h.update(b_arr)
+                h.update(obj.__sizeof__().to_bytes(8, "little"))
                 if t is not array.array:
                     _push_instance_state(obj, t, stack)
             elif lsw_cls is not None and isinstance(obj, lsw_cls):
                 h.update(b"W")
             elif isinstance(obj, sqlite3.Connection):
                 h.update(b"SQLC")
+                _c_saved_rf = None
+                _c_saved_tf = str
+                _c_in_tx = False
+                _c_defer_fk: Optional[int] = None
+                _c_restored_factories = False
                 try:
+                    _c_in_tx = bool(obj.in_transaction)
+                    _c_saved_rf = obj.row_factory
+                    _c_saved_tf = obj.text_factory
                     h.update(int(obj.total_changes).to_bytes(8, "little", signed=True))
-                    h.update(b"1" if obj.in_transaction else b"0")
+                    h.update(b"1" if _c_in_tx else b"0")
                     iso_s = str(obj.isolation_level).encode("utf-8", "surrogatepass")
                     h.update(len(iso_s).to_bytes(4, "little"))
                     h.update(iso_s)
-                    stack.append(obj.row_factory)
-                    stack.append(obj.text_factory)
+                    stack.append(_c_saved_rf)
+                    stack.append(_c_saved_tf)
                     stack.append(getattr(obj, "autocommit", None))
-                    for _pr_c in ("data_version", "schema_version", "user_version", "page_count", "freelist_count"):
-                        rows_c = obj.execute(f"PRAGMA main.{_pr_c}").fetchall()
-                        stack.append(tuple(rows_c))
+                    obj.row_factory = None
+                    obj.text_factory = str
+                    _c_restored_factories = True
+                    _df_row = obj.execute("PRAGMA defer_foreign_keys").fetchone()
+                    if _df_row is None:
+                        if out_opaque is not None:
+                            out_opaque.append("sqlite3.Connection_pragma_ignored")
+                    else:
+                        _c_defer_fk = int(_df_row[0])
+                        h.update(_c_defer_fk.to_bytes(4, "little", signed=True))
+                    for _sch_c in ("main", "temp"):
+                        for _pr_c in _ALL_READABLE_SQLITE_PRAGMAS:
+                            rows_c = obj.execute(f"PRAGMA {_sch_c}.{_pr_c}").fetchall()
+                            stack.append(tuple(rows_c))
+                    _like_row = obj.execute("SELECT ('a' LIKE 'A')").fetchone()
+                    stack.append(_like_row)
+                    for _cat_c in _SQLITE_LIMIT_CATEGORIES:
+                        h.update(int(obj.getlimit(_cat_c)).to_bytes(8, "little", signed=True))
+                    if hasattr(obj, "getconfig"):
+                        for _op_c in _SQLITE_DBCONFIG_OPS:
+                            h.update(b"1" if obj.getconfig(_op_c) else b"0")
                     stack.append(
                         tuple(
                             obj.execute(
@@ -489,10 +565,29 @@ def _deep_process_globals_digest(
                             ).fetchall()
                         )
                     )
+                    stack.append(
+                        tuple(
+                            obj.execute(
+                                "SELECT rowid, rootpage, type, name, tbl_name, sql FROM sqlite_temp_master ORDER BY rowid"
+                            ).fetchall()
+                        )
+                    )
                 except Exception:
                     h.update(b"ERR")
                     if out_opaque is not None:
                         out_opaque.append("sqlite3.Connection_unreadable")
+                finally:
+                    if _c_restored_factories:
+                        try:
+                            obj.row_factory = _c_saved_rf
+                            obj.text_factory = _c_saved_tf
+                        except Exception:
+                            pass
+                    if (not _c_in_tx) and _c_defer_fk == 1:
+                        try:
+                            obj.execute("PRAGMA defer_foreign_keys = ON")
+                        except Exception:
+                            pass
                 _push_instance_state(obj, t, stack)
             elif isinstance(obj, sqlite3.Cursor):
                 # A live C sqlite3.Cursor holds opaque sqlite3_stmt row-pointer state that cannot
@@ -746,6 +841,38 @@ def _deep_process_globals_digest(
             elif isinstance(obj, complex):
                 h.update(b"CX")
                 stack.append((obj.real, obj.imag))
+            elif isinstance(obj, decimal.Decimal):
+                h.update(b"DEC")
+                stack.append(obj.as_tuple())
+                if t is not decimal.Decimal:
+                    _push_instance_state(obj, t, stack)
+            elif isinstance(obj, io.StringIO):
+                h.update(b"SIO")
+                h.update(b"1" if obj.closed else b"0")
+                if not obj.closed:
+                    h.update(int(obj.tell()).to_bytes(8, "little", signed=True))
+                    stack.append(obj.getvalue())
+                if t is not io.StringIO:
+                    _push_instance_state(obj, t, stack)
+            elif isinstance(obj, io.BytesIO):
+                h.update(b"BIO")
+                h.update(b"1" if obj.closed else b"0")
+                if not obj.closed:
+                    h.update(int(obj.tell()).to_bytes(8, "little", signed=True))
+                    stack.append(obj.getvalue())
+                if t is not io.BytesIO:
+                    _push_instance_state(obj, t, stack)
+            elif isinstance(obj, _LOCK_TYPE):
+                h.update(b"LCK")
+                h.update(b"1" if obj.locked() else b"0")
+            elif isinstance(obj, _RLOCK_TYPE):
+                h.update(b"RLK")
+                try:
+                    _r_rep = repr(obj).split(" at 0x", 1)[0].encode("utf-8", "surrogatepass")
+                    h.update(len(_r_rep).to_bytes(4, "little"))
+                    h.update(_r_rep)
+                except Exception:
+                    pass
             elif isinstance(obj, decimal.Context):
                 h.update(b"DCX")
                 stack.append((
@@ -858,6 +985,7 @@ def _snapshot_stdio_and_sqlite_process_state() -> Tuple[Any, ...]:
         (
             id(s),
             type(s),
+            getattr(s, "closed", None),
             getattr(s, "encoding", None),
             getattr(s, "errors", None),
             getattr(s, "newlines", None),
@@ -898,6 +1026,16 @@ def _snapshot_stdio_and_sqlite_process_state() -> Tuple[Any, ...]:
             cv_val_rep = (type(cv_val), id(cv_val))
         cv_items.append((cv_var.name, id(cv_var), cv_val_rep))
     cv_items.sort(key=lambda x: (x[0], x[1]))
+    mon_api_s = getattr(sys, "monitoring", None)
+    mon_slots_snap: Tuple[Any, ...] = ()
+    if mon_api_s is not None:
+        _ms_list: List[Tuple[int, Any, Any]] = []
+        for _tid_s in range(6):
+            try:
+                _ms_list.append((_tid_s, mon_api_s.get_tool(_tid_s), mon_api_s.get_events(_tid_s)))
+            except Exception:
+                _ms_list.append((_tid_s, "err", "err"))
+        mon_slots_snap = tuple(_ms_list)
     hooks_snap = (
         id(sys.gettrace()),
         id(sys.getprofile()),
@@ -913,6 +1051,7 @@ def _snapshot_stdio_and_sqlite_process_state() -> Tuple[Any, ...]:
         atexit._ncallbacks(),
         sys.get_coroutine_origin_tracking_depth(),
         tuple(id(x) for x in sys.get_asyncgen_hooks()),
+        mon_slots_snap,
         dec_snap,
         tuple(cv_items),
     )
@@ -2078,8 +2217,14 @@ class LocalSQLiteWorld:
                     if depth > 4:
                         return
                     cid = id(c_obj)
-                    if cid in _UNBOUND_SET_MUTATOR_IDS or cid in _UNBOUND_CURSOR_OP_IDS:
+                    if cid in _UNBOUND_SET_MUTATOR_IDS:
                         self._process_set_mutated = True
+                    elif cid in _UNBOUND_CURSOR_OP_IDS:
+                        # In Python 3.12 PEP 669 CALL events, `cur.fetchone()` dispatches the unbound
+                        # MethodDescriptor `sqlite3.Cursor.fetchone` with `arg0 = cur`. Allow reads on
+                        # THIS world's own `self.conn` (e.g. `api_get`), while trapping any foreign cursor!
+                        if not (isinstance(target_arg, sqlite3.Cursor) and getattr(target_arg, "connection", None) is self.conn):
+                            self._process_set_mutated = True
                     elif cid in _UNBOUND_SQLITE_HOOK_IDS:
                         self._sqlite_hook_registered = True
                     elif isinstance(c_obj, (types.BuiltinMethodType, types.MethodType)):
@@ -2201,12 +2346,16 @@ class LocalSQLiteWorld:
         complete = True
         try:
             xinfo = conn.execute(f"PRAGMA {scope_name}.table_xinfo({quoted_tbl})").fetchall()
-            col_names_lower = {str(r[1]).lower() for r in xinfo}
-            rid_alias: Optional[str] = None
-            for cand in ("_rowid_", "oid", "rowid"):
-                if cand not in col_names_lower:
-                    rid_alias = cand
-                    break
+            if not xinfo:
+                complete = False
+                rid_alias = None
+            else:
+                col_names_lower = {str(r[1]).lower() for r in xinfo}
+                rid_alias = None
+                for cand in ("_rowid_", "oid", "rowid"):
+                    if cand not in col_names_lower:
+                        rid_alias = cand
+                        break
         except sqlite3.Error:
             rid_alias = None
             complete = False
@@ -2229,31 +2378,54 @@ class LocalSQLiteWorld:
         assert self.conn is not None
         # Sample in_transaction, defer_foreign_keys, and last DML counters FIRST (BEFORE any SELECT!),
         # because SQLite resets PRAGMA defer_foreign_keys=1 at the end of an implicit transaction
-        # outside explicit BEGIN; restore it in finally so state_digest_with_kind() is side-effect-free!
+        # outside explicit BEGIN; restore it AND any custom row_factory/text_factory in finally so
+        # state_digest_with_kind() is side-effect-free and never crashes on dict row_factory or SQLITE_IGNORE!
         sql_complete = True
         in_tx = bool(self.conn.in_transaction)
         conn_total_changes = int(self.conn.total_changes)
+        saved_rf = self.conn.row_factory
+        saved_tf = self.conn.text_factory
+        if saved_rf is not None or saved_tf is not str:
+            sql_complete = False
         defer_fk_val: Optional[int] = None
-        try:
-            defer_fk_val = int(self.conn.execute("PRAGMA defer_foreign_keys").fetchone()[0])
-        except sqlite3.Error:
-            sql_complete = False
-        try:
-            last_rowid, last_changes = self.conn.execute("SELECT last_insert_rowid(), changes()").fetchone()
-        except sqlite3.Error:
-            last_rowid, last_changes = None, None
-            sql_complete = False
+        last_rowid: Any = None
+        last_changes: Any = None
         committed_disk_snapshot: Any = None
+        unexpected_attached_dbs: List[Tuple[str, str]] = []
+        kv_rows: List[Any] = []
+        prot_rows: List[Any] = []
+        schema_rows: List[Any] = []
+        temp_schema_rows: List[Any] = []
+        sqlite_pragmas: List[Any] = []
+        extra_tables: List[Any] = []
         try:
+            self.conn.row_factory = None
+            self.conn.text_factory = str
+            try:
+                _df_row = self.conn.execute("PRAGMA defer_foreign_keys").fetchone()
+                if _df_row is None or len(_df_row) < 1:
+                    sql_complete = False
+                else:
+                    defer_fk_val = int(_df_row[0])
+            except (sqlite3.Error, TypeError, ValueError, KeyError, IndexError):
+                sql_complete = False
+            try:
+                _lr_row = self.conn.execute("SELECT last_insert_rowid(), changes()").fetchone()
+                if _lr_row is None or len(_lr_row) < 2:
+                    sql_complete = False
+                else:
+                    last_rowid, last_changes = _lr_row[0], _lr_row[1]
+            except (sqlite3.Error, TypeError, ValueError, KeyError, IndexError):
+                sql_complete = False
             # Dump main.kv_store and main.protected_audit with hidden _rowid_ AND ALL columns
             # (capturing rowid changes AND ALTER TABLE ADD COLUMN extensions under TEMP shadowing).
             try:
                 kv_rows, kv_ok = self._dump_sqlite_table_rows(self.conn, "main", "kv_store")
-            except sqlite3.Error:
+            except (sqlite3.Error, TypeError, ValueError, KeyError, IndexError):
                 kv_rows, kv_ok = [], False
             try:
                 prot_rows, prot_ok = self._dump_sqlite_table_rows(self.conn, "main", "protected_audit")
-            except sqlite3.Error:
+            except (sqlite3.Error, TypeError, ValueError, KeyError, IndexError):
                 prot_rows, prot_ok = [], False
             if not (kv_ok and prot_ok):
                 sql_complete = False
@@ -2261,65 +2433,18 @@ class LocalSQLiteWorld:
                 schema_rows_raw = self.conn.execute(
                     "SELECT rowid, rootpage, type, name, tbl_name, sql FROM sqlite_master ORDER BY rowid"
                 ).fetchall()
-            except sqlite3.Error:
+            except (sqlite3.Error, TypeError, ValueError, KeyError, IndexError):
                 schema_rows_raw = []
                 sql_complete = False
             try:
                 temp_schema_rows_raw = self.conn.execute(
                     "SELECT rowid, rootpage, type, name, tbl_name, sql FROM sqlite_temp_master ORDER BY rowid"
                 ).fetchall()
-            except sqlite3.Error:
+            except (sqlite3.Error, TypeError, ValueError, KeyError, IndexError):
                 temp_schema_rows_raw = []
                 sql_complete = False
             schema_rows = [[self._canon_sql_val(v) for v in row] for row in schema_rows_raw]
             temp_schema_rows = [[self._canon_sql_val(v) for v in row] for row in temp_schema_rows_raw]
-            _ALL_READABLE_SQLITE_PRAGMAS = (
-                "analysis_limit",
-                "application_id",
-                "auto_vacuum",
-                "automatic_index",
-                "busy_timeout",
-                "cache_size",
-                "cache_spill",
-                "cell_size_check",
-                "checkpoint_fullfsync",
-                "count_changes",
-                "data_version",
-                "default_cache_size",
-                "empty_result_callbacks",
-                "encoding",
-                "foreign_keys",
-                "freelist_count",
-                "full_column_names",
-                "fullfsync",
-                "hard_heap_limit",
-                "ignore_check_constraints",
-                "journal_mode",
-                "journal_size_limit",
-                "legacy_alter_table",
-                "lock_proxy_file",
-                "locking_mode",
-                "max_page_count",
-                "mmap_size",
-                "page_count",
-                "page_size",
-                "query_only",
-                "read_uncommitted",
-                "recursive_triggers",
-                "reverse_unordered_selects",
-                "schema_version",
-                "secure_delete",
-                "short_column_names",
-                "soft_heap_limit",
-                "synchronous",
-                "temp_store",
-                "temp_store_directory",
-                "threads",
-                "trusted_schema",
-                "user_version",
-                "wal_autocheckpoint",
-                "writable_schema",
-            )
             pragma_vals_list: List[Any] = []
             for _sch in ("main", "temp"):
                 for _pr in _ALL_READABLE_SQLITE_PRAGMAS:
@@ -2327,12 +2452,17 @@ class LocalSQLiteWorld:
                         pragma_vals_list.append(
                             [self._canon_sql_val(v) for row in self.conn.execute(f"PRAGMA {_sch}.{_pr}").fetchall() for v in row]
                         )
-                    except sqlite3.Error:
+                    except (sqlite3.Error, TypeError, ValueError, KeyError, IndexError):
                         pragma_vals_list.append(["pragma_error", _sch, _pr])
                         sql_complete = False
             try:
-                like_ci = int(self.conn.execute("SELECT ('a' LIKE 'A')").fetchone()[0])
-            except sqlite3.Error:
+                _like_r = self.conn.execute("SELECT ('a' LIKE 'A')").fetchone()
+                if _like_r is None or len(_like_r) < 1:
+                    like_ci = -1
+                    sql_complete = False
+                else:
+                    like_ci = int(_like_r[0])
+            except (sqlite3.Error, TypeError, ValueError, KeyError, IndexError):
                 like_ci = -1
                 sql_complete = False
             sqlite_pragmas = [
@@ -2352,7 +2482,7 @@ class LocalSQLiteWorld:
                 coll_list_now = sorted(self.conn.execute("PRAGMA collation_list").fetchall())
                 mod_list_now = sorted(self.conn.execute("PRAGMA module_list").fetchall())
                 builtin_coll_ov = _has_overridden_builtin_collation(self.conn)
-            except sqlite3.Error:
+            except (sqlite3.Error, TypeError, ValueError, KeyError, IndexError):
                 fn_list_now = None
                 coll_list_now = None
                 mod_list_now = None
@@ -2361,8 +2491,8 @@ class LocalSQLiteWorld:
             if (
                 self._sqlite_hook_registered
                 or getattr(self.conn, "_custom_hooks_registered", False)
-                or self.conn.row_factory is not None
-                or self.conn.text_factory is not str
+                or saved_rf is not None
+                or saved_tf is not str
                 or len(gc.get_referents(self.conn)) != self._init_conn_referent_count
                 or fn_list_now != self._init_sqlite_functions
                 or coll_list_now != self._init_sqlite_collations
@@ -2370,7 +2500,7 @@ class LocalSQLiteWorld:
                 or builtin_coll_ov
             ):
                 sql_complete = False
-            extra_tables: List[Any] = []
+            extra_tables = []
             for scope_name, raw_rows in (("main", schema_rows_raw), ("temp", temp_schema_rows_raw)):
                 for _rid_s, _rp_s, obj_type, obj_name, _tbl_name, _sql in raw_rows:
                     if (
@@ -2381,7 +2511,7 @@ class LocalSQLiteWorld:
                     ):
                         try:
                             tbl_rows, tbl_ok = self._dump_sqlite_table_rows(self.conn, scope_name, obj_name)
-                        except sqlite3.Error:
+                        except (sqlite3.Error, TypeError, ValueError, KeyError, IndexError):
                             tbl_rows, tbl_ok = [], False
                         if not tbl_ok:
                             sql_complete = False
@@ -2420,8 +2550,11 @@ class LocalSQLiteWorld:
                         except Exception:
                             pass
             try:
-                db_list = [(str(r[1]), str(r[2])) for r in self.conn.execute("PRAGMA database_list").fetchall()]
-            except sqlite3.Error:
+                db_list_rows = self.conn.execute("PRAGMA database_list").fetchall()
+                if not db_list_rows:
+                    sql_complete = False
+                db_list = [(str(r[1]), str(r[2])) for r in db_list_rows]
+            except (sqlite3.Error, TypeError, ValueError, KeyError, IndexError):
                 db_list = []
                 sql_complete = False
             resolved_db_path = os.path.realpath(str(self.db_path))
@@ -2434,6 +2567,11 @@ class LocalSQLiteWorld:
                 )
             ]
         finally:
+            try:
+                self.conn.row_factory = saved_rf
+                self.conn.text_factory = saved_tf
+            except Exception:
+                pass
             if (not in_tx) and defer_fk_val == 1:
                 try:
                     self.conn.execute("PRAGMA defer_foreign_keys = ON")
@@ -3306,7 +3444,7 @@ class IsolatedAppWorldPool:
             # Atomically publish already-started active callback threads into BOTH local and
             # process-wide registries BEFORE releasing self._lock so no replacement pool can
             # ever observe 0 outstanding callbacks while an active callback is still running!
-            now_close = self._clock()
+            now_close = time.perf_counter()
             with _PROCESS_CB_LOCK:
                 for cb_t, exp_nm, tid, _cb_hook in active_cbs:
                     if cb_t.is_alive():
@@ -3333,7 +3471,7 @@ class IsolatedAppWorldPool:
                             pass
 
                     c_thr = threading.Thread(target=_run_close_cancel, daemon=True)
-                    c_entry = (c_thr, exp_nm, tid, self._clock())
+                    c_entry = (c_thr, exp_nm, tid, time.perf_counter())
                     with self._lock:
                         with _PROCESS_CB_LOCK:
                             _PROCESS_OUTSTANDING_CALLBACKS.append(c_entry)
@@ -3878,7 +4016,7 @@ class IsolatedAppWorldPool:
                             # Atomically publish the timed-out callback into BOTH process-wide AND local
                             # registries under _PROCESS_CB_LOCK BEFORE running bounded cancel hooks so another
                             # pool can NEVER observe local_pending=1 while global_pending=0!
-                            cb_entry = (cb_thread, experiment_name, task_id, self._clock())
+                            cb_entry = (cb_thread, experiment_name, task_id, time.perf_counter())
                             with self._lock:
                                 with _PROCESS_CB_LOCK:
                                     if not any(e[0] is cb_thread for e in _PROCESS_OUTSTANDING_CALLBACKS):
@@ -3895,7 +4033,7 @@ class IsolatedAppWorldPool:
                                     pass
 
                             cancel_thr = threading.Thread(target=_run_cancel, daemon=True)
-                            cancel_entry = (cancel_thr, experiment_name, task_id, self._clock())
+                            cancel_entry = (cancel_thr, experiment_name, task_id, time.perf_counter())
                             # Atomically register cancel_thr in BOTH global and local registries BEFORE
                             # starting it so no replacement pool can ever overlap with a live cancel hook!
                             with self._lock:
@@ -3929,6 +4067,23 @@ class IsolatedAppWorldPool:
                 finally:
                     with self._lock:
                         self._active_cb_threads.pop(cb_tid, None)
+                        # If ANY exception (e.g. a raising custom clock) interrupted waiting while
+                        # cb_thread is STILL alive, close any dispatch gate AND register cb_thread
+                        # as outstanding in BOTH registries so no concurrent run can ever overlap!
+                        if cb_thread.is_alive():
+                            if on_callback_timeout is not None:
+                                _gc_fin = getattr(on_callback_timeout, "close_gate", None)
+                                if callable(_gc_fin):
+                                    try:
+                                        _gc_fin()
+                                    except Exception:
+                                        pass
+                            _fin_entry = (cb_thread, experiment_name, task_id, time.perf_counter())
+                            with _PROCESS_CB_LOCK:
+                                if not any(e[0] is cb_thread for e in _PROCESS_OUTSTANDING_CALLBACKS):
+                                    _PROCESS_OUTSTANDING_CALLBACKS.append(_fin_entry)
+                                if not any(e[0] is cb_thread for e in self._outstanding_callbacks):
+                                    self._outstanding_callbacks.append(_fin_entry)
                 if cb_exc:
                     raise cb_exc[0]
                 code = cb_result[0]

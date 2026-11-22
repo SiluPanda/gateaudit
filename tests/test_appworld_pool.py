@@ -1537,3 +1537,101 @@ def test_m3_3_m3_4_m3_7_parallel_isolation_timeout_error_accounting_and_transcri
                 ("dev_fam_000_1", "r38_f2", ["x = 2"]),
             ])
         assert len(p38_cf._leased_slots) == 0 and len(p38_cf._active_keys) == 0
+
+    # S1-R39 M3 closure regressions:
+    #   a) Clean api_get() preserves local_sqlite_state_v2 AND reuses the same worker PID (no false PEP-669 downgrade);
+    #      closing sys.stdin or claiming a sys.monitoring slot downgrades to DB-only & respawns cleanly!
+    with IsolatedAppWorldPool(num_workers=1, backend="local_sqlite") as p39:
+        r39_g1, _ = p39.run_episodes_parallel([("dev_fam_000_1", "r39_g1", ["api_set('k', 'v')", "assert api_get('k') == 'v'"])])
+        r39_g2, _ = p39.run_episodes_parallel([("dev_fam_000_1", "r39_g2", ["api_set('k', 'w')", "assert api_get('k') == 'w'"])])
+        assert r39_g1[0].digest_kind == LOCAL_STATE_DIGEST_VERSION
+        assert r39_g2[0].digest_kind == LOCAL_STATE_DIGEST_VERSION
+        assert r39_g1[0].worker_pid == r39_g2[0].worker_pid
+        r39_st, _ = p39.run_episodes_parallel([("dev_fam_000_1", "r39_st", ["api_set.__func__.__globals__['sys'].stdin.close()"])])
+        assert r39_st[0].status == "ok" and r39_st[0].digest_kind == LOCAL_DB_ONLY_DIGEST_VERSION
+        r39_st2, _ = p39.run_episodes_parallel([("dev_fam_000_1", "r39_st2", ["assert not api_set.__func__.__globals__['sys'].stdin.closed"])])
+        assert r39_st2[0].status == "ok" and r39_st2[0].worker_pid != r39_st[0].worker_pid and r39_st2[0].digest_kind == LOCAL_STATE_DIGEST_VERSION
+        r39_mn, _ = p39.run_episodes_parallel([("dev_fam_000_1", "r39_mn", ["api_set.__func__.__globals__['sys'].monitoring.use_tool_id(4, 'r39_slot')"])])
+        assert r39_mn[0].status == "ok" and r39_mn[0].digest_kind == LOCAL_DB_ONLY_DIGEST_VERSION
+        r39_mn2, _ = p39.run_episodes_parallel([("dev_fam_000_1", "r39_mn2", ["assert api_set.__func__.__globals__['sys'].monitoring.get_tool(4) is None"])])
+        assert r39_mn2[0].status == "ok" and r39_mn2[0].worker_pid != r39_mn[0].worker_pid and r39_mn2[0].digest_kind == LOCAL_STATE_DIGEST_VERSION
+    #   b) Throwing custom clock during interactive callback cleanup STILL tracks the still-running callback & refuses reuse!
+    _ent39 = threading.Event()
+    _rel39 = threading.Event()
+    def _fault_clk39():
+        if _ent39.is_set():
+            raise RuntimeError("injected clock failure")
+        return time.perf_counter()
+    with IsolatedAppWorldPool(num_workers=1, backend="local_sqlite", callback_drain_timeout_s=0.01, clock=_fault_clk39) as p39_clk:
+        def _hang_cb39(s, o):
+            _ent39.set()
+            _rel39.wait(3.0)
+            return None
+        try:
+            with pytest.raises(RuntimeError, match="injected clock failure"):
+                p39_clk.run_interactive_session(0, "dev_fam_000_1", "r39_clk", _hang_cb39, max_steps=1, step_timeout_s=0.05)
+            assert p39_clk.outstanding_callback_count >= 1
+            with pytest.raises(PoolUnavailableError, match="timed-out callback"):
+                p39_clk.run_episodes_parallel([("dev_fam_000_1", "r39_clk2", ["x = 1"])])
+        finally:
+            _rel39.set()
+            p39_clk.drain_outstanding_callbacks(2.0)
+    #   c) Process-global SQLite PRAGMAs (foreign_keys, temp.user_version), StringIO/BytesIO/Decimal/array.__sizeof__/Lock
+    #      detected in deep globals; SQLITE_IGNORE & dict row_factory cleanly downgrade LocalSQLiteWorld to DB-only!
+    import array as _arr39, decimal as _dec39, io as _io39
+    _m39 = _ty38.ModuleType("_r39_probe_mod")
+    _m39.sio = _io39.StringIO("ab")
+    _m39.bio = _io39.BytesIO(b"xy")
+    _m39.dec = _dec39.Decimal("1.0")
+    _m39.arr = _arr39.array("I", range(100))
+    _m39.arr[:] = _arr39.array("I", [1])
+    _m39.lck = threading.Lock()
+    _m39.sql = _sq32.connect(":memory:")
+    _sys38.modules[_m39.__name__] = _m39
+    try:
+        _b1 = _ap31._capture_process_globals_baseline(include_main=False)
+        assert not _ap31._process_globals_drifted(_b1)
+        _m39.sio.seek(1)
+        assert _ap31._process_globals_drifted(_b1)
+        _b2 = _ap31._capture_process_globals_baseline(include_main=False)
+        _m39.bio.seek(1)
+        assert _ap31._process_globals_drifted(_b2)
+        _b3 = _ap31._capture_process_globals_baseline(include_main=False)
+        _m39.dec = _dec39.Decimal("1.00")
+        assert _ap31._process_globals_drifted(_b3)
+        _m39.arr = _arr39.array("I", range(100))
+        del _m39.arr[1:]
+        _b4 = _ap31._capture_process_globals_baseline(include_main=False)
+        _m39.arr = _arr39.array("I", [0])
+        assert _ap31._process_globals_drifted(_b4)
+        _b5 = _ap31._capture_process_globals_baseline(include_main=False)
+        _m39.lck.acquire()
+        assert _ap31._process_globals_drifted(_b5)
+        _m39.lck.release()
+        _b6 = _ap31._capture_process_globals_baseline(include_main=False)
+        _m39.sql.execute("PRAGMA foreign_keys=ON")
+        assert _ap31._process_globals_drifted(_b6)
+        _b7 = _ap31._capture_process_globals_baseline(include_main=False)
+        _m39.sql.execute("PRAGMA temp.user_version=9")
+        assert _ap31._process_globals_drifted(_b7)
+    finally:
+        if _m39.lck.locked():
+            _m39.lck.release()
+        _m39.sql.close()
+        del _sys38.modules[_m39.__name__]
+    with tempfile.TemporaryDirectory(dir="/tmp") as td39:
+        tp39 = pathlib.Path(td39)
+        w39_ig = LocalSQLiteWorld("dev_fam_000_1", "r39_ig", tp39 / "f", tp39 / "w")
+        try:
+            w39_ig.conn.set_authorizer(lambda op, *_: _sq32.SQLITE_IGNORE if op == _sq32.SQLITE_PRAGMA else _sq32.SQLITE_OK)
+            _, k39_ig = w39_ig.state_digest_with_kind()
+            assert k39_ig == LOCAL_DB_ONLY_DIGEST_VERSION
+        finally:
+            w39_ig.close()
+        w39_rf = LocalSQLiteWorld("dev_fam_000_1", "r39_rf", tp39 / "f", tp39 / "w")
+        try:
+            w39_rf.conn.row_factory = lambda cur, row: {d[0]: v for d, v in zip(cur.description, row)}
+            _, k39_rf = w39_rf.state_digest_with_kind()
+            assert k39_rf == LOCAL_DB_ONLY_DIGEST_VERSION
+        finally:
+            w39_rf.close()

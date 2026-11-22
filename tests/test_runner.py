@@ -1435,3 +1435,21 @@ def test_s1_r9_runner_entropy_protected_challenge_phase2_auth_hex_and_full_censu
     for _bad_rp38 in (228, 203):
         with pytest.raises(ValueError, match="wave/task/survivor partition"):
             replace(rec38_rp, **_base38, policy_arm="fixed_row_poll", final_action="row_poll", paid_cells=_bad_rp38)
+
+    # S1-R39 M7 closure regression: exact universal statistical-elimination maximum-wealth floor rejects
+    # impossible 1-draw statistical certificates on N=3, M=2, delta=1/20, eta=17/20 across ALL FOUR sampling actions!
+    dev_3 = make_synthetic_appworld_split("dev")[:3]
+    for arm39 in ("fixed_lazy_row", "fixed_atomic_cell", "fixed_row_poll", "fixed_cell_poll"):
+        b39 = 2 if arm39 in ("fixed_lazy_row", "fixed_row_poll") else 1
+        rec39_base = run_sealed_cohort_policy(
+            f"dev_r39_{arm39}", dev_3, 2, [0, 1], "A_same_oracle_deterministic", arm39,
+            SimulatedServingBackend([(1, 0)] * 3, [(1, 0)] * 3, cm),
+            harness_roster_sha256=ROSTER_SHA, b_cells=b39, audit_seed_provider=lambda _: 17,
+        )
+        with pytest.raises(ValueError, match="statistical elimination"):
+            replace(
+                rec39_base,
+                paid_cells=b39, paid_tasks=1, paid_waves=1, max_executed_batch=b39,
+                early_certificate=True, used_completion=False, globally_determined=False,
+                determined_among_survivors=False, used_statistical_elimination=True,
+            )

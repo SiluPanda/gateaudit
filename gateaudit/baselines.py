@@ -484,6 +484,7 @@ def _mult_sum_feasible(
     one_lo: int,
     one_hi: int,
     target: int,
+    _depth: int = 0,
 ) -> bool:
     """
     Check if there exist integers x_i in [lo_i, hi_i] (x_i % step_i == 0) for each (lo_i, hi_i, step_i)
@@ -659,26 +660,107 @@ def _mult_sum_feasible(
         return True
     if s_low_exact > s_high_exact:
         return False
-    # Exact shifted-residual congruence check when S is tightly constrained (e.g. clustered denominators K, K+1, K+2...):
-    if (s_high_exact - s_low_exact) <= 64:
-        st_min_c = caps_asc[0][0]
-        g_shift = 0
-        for st_v, _ in caps_asc:
-            g_shift = math.gcd(g_shift, st_v - st_min_c)
-        any_s_congruent = False
-        if g_shift > 0:
-            for s_cand in range(s_low_exact, s_high_exact + 1):
-                r_lo_s = lo_rem - s_cand * st_min_c
-                r_hi_s = hi_rem - s_cand * st_min_c
-                if r_hi_s < 0:
-                    continue
-                r_lo_pos = max(0, r_lo_s)
-                first_mult = ((r_lo_pos + g_shift - 1) // g_shift) * g_shift
-                if first_mult <= r_hi_s:
-                    any_s_congruent = True
-                    break
-            if not any_s_congruent:
+    # Exact dual-anchor shifted-residual solver when S = sum(x_i) is tightly constrained
+    # (e.g. clustered denominators K, K+2, K+3, K+4 at arbitrary scale q ~ 10^5..10^18):
+    if (s_high_exact - s_low_exact) <= 64 and len(caps_asc) >= 2:
+        st_min_c, u_min_c = caps_asc[0]
+        st_max_c, u_max_c = caps_asc[-1]
+        bot_caps = [(st_v - st_min_c, u_v) for st_v, u_v in caps_asc[1:]]
+        top_caps = sorted(((st_max_c - st_v, u_v) for st_v, u_v in caps_asc[:-1]))
+        allow_rec = _depth < 8 and (s_high_exact - s_low_exact) <= 4
+
+        def _check_shifted_side(
+            anchor_u: int,
+            other_caps: List[Tuple[int, int]],
+            r_lo_s: int,
+            r_hi_s: int,
+            s_cand: int,
+        ) -> Optional[bool]:
+            if r_hi_s < 0:
                 return False
+            c_min = max(0, s_cand - anchor_u)
+            c_max = min(s_cand, sum(u_v for _, u_v in other_caps))
+            if c_min > c_max:
+                return False
+            d_min_p = other_caps[0][0]
+            d_max_p = other_caps[-1][0]
+            if r_hi_s < c_min * d_min_p or r_lo_s > c_max * d_max_p:
+                return False
+            if r_lo_s == 0 and c_min == 0:
+                return True
+            r_lo_eff = max(r_lo_s, c_min * d_min_p)
+            if r_lo_eff > r_hi_s or r_hi_s < d_min_p:
+                return False
+            g_s = math.gcd(*(dp for dp, _ in other_caps))
+            if ((r_lo_eff + g_s - 1) // g_s) * g_s > r_hi_s:
+                return False
+            if c_min == 0 and (r_hi_s // d_min_p) <= c_max:
+                if r_hi_s <= 65536:
+                    mask_s = (1 << (r_hi_s + 1)) - 1
+                    reach_s = 1
+                    for dp, up in other_caps:
+                        cnt = min(up, r_hi_s // dp)
+                        pw = 1
+                        while cnt > 0:
+                            take = min(pw, cnt)
+                            reach_s |= (reach_s << (take * dp)) & mask_s
+                            cnt -= take
+                            pw <<= 1
+                    win_s = ((1 << (r_hi_s - r_lo_eff + 1)) - 1) << r_lo_eff
+                    return (reach_s & win_s) != 0
+                if allow_rec:
+                    one_slack = r_hi_s - r_lo_eff
+                    sub_steps: List[Tuple[int, int, int]] = []
+                    for dp, up in other_caps:
+                        if up <= 0 or dp > r_hi_s:
+                            continue
+                        if dp == 1:
+                            one_slack += min(up, r_hi_s)
+                        else:
+                            sub_steps.append((0, min(up, r_hi_s // dp) * dp, dp))
+                    if one_slack == 0:
+                        if not sub_steps:
+                            return False
+                        return _mult_sum_feasible(sub_steps, 0, 0, 0, r_hi_s, _depth + 1)
+                    return _mult_sum_feasible(sub_steps, 1, 0, one_slack, r_hi_s, _depth + 1)
+            elif c_min == 0 and r_hi_s <= 8192:
+                inf_c = c_max + 1
+                min_cnt = [inf_c] * (r_hi_s + 1)
+                min_cnt[0] = 0
+                for dp, up in other_caps:
+                    cnt = min(up, c_max, r_hi_s // dp)
+                    pw = 1
+                    while cnt > 0:
+                        take = min(pw, cnt)
+                        step_v = take * dp
+                        for vv in range(r_hi_s, step_v - 1, -1):
+                            cand_c = min_cnt[vv - step_v] + take
+                            if cand_c < min_cnt[vv]:
+                                min_cnt[vv] = cand_c
+                        cnt -= take
+                        pw <<= 1
+                return any(min_cnt[vv] <= c_max for vv in range(r_lo_eff, r_hi_s + 1))
+            return None
+
+        any_s_possible = False
+        for s_cand in range(s_low_exact, s_high_exact + 1):
+            res_bot = _check_shifted_side(
+                u_min_c, bot_caps, max(0, lo_rem - s_cand * st_min_c), hi_rem - s_cand * st_min_c, s_cand
+            )
+            if res_bot is True:
+                return True
+            if res_bot is False:
+                continue
+            res_top = _check_shifted_side(
+                u_max_c, top_caps, max(0, s_cand * st_max_c - hi_rem), s_cand * st_max_c - lo_rem, s_cand
+            )
+            if res_top is True:
+                return True
+            if res_top is False:
+                continue
+            any_s_possible = True
+        if not any_s_possible:
+            return False
     # Sparse exact partial-sum with exact suffix-capacity pruning + O(log d) 2-variable linear Diophantine leaf.
     ordered = sorted(clamped_steps, key=lambda item: (item[1] - item[0]) // item[2])
     prefix = ordered[:-2]
@@ -751,90 +833,120 @@ def _mult_sum_feasible(
     return True
 
 
-def _min_k_in_mod_range(a: int, Q: int, cur_r: int, r_lo: int, r_cap: int) -> Optional[int]:
-    """Return smallest dj >= 0 with (cur_r + dj * a) % Q in [r_lo, r_cap], or None."""
-    if r_lo > r_cap:
+def _floor_sum(n: int, m: int, a: int, b: int) -> int:
+    """Exact O(log m) sum_{i=0}^{n-1} floor((a * i + b) / m) for n >= 0, m > 0, a >= 0, b >= 0."""
+    ans = 0
+    while True:
+        if a >= m:
+            ans += (n - 1) * n // 2 * (a // m)
+            a %= m
+        if b >= m:
+            ans += n * (b // m)
+            b %= m
+        y_max = a * n + b
+        if y_max < m:
+            return ans
+        n, b = divmod(y_max, m)
+        m, a = a, m
+
+
+def _exact_binary_mean_ap_bounds(
+    score: float, bv: int, step: int, k_min: int, k_max: int
+) -> Optional[Tuple[int, int]]:
+    """
+    Exact O(log(k_max - k_min) * log Q) computation of `(first_k, last_k)` in `[k_min, k_max]`
+    such that `score` is an exact binary64-rounded mean `m / (bv + k * step)` for some integer
+    `0 <= m <= n`, or `None` if no such `k` exists.
+    Uses exact `floor_sum` lattice-point counting over IEEE-754 round-to-nearest-even pre-images
+    with zero iteration caps and exact handling of normal, subnormal, and power-of-two floats.
+    """
+    if k_min > k_max or step <= 0:
         return None
-    if r_lo <= cur_r <= r_cap:
-        return 0
-    lo_sh = (r_lo - cur_r) % Q
-    hi_sh = (r_cap - cur_r) % Q
-    if lo_sh <= hi_sh:
-        return _min_k_mod_interval(a, Q, lo_sh, hi_sh)
-    k1 = _min_k_mod_interval(a, Q, lo_sh, Q - 1)
-    k2 = _min_k_mod_interval(a, Q, 0, hi_sh)
-    if k1 is None:
-        return k2
-    if k2 is None:
-        return k1
-    return min(k1, k2)
+    n_lo = bv + k_min * step
+    if n_lo < 1:
+        k_min += (1 - n_lo + step - 1) // step
+        if k_min > k_max:
+            return None
+        n_lo = bv + k_min * step
+    if score == 0.0 or score == 1.0:
+        return (k_min, k_max)
+    s_fr = Fr(score)
+    lo_I = (Fr(math.nextafter(score, 0.0)) + s_fr) / 2
+    hi_I = (s_fr + Fr(math.nextafter(score, 1.0))) / 2
+    raw_bits = struct.unpack(">Q", struct.pack(">d", score))[0]
+    eps = 0 if (raw_bits & 1) == 0 else 1
+    Q = max(lo_I.denominator, hi_I.denominator)
+    L_num = int(lo_I * Q)
+    H_num = int(hi_I * Q)
+    a_hi = step * H_num
+    a_lo = step * L_num
+
+    def _count_in_range(ka: int, kb: int) -> int:
+        cnt_n = kb - ka + 1
+        na = bv + ka * step
+        return _floor_sum(cnt_n, Q, a_hi, na * H_num - eps) - _floor_sum(
+            cnt_n, Q, a_lo, na * L_num + eps - 1
+        )
+
+    if _count_in_range(k_min, k_max) <= 0:
+        return None
+
+    if _is_exact_binary_mean(score, n_lo):
+        first_k = k_min
+    else:
+        lo_s, hi_s = k_min, k_max
+        while lo_s < hi_s:
+            mid = (lo_s + hi_s) // 2
+            if _count_in_range(k_min, mid) > 0:
+                hi_s = mid
+            else:
+                lo_s = mid + 1
+        first_k = lo_s
+
+    if _is_exact_binary_mean(score, bv + k_max * step):
+        last_k = k_max
+    else:
+        lo_s, hi_s = first_k, k_max
+        while lo_s < hi_s:
+            mid = (lo_s + hi_s + 1) // 2
+            if _count_in_range(mid, k_max) > 0:
+                lo_s = mid
+            else:
+                hi_s = mid - 1
+        last_k = lo_s
+
+    return (first_k, last_k)
 
 
 def _has_exact_binary_mean_in_ap(score: float, bv: int, step: int, k_min: int, k_max: int) -> bool:
     """
     Exact O(log Q) check whether there exists k in [k_min, k_max] such that
     `score` is an exact binary64-rounded mean `m / (bv + k * step)` for some integer `0 <= m <= n`.
-    Handles arbitrarily wide wave-count spans (e.g. k_max - k_min ~ 10^15) without enumeration!
+    Handles arbitrarily wide wave-count spans (e.g. k_max - k_min ~ 10^15) with zero iteration caps.
     """
     if k_min > k_max or step <= 0:
         return False
     n_lo = bv + k_min * step
-    n_hi = bv + k_max * step
-    if n_hi < 1:
-        return False
+    if n_lo < 1:
+        k_min += (1 - n_lo + step - 1) // step
+        if k_min > k_max:
+            return False
+        n_lo = bv + k_min * step
     if score == 0.0 or score == 1.0:
-        return True
-    if _is_exact_binary_mean(score, n_hi) or _is_exact_binary_mean(score, n_lo):
         return True
     s_fr = Fr(score)
     lo_I = (Fr(math.nextafter(score, 0.0)) + s_fr) / 2
     hi_I = (s_fr + Fr(math.nextafter(score, 1.0))) / 2
-    # Exact IEEE-754 round-to-nearest-even tie-parity (valid for both normal and subnormal binary64):
     raw_bits = struct.unpack(">Q", struct.pack(">d", score))[0]
-    even_sig = (raw_bits & 1) == 0
+    eps = 0 if (raw_bits & 1) == 0 else 1
     Q = max(lo_I.denominator, hi_I.denominator)
     L_num = int(lo_I * Q)
     H_num = int(hi_I * Q)
-    dW = H_num - L_num
-    if n_hi * dW > Q:
-        return True
-    K = k_max - k_min
-    a = (step * L_num) % Q
-    c0 = (-n_hi * L_num) % Q
-    r_lo = 0 if even_sig else 1
-    eps = 0 if even_sig else 1
-    j_cur = 0
-    r_cap = n_hi * dW - eps
-    prev_j: Optional[int] = None
-    prev_r: Optional[int] = None
-    for _ in range(512):
-        if j_cur > K or r_cap < r_lo:
-            return False
-        cur_r = (c0 + j_cur * a) % Q
-        dj = _min_k_in_mod_range(a, Q, cur_r, r_lo, r_cap)
-        if dj is None or j_cur + dj > K:
-            return False
-        j_hit = j_cur + dj
-        n_hit = n_hi - j_hit * step
-        if _is_exact_binary_mean(score, n_hit):
-            return True
-        r_hit = (c0 + j_hit * a) % Q
-        if prev_j is not None and prev_r is not None and r_hit < prev_r:
-            step_j = j_hit - prev_j
-            step_r = prev_r - r_hit
-            step_w = step_j * step * dW
-            if step_r > step_w:
-                deficit = r_hit - (n_hit * dW - eps)
-                t_need = (deficit + (step_r - step_w) - 1) // (step_r - step_w)
-                t_max = min((K - j_hit) // step_j, (r_hit - r_lo) // step_r)
-                if t_need <= t_max:
-                    j_try = j_hit + t_need * step_j
-                    if _is_exact_binary_mean(score, n_hi - j_try * step):
-                        return True
-        prev_j, prev_r = j_hit, r_hit
-        j_cur = j_hit + 1
-        r_cap = min(r_cap, (n_hit - step) * dW - eps)
-    return True
+    cnt_n = k_max - k_min + 1
+    return (
+        _floor_sum(cnt_n, Q, step * H_num, n_lo * H_num - eps)
+        - _floor_sum(cnt_n, Q, step * L_num, n_lo * L_num + eps - 1)
+    ) > 0
 
 
 def _ucbe_wave_k_prog(
@@ -1213,11 +1325,23 @@ def _ucbe_scores_jointly_feasible(
                             prog = (valid_ks[0], valid_ks[-1], 1)
                             exact_k_sets.append(valid_ks)
                         else:
-                            if not _has_exact_binary_mean_in_ap(
+                            ap_b = _exact_binary_mean_ap_bounds(
                                 scores_f[idx_a], bv + prog[0] * B, prog[2] * B, 0, (prog[1] - prog[0]) // prog[2]
-                            ):
+                            )
+                            if ap_b is None:
                                 return False
-                            exact_k_sets.append(None)
+                            prog = (prog[0] + ap_b[0] * prog[2], prog[0] + ap_b[1] * prog[2], prog[2])
+                            if (prog[1] - prog[0]) // prog[2] <= 4096:
+                                valid_ks = tuple(
+                                    kc for kc in range(prog[0], prog[1] + 1, prog[2])
+                                    if _is_exact_binary_mean(scores_f[idx_a], bv + kc * B)
+                                )
+                                if not valid_ks:
+                                    return False
+                                prog = (valid_ks[0], valid_ks[-1], 1)
+                                exact_k_sets.append(valid_ks)
+                            else:
+                                exact_k_sets.append(None)
                     else:
                         exact_k_sets.append(None)
                     arm_progs.append(prog)

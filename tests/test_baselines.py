@@ -896,6 +896,43 @@ def test_m2_4_evaluate_fixed_budget_curve_immutable_and_validates():
             (_s38_bad, _s38_bad), False, 0, 0, _t38_w + 1,
         )
 
+    # S1-R39 M2 closure regressions:
+    #   a) Exact floor_sum AP bounds propagate tightened per-arm minimum valid pull counts jointly across arms:
+    #      s = nextafter(0.5, 1.0) under n == 2 (mod 4) requires n >= 6,004,799,503,160,662 per arm, so C=11e15 fails
+    #      while C = 2*(7e15+2) passes!
+    _c39_bad, _t39_bad = 11_000_000_000_000_000, 8_000_000_000_000_000
+    with pytest.raises(ValueError, match="not jointly realizable"):
+        FixedBudgetResult(
+            "UCB-E", 0, _c39_bad, _t39_bad, _c39_bad // 4, 4, _c39_bad, _c39_bad,
+            (_s38_bad, _s38_bad), False, 0, 39, _t39_bad + 1,
+        )
+    _n39_ok = 7_000_000_000_000_002
+    assert FixedBudgetResult(
+        "UCB-E", 0, 2 * _n39_ok, _n39_ok, (2 * _n39_ok) // 4, 4, 2 * _n39_ok, 2 * _n39_ok,
+        (_s38_bad, _s38_bad), False, 0, 39, _n39_ok + 1,
+    ).paid_cells == 2 * _n39_ok
+    #   b) Dual-anchor shifted-residual solver rejects clustered-denominator residual-1 gaps at arbitrary scale
+    #      (q=512, 131072, 262144) AND top-shifted mirror gaps while accepting adjacent realizable residuals!
+    for _q39, _k39, _d39 in (
+        (512, 2053, (2053, 2055, 2056, 2057)),
+        (131_072, 1_000_003, (1_000_003, 1_000_005, 1_000_006, 1_000_007)),
+        (262_144, 1_000_003, (1_000_003, 1_000_005, 1_000_006)),
+    ):
+        _tgt39 = _q39 * _k39 + 1
+        assert _msf36([(0, _q39 * d, d) for d in _d39], 0, 0, 0, _tgt39) is False
+        assert _msf36([(0, _q39 * d, d) for d in _d39], 0, 0, 0, _q39 * _k39 + 2) is True
+        _c39_s = sum(_d39) + _tgt39
+        _t39_s = (_q39 + 1) * max(_d39)
+        with pytest.raises(ValueError, match="not jointly realizable"):
+            FixedBudgetResult(
+                "UCB-E", 0, _c39_s, _t39_s, _c39_s, 1, _c39_s, _c39_s,
+                tuple(1 / d for d in _d39), False, 0, 39, _t39_s + 1,
+            )
+    assert _msf36(
+        [(0, 131_072 * d, d) for d in (1_000_003, 1_000_004, 1_000_005, 1_000_007)],
+        0, 0, 0, 131_072 * 1_000_007 - 1,
+    ) is False
+
 
 def test_tie_broken_argmax_max_first_and_production_pulse_prefix_unbiasedness():
     # S1-R2 polish: [1.5e-12, 0.75e-12, 0.0] with ranks (2, 1, 0) must NOT pick candidate 2 (> eps below max!)

@@ -363,10 +363,10 @@ def _format_recorded_assistant_turn(assistant_text: str, action_code: Optional[s
     if action_code is None:
         return assistant_text
     if (
-        assistant_text.strip("\r\n") == action_code.strip("\r\n")
+        assistant_text == action_code
         or f"```python\n{action_code}\n```" in assistant_text
         or f"```\n{action_code}\n```" in assistant_text
-        or ("\n" not in action_code and action_code in assistant_text.splitlines())
+        or ("\n" not in action_code and "\r" not in action_code and action_code in assistant_text.splitlines())
     ):
         return assistant_text
     if not assistant_text:
@@ -1329,44 +1329,64 @@ def _reconstruct_expected_fork_tree(
             ref_p_hashes = getattr(ref, "prompt_token_hashes", None)
             if not isinstance(ref_p_hashes, tuple) or idx >= len(ref_p_hashes):
                 break
+            ref_acts = getattr(ref, "actions", None)
+            ref_aouts = getattr(ref, "assistant_outputs", None)
+            ref_touts = getattr(ref, "tool_outputs", None)
+            ref_sstat = getattr(ref, "step_statuses", None)
+            ref_ccnts = getattr(ref, "completion_token_counts", None)
             if len(active) > 1:
                 shared_llm += 1
                 ref_c_hashes = getattr(ref, "completion_token_hashes", None)
                 for fol_nm in active[1:]:
                     ftr = traces[fol_nm]
                     ftr_c_hashes = getattr(ftr, "completion_token_hashes", None)
+                    ftr_acts = getattr(ftr, "actions", None)
+                    ftr_aouts = getattr(ftr, "assistant_outputs", None)
+                    ftr_touts = getattr(ftr, "tool_outputs", None)
+                    ftr_sstat = getattr(ftr, "step_statuses", None)
+                    ftr_ccnts = getattr(ftr, "completion_token_counts", None)
                     if (
-                        not isinstance(ftr_c_hashes, tuple)
-                        or not isinstance(ref_c_hashes, tuple)
-                        or idx >= len(ftr.assistant_outputs)
-                        or idx >= len(ref.assistant_outputs)
+                        type(ftr_c_hashes) is not tuple
+                        or type(ref_c_hashes) is not tuple
+                        or type(ftr_aouts) is not tuple
+                        or type(ref_aouts) is not tuple
+                        or type(ftr_acts) is not tuple
+                        or type(ref_acts) is not tuple
+                        or type(ftr_ccnts) is not tuple
+                        or type(ref_ccnts) is not tuple
+                        or idx >= len(ftr_aouts)
+                        or idx >= len(ref_aouts)
                         or idx >= len(ftr_c_hashes)
                         or idx >= len(ref_c_hashes)
-                        or idx >= len(ftr.completion_token_counts)
-                        or idx >= len(ref.completion_token_counts)
-                        or ftr.assistant_outputs[idx] != ref.assistant_outputs[idx]
+                        or idx >= len(ftr_ccnts)
+                        or idx >= len(ref_ccnts)
+                        or ftr_aouts[idx] != ref_aouts[idx]
                         or ftr_c_hashes[idx] != ref_c_hashes[idx]
-                        or ftr.completion_token_counts[idx] != ref.completion_token_counts[idx]
-                        or (idx < len(ftr.actions)) != (idx < len(ref.actions))
+                        or ftr_ccnts[idx] != ref_ccnts[idx]
+                        or (idx < len(ftr_acts)) != (idx < len(ref_acts))
                     ):
                         shared_inconsistencies.append(
                             f"shared LLM generation at step {step} between {ref_nm} and {fol_nm} "
                             f"has inconsistent completion/action evidence"
                         )
-                    elif idx < len(ref.actions) and (
-                        idx >= len(ftr.tool_outputs)
-                        or idx >= len(ref.tool_outputs)
-                        or idx >= len(ftr.step_statuses)
-                        or idx >= len(ref.step_statuses)
-                        or ftr.actions[idx] != ref.actions[idx]
-                        or ftr.tool_outputs[idx] != ref.tool_outputs[idx]
-                        or ftr.step_statuses[idx] != ref.step_statuses[idx]
+                    elif idx < len(ref_acts) and (
+                        type(ftr_touts) is not tuple
+                        or type(ref_touts) is not tuple
+                        or type(ftr_sstat) is not tuple
+                        or type(ref_sstat) is not tuple
+                        or idx >= len(ftr_touts)
+                        or idx >= len(ref_touts)
+                        or idx >= len(ftr_sstat)
+                        or idx >= len(ref_sstat)
+                        or ftr_acts[idx] != ref_acts[idx]
+                        or ftr_touts[idx] != ref_touts[idx]
+                        or ftr_sstat[idx] != ref_sstat[idx]
                     ):
                         shared_inconsistencies.append(
                             f"shared tool turn at step {step} between {ref_nm} and {fol_nm} "
                             f"has inconsistent action/tool/status evidence"
                         )
-            if idx < len(ref.actions):
+            if type(ref_acts) is tuple and idx < len(ref_acts):
                 if len(active) > 1:
                     shared_tool_turns += 1
                 step += 1
@@ -1377,19 +1397,20 @@ def _reconstruct_expected_fork_tree(
         ref_end = traces[leader]
         exp_fork_step[leader] = fork_step_in
         exp_leader[leader] = None
+        _M_END = object()
         for follower in active[1:]:
             exp_fork_step[follower] = fork_step_in
             exp_leader[follower] = leader
             ftr_end = traces[follower]
             if (
-                ftr_end.terminal_reason != ref_end.terminal_reason
-                or getattr(ftr_end, "terminal_prompt_token_hash", None) != getattr(ref_end, "terminal_prompt_token_hash", None)
-                or ftr_end.terminal_prompt_token_count != ref_end.terminal_prompt_token_count
-                or ftr_end.terminal_summarizer_overflow_input_tokens != ref_end.terminal_summarizer_overflow_input_tokens
-                or ftr_end.eval_result.tgc_pass != ref_end.eval_result.tgc_pass
-                or ftr_end.eval_result.collateral_intact != ref_end.eval_result.collateral_intact
-                or ftr_end.eval_result.digest != ref_end.eval_result.digest
-                or ftr_end.eval_result.digest_kind != ref_end.eval_result.digest_kind
+                getattr(ftr_end, "terminal_reason", _M_END) != getattr(ref_end, "terminal_reason", _M_END)
+                or getattr(ftr_end, "terminal_prompt_token_hash", _M_END) != getattr(ref_end, "terminal_prompt_token_hash", _M_END)
+                or getattr(ftr_end, "terminal_prompt_token_count", _M_END) != getattr(ref_end, "terminal_prompt_token_count", _M_END)
+                or getattr(ftr_end, "terminal_summarizer_overflow_input_tokens", _M_END) != getattr(ref_end, "terminal_summarizer_overflow_input_tokens", _M_END)
+                or getattr(ftr_end.eval_result, "tgc_pass", _M_END) != getattr(ref_end.eval_result, "tgc_pass", _M_END)
+                or getattr(ftr_end.eval_result, "collateral_intact", _M_END) != getattr(ref_end.eval_result, "collateral_intact", _M_END)
+                or getattr(ftr_end.eval_result, "digest", _M_END) != getattr(ref_end.eval_result, "digest", _M_END)
+                or getattr(ftr_end.eval_result, "digest_kind", _M_END) != getattr(ref_end.eval_result, "digest_kind", _M_END)
             ):
                 shared_inconsistencies.append(
                     f"shared follower {follower} disagrees with leader {leader} on terminal outcome/digest"
@@ -1554,35 +1575,45 @@ def verify_fork_equivalence(
                 )
                 continue
 
+            _MISSING_EV = object()
+            i_dig = getattr(ti.eval_result, "digest", _MISSING_EV)
+            f_dig = getattr(tf.eval_result, "digest", _MISSING_EV)
+            i_kind = getattr(ti.eval_result, "digest_kind", _MISSING_EV)
+            f_kind = getattr(tf.eval_result, "digest_kind", _MISSING_EV)
             if require_full_state_digest and (
-                ti.eval_result.digest_kind != LOCAL_STATE_DIGEST_VERSION
-                or tf.eval_result.digest_kind != LOCAL_STATE_DIGEST_VERSION
+                i_kind != LOCAL_STATE_DIGEST_VERSION
+                or f_kind != LOCAL_STATE_DIGEST_VERSION
             ):
                 inconclusive.append(
-                    f"{name}: digest scope ({ti.eval_result.digest_kind} vs {tf.eval_result.digest_kind}) "
+                    f"{name}: digest scope ({i_kind!r} vs {f_kind!r}) "
                     f"does not establish canonical Python+DB state equivalence ({LOCAL_STATE_DIGEST_VERSION})"
                 )
 
-            i_dig_ok = type(ti.eval_result.digest) is str and bool(_sha256_pat.match(ti.eval_result.digest))
-            f_dig_ok = type(tf.eval_result.digest) is str and bool(_sha256_pat.match(tf.eval_result.digest))
-            i_kind_ok = type(ti.eval_result.digest_kind) is str and ti.eval_result.digest_kind in valid_digest_kinds
-            f_kind_ok = type(tf.eval_result.digest_kind) is str and tf.eval_result.digest_kind in valid_digest_kinds
+            i_dig_ok = type(i_dig) is str and bool(_sha256_pat.match(i_dig))
+            f_dig_ok = type(f_dig) is str and bool(_sha256_pat.match(f_dig))
+            i_kind_ok = type(i_kind) is str and i_kind in valid_digest_kinds
+            f_kind_ok = type(f_kind) is str and f_kind in valid_digest_kinds
             if not (i_dig_ok and f_dig_ok and i_kind_ok and f_kind_ok):
                 inconclusive.append(
                     f"{name}: missing or malformed state digest evidence "
-                    f"(indep=({ti.eval_result.digest_kind!r}, {ti.eval_result.digest!r}), "
-                    f"forked=({tf.eval_result.digest_kind!r}, {tf.eval_result.digest!r}))"
+                    f"(indep=({i_kind!r}, {i_dig!r}), forked=({f_kind!r}, {f_dig!r}))"
                 )
 
             if (
-                ti.llm_calls_outstanding > 0
+                type(ti.has_unknown_llm_usage) is not bool
+                or type(tf.has_unknown_llm_usage) is not bool
+                or type(ti.has_unknown_summarizer_usage) is not bool
+                or type(tf.has_unknown_summarizer_usage) is not bool
+                or type(ti.llm_calls_outstanding) is not int
+                or type(tf.llm_calls_outstanding) is not int
+                or ti.llm_calls_outstanding > 0
                 or tf.llm_calls_outstanding > 0
-                or ti.has_unknown_llm_usage
-                or tf.has_unknown_llm_usage
-                or ti.has_unknown_summarizer_usage
-                or tf.has_unknown_summarizer_usage
+                or ti.has_unknown_llm_usage is True
+                or tf.has_unknown_llm_usage is True
+                or ti.has_unknown_summarizer_usage is True
+                or tf.has_unknown_summarizer_usage is True
             ):
-                inconclusive.append(f"{name}: incomplete/unknown LLM or summarizer usage prevents certifying equivalence")
+                inconclusive.append(f"{name}: incomplete/unknown or malformed LLM/summarizer usage flags prevent certifying equivalence")
 
             # Verify replay counters AND reconstructed recursive fork-tree provenance!
             if (
@@ -1692,55 +1723,92 @@ def verify_fork_equivalence(
                                     f"expected issued={req_prefix}, completed={exp_comp}, verified={req_prefix})"
                                 )
 
-            if ti.eval_result.tgc_pass != tf.eval_result.tgc_pass:
-                mismatches.append(f"{name}: tgc_pass {ti.eval_result.tgc_pass} != {tf.eval_result.tgc_pass}")
-            elif (
-                type(ti.eval_result.tgc_pass) is not int
-                or ti.eval_result.tgc_pass not in (0, 1)
-                or type(tf.eval_result.tgc_pass) is not int
-                or tf.eval_result.tgc_pass not in (0, 1)
+            i_tgc = getattr(ti.eval_result, "tgc_pass", _MISSING_EV)
+            f_tgc = getattr(tf.eval_result, "tgc_pass", _MISSING_EV)
+            if (
+                type(i_tgc) is not int
+                or i_tgc not in (0, 1)
+                or type(f_tgc) is not int
+                or f_tgc not in (0, 1)
             ):
                 inconclusive.append(
-                    f"{name}: missing or non-binary tgc_pass verdict "
-                    f"(indep={ti.eval_result.tgc_pass!r}, forked={tf.eval_result.tgc_pass!r})"
+                    f"{name}: missing or non-binary tgc_pass verdict (indep={i_tgc!r}, forked={f_tgc!r})"
                 )
-            if ti.eval_result.collateral_intact != tf.eval_result.collateral_intact:
-                mismatches.append(f"{name}: collateral_intact {ti.eval_result.collateral_intact} != {tf.eval_result.collateral_intact}")
+            elif i_tgc != f_tgc:
+                mismatches.append(f"{name}: tgc_pass {i_tgc} != {f_tgc}")
+
+            i_coll = getattr(ti.eval_result, "collateral_intact", _MISSING_EV)
+            f_coll = getattr(tf.eval_result, "collateral_intact", _MISSING_EV)
+            local_digest_present = (
+                i_kind in (LOCAL_STATE_DIGEST_VERSION, LOCAL_DB_ONLY_DIGEST_VERSION)
+                or f_kind in (LOCAL_STATE_DIGEST_VERSION, LOCAL_DB_ONLY_DIGEST_VERSION)
+            )
+            if type(i_coll) is bool and type(f_coll) is bool:
+                if i_coll != f_coll:
+                    mismatches.append(f"{name}: collateral_intact {i_coll} != {f_coll}")
+            elif i_coll is None and f_coll is None and not (require_full_state_digest or local_digest_present):
+                pass
             else:
-                local_digest_present = (
-                    ti.eval_result.digest_kind in (LOCAL_STATE_DIGEST_VERSION, LOCAL_DB_ONLY_DIGEST_VERSION)
-                    or tf.eval_result.digest_kind in (LOCAL_STATE_DIGEST_VERSION, LOCAL_DB_ONLY_DIGEST_VERSION)
+                inconclusive.append(
+                    f"{name}: missing or non-boolean collateral_intact verdict "
+                    f"(require_full_state_digest={require_full_state_digest}, "
+                    f"digest_kind=({i_kind!r}, {f_kind!r}), indep={i_coll!r}, forked={f_coll!r})"
                 )
-                if (require_full_state_digest or local_digest_present) and (
-                    type(ti.eval_result.collateral_intact) is not bool
-                    or type(tf.eval_result.collateral_intact) is not bool
-                ):
-                    inconclusive.append(
-                        f"{name}: missing or non-boolean collateral_intact verdict "
-                        f"(require_full_state_digest={require_full_state_digest}, "
-                        f"digest_kind=({ti.eval_result.digest_kind!r}, {tf.eval_result.digest_kind!r}), "
-                        f"indep={ti.eval_result.collateral_intact!r}, forked={tf.eval_result.collateral_intact!r})"
-                    )
+
             if i_dig_ok and f_dig_ok and i_kind_ok and f_kind_ok:
-                if ti.eval_result.digest_kind != tf.eval_result.digest_kind:
-                    inconclusive.append(
-                        f"{name}: incomparable state digest scopes "
-                        f"({ti.eval_result.digest_kind!r} vs {tf.eval_result.digest_kind!r})"
-                    )
-                elif ti.eval_result.digest != tf.eval_result.digest:
+                if i_kind != f_kind:
+                    inconclusive.append(f"{name}: incomparable state digest scopes ({i_kind!r} vs {f_kind!r})")
+                elif i_dig != f_dig:
                     mismatches.append(f"{name}: digest mismatch")
-            if ti.eval_result.attempted_steps != tf.eval_result.attempted_steps or ti.eval_result.completed_steps != tf.eval_result.completed_steps:
-                mismatches.append(
-                    f"{name}: step counts ({ti.eval_result.attempted_steps}/{ti.eval_result.completed_steps} "
-                    f"vs {tf.eval_result.attempted_steps}/{tf.eval_result.completed_steps})"
+
+            i_att = getattr(ti.eval_result, "attempted_steps", _MISSING_EV)
+            f_att = getattr(tf.eval_result, "attempted_steps", _MISSING_EV)
+            i_cmp = getattr(ti.eval_result, "completed_steps", _MISSING_EV)
+            f_cmp = getattr(tf.eval_result, "completed_steps", _MISSING_EV)
+            if any(type(x) is not int or x < 0 for x in (i_att, f_att, i_cmp, f_cmp)):
+                inconclusive.append(
+                    f"{name}: missing or non-int step counts ({i_att!r}/{i_cmp!r} vs {f_att!r}/{f_cmp!r})"
                 )
-            if ti.eval_result.recoverable_step_errors != tf.eval_result.recoverable_step_errors:
+            elif i_att != f_att or i_cmp != f_cmp:
+                mismatches.append(f"{name}: step counts ({i_att}/{i_cmp} vs {f_att}/{f_cmp})")
+
+            i_rerr = getattr(ti.eval_result, "recoverable_step_errors", _MISSING_EV)
+            f_rerr = getattr(tf.eval_result, "recoverable_step_errors", _MISSING_EV)
+            if (
+                type(i_rerr) is not tuple
+                or type(f_rerr) is not tuple
+                or any(type(x) is not str for x in i_rerr)
+                or any(type(x) is not str for x in f_rerr)
+            ):
+                inconclusive.append(f"{name}: missing or malformed recoverable_step_errors")
+            elif i_rerr != f_rerr:
                 mismatches.append(f"{name}: recoverable_step_errors differ")
-            if ti.assistant_outputs != tf.assistant_outputs:
+
+            i_aout = getattr(ti, "assistant_outputs", _MISSING_EV)
+            f_aout = getattr(tf, "assistant_outputs", _MISSING_EV)
+            aout_valid = (
+                type(i_aout) is tuple
+                and type(f_aout) is tuple
+                and all(type(x) is str for x in i_aout)
+                and all(type(x) is str for x in f_aout)
+            )
+            if not aout_valid:
+                inconclusive.append(f"{name}: missing or malformed assistant_outputs (must be tuple[str, ...])")
+            elif i_aout != f_aout:
                 mismatches.append(f"{name}: assistant_outputs (incl. final answer) differ")
-            if ti.completion_token_counts != tf.completion_token_counts:
+
+            i_ccnt = getattr(ti, "completion_token_counts", _MISSING_EV)
+            f_ccnt = getattr(tf, "completion_token_counts", _MISSING_EV)
+            if (
+                type(i_ccnt) is not tuple
+                or type(f_ccnt) is not tuple
+                or any(type(c) is not int or c < 1 for c in i_ccnt)
+                or any(type(c) is not int or c < 1 for c in f_ccnt)
+            ):
+                inconclusive.append(f"{name}: missing or malformed completion_token_counts")
+            elif i_ccnt != f_ccnt:
                 mismatches.append(
-                    f"{name}: per-step completion_token_counts differ ({ti.completion_token_counts} vs {tf.completion_token_counts})"
+                    f"{name}: per-step completion_token_counts differ ({i_ccnt} vs {f_ccnt})"
                 )
             def _is_valid_sha256_tok(tok_h: Any) -> bool:
                 return type(tok_h) is str and bool(_sha256_pat.match(tok_h))
@@ -1748,14 +1816,15 @@ def verify_fork_equivalence(
             _MISSING_HASH_ATTR = object()
             ti_ch = getattr(ti, "completion_token_hashes", _MISSING_HASH_ATTR)
             tf_ch = getattr(tf, "completion_token_hashes", _MISSING_HASH_ATTR)
-            if not isinstance(ti_ch, tuple) or not isinstance(tf_ch, tuple):
+            if type(ti_ch) is not tuple or type(tf_ch) is not tuple:
                 inconclusive.append(f"{name}: missing or non-tuple completion_token_hashes")
-            elif len(ti_ch) != len(ti.assistant_outputs) or len(tf_ch) != len(tf.assistant_outputs):
+            elif (not aout_valid) or len(ti_ch) != len(i_aout) or len(tf_ch) != len(f_aout):
                 # Do NOT compare position-shifted hash vectors when either side is missing entries;
                 # incomplete evidence is strictly inconclusive, never a spurious token mismatch.
                 inconclusive.append(
                     f"{name}: incomplete generated completion_token_hashes length "
-                    f"(indep={len(ti_ch)}/{len(ti.assistant_outputs)}, forked={len(tf_ch)}/{len(tf.assistant_outputs)})"
+                    f"(indep={len(ti_ch)}/{len(i_aout) if type(i_aout) is tuple else 'invalid'}, "
+                    f"forked={len(tf_ch)}/{len(f_aout) if type(f_aout) is tuple else 'invalid'})"
                 )
             else:
                 has_unprovided_tok = False
@@ -1770,21 +1839,53 @@ def verify_fork_equivalence(
                     mismatches.append(f"{name}: generated completion_token_hashes differ")
                 if has_unprovided_tok:
                     inconclusive.append(f"{name}: LLM client did not provide valid generated completion_token_ids")
-            if ti.actions != tf.actions:
+
+            i_acts = getattr(ti, "actions", _MISSING_EV)
+            f_acts = getattr(tf, "actions", _MISSING_EV)
+            if (
+                type(i_acts) is not tuple
+                or type(f_acts) is not tuple
+                or any(type(x) is not str for x in i_acts)
+                or any(type(x) is not str for x in f_acts)
+            ):
+                inconclusive.append(f"{name}: missing or malformed actions (must be tuple[str, ...])")
+            elif i_acts != f_acts:
                 mismatches.append(f"{name}: actions differ")
-            if ti.tool_outputs != tf.tool_outputs:
+
+            i_tout = getattr(ti, "tool_outputs", _MISSING_EV)
+            f_tout = getattr(tf, "tool_outputs", _MISSING_EV)
+            if (
+                type(i_tout) is not tuple
+                or type(f_tout) is not tuple
+                or any(type(x) is not str for x in i_tout)
+                or any(type(x) is not str for x in f_tout)
+            ):
+                inconclusive.append(f"{name}: missing or malformed tool_outputs (must be tuple[str, ...])")
+            elif i_tout != f_tout:
                 mismatches.append(f"{name}: tool_outputs differ")
-            if ti.step_statuses != tf.step_statuses:
+
+            i_sstat = getattr(ti, "step_statuses", _MISSING_EV)
+            f_sstat = getattr(tf, "step_statuses", _MISSING_EV)
+            if (
+                type(i_sstat) is not tuple
+                or type(f_sstat) is not tuple
+                or any(type(x) is not bool for x in i_sstat)
+                or any(type(x) is not bool for x in f_sstat)
+            ):
+                inconclusive.append(f"{name}: missing or malformed step_statuses (must be tuple[bool, ...])")
+            elif i_sstat != f_sstat:
                 mismatches.append(f"{name}: structured step_statuses differ")
+
             ti_ph = getattr(ti, "prompt_token_hashes", _MISSING_HASH_ATTR)
             tf_ph_v = getattr(tf, "prompt_token_hashes", _MISSING_HASH_ATTR)
-            if not isinstance(ti_ph, tuple) or not isinstance(tf_ph_v, tuple):
+            if type(ti_ph) is not tuple or type(tf_ph_v) is not tuple:
                 inconclusive.append(f"{name}: missing or non-tuple prompt_token_hashes")
-            elif len(ti_ph) != len(ti.assistant_outputs) or len(tf_ph_v) != len(tf.assistant_outputs):
+            elif (not aout_valid) or len(ti_ph) != len(i_aout) or len(tf_ph_v) != len(f_aout):
                 # Do NOT compare position-shifted prompt hash vectors when either side is missing entries.
                 inconclusive.append(
                     f"{name}: incomplete prompt_token_hashes length "
-                    f"(indep={len(ti_ph)}/{len(ti.assistant_outputs)}, forked={len(tf_ph_v)}/{len(tf.assistant_outputs)})"
+                    f"(indep={len(ti_ph)}/{len(i_aout) if type(i_aout) is tuple else 'invalid'}, "
+                    f"forked={len(tf_ph_v)}/{len(f_aout) if type(f_aout) is tuple else 'invalid'})"
                 )
             else:
                 has_unprovided_prompt_tok = False
@@ -1803,44 +1904,60 @@ def verify_fork_equivalence(
             # Require complete, valid 64-hex prompt & completion token digests AND reconcile
             # trajectory lengths against world step counts, terminal_reason, and physical LLM counters!
             for side_lbl, tr_s in (("indep", ti), ("forked", tf)):
-                n_gen = len(tr_s.assistant_outputs)
-                n_act = len(tr_s.actions)
+                s_aout = getattr(tr_s, "assistant_outputs", _MISSING_HASH_ATTR)
+                s_act = getattr(tr_s, "actions", _MISSING_HASH_ATTR)
+                s_tout = getattr(tr_s, "tool_outputs", _MISSING_HASH_ATTR)
+                s_sstat = getattr(tr_s, "step_statuses", _MISSING_HASH_ATTR)
+                s_ccnt = getattr(tr_s, "completion_token_counts", _MISSING_HASH_ATTR)
+                s_rerr = getattr(tr_s.eval_result, "recoverable_step_errors", _MISSING_HASH_ATTR)
+                if (
+                    type(s_aout) is not tuple
+                    or type(s_act) is not tuple
+                    or type(s_tout) is not tuple
+                    or type(s_sstat) is not tuple
+                    or type(s_ccnt) is not tuple
+                    or type(s_rerr) is not tuple
+                ):
+                    inconclusive.append(f"{name} ({side_lbl}): missing or non-tuple trajectory/status containers")
+                    continue
+                n_gen = len(s_aout)
+                n_act = len(s_act)
                 s_ch = getattr(tr_s, "completion_token_hashes", _MISSING_HASH_ATTR)
                 s_ph = getattr(tr_s, "prompt_token_hashes", _MISSING_HASH_ATTR)
                 if (
-                    not isinstance(s_ch, tuple)
-                    or not isinstance(s_ph, tuple)
-                    or len(tr_s.completion_token_counts) != n_gen
+                    type(s_ch) is not tuple
+                    or type(s_ph) is not tuple
+                    or len(s_ccnt) != n_gen
                     or len(s_ch) != n_gen
                     or len(s_ph) != n_gen
-                    or any(type(c) is not int or c < 1 for c in tr_s.completion_token_counts)
+                    or any(type(c) is not int or c < 1 for c in s_ccnt)
                 ):
                     inconclusive.append(
                         f"{name} ({side_lbl}): incomplete token-evidence lengths "
-                        f"(outputs={n_gen}, counts={len(tr_s.completion_token_counts)}, "
-                        f"comp_hashes={len(s_ch) if isinstance(s_ch, tuple) else 'invalid'}, "
-                        f"prompt_hashes={len(s_ph) if isinstance(s_ph, tuple) else 'invalid'})"
+                        f"(outputs={n_gen}, counts={len(s_ccnt)}, "
+                        f"comp_hashes={len(s_ch) if type(s_ch) is tuple else 'invalid'}, "
+                        f"prompt_hashes={len(s_ph) if type(s_ph) is tuple else 'invalid'})"
                     )
                 else:
                     if any(type(h) is not str or not _sha256_pat.match(h) for h in s_ph):
                         inconclusive.append(f"{name} ({side_lbl}): missing or malformed 64-hex prompt_token_hashes")
                     if any(type(h) is not str or not _sha256_pat.match(h) for h in s_ch):
                         inconclusive.append(f"{name} ({side_lbl}): missing or malformed 64-hex completion_token_hashes")
-                if n_act > n_gen or n_act != len(tr_s.tool_outputs) or n_act != len(tr_s.step_statuses):
+                if n_act > n_gen or n_act != len(s_tout) or n_act != len(s_sstat):
                     inconclusive.append(f"{name} ({side_lbl}): inconsistent action/tool/status trajectory lengths")
-                if any(type(ok) is not bool for ok in tr_s.step_statuses):
+                if any(type(ok) is not bool for ok in s_sstat):
                     inconclusive.append(
-                        f"{name} ({side_lbl}): step_statuses must contain strict bool entries, got {tr_s.step_statuses!r}"
+                        f"{name} ({side_lbl}): step_statuses must contain strict bool entries, got {s_sstat!r}"
                     )
                 # Anchor turn arrays against world eval_result step counters and terminal_reason!
-                exp_comp_steps = sum(1 for ok in tr_s.step_statuses if ok is True)
-                exp_rec_errs = sum(1 for ok in tr_s.step_statuses if ok is False)
+                exp_comp_steps = sum(1 for ok in s_sstat if ok is True)
+                exp_rec_errs = sum(1 for ok in s_sstat if ok is False)
                 if (
                     type(tr_s.eval_result.attempted_steps) is not int
                     or type(tr_s.eval_result.completed_steps) is not int
                     or tr_s.eval_result.attempted_steps != n_act
                     or tr_s.eval_result.completed_steps != exp_comp_steps
-                    or len(tr_s.eval_result.recoverable_step_errors) != exp_rec_errs
+                    or len(s_rerr) != exp_rec_errs
                 ):
                     inconclusive.append(
                         f"{name} ({side_lbl}): action/status evidence ({n_act}/{exp_comp_steps}/{exp_rec_errs}) "
@@ -2079,8 +2196,11 @@ def verify_fork_equivalence(
                         f"{name} ({side_lbl}): unresolved unknown usage flags "
                         f"(llm={tr_s.has_unknown_llm_usage}, summarizer={tr_s.has_unknown_summarizer_usage})"
                     )
+                s_cevs = getattr(tr_s, "compaction_events", _MISSING_HASH_ATTR)
                 if (
-                    any(
+                    type(s_cevs) is not tuple
+                    or any(type(ev) is not CompactionEvent for ev in s_cevs)
+                    or any(
                         type(x) is not int or x < 0
                         for x in (
                             tr_s.summarizer_calls,
@@ -2100,13 +2220,13 @@ def verify_fork_equivalence(
                     or tr_s.summarizer_calls_failed != 0
                     or tr_s.summarizer_calls_outstanding != 0
                     or tr_s.summarizer_calls_completed != tr_s.summarizer_calls_issued
-                    or tr_s.summarizer_calls != len(tr_s.compaction_events)
+                    or tr_s.summarizer_calls != len(s_cevs)
                 ):
                     inconclusive.append(
-                        f"{name} ({side_lbl}): inconsistent or non-int summarizer/replay counters vs compaction_events"
+                        f"{name} ({side_lbl}): inconsistent, missing, or non-tuple summarizer/replay counters vs compaction_events"
                     )
                 else:
-                    if tr_s.compaction_events and cfg_h.strategy != "working_memory":
+                    if s_cevs and cfg_h.strategy != "working_memory":
                         inconclusive.append(
                             f"{name} ({side_lbl}): non-working_memory harness strategy={cfg_h.strategy!r} "
                             f"cannot record compaction_events"
@@ -2229,12 +2349,32 @@ def verify_fork_equivalence(
                 )
             if ti.prompt_token_counts != tf.prompt_token_counts:
                 mismatches.append(f"{name}: prompt_token_counts differ")
-            if _logical_compaction_signature(ti.compaction_events) != _logical_compaction_signature(tf.compaction_events):
+            ti_cevs = getattr(ti, "compaction_events", _MISSING_HASH_ATTR)
+            tf_cevs = getattr(tf, "compaction_events", _MISSING_HASH_ATTR)
+            ti_cevs_ok = (
+                type(ti_cevs) is tuple
+                and all(type(ev) is CompactionEvent for ev in ti_cevs)
+                and type(ti.summarizer_calls) is int
+                and len(ti_cevs) == ti.summarizer_calls
+            )
+            tf_cevs_ok = (
+                type(tf_cevs) is tuple
+                and all(type(ev) is CompactionEvent for ev in tf_cevs)
+                and type(tf.summarizer_calls) is int
+                and len(tf_cevs) == tf.summarizer_calls
+            )
+            if not (ti_cevs_ok and tf_cevs_ok):
+                inconclusive.append(
+                    f"{name}: missing, non-tuple, or incomplete compaction_events "
+                    f"(indep={len(ti_cevs) if type(ti_cevs) is tuple else 'invalid'}/{ti.summarizer_calls!r}, "
+                    f"forked={len(tf_cevs) if type(tf_cevs) is tuple else 'invalid'}/{tf.summarizer_calls!r})"
+                )
+            elif _logical_compaction_signature(ti_cevs) != _logical_compaction_signature(tf_cevs):
                 mismatches.append(f"{name}: logical compaction_events differ")
             else:
                 has_unprovided_sum = False
                 has_conflicting_sum = False
-                for ev_i, ev_f in zip(ti.compaction_events, tf.compaction_events):
+                for ev_i, ev_f in zip(ti_cevs, tf_cevs):
                     sh_i = getattr(ev_i, "completion_token_hash", _MISSING_HASH_ATTR)
                     sh_f = getattr(ev_f, "completion_token_hash", _MISSING_HASH_ATTR)
                     if _is_valid_sha256_tok(sh_i) and _is_valid_sha256_tok(sh_f):

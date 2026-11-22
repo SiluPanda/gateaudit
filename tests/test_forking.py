@@ -1669,3 +1669,32 @@ def test_s1_r9_roster_hash_step_status_replay_completion_tokens_and_late_branch_
             _frk38_m = dataclasses.replace(frk38, traces={**frk38.traces, "B38": dataclasses.replace(_b38, **_kw38)})
             _rep38_m = verify_fork_equivalence(ind38, _frk38_m, expected_roster=ro_2step38)
             assert _rep38_m.verdict == "inconclusive" and _rep38_m.mismatches == ()
+
+        # S1-R39 M5 closure regressions:
+        #   a) Exact assistant_text == action_code in _format_recorded_assistant_turn (leading/trailing newline preserved!).
+        from gateaudit.forking import _format_recorded_assistant_turn as _fmt39
+        assert _fmt39("\nprint(1)", "print(1)") != "print(1)"
+        assert _fmt39("print(1)", "print(1)") == "print(1)"
+        #   b) Deleted WorldEvalResult.digest/digest_kind, deleted/corrupted compaction_events, and both-sides
+        #      malformed trace containers/elements/bool flags return clean verdict='inconclusive' with empty mismatches!
+        _ev_del39 = dataclasses.replace(_b38.eval_result)
+        object.__delattr__(_ev_del39, "digest")
+        _frk39_dd = dataclasses.replace(frk38, traces={**frk38.traces, "B38": dataclasses.replace(_b38, eval_result=_ev_del39)})
+        _rep39_dd = verify_fork_equivalence(ind38, _frk39_dd, expected_roster=ro_2step38)
+        assert _rep39_dd.verdict == "inconclusive" and _rep39_dd.mismatches == ()
+        for _kw39_both in (
+            dict(actions=(None,)),
+            dict(assistant_outputs=(None, None)),
+            dict(assistant_outputs=list(_b38.assistant_outputs)),
+            dict(has_unknown_llm_usage=0),
+        ):
+            _i39_b = dataclasses.replace(ind38, traces={**ind38.traces, "B38": dataclasses.replace(ind38.traces["B38"], **_kw39_both)})
+            _f39_b = dataclasses.replace(frk38, traces={**frk38.traces, "B38": dataclasses.replace(_b38, **_kw39_both)})
+            _rep39_b = verify_fork_equivalence(_i39_b, _f39_b, expected_roster=ro_2step38)
+            assert _rep39_b.verdict == "inconclusive" and _rep39_b.mismatches == ()
+        _c3_del39 = dataclasses.replace(frk32.traces["C3"])
+        object.__delattr__(_c3_del39, "compaction_events")
+        _rep39_c3 = verify_fork_equivalence(
+            ind32, dataclasses.replace(frk32, traces={**frk32.traces, "C3": _c3_del39}), expected_roster=ro_r32
+        )
+        assert _rep39_c3.verdict == "inconclusive" and _rep39_c3.mismatches == ()

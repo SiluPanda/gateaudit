@@ -25,6 +25,7 @@ Compliance & scientific guarantees:
 from __future__ import annotations
 
 from dataclasses import dataclass
+import decimal
 from decimal import Decimal
 from fractions import Fraction as Fr
 import hashlib
@@ -1522,6 +1523,126 @@ class SealedCohortRecord:
                         f"non-completion atomic_cell requires paid_waves == ceil(paid_cells/b_cells)={exp_waves_nc}, "
                         f"got paid_waves={self.paid_waves}, max_executed_batch={self.max_executed_batch}."
                     )
+        # Exact universal statistical-elimination maximum-wealth floor (Theorem 1 / certifier.py):
+        # Under unit row weights (rw[i] == 1), every statistical elimination requires some active
+        # supermartingale wealth W to reach `thresh` (`(M-1)/delta` for polling, `1/delta` for CPPS)
+        # across the executed draws. Using the exact per-step upper bounds on (w_act / w_i, b_val, D_val)
+        # (with D_0 = N - kappa >= N - 1 identically across all cheap matrices and tie ranks), reject
+        # any receipt claiming `used_statistical_elimination=True` whose universal max attainable wealth
+        # is strictly below `thresh`.
+        if self.used_statistical_elimination and self.final_action in (
+            "row_poll", "cell_poll", "lazy_row", "atomic_cell"
+        ):
+            d_rec = Fr(self.delta_rational)
+            e_rec = Fr(self.eta_rational)
+            one_fr = Fr(1, 1)
+            one_minus_e = one_fr - e_rec
+            if self.final_action in ("row_poll", "cell_poll"):
+                stat_thresh = Fr(self.n_candidates - 1, 1) / d_rec
+            else:
+                stat_thresh = one_fr / d_rec
+
+            if self.final_action == "row_poll":
+                n_stat_steps = self.paid_tasks
+                def _stat_step_factor(step_idx: int) -> Fr:
+                    return one_minus_e + e_rec * Fr(
+                        2 * (self.n_tasks - step_idx + 1),
+                        max(1, self.n_tasks + 1 - 2 * step_idx),
+                    )
+                peak_candidates = (
+                    (self.n_tasks + 1) // 2,
+                    self.n_tasks // 2,
+                    (self.n_tasks + 3) // 2,
+                )
+            elif self.final_action == "cell_poll":
+                n_stat_steps = min(self.paid_cells, 2 * self.n_tasks)
+                def _stat_step_factor(step_idx: int) -> Fr:
+                    return one_minus_e + e_rec * Fr(
+                        2 * self.n_tasks - step_idx + 1,
+                        max(1, self.n_tasks - step_idx),
+                    )
+                peak_candidates = (self.n_tasks - 1, self.n_tasks, self.n_tasks + 1)
+            elif self.final_action == "lazy_row":
+                assert self.p1_wave1_positive_units is not None
+                p1_pos_rows = min(self.n_tasks, self.p1_wave1_positive_units)
+                n_stat_steps = min(self.paid_tasks, p1_pos_rows)
+                def _stat_step_factor(step_idx: int) -> Fr:
+                    r_t = p1_pos_rows - step_idx + 1
+                    return one_minus_e + e_rec * Fr(
+                        2 * (2 * r_t - 1),
+                        max(1, self.n_tasks + 1 - 2 * step_idx),
+                    )
+                peak_candidates = (
+                    (self.n_tasks + 1) // 2,
+                    self.n_tasks // 2,
+                    (self.n_tasks + 3) // 2,
+                )
+            else:  # atomic_cell
+                assert self.p1_wave1_positive_units is not None
+                p1_pos_pair = min(2 * self.n_tasks, self.p1_wave1_positive_units)
+                n_stat_steps = min(self.paid_cells, p1_pos_pair)
+                def _stat_step_factor(step_idx: int) -> Fr:
+                    r_k = p1_pos_pair - step_idx + 1
+                    return one_minus_e + e_rec * Fr(
+                        r_k,
+                        max(1, self.n_tasks - step_idx),
+                    )
+                peak_candidates = (self.n_tasks - 1, self.n_tasks, self.n_tasks + 1)
+
+            exact_cap = min(n_stat_steps, 256)
+            w_max = one_fr
+            stat_reachable = False
+            for step_idx in range(1, exact_cap + 1):
+                w_max *= _stat_step_factor(step_idx)
+                if w_max >= stat_thresh:
+                    stat_reachable = True
+                    break
+            if not stat_reachable and n_stat_steps > exact_cap:
+                # Sound directed-rounding upper bound for large step counts (prevents integer bit blow-up):
+                rem_steps = n_stat_steps - exact_cap
+                cand_idxs = [exact_cap + 1, n_stat_steps]
+                for pk in peak_candidates:
+                    if exact_cap + 1 <= pk <= n_stat_steps:
+                        cand_idxs.append(pk)
+                f_peak = max(_stat_step_factor(idx_c) for idx_c in cand_idxs)
+                prec_need = max(
+                    80,
+                    len(str(w_max.numerator)) + 16,
+                    len(str(w_max.denominator)) + 16,
+                    len(str(f_peak.numerator)) + 16,
+                    len(str(f_peak.denominator)) + 16,
+                    len(str(stat_thresh.numerator)) + 16,
+                    len(str(stat_thresh.denominator)) + 16,
+                )
+                with decimal.localcontext() as ctx_up:
+                    ctx_up.prec = prec_need
+                    ctx_up.rounding = decimal.ROUND_UP
+                    ctx_up.traps[decimal.Overflow] = False
+                    w_dec = decimal.Decimal(w_max.numerator) / decimal.Decimal(w_max.denominator)
+                    f_dec = decimal.Decimal(f_peak.numerator) / decimal.Decimal(f_peak.denominator)
+                    # Binary exponentiation under ROUND_UP preserves exact upper-bound soundness:
+                    pow_dec = decimal.Decimal(1)
+                    base_dec = f_dec
+                    exp_rem = rem_steps
+                    while exp_rem > 0:
+                        if exp_rem & 1:
+                            pow_dec *= base_dec
+                        exp_rem >>= 1
+                        if exp_rem > 0:
+                            base_dec *= base_dec
+                    w_upper_dec = w_dec * pow_dec
+                with decimal.localcontext() as ctx_dn:
+                    ctx_dn.prec = prec_need
+                    ctx_dn.rounding = decimal.ROUND_DOWN
+                    th_lower_dec = decimal.Decimal(stat_thresh.numerator) / decimal.Decimal(stat_thresh.denominator)
+                if w_upper_dec >= th_lower_dec:
+                    stat_reachable = True
+            if not stat_reachable:
+                raise ValueError(
+                    f"Impossible SealedCohortRecord statistical elimination for final_action={self.final_action!r}: "
+                    f"N={self.n_tasks}, M={self.n_candidates}, delta={self.delta_rational}, eta={self.eta_rational}, "
+                    f"paid_tasks={self.paid_tasks}, paid_cells={self.paid_cells} cannot attain threshold {stat_thresh}."
+                )
         if self.predicted_post_p1_residency is not None:
             f_pred = _validate_unit_float(
                 self.predicted_post_p1_residency, "predicted_post_p1_residency", allow_fraction=False
