@@ -1699,28 +1699,49 @@ def verify_fork_equivalence(
                 mismatches.append(
                     f"{name}: per-step completion_token_counts differ ({ti.completion_token_counts} vs {tf.completion_token_counts})"
                 )
-            if len(ti.completion_token_hashes) != len(tf.completion_token_hashes):
-                mismatches.append(f"{name}: generated completion_token_hashes lengths differ")
-            else:
-                has_unprovided_tok = False
-                has_conflicting_tok = False
-                for h_i, h_f in zip(ti.completion_token_hashes, tf.completion_token_hashes):
-                    if h_i == "unprovided_tokens" or h_f == "unprovided_tokens":
-                        has_unprovided_tok = True
-                    elif h_i != h_f:
+            def _is_valid_sha256_tok(tok_h: Any) -> bool:
+                return type(tok_h) is str and bool(_sha256_pat.match(tok_h))
+
+            has_unprovided_tok = False
+            has_conflicting_tok = False
+            for h_i, h_f in zip(ti.completion_token_hashes, tf.completion_token_hashes):
+                if _is_valid_sha256_tok(h_i) and _is_valid_sha256_tok(h_f):
+                    if h_i != h_f:
                         has_conflicting_tok = True
-                if has_conflicting_tok:
-                    mismatches.append(f"{name}: generated completion_token_hashes differ")
-                if has_unprovided_tok:
-                    inconclusive.append(f"{name}: LLM client did not provide generated completion_token_ids")
+                else:
+                    has_unprovided_tok = True
+            if has_conflicting_tok:
+                mismatches.append(f"{name}: generated completion_token_hashes differ")
+            if has_unprovided_tok:
+                inconclusive.append(f"{name}: LLM client did not provide valid generated completion_token_ids")
+            elif len(ti.completion_token_hashes) != len(tf.completion_token_hashes):
+                inconclusive.append(
+                    f"{name}: missing generated completion_token_hashes on one side "
+                    f"({len(ti.completion_token_hashes)} vs {len(tf.completion_token_hashes)})"
+                )
             if ti.actions != tf.actions:
                 mismatches.append(f"{name}: actions differ")
             if ti.tool_outputs != tf.tool_outputs:
                 mismatches.append(f"{name}: tool_outputs differ")
             if ti.step_statuses != tf.step_statuses:
                 mismatches.append(f"{name}: structured step_statuses differ")
-            if ti.prompt_token_hashes != tf.prompt_token_hashes:
+            has_unprovided_prompt_tok = False
+            has_conflicting_prompt_tok = False
+            for ph_i, ph_f in zip(ti.prompt_token_hashes, tf.prompt_token_hashes):
+                if _is_valid_sha256_tok(ph_i) and _is_valid_sha256_tok(ph_f):
+                    if ph_i != ph_f:
+                        has_conflicting_prompt_tok = True
+                else:
+                    has_unprovided_prompt_tok = True
+            if has_conflicting_prompt_tok:
                 mismatches.append(f"{name}: prompt_token_hashes differ")
+            if has_unprovided_prompt_tok:
+                inconclusive.append(f"{name}: missing or malformed prompt_token_hashes")
+            elif len(ti.prompt_token_hashes) != len(tf.prompt_token_hashes):
+                inconclusive.append(
+                    f"{name}: missing prompt_token_hashes on one side "
+                    f"({len(ti.prompt_token_hashes)} vs {len(tf.prompt_token_hashes)})"
+                )
 
             # Require complete, valid 64-hex prompt & completion token digests AND reconcile
             # trajectory lengths against world step counts, terminal_reason, and physical LLM counters!

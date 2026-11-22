@@ -1562,3 +1562,18 @@ def test_s1_r9_roster_hash_step_status_replay_completion_tokens_and_late_branch_
         frk34_noid = run_forked_full_task(p_r32f, task, ro_r32, tok, _NoIdLLM34(), {"C3": _mk_sum32(11)}, experiment_prefix="r34_noid")
         rep_one_llm34 = verify_fork_equivalence(ind32, frk34_noid, expected_roster=ro_r32)
         assert rep_one_llm34.verdict == "inconclusive" and rep_one_llm34.mismatches == ()
+
+        # S1-R35 M5 closure regression: removing one side's completion_token_hashes or prompt_token_hashes
+        # vector while outputs/counts agree MUST classify as verdict='inconclusive' with empty mismatches!
+        frk35_empty_comp = dataclasses.replace(
+            frk32,
+            traces={**frk32.traces, "C0": dataclasses.replace(frk32.traces["C0"], completion_token_hashes=())},
+        )
+        rep35_ec = verify_fork_equivalence(ind32, frk35_empty_comp, expected_roster=ro_r32)
+        assert rep35_ec.verdict == "inconclusive" and rep35_ec.mismatches == ()
+        frk35_empty_prompt = dataclasses.replace(
+            frk32,
+            traces={**frk32.traces, "C0": dataclasses.replace(frk32.traces["C0"], prompt_token_hashes=())},
+        )
+        rep35_ep = verify_fork_equivalence(ind32, frk35_empty_prompt, expected_roster=ro_r32)
+        assert rep35_ep.verdict == "inconclusive" and rep35_ep.mismatches == ()

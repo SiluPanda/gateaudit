@@ -1221,3 +1221,46 @@ def test_s1_r9_mixture_binding_cross_arm_intervention_pairing_and_sub_ulp_ni():
         required_fixed_menu=frozenset({"fixed_lazy_row", "fixed_atomic_cell", "fixed_full_no_proxy"}),
     ))
     assert dec_a34.precedence_row == 1 and dec_a34.authorize_gpu_expansion is False
+    # 30. S1-R35 M8 closure regressions:
+    #     a) Post-init corrupted fields on ALL FOUR component classes (unhashable resampling_design,
+    #        None cohort_ids, overflowing Fraction alpha_exact, None row_wins_cohort_ids) MUST return Row 1 HOLD!
+    for idx35, (attr_b, field_b, bad_val35) in enumerate((
+        ("regime_b_best_fixed", "resampling_design", []),
+        ("regime_b_utility", "cohort_ids", None),
+        ("hypothesis_H", "alpha_exact", Fr(10**5000)),
+        ("hypothesis_X", "row_wins_cohort_ids", None),
+    )):
+        kw35 = dict(
+            integrity_invariance_passed=True, dev_separation_and_proxy_passed=True,
+            regime_b_best_fixed=_cp30a.copy(bf), regime_b_utility=_cp30a.copy(ut_ok),
+            hypothesis_H=_cp30a.copy(hh_ok), hypothesis_X=_cp30a.copy(xx),
+            dev_screen_manifest_sha256="a" * 64, committed_regime_b_margin=Fr(1, 100),
+            required_fixed_menu=frozenset({"fixed_lazy_row", "fixed_atomic_cell", "fixed_full_no_proxy"}),
+        )
+        object.__setattr__(kw35[attr_b], field_b, bad_val35)
+        dec35 = evaluate_confirmatory_preregistered_decision(ConfirmatoryStudyBundle(**kw35))
+        assert dec35.precedence_row == 1 and dec35.authorize_gpu_expansion is False
+    #     b) Float-only BestFixedComparisonResult rejects costlier arm named best_fixed_arm (1.0000000005 vs 1.0)!
+    with pytest.raises(ValueError, match="best_fixed_mixture_cost"):
+        dataclasses.replace(
+            bf_sub_ok,
+            best_fixed_arm="costly",
+            prospective_mixture_cost=1.0, best_fixed_mixture_cost=1.0000000005,
+            fixed_arm_mixture_costs={"cheap": 1.0, "costly": 1.0000000005},
+            point_ratio=1.0 / 1.0000000005, point_ratio_exact=Fr(1) / Fr(1.0000000005),
+            ci_low=1.0 / 1.0000000005, ci_high=1.0 / 1.0000000005,
+            ci_low_exact=Fr(1) / Fr(1.0000000005), ci_high_exact=Fr(1) / Fr(1.0000000005),
+            per_arm_point_ratio={"cheap": 1.0, "costly": 1.0 / 1.0000000005},
+            per_arm_simultaneous_ci={"cheap": (1.0, 1.0), "costly": (1.0 / 1.0000000005, 1.0 / 1.0000000005)},
+        )
+    #     c) UtilityNoninferiorityResult rejects inverted displayed float CI!
+    with pytest.raises(ValueError, match="float vs exact"):
+        dataclasses.replace(
+            ut_ok,
+            prospective_mean_utility=0.75, reference_mean_utility=0.5,
+            prospective_mean_utility_exact=None, reference_mean_utility_exact=None,
+            point_delta=0.25, point_delta_exact=Fr(1, 4),
+            ci_low=0.25000000000000006, ci_high=0.24999999999999997,
+            ci_low_exact=Fr(1, 4), ci_high_exact=Fr(1, 4),
+            passed=True,
+        )

@@ -440,20 +440,22 @@ def _mult_sum_feasible(
     for lo, hi, st in steps:
         if lo > hi:
             return False
+        hi_aligned = lo + ((hi - lo) // st) * st
         if st in by_step:
             by_step[st][0] += lo
-            by_step[st][1] += hi
+            by_step[st][1] += hi_aligned
         else:
-            by_step[st] = [lo, hi]
+            by_step[st] = [lo, hi_aligned]
     merged: List[Tuple[int, int, int]] = [(lh[0], lh[1], st) for st, lh in by_step.items()]
     shift = sum(lo for lo, _, _ in merged)
     adj_target = target - shift
-    cur_terms: List[Tuple[int, int]] = [(hi - lo, st) for lo, hi, st in merged]  # x'_i in [0, ub_i], st | x'_i
-    if adj_target < min_ones or sum(ub for ub, _ in cur_terms) + max_ones < adj_target:
+    cur_terms: List[Tuple[int, int]] = [(hi - lo, st) for lo, hi, st in merged]  # x'_i in [0, ub_i], st | x'_i, st | ub_i
+    max_sum = sum(ub for ub, _ in cur_terms)
+    if adj_target < min_ones or max_sum + max_ones < adj_target:
         return False
 
-    # Iterative CRT modular elimination when ones_count == 0: for each term j, g_other = gcd(other steps)
-    # forces x'_j ≡ adj_target (mod g_other) and st_j | x'_j -> tightens [0, ub_j] and increases step to lcm!
+    # Iterative CRT modular elimination & exact gcd scaling when ones_count == 0: for each term j,
+    # g_other = gcd(other steps) forces x'_j ≡ adj_target (mod g_other) and st_j | x'_j.
     if ones_count == 0:
         changed = True
         while changed and len(cur_terms) >= 2:
@@ -461,6 +463,10 @@ def _mult_sum_feasible(
             g_all = math.gcd(*(st for _, st in cur_terms))
             if adj_target % g_all != 0:
                 return False
+            if g_all > 1:
+                adj_target //= g_all
+                cur_terms = [(ub // g_all, st // g_all) for ub, st in cur_terms]
+                changed = True
             next_terms: List[Tuple[int, int]] = []
             for idx_j, (ub_j, st_j) in enumerate(cur_terms):
                 g_other = math.gcd(*(cur_terms[idx_k][1] for idx_k in range(len(cur_terms)) if idx_k != idx_j))
@@ -496,13 +502,28 @@ def _mult_sum_feasible(
                 if adj_target < 0 or sum(ub_m for ub_m, _ in cur_terms) < adj_target:
                     return False
 
+    cur_terms = [(ub, st) for ub, st in cur_terms if ub > 0]
     if not cur_terms:
         return min_ones <= adj_target <= max_ones
-    norm_steps: List[Tuple[int, int, int]] = [(0, ub, st) for ub, st in cur_terms]
+    max_sum = sum(ub for ub, _ in cur_terms)
+    min_st = min(st for _, st in cur_terms)
     if ones_count == 0:
-        g_all = math.gcd(*(st for _, _, st in norm_steps))
+        g_all = math.gcd(*(st for _, st in cur_terms))
         if adj_target % g_all != 0:
             return False
+        if g_all > 1:
+            adj_target //= g_all
+            cur_terms = [(ub // g_all, st // g_all) for ub, st in cur_terms]
+            max_sum //= g_all
+            min_st //= g_all
+        # Exact complement symmetry: y_i = ub_i - x'_i (st_i | ub_i) preserves [0, ub_i] & divisibility!
+        if max_sum - adj_target < adj_target:
+            adj_target = max_sum - adj_target
+        if adj_target == 0:
+            return True
+        if adj_target < min_st:
+            return False
+    norm_steps: List[Tuple[int, int, int]] = [(0, ub, st) for ub, st in cur_terms]
     if len(norm_steps) == 1:
         lo0, hi0, st0 = norm_steps[0]
         L = max(lo0, adj_target - max_ones)
@@ -515,40 +536,58 @@ def _mult_sum_feasible(
         (lo0, hi0, st0), (lo1, hi1, st1) = norm_steps
         return _two_var_diophantine_feasible(lo0, hi0, st0, lo1, hi1, st1, adj_target)
     lo_rem = max(0, adj_target - max_ones)
-    hi_rem = adj_target - min_ones
+    hi_rem = min(max_sum, adj_target - min_ones)
     if hi_rem < lo_rem:
         return False
-    if adj_target <= 65536:
-        mask = (1 << (adj_target + 1)) - 1
+    if lo_rem == 0 or hi_rem == max_sum:
+        return True
+    # Mirror interval [lo_rem, hi_rem] -> [max_sum - hi_rem, max_sum - lo_rem] when smaller upper bound!
+    if (max_sum - lo_rem) < hi_rem:
+        lo_rem, hi_rem = max_sum - hi_rem, max_sum - lo_rem
+    if hi_rem < min_st:
+        return False
+    if hi_rem <= 65536:
+        # Exact O(log(ub/st)) binary-splitting bounded-knapsack bitmask DP!
+        mask = (1 << (hi_rem + 1)) - 1
         reach = 1
         for lo, hi, st in norm_steps:
-            nxt = 0
-            for val in range(lo, hi + 1, st):
-                nxt |= (reach << val) & mask
-            reach = nxt
-            if reach == 0:
-                return False
+            cnt = min(hi, hi_rem) // st
+            pw = 1
+            while cnt > 0:
+                take = min(pw, cnt)
+                reach |= (reach << (take * st)) & mask
+                cnt -= take
+                pw <<= 1
         window = ((1 << (hi_rem - lo_rem + 1)) - 1) << lo_rem
         return (reach & window) != 0
-    # Sparse exact partial-sum + O(log d) 2-variable linear Diophantine leaf (handles arbitrary target sizes
-    # whenever the first len(norm_steps)-2 arms have <= 65536 reachable partial sums!).
+    # Sparse exact partial-sum with exact suffix-capacity pruning + O(log d) 2-variable linear Diophantine leaf.
     ordered = sorted(norm_steps, key=lambda item: (item[1] - item[0]) // item[2])
     prefix = ordered[:-2]
     (lo0, hi0, st0), (lo1, hi1, st1) = ordered[-2], ordered[-1]
     min_last2 = lo0 + lo1
+    max_last2 = hi0 + hi1
+    # Suffix capacities for exact pruning of unreachable partial sums in prefix:
+    suf_max: List[int] = [0] * (len(prefix) + 1)
+    suf_max[len(prefix)] = max_last2
+    for idx_p in range(len(prefix) - 1, -1, -1):
+        suf_max[idx_p] = suf_max[idx_p + 1] + prefix[idx_p][1]
     partial: Set[int] = {0}
     sparse_exact = True
-    for lo, hi, st in prefix:
+    for idx_p, (lo, hi, st) in enumerate(prefix):
         nxt_p: Set[int] = set()
+        rem_cap_after = suf_max[idx_p + 1]
         limit_p = hi_rem - min_last2
         for base_s in partial:
-            for val in range(lo, hi + 1, st):
-                nv = base_s + val
-                if nv <= limit_p:
-                    nxt_p.add(nv)
-                    if len(nxt_p) > 65536:
-                        sparse_exact = False
-                        break
+            val_lo = max(lo, lo_rem - rem_cap_after - base_s)
+            val_lo = ((val_lo + st - 1) // st) * st
+            val_hi = min(hi, limit_p - base_s)
+            if val_lo > val_hi:
+                continue
+            for val in range(val_lo, val_hi + 1, st):
+                nxt_p.add(base_s + val)
+                if len(nxt_p) > 65536:
+                    sparse_exact = False
+                    break
             if not sparse_exact:
                 break
         if not sparse_exact:
@@ -559,7 +598,7 @@ def _mult_sum_feasible(
     if sparse_exact:
         if ones_count == 0:
             for p_sum in partial:
-                if _two_var_diophantine_feasible(lo0, hi0, st0, lo1, hi1, st1, adj_target - p_sum):
+                if _two_var_diophantine_feasible(lo0, hi0, st0, lo1, hi1, st1, lo_rem - p_sum):
                     return True
             return False
         # ones_count > 0: need x0 + x1 in [L_p, R_p] where L_p = lo_rem - p_sum, R_p = hi_rem - p_sum
@@ -669,11 +708,13 @@ def _bipartite_divisible_matching(
     d_mins: Sequence[int],
     min_pulls: Optional[Sequence[int]] = None,
     max_pulls: Optional[Sequence[int]] = None,
+    scores_f: Optional[Sequence[float]] = None,
 ) -> bool:
     """
     Exact Kuhn augmenting-path matching: can `counts` be permuted so for every arm i,
-    counts[p[i]] > 0, counts[p[i]] % d_mins[i] == 0, and (when provided)
-    min_pulls[i] <= counts[p[i]] <= max_pulls[i]?
+    counts[p[i]] > 0, counts[p[i]] % d_mins[i] == 0, (when provided)
+    min_pulls[i] <= counts[p[i]] <= max_pulls[i], and (when `scores_f` provided)
+    `_is_exact_binary_mean(scores_f[i], counts[p[i]])` holds?
     """
     m_cur = len(d_mins)
     if any(n <= 0 for n in counts):
@@ -685,6 +726,7 @@ def _bipartite_divisible_matching(
             if n % d_c == 0
             and (min_pulls is None or n >= min_pulls[i_arm])
             and (max_pulls is None or n <= max_pulls[i_arm])
+            and (scores_f is None or _is_exact_binary_mean(scores_f[i_arm], n))
         ]
         for i_arm, d_c in enumerate(d_mins)
     ]
@@ -746,15 +788,13 @@ def _ucbe_reachable_states_bounded(
             cur = list(st)
             left = w_sz
             zeros = [j for j, v in enumerate(cur) if v == 0]
-            if zeros:
-                idx_z = 0
+            if zeros and left > 0:
                 n_z = len(zeros)
-                while left > 0 and any(cur[k] < n_tasks for k in zeros):
-                    arm_z = zeros[idx_z % n_z]
-                    if cur[arm_z] < n_tasks:
-                        cur[arm_z] += 1
-                        left -= 1
-                    idx_z += 1
+                use = min(left, n_z * n_tasks)
+                q_z, r_z = divmod(use, n_z)
+                for pos_z, arm_z in enumerate(zeros):
+                    cur[arm_z] = q_z + (1 if pos_z < r_z else 0)
+                left -= use
             if not _fill_single_arm_wave(tuple(cur), left, nxt_states):
                 return None
         states = nxt_states
@@ -845,9 +885,12 @@ def _ucbe_scores_jointly_feasible(
     #   Furthermore, if `arm_lo[i] == arm_hi[i]`, verify exact `_is_exact_binary_mean(s, arm_hi[i])` directly;
     #   and if `1 / (arm_hi[i] * q_min) > (hi_s - lo_s)`, `q_min | n_a` STILL holds strictly by Farey separation!
     d_mins: List[int] = []
+    arm_lo_mut: List[int] = list(arm_lo)
+    arm_hi_mut: List[int] = list(arm_hi)
+    large_meta: Dict[int, Tuple[int, Fr]] = {}
     for i_sc, s in enumerate(scores_f):
-        hi_i = arm_hi[i_sc]
-        lo_i = arm_lo[i_sc]
+        hi_i = arm_hi_mut[i_sc]
+        lo_i = arm_lo_mut[i_sc]
         if lo_i == hi_i and not _is_exact_binary_mean(s, hi_i):
             return False
         if s == 0.0 or s == 1.0:
@@ -859,6 +902,8 @@ def _ucbe_scores_jointly_feasible(
             if d < 1 or d > hi_i or not _is_exact_binary_mean(s, d):
                 return False
             d_mins.append(d)
+            if d > arm_lo_mut[i_sc]:
+                arm_lo_mut[i_sc] = d
         else:
             lo_s = (Fr(math.nextafter(s, 0.0)) + Fr(s)) / 2
             hi_s = (Fr(s) + Fr(math.nextafter(s, 1.0))) / 2
@@ -874,18 +919,44 @@ def _ucbe_scores_jointly_feasible(
             if simp is None or simp[1] > hi_i:
                 return False
             d_cand = simp[1]
+            # Even when multiple denominators above 2^26 can round to `s`, NO denominator < d_cand
+            # can ever land in `I(s)`! Preserve this exact per-arm lower bound unconditionally.
+            if d_cand > arm_lo_mut[i_sc]:
+                arm_lo_mut[i_sc] = d_cand
             if Fr(1, hi_i * d_cand) > (hi_s - lo_s):
                 d_mins.append(d_cand)
             else:
                 d_mins.append(1)
+                large_meta[i_sc] = (d_cand, hi_s - lo_s)
+
+    # Propagate tightened per-arm minimum-denominator lower bounds jointly across total paid_cells!
+    sum_lo = sum(arm_lo_mut)
+    if sum_lo > paid_cells or any(arm_lo_mut[i] > arm_hi_mut[i] for i in range(m_cur)):
+        return False
+    for i_sc in range(m_cur):
+        hi_cap = paid_cells - (sum_lo - arm_lo_mut[i_sc])
+        if hi_cap < arm_hi_mut[i_sc]:
+            arm_hi_mut[i_sc] = hi_cap
+        if arm_lo_mut[i_sc] > arm_hi_mut[i_sc]:
+            return False
+        if arm_lo_mut[i_sc] == arm_hi_mut[i_sc] and not _is_exact_binary_mean(scores_f[i_sc], arm_hi_mut[i_sc]):
+            return False
+        if i_sc in large_meta:
+            d_cand, width_s = large_meta[i_sc]
+            if Fr(1, arm_hi_mut[i_sc] * d_cand) > width_s:
+                d_mins[i_sc] = d_cand
+    if sum(arm_hi_mut) < paid_cells:
+        return False
+    arm_lo = tuple(arm_lo_mut)
+    arm_hi = tuple(arm_hi_mut)
 
     # 3. Exact reachable-state BFS whenever N is known and the wave-state graph fits within 4096 states
     #    (governed by `max_states=4096`, covering small/dev/saturated M up to 16 including M=7/8!).
-    if eff_n_tasks is not None and m_cur <= 16 and paid_waves <= 64:
+    if eff_n_tasks is not None and m_cur <= 16 and paid_waves <= 128:
         reach = _ucbe_reachable_states_bounded(m_cur, eff_n_tasks, paid_cells, max_batch, max_states=4096)
         if reach is not None:
             for st in reach:
-                if max(st) <= paid_tasks and _bipartite_divisible_matching(st, d_mins, arm_lo, arm_hi):
+                if max(st) <= paid_tasks and _bipartite_divisible_matching(st, d_mins, arm_lo, arm_hi, scores_f):
                     return True
             return False
 

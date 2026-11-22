@@ -634,15 +634,28 @@ def _deep_process_globals_digest(
                     h.update(int(af.f_lasti).to_bytes(8, "little", signed=True))
                     stack.append(af.f_locals)
                 stack.append(obj.ag_code)
-            elif isinstance(obj, collections.abc.Iterator) and not isinstance(obj, io.IOBase):
+            elif (
+                (isinstance(obj, collections.abc.Iterator) or t.__module__ == "itertools")
+                and not isinstance(obj, io.IOBase)
+            ):
                 h.update(b"IT")
                 reduced_ok = False
                 c_reduce = getattr(t, "__reduce__", None)
                 if c_reduce is not object.__reduce__ and isinstance(c_reduce, types.MethodDescriptorType):
                     is_itertools = t.__module__ == "itertools"
-                    if is_itertools:
-                        _w_filt = ("ignore", None, DeprecationWarning, None, 0)
-                        warnings.filters.insert(0, _w_filt)
+                    _swapped_w = False
+                    _orig_w0: Any = None
+                    _mod_g = globals()
+                    _had_wreg = is_itertools and ("__warningregistry__" in _mod_g)
+                    _orig_wreg_snap: Any = (
+                        dict(_mod_g["__warningregistry__"])
+                        if _had_wreg and isinstance(_mod_g["__warningregistry__"], dict)
+                        else None
+                    )
+                    if is_itertools and warnings.filters:
+                        _orig_w0 = warnings.filters[0]
+                        warnings.filters[0] = ("ignore", None, DeprecationWarning, None, 0)
+                        _swapped_w = True
                     try:
                         red = c_reduce(obj)
                         stack.append(red)
@@ -650,8 +663,16 @@ def _deep_process_globals_digest(
                     except Exception:
                         reduced_ok = False
                     finally:
+                        if _swapped_w:
+                            warnings.filters[0] = _orig_w0
                         if is_itertools:
-                            warnings.filters.pop(0)
+                            if not _had_wreg:
+                                _mod_g.pop("__warningregistry__", None)
+                            elif _orig_wreg_snap is not None and isinstance(_mod_g.get("__warningregistry__"), dict):
+                                _wreg = _mod_g["__warningregistry__"]
+                                if _wreg != _orig_wreg_snap:
+                                    _wreg.clear()
+                                    _wreg.update(_orig_wreg_snap)
                 if not reduced_ok:
                     _push_instance_state(obj, t, stack)
             else:
@@ -1950,68 +1971,55 @@ class LocalSQLiteWorld:
             ).fetchall()
             schema_rows = [[self._canon_sql_val(v) for v in row] for row in schema_rows_raw]
             temp_schema_rows = [[self._canon_sql_val(v) for v in row] for row in temp_schema_rows_raw]
+            _ALL_READABLE_SQLITE_PRAGMAS = (
+                "analysis_limit",
+                "application_id",
+                "auto_vacuum",
+                "automatic_index",
+                "busy_timeout",
+                "cache_size",
+                "cache_spill",
+                "cell_size_check",
+                "checkpoint_fullfsync",
+                "count_changes",
+                "default_cache_size",
+                "empty_result_callbacks",
+                "encoding",
+                "foreign_keys",
+                "full_column_names",
+                "fullfsync",
+                "hard_heap_limit",
+                "ignore_check_constraints",
+                "journal_mode",
+                "journal_size_limit",
+                "legacy_alter_table",
+                "locking_mode",
+                "max_page_count",
+                "mmap_size",
+                "page_size",
+                "query_only",
+                "read_uncommitted",
+                "recursive_triggers",
+                "reverse_unordered_selects",
+                "schema_version",
+                "secure_delete",
+                "short_column_names",
+                "soft_heap_limit",
+                "synchronous",
+                "temp_store",
+                "threads",
+                "trusted_schema",
+                "user_version",
+                "wal_autocheckpoint",
+                "writable_schema",
+            )
             sqlite_pragmas = [
-                int(self.conn.execute("PRAGMA foreign_keys").fetchone()[0]),
-                int(self.conn.execute("PRAGMA recursive_triggers").fetchone()[0]),
-                int(self.conn.execute("PRAGMA ignore_check_constraints").fetchone()[0]),
                 defer_fk_val,
-                int(self.conn.execute("PRAGMA query_only").fetchone()[0]),
-                int(self.conn.execute("PRAGMA user_version").fetchone()[0]),
-                int(self.conn.execute("PRAGMA application_id").fetchone()[0]),
-                int(self.conn.execute("PRAGMA legacy_alter_table").fetchone()[0]),
-                int(self.conn.execute("PRAGMA trusted_schema").fetchone()[0]),
-                int(self.conn.execute("PRAGMA cell_size_check").fetchone()[0]),
-                int(self.conn.execute("PRAGMA reverse_unordered_selects").fetchone()[0]),
-                int(self.conn.execute("PRAGMA automatic_index").fetchone()[0]),
-                int(self.conn.execute("PRAGMA busy_timeout").fetchone()[0]),
-                self._canon_sql_val(self.conn.execute("PRAGMA journal_mode").fetchone()[0]),
-                self._canon_sql_val(self.conn.execute("PRAGMA locking_mode").fetchone()[0]),
-                int(self.conn.execute("PRAGMA read_uncommitted").fetchone()[0]),
-                int(self.conn.execute("PRAGMA secure_delete").fetchone()[0]),
-                int(self.conn.execute("PRAGMA synchronous").fetchone()[0]),
-                int(self.conn.execute("PRAGMA temp_store").fetchone()[0]),
-                int(self.conn.execute("PRAGMA writable_schema").fetchone()[0]),
-                int(self.conn.execute("PRAGMA max_page_count").fetchone()[0]),
-                int(self.conn.execute("PRAGMA auto_vacuum").fetchone()[0]),
-                int(self.conn.execute("PRAGMA cache_size").fetchone()[0]),
-                int(self.conn.execute("PRAGMA cache_spill").fetchone()[0]),
-                int(self.conn.execute("PRAGMA checkpoint_fullfsync").fetchone()[0]),
-                int(self.conn.execute("PRAGMA count_changes").fetchone()[0]),
-                int(self.conn.execute("PRAGMA default_cache_size").fetchone()[0]),
-                int(self.conn.execute("PRAGMA empty_result_callbacks").fetchone()[0]),
-                int(self.conn.execute("PRAGMA full_column_names").fetchone()[0]),
-                int(self.conn.execute("PRAGMA short_column_names").fetchone()[0]),
-                int(self.conn.execute("PRAGMA fullfsync").fetchone()[0]),
-                int(self.conn.execute("PRAGMA journal_size_limit").fetchone()[0]),
-                int(self.conn.execute("PRAGMA mmap_size").fetchone()[0]),
-                int(self.conn.execute("PRAGMA page_size").fetchone()[0]),
-                int(self.conn.execute("PRAGMA main.schema_version").fetchone()[0]),
-                int(self.conn.execute("PRAGMA temp.schema_version").fetchone()[0]),
                 [
-                    [self._canon_sql_val(v) for row in self.conn.execute(f"PRAGMA temp.{_tp}").fetchall() for v in row]
-                    for _tp in (
-                        "application_id",
-                        "auto_vacuum",
-                        "cache_size",
-                        "default_cache_size",
-                        "journal_mode",
-                        "journal_size_limit",
-                        "locking_mode",
-                        "max_page_count",
-                        "mmap_size",
-                        "page_size",
-                        "secure_delete",
-                        "synchronous",
-                        "user_version",
-                        "wal_autocheckpoint",
-                    )
+                    [self._canon_sql_val(v) for row in self.conn.execute(f"PRAGMA {_sch}.{_pr}").fetchall() for v in row]
+                    for _sch in ("main", "temp")
+                    for _pr in _ALL_READABLE_SQLITE_PRAGMAS
                 ],
-                int(self.conn.execute("PRAGMA threads").fetchone()[0]),
-                int(self.conn.execute("PRAGMA wal_autocheckpoint").fetchone()[0]),
-                int(self.conn.execute("PRAGMA analysis_limit").fetchone()[0]),
-                int(self.conn.execute("PRAGMA hard_heap_limit").fetchone()[0]),
-                int(self.conn.execute("PRAGMA soft_heap_limit").fetchone()[0]),
-                self._canon_sql_val(self.conn.execute("PRAGMA encoding").fetchone()[0]),
                 self._canon_sql_val(self.conn.isolation_level),
                 int(self.conn.execute("SELECT ('a' LIKE 'A')").fetchone()[0]),
                 [int(self.conn.getlimit(cat)) for cat in _SQLITE_LIMIT_CATEGORIES],

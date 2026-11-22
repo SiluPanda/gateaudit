@@ -1232,3 +1232,32 @@ def test_m3_3_m3_4_m3_7_parallel_isolation_timeout_error_accounting_and_transcri
         rel_cb34.set()
         t_run34.join(timeout=3.0)
         p34_a.drain_outstanding_callbacks(2.0)
+
+    # S1-R35 M3 regressions:
+    #   a) Exhaustive temp.* SQLite PRAGMAs (e.g. temp.cache_spill 1000 vs 2000) distinguish full digests!
+    with tempfile.TemporaryDirectory(dir="/tmp") as td35:
+        tp35 = pathlib.Path(td35)
+        w35_a = LocalSQLiteWorld("dev_fam_000_1", "r35_sp_a", tp35 / "f", tp35 / "w")
+        try:
+            w35_a.conn.execute("PRAGMA temp.cache_spill=1000")
+            d35_a, k35_a = w35_a.state_digest_with_kind()
+        finally:
+            w35_a.close()
+        w35_b = LocalSQLiteWorld("dev_fam_000_1", "r35_sp_b", tp35 / "f", tp35 / "w")
+        try:
+            w35_b.conn.execute("PRAGMA temp.cache_spill=2000")
+            d35_b, k35_b = w35_b.state_digest_with_kind()
+        finally:
+            w35_b.close()
+        assert k35_a == k35_b == LOCAL_STATE_DIGEST_VERSION and d35_a != d35_b
+    #   b) itertools.tee / itertools._tee_dataobject advancement is detected by deep globals WITHOUT
+    #      breaking clean worker PID reuse!
+    _t35_a, _t35_b = _it33.tee(iter([11, 77, 99]))
+    _ap31._r35_tee = (_t35_a, _t35_b)
+    try:
+        bl35 = _ap31._deep_process_globals_digest(include_main=False)
+        assert _ap31._deep_process_globals_digest(include_main=False) == bl35
+        assert next(_t35_a) == 11
+        assert _ap31._deep_process_globals_digest(include_main=False) != bl35
+    finally:
+        del _ap31._r35_tee

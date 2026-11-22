@@ -1306,3 +1306,32 @@ def test_s1_r9_runner_entropy_protected_challenge_phase2_auth_hex_and_full_censu
         assert rec34.used_completion is False
         with pytest.raises(ValueError, match="2-wave partition"):
             replace(rec34, paid_cells=5, paid_tasks=2, paid_waves=2, max_executed_batch=4)
+
+    # S1-R35 M7 closure regressions:
+    #   a) Joint row-wave task/survivor coupling (2-wave & 3-wave DP) on row_poll and lazy_row!
+    for arm35 in ("fixed_row_poll", "fixed_lazy_row"):
+        rec35 = run_sealed_cohort_policy(
+            f"dev_r35_{arm35}", dev_9, 4, [0, 1, 2, 3], "A_same_oracle_deterministic", arm35,
+            SimulatedServingBackend([(1, 0, 0, 0)] * 9, [(1, 0, 0, 0)] * 9, cm),
+            harness_roster_sha256=ROSTER_SHA, b_cells=8, audit_seed_provider=lambda _: 271,
+        )
+        assert (rec35.paid_cells, rec35.paid_tasks, rec35.paid_waves, rec35.max_executed_batch) == (16, 4, 2, 8)
+        with pytest.raises(ValueError, match="2-wave partition"):
+            replace(rec35, paid_tasks=5)
+        with pytest.raises(ValueError, match="wave/task/survivor partition"):
+            replace(rec35, paid_waves=3, paid_cells=24, paid_tasks=7, max_executed_batch=8)
+        assert replace(rec35, paid_waves=3, paid_cells=24, paid_tasks=8, max_executed_batch=8).paid_tasks == 8
+    #   b) Completion wave-capacity bounds reject impossible 9-wave completion on ALL FOUR sampling actions!
+    for arm35c in ("fixed_row_poll", "fixed_lazy_row", "fixed_cell_poll", "fixed_atomic_cell"):
+        rec35c = run_sealed_cohort_policy(
+            f"dev_r35c_{arm35c}", dev_9, 2, [0, 1], "A_same_oracle_deterministic", arm35c,
+            SimulatedServingBackend([(1, 0)] * 9, [(1, 0)] * 9, cm),
+            harness_roster_sha256=ROSTER_SHA, b_cells=4, audit_seed_provider=lambda _: 271,
+        )
+        with pytest.raises(ValueError, match="completion wave capacity"):
+            replace(
+                rec35c,
+                paid_cells=12, paid_tasks=6, paid_waves=9, max_executed_batch=4,
+                used_completion=True, globally_determined=True, determined_among_survivors=True,
+                early_certificate=False, used_statistical_elimination=False,
+            )

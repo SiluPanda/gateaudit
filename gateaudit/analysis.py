@@ -666,9 +666,9 @@ class BestFixedComparisonResult:
             arm_cis_f[arm] = (float(ci_v[0]), float(ci_v[1]))
 
         min_arm_c = min(arm_costs_f.values())
-        if not math.isclose(best_f, min_arm_c, rel_tol=1e-9, abs_tol=0.0):
+        if best_f != min_arm_c:
             raise ValueError("best_fixed_mixture_cost disagrees with min(fixed_arm_mixture_costs).")
-        if not math.isclose(arm_costs_f[self.best_fixed_arm], best_f, rel_tol=1e-9, abs_tol=0.0):
+        if arm_costs_f[self.best_fixed_arm] != best_f:
             raise ValueError("fixed_arm_mixture_costs[best_fixed_arm] disagrees with best_fixed_mixture_cost.")
 
         # Reconcile mixture cost ratios down to ALL positive float64 values (including 1e-301 / 1e-320 subnormals!).
@@ -1313,6 +1313,8 @@ class UtilityNoninferiorityResult:
             and _float_matches_exact(self.ci_high, self.ci_high_exact)
             and _float_matches_exact(self.noninferiority_margin, self.noninferiority_margin_exact)
             and _float_matches_exact(self.alpha, self.alpha_exact)
+            and float(self.ci_low) <= float(self.ci_high)
+            and (self.alpha_exact > Fr(1, 5) or float(self.ci_low) <= float(self.point_delta) <= float(self.ci_high))
         ):
             raise ValueError("Contradictory UtilityNoninferiorityResult float vs exact summary fields.")
         if (
@@ -1597,8 +1599,7 @@ class HypothesisHResult:
         if self.alpha_exact <= Fr(1, 5):
             ci_lo_f = float(self.regret_diff_ci_low_ms)
             ci_hi_f = float(self.regret_diff_ci_high_ms)
-            ci_tol = max(1e-9 * max(abs(d_f), abs(ci_lo_f), abs(ci_hi_f)), 4.0 * math.ulp(max(abs(d_f), abs(ci_lo_f), abs(ci_hi_f), 1e-300)))
-            if d_f < ci_lo_f - ci_tol or d_f > ci_hi_f + ci_tol:
+            if not (ci_lo_f <= d_f <= ci_hi_f):
                 raise ValueError(
                     f"Contradictory HypothesisHResult: regret_diff_ms={d_f} lies outside float CI [{ci_lo_f}, {ci_hi_f}]."
                 )
@@ -2071,6 +2072,14 @@ class HypothesisXResult:
             or float(self.atom_side_ci_high) > 1.0
         ):
             raise ValueError("Contradictory HypothesisXResult float CI ordering or domain (> 1.0).")
+        if (
+            self.alpha_exact <= Fr(1, 5)
+            and (
+                not (float(self.row_side_ci_low) <= float(self.row_side_rel_saving) <= float(self.row_side_ci_high))
+                or not (float(self.atom_side_ci_low) <= float(self.atom_side_rel_saving) <= float(self.atom_side_ci_high))
+            )
+        ):
+            raise ValueError("Contradictory HypothesisXResult: displayed point saving outside displayed float CI bounds.")
         if type(self.crossover_verified) is not bool:
             raise ValueError(f"HypothesisXResult.crossover_verified must be strict bool, got {self.crossover_verified!r}.")
         exact_ci_fields = (
@@ -2924,7 +2933,7 @@ def _evaluate_decision_precedence_internal(
         try:
             return f"{float(f):.4f}"
         except OverflowError:
-            return f"{f.numerator}/{f.denominator}"
+            return f"Fraction(bits={f.numerator.bit_length()}/{f.denominator.bit_length()})"
 
     # --- ROW 2 ---
     if ub_fr <= CUT_80 and H_holds and native_X_holds:
@@ -3080,6 +3089,28 @@ def evaluate_confirmatory_preregistered_decision(bundle: ConfirmatoryStudyBundle
     if reasons:
         return _evaluate_decision_precedence_internal(extra_hold_reasons=reasons, confirmatory_eligible=False)
 
+    # 0. Re-verify internal self-consistency of ALL FOUR receipts upfront (never throwing on post-init
+    #    corrupted attributes), then run defensive cross-component checks so all hold reasons are surfaced!
+    for lbl, obj in (("best_fixed", bf), ("utility", ut), ("H", hh), ("X", xx)):
+        try:
+            obj.__post_init__()
+        except Exception:
+            reasons.append(f"internally_contradictory_{lbl}_result")
+
+    def _fmt_exact_safe(val: Any) -> str:
+        if isinstance(val, Fr):
+            try:
+                return repr(float(val))
+            except OverflowError:
+                return f"Fraction(bits={val.numerator.bit_length()}/{val.denominator.bit_length()})"
+        try:
+            return repr(val)
+        except Exception:
+            return f"<{type(val).__name__}>"
+
+    def _is_str_tuple(val: Any) -> bool:
+        return isinstance(val, tuple) and all(type(x) is str for x in val)
+
     # 1. Measured wall-clock provenance mandatory across ALL confirmatory evidence
     for lbl, prov in (
         ("best_fixed", bf.timing_provenance),
@@ -3088,22 +3119,31 @@ def evaluate_confirmatory_preregistered_decision(bundle: ConfirmatoryStudyBundle
         ("X", xx.timing_provenance),
     ):
         if prov != "measured_wall":
-            reasons.append(f"non_measured_timing_provenance({lbl}={prov})")
+            reasons.append(f"non_measured_timing_provenance({lbl}={prov!r})")
 
     # 2. Regime B mandatory for deployment ratio & utility noninferiority
     if bf.regime != "B_deployment_normal":
-        reasons.append(f"best_fixed_wrong_regime({bf.regime})")
+        reasons.append(f"best_fixed_wrong_regime({bf.regime!r})")
     if ut.regime != "B_deployment_normal":
-        reasons.append(f"utility_wrong_regime({ut.regime})")
+        reasons.append(f"utility_wrong_regime({ut.regime!r})")
 
     # 3. Exact cross-component identity AND valid 64-hex SHA-256 format for ALL commitments!
     def _is_sha256(val: Any) -> bool:
         return type(val) is str and bool(_SHA256_RE.match(val))
 
-    if bf.cohort_ids != ut.cohort_ids or bf.cohort_ids != hh.cohort_ids:
+    if (
+        not _is_str_tuple(bf.cohort_ids)
+        or not _is_str_tuple(ut.cohort_ids)
+        or not _is_str_tuple(hh.cohort_ids)
+        or bf.cohort_ids != ut.cohort_ids
+        or bf.cohort_ids != hh.cohort_ids
+    ):
         reasons.append("mismatched_cohort_sets_across_best_fixed_utility_H")
     if (
-        bf.resampling_design not in VALID_RESAMPLING_DESIGNS
+        type(bf.resampling_design) is not str
+        or type(ut.resampling_design) is not str
+        or type(hh.resampling_design) is not str
+        or bf.resampling_design not in VALID_RESAMPLING_DESIGNS
         or ut.resampling_design not in VALID_RESAMPLING_DESIGNS
         or hh.resampling_design not in VALID_RESAMPLING_DESIGNS
         or bf.resampling_design != ut.resampling_design
@@ -3149,19 +3189,34 @@ def evaluate_confirmatory_preregistered_decision(bundle: ConfirmatoryStudyBundle
     if xx.evidence_kind == "native_regime_a":
         if xx.family_disjointness_verified is not True:
             reasons.append("unverified_family_disjointness_on_native_X")
-        x_cids = set(xx.row_wins_cohort_ids) | set(xx.atom_wins_cohort_ids)
-        study_cids = set(bf.cohort_ids)
-        if not x_cids.issubset(study_cids):
-            reasons.append(f"native_X_cohorts_outside_locked_study(extra={sorted(x_cids - study_cids)})")
+        if (
+            not _is_str_tuple(xx.row_wins_cohort_ids)
+            or not _is_str_tuple(xx.atom_wins_cohort_ids)
+            or not _is_str_tuple(bf.cohort_ids)
+            or not isinstance(bf.cohort_family_digests, Mapping)
+            or not isinstance(xx.cohort_family_digests, Mapping)
+        ):
+            reasons.append("invalid_native_X_cohort_or_family_metadata")
         else:
-            for xc in sorted(x_cids):
-                if xc not in bf.cohort_family_digests or xx.cohort_family_digests.get(xc) != bf.cohort_family_digests[xc]:
-                    reasons.append(f"native_X_family_partition_mismatch_on_cohort({xc})")
-                    break
+            x_cids = set(xx.row_wins_cohort_ids) | set(xx.atom_wins_cohort_ids)
+            study_cids = set(bf.cohort_ids)
+            if not x_cids.issubset(study_cids):
+                reasons.append(f"native_X_cohorts_outside_locked_study(extra={sorted(x_cids - study_cids)})")
+            else:
+                for xc in sorted(x_cids):
+                    if xc not in bf.cohort_family_digests or xx.cohort_family_digests.get(xc) != bf.cohort_family_digests[xc]:
+                        reasons.append(f"native_X_family_partition_mismatch_on_cohort({xc})")
+                        break
 
     # 4. Complete CANONICAL locked fixed comparator menu (MUST include fixed_full_no_proxy + row + atomic!)
-    if not isinstance(bundle.required_fixed_menu, frozenset) or len(bundle.required_fixed_menu) < len(CANONICAL_REQUIRED_FIXED_ARMS):
+    if (
+        not isinstance(bundle.required_fixed_menu, frozenset)
+        or any(type(arm_name) is not str or not arm_name for arm_name in bundle.required_fixed_menu)
+        or len(bundle.required_fixed_menu) < len(CANONICAL_REQUIRED_FIXED_ARMS)
+    ):
         reasons.append(f"invalid_required_fixed_menu(must_include={sorted(CANONICAL_REQUIRED_FIXED_ARMS)})")
+    elif not isinstance(bf.fixed_arm_mixture_costs, Mapping):
+        reasons.append("invalid_fixed_arm_mixture_costs_mapping")
     else:
         missing_canonical_req = CANONICAL_REQUIRED_FIXED_ARMS - bundle.required_fixed_menu
         if missing_canonical_req:
@@ -3173,11 +3228,9 @@ def evaluate_confirmatory_preregistered_decision(bundle: ConfirmatoryStudyBundle
     # 5. Locked preregistered thresholds & mandatory committed Regime-B margin match
     for lbl, a_ex in (("best_fixed", bf.alpha_exact), ("utility", ut.alpha_exact), ("H", hh.alpha_exact), ("X", xx.alpha_exact)):
         if not isinstance(a_ex, Fr) or a_ex != PREREGISTERED_ALPHA:
-            a_repr = float(a_ex) if isinstance(a_ex, Fr) else repr(a_ex)
-            reasons.append(f"non_preregistered_alpha({lbl}={a_repr})")
+            reasons.append(f"non_preregistered_alpha({lbl}={_fmt_exact_safe(a_ex)})")
     if not isinstance(ut.noninferiority_margin_exact, Fr) or ut.noninferiority_margin_exact > MAX_PREREGISTERED_UTILITY_MARGIN:
-        m_repr = float(ut.noninferiority_margin_exact) if isinstance(ut.noninferiority_margin_exact, Fr) else repr(ut.noninferiority_margin_exact)
-        reasons.append(f"relaxed_utility_margin({m_repr}>0.01)")
+        reasons.append(f"relaxed_utility_margin({_fmt_exact_safe(ut.noninferiority_margin_exact)}>0.01)")
     if bundle.committed_regime_b_margin is None:
         reasons.append("missing_committed_regime_b_margin")
     else:
@@ -3185,23 +3238,15 @@ def evaluate_confirmatory_preregistered_decision(bundle: ConfirmatoryStudyBundle
         if comm_m is None or comm_m > MAX_PREREGISTERED_UTILITY_MARGIN:
             reasons.append("invalid_committed_regime_b_margin")
         elif not isinstance(ut.noninferiority_margin_exact, Fr) or ut.noninferiority_margin_exact != comm_m:
-            m_repr = float(ut.noninferiority_margin_exact) if isinstance(ut.noninferiority_margin_exact, Fr) else repr(ut.noninferiority_margin_exact)
             reasons.append(
-                f"utility_margin_mismatch_vs_committed_regime_b({m_repr}!={float(comm_m)})"
+                f"utility_margin_mismatch_vs_committed_regime_b({_fmt_exact_safe(ut.noninferiority_margin_exact)}!={_fmt_exact_safe(comm_m)})"
             )
     if not isinstance(hh.min_relative_reduction_exact, Fr) or hh.min_relative_reduction_exact < PREREGISTERED_MIN_EFFECT:
-        h_repr = float(hh.min_relative_reduction_exact) if isinstance(hh.min_relative_reduction_exact, Fr) else repr(hh.min_relative_reduction_exact)
-        reasons.append(f"relaxed_H_threshold({h_repr}<0.05)")
+        reasons.append(f"relaxed_H_threshold({_fmt_exact_safe(hh.min_relative_reduction_exact)}<0.05)")
     if not isinstance(xx.min_relative_effect_exact, Fr) or xx.min_relative_effect_exact < PREREGISTERED_MIN_EFFECT:
-        x_repr = float(xx.min_relative_effect_exact) if isinstance(xx.min_relative_effect_exact, Fr) else repr(xx.min_relative_effect_exact)
-        reasons.append(f"relaxed_X_threshold({x_repr}<0.05)")
+        reasons.append(f"relaxed_X_threshold({_fmt_exact_safe(xx.min_relative_effect_exact)}<0.05)")
 
-    # 6. Provenance of H, X, dev screen manifest, AND internal self-consistency of all 4 result receipts!
-    for lbl, obj in (("best_fixed", bf), ("utility", ut), ("H", hh), ("X", xx)):
-        try:
-            obj.__post_init__()
-        except Exception:
-            reasons.append(f"internally_contradictory_{lbl}_result")
+    # 6. Provenance of H, X, dev screen manifest, and exact receipt attachment!
     if (
         bf.prospective_mixture_cost_exact is None
         or bf.best_fixed_mixture_cost_exact is None
@@ -3259,8 +3304,16 @@ def evaluate_confirmatory_preregistered_decision(bundle: ConfirmatoryStudyBundle
         reasons.append("same_matrix_X_missing_verified_intervention_receipts")
     if type(bundle.dev_screen_manifest_sha256) is not str or not _SHA256_RE.match(bundle.dev_screen_manifest_sha256):
         reasons.append("missing_or_invalid_dev_screen_manifest_sha256")
-    distinct_bf_cids = set(bf.cohort_ids)
+    distinct_bf_cids: Optional[set[str]] = set(bf.cohort_ids) if _is_str_tuple(bf.cohort_ids) else None
     if (
+        distinct_bf_cids is None
+        or not _is_str_tuple(ut.cohort_ids)
+        or not _is_str_tuple(hh.cohort_ids)
+        or not _is_str_tuple(xx.row_wins_cohort_ids)
+        or not _is_str_tuple(xx.atom_wins_cohort_ids)
+    ):
+        reasons.append("invalid_cohort_ids_in_study_receipts")
+    elif (
         len(distinct_bf_cids) != len(bf.cohort_ids)
         or len(set(ut.cohort_ids)) != len(ut.cohort_ids)
         or len(set(hh.cohort_ids)) != len(hh.cohort_ids)
@@ -3280,7 +3333,7 @@ def evaluate_confirmatory_preregistered_decision(bundle: ConfirmatoryStudyBundle
         integrity_invariance_passed=bundle.integrity_invariance_passed,
         regime_b_utility_matched=ut.passed,
         dev_separation_and_proxy_passed=bundle.dev_separation_and_proxy_passed,
-        n_independent_cohorts=len(distinct_bf_cids),
+        n_independent_cohorts=len(distinct_bf_cids) if distinct_bf_cids is not None else None,
         constructed_only_X=xx.is_constructed_only,
         confirmatory_eligible=conf_eligible,
         extra_hold_reasons=reasons,

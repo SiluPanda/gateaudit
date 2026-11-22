@@ -781,6 +781,30 @@ def test_m2_4_evaluate_fixed_budget_curve_immutable_and_validates():
             estimated_scores=sc_mod34, zero_denom_fallbacks=0, is_external_adaptation=False, seed=0, n_tasks=10_000_200_001,
         )
         assert ok_r34.paid_cells == ok_c34
+    # S1-R35 M2 closure regressions:
+    #   a) Exact complement mirroring in _mult_sum_feasible rejects (1/2,1/3,1/5) at T=600,000, C=1,799,999!
+    with pytest.raises(ValueError, match="empirical binary mean"):
+        FixedBudgetResult(
+            method="UCB-E", winner=0, requested_budget_cells=1_799_999, effective_budget_cells=1_799_999,
+            paid_cells=1_799_999, paid_tasks=600_000, paid_waves=1_799_999, max_executed_batch=1,
+            estimated_scores=(0.5, 1 / 3, 1 / 5), zero_denom_fallbacks=0,
+            is_external_adaptation=False, seed=0, n_tasks=600_001,
+        )
+    #   b) Huge-grid (N > 2^53) Stern-Brocot min-denominator lower bound rejects two nextafter(0.5,+inf)
+    #      means whose sum of minimum denominators exceeds paid_cells!
+    b35 = 1 << 46
+    c35 = 65 * b35
+    s35 = _m34.nextafter(0.5, 1.0)
+    with pytest.raises(ValueError, match="empirical binary mean"):
+        FixedBudgetResult(
+            method="UCB-E", winner=0, requested_budget_cells=c35, effective_budget_cells=c35,
+            paid_cells=c35, paid_tasks=c35 - b35 // 2, paid_waves=65, max_executed_batch=b35,
+            estimated_scores=(s35, s35), zero_denom_fallbacks=0,
+            is_external_adaptation=False, seed=0, n_tasks=1000 * b35,
+        )
+    #   c) O(M) closed-form zero-arm round-robin in _ucbe_reachable_states_bounded handles B=2^46 instantaneously!
+    from gateaudit.baselines import _ucbe_reachable_states_bounded as _urb35
+    assert _urb35(2, b35, 2 * b35, b35, max_states=16) == frozenset({(b35, b35)})
 
 
 def test_tie_broken_argmax_max_first_and_production_pulse_prefix_unbiasedness():
