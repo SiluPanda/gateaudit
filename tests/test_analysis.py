@@ -482,8 +482,12 @@ def test_s1_r9_mixture_binding_cross_arm_intervention_pairing_and_sub_ulp_ni():
             timing_provenance="measured_wall", prespecified_manifest_sha256=plan_fwd, n_bootstrap=100, seed=13,
         )
 
-    #    b) Tampered HypothesisXResult with mismatched sign-plan hash MUST be HELD at Row 1!
-    xx_tampered = dataclasses.replace(xx, prespecified_manifest_sha256=SHA_DUMMY)
+    #    b) Tampered HypothesisXResult with mismatched sign-plan hash MUST be rejected at construction
+    #       AND HELD at Row 1 if mutated post-init!
+    with pytest.raises(ValueError, match="prespecified_manifest_sha256"):
+        dataclasses.replace(xx, prespecified_manifest_sha256=SHA_DUMMY)
+    xx_tampered = dataclasses.replace(xx)
+    object.__setattr__(xx_tampered, "prespecified_manifest_sha256", SHA_DUMMY)
     d_tamp = evaluate_confirmatory_preregistered_decision(ConfirmatoryStudyBundle(
         regime_b_best_fixed=bf_full, regime_b_utility=ut_ok, hypothesis_H=hh_full, hypothesis_X=xx_tampered,
         required_fixed_menu=frozenset(full_menu.keys()), dev_screen_manifest_sha256=SHA_DUMMY,
@@ -888,3 +892,58 @@ def test_s1_r9_mixture_binding_cross_arm_intervention_pairing_and_sub_ulp_ni():
         prespecified_manifest_sha256=x_int_plan_sha, n_bootstrap=100,
     )
     assert x_int_a.intervention_receipts_digest_sha256 != x_int_b.intervention_receipts_digest_sha256
+
+    # 17. S1-R20 M8 regressions:
+    #     a) Stateful weights Mapping in evaluate_hypothesis_X_from_interventions MUST be read ONCE so
+    #        receipts_digest and bootstrap statistics ALWAYS observe the exact same weights!
+    from collections.abc import Mapping as _AbcMapping
+
+    class _ReadOnceChangingWeights(_AbcMapping):
+        def __init__(self):
+            self.reads = {"c0": 0, "c1": 0}
+        def __iter__(self):
+            return iter(self.reads)
+        def __len__(self):
+            return 2
+        def __getitem__(self, k):
+            self.reads[k] += 1
+            return ({"c0": Fr(99, 100), "c1": Fr(1, 100)} if self.reads[k] == 1 else {"c0": Fr(1, 100), "c1": Fr(99, 100)})[k]
+
+    w_static = {"c0": Fr(99, 100), "c1": Fr(1, 100)}
+    w_changing = _ReadOnceChangingWeights()
+    x_stat = evaluate_hypothesis_X_from_interventions(
+        [r_int0, r_int1], [a_9500, a_int1], w_static, prespecified_manifest_sha256=x_int_plan_sha, n_bootstrap=100, seed=741,
+    )
+    x_chg = evaluate_hypothesis_X_from_interventions(
+        [r_int0, r_int1], [a_9500, a_int1], w_changing, prespecified_manifest_sha256=x_int_plan_sha, n_bootstrap=100, seed=741,
+    )
+    assert w_changing.reads == {"c0": 1, "c1": 1}
+    assert x_chg == x_stat
+    #     b) Malformed prespecified_manifest_sha256, invalid resampling_design/timing_provenance/regime,
+    #        non-bool family_disjointness_verified, float n_cohorts, NaN H lower CI, and partial X exact CI rejected!
+    for bad_sha in ("x", "g" * 64, "A" * 64, True):
+        with pytest.raises(ValueError):
+            dataclasses.replace(xx, prespecified_manifest_sha256=bad_sha)
+    for obj_m in (bf_full, ut_ok, hh_full):
+        with pytest.raises(ValueError):
+            dataclasses.replace(obj_m, resampling_design="nonsense")
+        with pytest.raises(ValueError):
+            dataclasses.replace(obj_m, n_cohorts=6.0)
+        with pytest.raises(ValueError):
+            dataclasses.replace(obj_m, timing_provenance="nonsense")
+        with pytest.raises(ValueError):
+            dataclasses.replace(obj_m, family_disjointness_verified="yes")
+    with pytest.raises(ValueError):
+        dataclasses.replace(hh_full, regret_diff_ci_low_exact=None, regret_diff_ci_low_ms=float("nan"))
+    with pytest.raises(ValueError):
+        dataclasses.replace(xx, row_side_ci_low_exact=None, atom_side_ci_high_exact=Fr(-123))
+    bf_bad_rd = dataclasses.replace(bf_full)
+    object.__setattr__(bf_bad_rd, "resampling_design", "nonsense")
+    d_bad_rd = evaluate_confirmatory_preregistered_decision(ConfirmatoryStudyBundle(
+        regime_b_best_fixed=bf_bad_rd, regime_b_utility=ut_ok, hypothesis_H=hh_full, hypothesis_X=xx,
+        required_fixed_menu=frozenset(full_menu.keys()), dev_screen_manifest_sha256=SHA_DUMMY,
+        integrity_invariance_passed=True, dev_separation_and_proxy_passed=True,
+        committed_regime_b_margin=Fr(1, 100),
+    ))
+    assert d_bad_rd.precedence_row == 1 and d_bad_rd.authorize_gpu_expansion is False
+    assert "mismatched_or_invalid_resampling_design_across_best_fixed_utility_H" in d_bad_rd.hold_reasons

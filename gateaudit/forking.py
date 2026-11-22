@@ -222,6 +222,9 @@ class BranchExecutionTrace:
     prompt_token_counts: Tuple[int, ...] = ()
     terminal_prompt_token_hash: Optional[str] = None
     max_generation_tokens: Optional[int] = None
+    completed_prompt_tokens_total: int = 0
+    completed_completion_tokens_total: int = 0
+    completed_kv_cached_tokens_total: int = 0
 
     @property
     def fork_replay_steps(self) -> int:
@@ -427,7 +430,9 @@ def _run_subgroup_tree(
     run_kv_toks = 0
     run_llm_ms = 0.0
 
-    def _snapshot_llm_accounting() -> Tuple[int, int, int, int, float, bool, Optional[int], Optional[int], Optional[int]]:
+    def _snapshot_llm_accounting() -> Tuple[
+        int, int, int, int, float, bool, Optional[int], Optional[int], Optional[int], int, int, int
+    ]:
         with llm_lock:
             issued = run_llm_calls_issued
             completed = run_llm_calls_completed
@@ -450,6 +455,9 @@ def _run_subgroup_tree(
                 None if unknown else run_prompt_toks,
                 None if unknown else run_comp_toks,
                 None if unknown else run_kv_toks,
+                run_prompt_toks,
+                run_comp_toks,
+                run_kv_toks,
             )
 
     # Exact replay counters & mismatch provenance
@@ -652,11 +660,8 @@ def _run_subgroup_tree(
         (
             issued_snap, completed_snap, failed_snap, outstanding_snap,
             llm_ms_snap, unknown_llm, _, _, _,
+            known_branch_prompt_toks, known_branch_comp_toks, known_branch_kv_toks,
         ) = _snapshot_llm_accounting()
-        with llm_lock:
-            known_branch_prompt_toks = run_prompt_toks
-            known_branch_comp_toks = run_comp_toks
-            known_branch_kv_toks = run_kv_toks
         b_part = builders[active_group[0].name]
         b_part_sum = b_part.summarizer_usage_snapshot()
         all_sum_snaps = [b.summarizer_usage_snapshot() for b in run_builders.values()]
@@ -666,9 +671,19 @@ def _run_subgroup_tree(
         tot_llm_calls = issued_snap + sum(t.llm_calls_attributed for t in completed_traces)
         tot_llm_ms = llm_ms_snap + sum(t.llm_simulated_or_wall_ms for t in completed_traces)
         tot_rep_ms = replay_ms + sum(t.fork_replay_ms for t in completed_traces)
-        known_tot_p = known_branch_prompt_toks + sum((t.prompt_tokens_total or 0) for t in completed_traces)
-        known_tot_c = known_branch_comp_toks + sum((t.completion_tokens_total or 0) for t in completed_traces)
-        known_tot_kv = known_branch_kv_toks + sum((t.kv_cached_tokens_total or 0) for t in completed_traces)
+        # Retain known completed-call tokens even on prior branches whose later call timed out/failed!
+        known_tot_p = known_branch_prompt_toks + sum(
+            (t.prompt_tokens_total if t.prompt_tokens_total is not None else t.completed_prompt_tokens_total)
+            for t in completed_traces
+        )
+        known_tot_c = known_branch_comp_toks + sum(
+            (t.completion_tokens_total if t.completion_tokens_total is not None else t.completed_completion_tokens_total)
+            for t in completed_traces
+        )
+        known_tot_kv = known_branch_kv_toks + sum(
+            (t.kv_cached_tokens_total if t.kv_cached_tokens_total is not None else t.completed_kv_cached_tokens_total)
+            for t in completed_traces
+        )
         any_unknown = (
             unknown_llm
             or any(s["has_unknown_usage"] for s in all_sum_snaps)
@@ -765,6 +780,7 @@ def _run_subgroup_tree(
     (
         issued_snap, completed_snap, failed_snap, outstanding_snap,
         llm_ms_snap, unknown_llm, p_toks_snap, c_toks_snap, kv_toks_snap,
+        known_p_snap, known_c_snap, known_kv_snap,
     ) = _snapshot_llm_accounting()
 
     # Record leader's trace
@@ -812,6 +828,9 @@ def _run_subgroup_tree(
         prompt_token_counts=pcounts_t,
         terminal_prompt_token_hash=term_prompt_hash,
         max_generation_tokens=active_group[0].max_generation_tokens,
+        completed_prompt_tokens_total=known_p_snap,
+        completed_completion_tokens_total=known_c_snap,
+        completed_kv_cached_tokens_total=known_kv_snap,
     )
 
     # Any followers that remained 100% identical to active_group[0] through termination reuse the logical trace
@@ -1629,6 +1648,25 @@ def verify_fork_equivalence(
                                 f"{name} ({side_lbl}): contradictory summarizer token billing "
                                 f"(prompt={tr_s.summarizer_prompt_tokens} vs events={exp_sp} / min_sent={tr_s.summarizer_min_sent_prompt_tokens}, "
                                 f"comp={tr_s.summarizer_completion_tokens} vs events={exp_sc_toks})"
+                            )
+                    if any(
+                        not _is_valid_nonneg_ms(ev.wall_ms)
+                        or not _is_valid_nonneg_ms(ev.observed_wall_ms)
+                        or not _is_valid_nonneg_ms(ev.reported_wall_ms)
+                        or float(ev.wall_ms) + 1e-6 < max(float(ev.observed_wall_ms), float(ev.reported_wall_ms))
+                        for ev in tr_s.compaction_events
+                    ):
+                        inconclusive.append(
+                            f"{name} ({side_lbl}): compaction_events contains invalid or underbilled wall_ms"
+                        )
+                    else:
+                        exp_sw_ms = sum(float(ev.wall_ms) for ev in tr_s.compaction_events)
+                        if not math.isclose(
+                            float(tr_s.summarizer_wall_ms), exp_sw_ms, rel_tol=1e-6, abs_tol=1e-6
+                        ):
+                            inconclusive.append(
+                                f"{name} ({side_lbl}): contradictory summarizer wall_ms billing "
+                                f"(summarizer_wall_ms={tr_s.summarizer_wall_ms} vs sum(compaction_events)={exp_sw_ms})"
                             )
 
             if ti.max_generation_tokens != tf.max_generation_tokens:

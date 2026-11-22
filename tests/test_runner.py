@@ -571,6 +571,14 @@ def test_s1_r9_runner_entropy_protected_challenge_phase2_auth_hex_and_full_censu
                 self.backend_revision = "rev2"
             return snap, tok
 
+        def run_p1_proxy(self, tasks):
+            mat, ms, snap = super().run_p1_proxy(tasks)
+            return mat, (0.0 if self.timing_provenance == "measured_wall" else ms), snap
+
+        def execute_cell_batch(self, tasks, batch):
+            out, ms = super().execute_cell_batch(tasks, batch)
+            return out, (0.0 if self.timing_provenance == "measured_wall" else ms)
+
     res_mix = run_same_matrix_residency_intervention(
         "dev_mixclk", dev_c[:3], 2, [0, 1], "fixed_lazy_row", MixedClockBackend([(1, 0)] * 3, [(1, 0)] * 3, cm),
         harness_roster_sha256=ROSTER_SHA, warm_residency=0.95, cold_residency=0.0, b_cells=2,
@@ -904,3 +912,27 @@ def test_s1_r9_runner_entropy_protected_challenge_phase2_auth_hex_and_full_censu
     #   b) Embedded warm/cold route-commit tampering MUST be caught directly in ResidencyInterventionResult.__post_init__!
     with pytest.raises(ValueError, match="route-commit verification"):
         replace(clean_iv, cold_record=replace(clean_iv.cold_record, route_commit_sha256="0" * 64))
+
+    # S1-R20 M7 regressions:
+    #   a) 3-task / 99-family cohort dimension contradiction rejected by constructor AND serialized verifier!
+    with pytest.raises(ValueError, match="3 \\* n_families"):
+        replace(clean_iv.warm_record, n_families=99)
+    from gateaudit.runner import _serialize_sealed_record_allowlist
+    raw_bad_fam = _serialize_sealed_record_allowlist(clean_iv.warm_record)
+    raw_bad_fam["n_families"] = 99
+    assert verify_serialized_record_route_commit(raw_bad_fam) is False
+    #   b) measured_wall record with execution_reported_ms=1_000_000 inside controller_wall_ms=0 rejected!
+    with pytest.raises(ValueError, match="measured_wall timing"):
+        replace(
+            full_iv_none.warm_record,
+            timing_provenance="measured_wall",
+            execution_reported_ms=1_000_000.0,
+            controller_wall_ms=0.0,
+            total_critical_path_ms=0.0,
+        )
+    raw_bad_wall = _serialize_sealed_record_allowlist(full_iv_none.warm_record)
+    raw_bad_wall["timing_provenance"] = "measured_wall"
+    raw_bad_wall["execution_reported_ms"] = 1_000_000.0
+    raw_bad_wall["controller_wall_ms"] = 0.0
+    raw_bad_wall["total_critical_path_ms"] = 0.0
+    assert verify_serialized_record_route_commit(raw_bad_wall) is False

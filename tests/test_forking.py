@@ -778,3 +778,61 @@ def test_s1_r9_roster_hash_step_status_replay_completion_tokens_and_late_branch_
         assert pr_sub.llm_calls_issued == 2 and pr_sub.llm_calls_completed == 1 and pr_sub.llm_calls_failed == 1
         assert pr_sub.has_unknown_usage is True
         assert pr_sub.completed_prompt_tokens_incurred > 0 and pr_sub.completed_completion_tokens_incurred > 0
+
+        # S1-R20 M5 regressions:
+        #   a) Erasing C3 summarizer_wall_ms to 0 while compaction_events carry > 0 wall_ms -> inconclusive!
+        ind_c3_ok = run_independent_full_task(
+            pool, task, h_c3_pair, tok, MockDeterministicLLM(c3_pol),
+            summarizers={"C3_cmp": make_mock_test_summarizer(tok)}, experiment_prefix="r20_c3i",
+        )
+        frk_c3_ok = run_forked_full_task(
+            pool, task, h_c3_pair, tok, MockDeterministicLLM(c3_pol),
+            summarizers={"C3_cmp": make_mock_test_summarizer(tok)}, experiment_prefix="r20_c3f",
+        )
+        assert verify_fork_equivalence(ind_c3_ok, frk_c3_ok, expected_roster=h_c3_pair).equivalent
+        assert len(frk_c3_ok.traces["C3_cmp"].compaction_events) >= 1
+        # Force positive event wall_ms so erasing summarizer_wall_ms to 0.0 is strictly outside 1e-6 tolerance
+        pos_evs = tuple(
+            dataclasses.replace(ev, wall_ms=40.0, observed_wall_ms=40.0, reported_wall_ms=40.0)
+            for ev in frk_c3_ok.traces["C3_cmp"].compaction_events
+        )
+        frk_c3_erased = dataclasses.replace(
+            frk_c3_ok,
+            traces={
+                **frk_c3_ok.traces,
+                "C3_cmp": dataclasses.replace(
+                    frk_c3_ok.traces["C3_cmp"], compaction_events=pos_evs, summarizer_wall_ms=0.0
+                ),
+            },
+        )
+        rep_erased = verify_fork_equivalence(ind_c3_ok, frk_c3_erased, expected_roster=h_c3_pair)
+        assert rep_erased.verdict == "inconclusive" and any("summarizer wall_ms" in r for r in rep_erased.inconclusive_reasons)
+
+        #   b) Prior branch completing 1 call then timing out on call 2, followed by sibling abort, MUST
+        #      preserve the prior branch's completed prompt/completion token subtotals in ForkExecutionPartialReceipt!
+        import time as _t
+
+        class TimeoutThenAbortLLM:
+            def __init__(self):
+                self.n = 0
+                self.prompt0 = 0
+            def generate_from_token_ids(self, **kw):
+                self.n += 1
+                if self.n == 1:
+                    self.prompt0 = len(kw["token_ids"])
+                    return LLMResponse("work", "print(1)", self.prompt0, 2, 0, 1.0, (1, 2))
+                if self.n == 2:
+                    _t.sleep(0.15)
+                    return LLMResponse("late", None, len(kw["token_ids"]), 2, 0, 150.0, (1, 2))
+                raise RuntimeError("later sibling abort")
+
+        tta_llm = TimeoutThenAbortLLM()
+        with pytest.raises(ForkExecutionError) as exc_tta:
+            run_independent_full_task(
+                pool, task, h_pair, tok, tta_llm, experiment_prefix="r20_tta", step_timeout_s=0.04,
+            )
+        pr_tta = exc_tta.value.partial_receipt
+        assert pr_tta.has_unknown_usage is True
+        assert pr_tta.completed_prompt_tokens_incurred == tta_llm.prompt0 > 0
+        assert pr_tta.completed_completion_tokens_incurred == 2
+        pool.drain_outstanding_callbacks(2.0)

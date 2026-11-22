@@ -1326,6 +1326,17 @@ def summarize_records_direct(records: Iterable[Dict[str, Any]]) -> Dict[Tuple[in
                 raise ValueError(
                     "Contradictory record: early_certificate=True requires relies_on_statistical_elimination=True."
                 )
+        if paid_cells > 0:
+            if (det_surv is False or (glob_det is False and relies_stat is False)) and not early_cert and not used_comp:
+                raise ValueError(
+                    "Contradictory positive-purchase record: no stopping reason "
+                    "(globally_determined, determined_among_survivors, early_certificate, and used_completion are all False)."
+                )
+            if det_surv is True and glob_det is False and relies_stat is False:
+                raise ValueError(
+                    "Contradictory record: determined_among_survivors=True with globally_determined=False "
+                    "requires relies_on_statistical_elimination=True."
+                )
 
         key = (N, regime, arm)
         bucket = acc.get(key)

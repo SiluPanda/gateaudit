@@ -615,6 +615,11 @@ class SealedCohortRecord:
             v = getattr(self, iname)
             if not _is_strict_int(v) or v < 0:
                 raise ValueError(f"{iname} must be nonnegative strict int, got {v!r}.")
+        if self.n_tasks < 3 or self.n_families < 1 or self.n_tasks != 3 * self.n_families:
+            raise ValueError(
+                f"Contradictory SealedCohortRecord cohort dimensions: n_tasks={self.n_tasks} must equal "
+                f"3 * n_families (got n_families={self.n_families}; cohorts consist of intact 3-variant AppWorld families)."
+            )
         if type(self.tie_ranks) is not tuple or len(self.tie_ranks) != self.n_candidates or set(self.tie_ranks) != set(range(self.n_candidates)) or any(not _is_strict_int(x) for x in self.tie_ranks):
             raise ValueError("tie_ranks must be a tuple permutation of 0..n_candidates-1.")
         if not _is_strict_int(self.winner) or not (0 <= self.winner < self.n_candidates):
@@ -709,6 +714,18 @@ class SealedCohortRecord:
         ):
             _validate_finite_nonneg(getattr(self, fname), fname)
         # Reconcile total_critical_path_ms against single-domain provenance components!
+        if self.post_p1_cache is None and float(self.p1_reported_ms) != 0.0:
+            raise ValueError(
+                f"Contradictory SealedCohortRecord timing: post_p1_cache is None yet p1_reported_ms={self.p1_reported_ms}."
+            )
+        if self.stage0_action == "bypassed" and float(self.stage0_wall_ms) != 0.0:
+            raise ValueError(
+                f"Contradictory SealedCohortRecord timing: stage0_action='bypassed' yet stage0_wall_ms={self.stage0_wall_ms}."
+            )
+        if self.selector_seed_stage1 is None and float(self.stage1_wall_ms) != 0.0:
+            raise ValueError(
+                f"Contradictory SealedCohortRecord timing: selector_seed_stage1 is None yet stage1_wall_ms={self.stage1_wall_ms}."
+            )
         if self.timing_provenance == "measured_wall":
             if not math.isclose(
                 float(self.total_critical_path_ms), float(self.controller_wall_ms), rel_tol=1e-9, abs_tol=1e-9
@@ -717,11 +734,16 @@ class SealedCohortRecord:
                     f"Contradictory SealedCohortRecord measured_wall timing: total_critical_path_ms="
                     f"{self.total_critical_path_ms} != controller_wall_ms={self.controller_wall_ms}."
                 )
-            if float(self.controller_wall_ms) + 1e-6 < float(self.stage0_wall_ms) + float(self.stage1_wall_ms):
+            measured_parts_ms = (
+                float(self.stage0_wall_ms)
+                + float(self.stage1_wall_ms)
+                + float(self.p1_reported_ms)
+                + float(self.execution_reported_ms)
+            )
+            if float(self.controller_wall_ms) + 1e-6 < measured_parts_ms:
                 raise ValueError(
                     f"Contradictory SealedCohortRecord measured_wall timing: controller_wall_ms="
-                    f"{self.controller_wall_ms} < stage0_wall_ms + stage1_wall_ms "
-                    f"({self.stage0_wall_ms + self.stage1_wall_ms})."
+                    f"{self.controller_wall_ms} < stage0+stage1+p1+execution reported ms ({measured_parts_ms})."
                 )
         else:
             exp_sim_total = float(self.p1_reported_ms) + float(self.execution_reported_ms)
@@ -1178,8 +1200,38 @@ def verify_serialized_record_route_commit(raw: Mapping[str, Any]) -> bool:
     for ik in ("n_tasks", "n_candidates", "b_cells", "n_stage0_outer", "n_stage0_inner_select", "n_stage0_inner_eval", "n_stage1_mc"):
         if not _is_strict_int(raw[ik]) or raw[ik] < 0:
             return False
-    if raw["n_tasks"] < 1 or raw["n_candidates"] < 2 or raw["b_cells"] < 1:
+    if raw["n_tasks"] < 3 or raw["n_candidates"] < 2 or raw["b_cells"] < 1:
         return False
+    if "n_families" in raw:
+        if not _is_strict_int(raw["n_families"]) or raw["n_families"] < 1 or raw["n_tasks"] != 3 * raw["n_families"]:
+            return False
+    timing_keys = (
+        "stage0_wall_ms", "stage1_wall_ms", "p1_reported_ms",
+        "execution_reported_ms", "controller_wall_ms", "total_critical_path_ms",
+    )
+    if any(tk in raw for tk in timing_keys):
+        if not all(tk in raw for tk in timing_keys):
+            return False
+        tvals: Dict[str, float] = {}
+        for tk in timing_keys:
+            tv = raw[tk]
+            if type(tv) is bool or not isinstance(tv, (int, float)) or not math.isfinite(float(tv)) or float(tv) < 0.0:
+                return False
+            tvals[tk] = float(tv)
+        if post_snap is None and tvals["p1_reported_ms"] != 0.0:
+            return False
+        if raw["timing_provenance"] == "measured_wall":
+            if not math.isclose(tvals["total_critical_path_ms"], tvals["controller_wall_ms"], rel_tol=1e-9, abs_tol=1e-9):
+                return False
+            parts = tvals["stage0_wall_ms"] + tvals["stage1_wall_ms"] + tvals["p1_reported_ms"] + tvals["execution_reported_ms"]
+            if tvals["controller_wall_ms"] + 1e-6 < parts:
+                return False
+        elif raw["timing_provenance"] == "simulated_model":
+            exp_sim = tvals["p1_reported_ms"] + tvals["execution_reported_ms"]
+            if not math.isclose(tvals["total_critical_path_ms"], exp_sim, rel_tol=1e-9, abs_tol=1e-9):
+                return False
+        else:
+            return False
     if not _is_strict_int(raw["selector_seed_stage0"]):
         return False
     if raw["selector_seed_stage1"] is not None and not _is_strict_int(raw["selector_seed_stage1"]):

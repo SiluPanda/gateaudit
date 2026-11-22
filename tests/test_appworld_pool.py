@@ -336,17 +336,65 @@ def test_m3_3_m3_4_m3_7_parallel_isolation_timeout_error_accounting_and_transcri
             set_digests.add(ds)
         assert len(set_digests) == 1
 
-        # S1-R17 M3 regressions:
-        #   1) set([0, 8]) vs set([8, 0]) have distinct deterministic iteration orders -> distinct full-state digests!
-        s08_w = LocalSQLiteWorld("dev_fam_000_1", "s08", tp / "f", tp / "w")
-        s08_w.execute("s = set([0, 8])")
-        d_s08, k_s08 = s08_w.state_digest_with_kind()
-        s08_w.close()
-        s80_w = LocalSQLiteWorld("dev_fam_000_1", "s80", tp / "f", tp / "w")
-        s80_w.execute("s = set([8, 0])")
-        d_s80, k_s80 = s80_w.state_digest_with_kind()
-        s80_w.close()
-        assert k_s08 == k_s80 == LOCAL_STATE_DIGEST_VERSION and d_s08 != d_s80
+        # S1-R17/S1-R20 M3 regressions:
+        #   1) Mutable `set` carries unobservable CPython internal state (so->finger pop cursor + hash-table
+        #      capacity/tombstones even when empty) -> cleanly downgrades to LOCAL_DB_ONLY_DIGEST_VERSION,
+        #      while deterministic-hash immutable `frozenset([0, 8])` vs `frozenset([8, 0])` stays in
+        #      LOCAL_STATE_DIGEST_VERSION with distinct digests!
+        for tag, code_set in (
+            ("s_empty", "s = set()"),
+            ("s_pop0", "s = set([0, 1])"),
+            ("s_pop1", "s = set([0, 1]); s.add(s.pop())"),
+        ):
+            sw = LocalSQLiteWorld("dev_fam_000_1", tag, tp / "f", tp / "w")
+            sw.execute(code_set)
+            _, ks_cur = sw.state_digest_with_kind()
+            sw.close()
+            assert ks_cur == LOCAL_DB_ONLY_DIGEST_VERSION
+
+        fs08_w = LocalSQLiteWorld("dev_fam_000_1", "fs08", tp / "f", tp / "w")
+        fs08_w.namespace["fs"] = frozenset([0, 8])
+        d_fs08, k_fs08 = fs08_w.state_digest_with_kind()
+        fs08_w.close()
+        fs80_w = LocalSQLiteWorld("dev_fam_000_1", "fs80", tp / "f", tp / "w")
+        fs80_w.namespace["fs"] = frozenset([8, 0])
+        d_fs80, k_fs80 = fs80_w.state_digest_with_kind()
+        fs80_w.close()
+        assert k_fs08 == k_fs80 == LOCAL_STATE_DIGEST_VERSION and d_fs08 != d_fs80
+
+        #   1b) Equal-valued replacement builtin keys (`__builtins__.clear(); __builtins__.update(...)`),
+        #       shared vs cloned function `__closure__` tuples, and detached initial builtins mutations
+        #       ALL produce distinct LOCAL_STATE_DIGEST_VERSION digests!
+        bk1 = LocalSQLiteWorld("dev_fam_000_1", "bk1", tp / "f", tp / "w")
+        bk1.execute("key = list(__builtins__)[0]")
+        d_bk1, k_bk1 = bk1.state_digest_with_kind()
+        bk1.close()
+        bk2 = LocalSQLiteWorld("dev_fam_000_1", "bk2", tp / "f", tp / "w")
+        bk2.execute("key = list(__builtins__)[0]\nb = {(' '+k)[1:]: v for k, v in __builtins__.items()}; __builtins__.clear(); __builtins__.update(b); del b")
+        d_bk2, k_bk2 = bk2.state_digest_with_kind()
+        bk2.close()
+        assert k_bk1 == k_bk2 == LOCAL_STATE_DIGEST_VERSION and d_bk1 != d_bk2
+
+        cl_base = "def mk():\n    x = 1\n    return lambda: x\nf = mk()\n"
+        cl1 = LocalSQLiteWorld("dev_fam_000_1", "cl1", tp / "f", tp / "w")
+        cl1.execute(cl_base + "g = f.__class__(f.__code__, f.__globals__, f.__name__, f.__defaults__, f.__closure__); del mk")
+        d_cl1, k_cl1 = cl1.state_digest_with_kind()
+        cl1.close()
+        cl2 = LocalSQLiteWorld("dev_fam_000_1", "cl2", tp / "f", tp / "w")
+        cl2.execute(cl_base + "g = f.__class__(f.__code__, f.__globals__, f.__name__, f.__defaults__, tuple(list(f.__closure__))); del mk")
+        d_cl2, k_cl2 = cl2.state_digest_with_kind()
+        cl2.close()
+        assert k_cl1 == k_cl2 == LOCAL_STATE_DIGEST_VERSION and d_cl1 != d_cl2
+
+        db1 = LocalSQLiteWorld("dev_fam_000_1", "db1", tp / "f", tp / "w")
+        db1.execute("old = __builtins__; __builtins__ = {'k': 1}; old['s'] = 1")
+        d_db1, k_db1 = db1.state_digest_with_kind()
+        db1.close()
+        db2 = LocalSQLiteWorld("dev_fam_000_1", "db2", tp / "f", tp / "w")
+        db2.execute("old = __builtins__; __builtins__ = {'k': 1}; old['s'] = 2")
+        d_db2, k_db2 = db2.state_digest_with_kind()
+        db2.close()
+        assert k_db1 == k_db2 == LOCAL_STATE_DIGEST_VERSION and d_db1 != d_db2
 
         #   2) Equal-valued immutable aliases (`a is b` vs distinct objects for int/str/bytes) -> distinct digests!
         ia_w = LocalSQLiteWorld("dev_fam_000_1", "ia", tp / "f", tp / "w")

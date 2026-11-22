@@ -97,60 +97,6 @@ class FixedBudgetResult:
                 f"Impossible FixedBudgetResult: zero_denom_fallbacks={self.zero_denom_fallbacks} "
                 f"> paid_cells={self.paid_cells}."
             )
-        if self.method == "UCB-E":
-            if self.zero_denom_fallbacks != 0:
-                raise ValueError(
-                    f"Contradictory UCB-E FixedBudgetResult: zero_denom_fallbacks must be 0, "
-                    f"got {self.zero_denom_fallbacks}."
-                )
-            if self.is_external_adaptation:
-                raise ValueError("Contradictory UCB-E FixedBudgetResult: is_external_adaptation must be False.")
-            if any(not (0.0 <= s <= 1.0) for s in scores_f):
-                raise ValueError(
-                    f"Contradictory UCB-E FixedBudgetResult: empirical scores must lie in [0, 1], got {scores_f!r}."
-                )
-        elif self.method == "PULSE-ext":
-            if not self.is_external_adaptation:
-                raise ValueError("Contradictory PULSE-ext FixedBudgetResult: is_external_adaptation must be True.")
-            # Tight mathematical lower bound for PULSE-ext unavoidable n < 2 fallbacks:
-            # First min(paid_cells, M) pulls hit unpulled arms (n=0). Any remaining pulls beyond M
-            # require at least ceil((paid_cells - M) / (N - 1)) arms to receive a 2nd pull (n=1).
-            n_known: Optional[int] = (
-                self.n_tasks
-                if _is_strict_int(self.n_tasks) and self.n_tasks >= 1
-                else (self.paid_tasks if self.effective_budget_cells < self.requested_budget_cells else None)
-            )
-            if self.paid_cells <= m_cur:
-                min_pulse_fb = self.paid_cells
-            elif n_known is not None and n_known >= 2:
-                extra_pulls = self.paid_cells - m_cur
-                min_second = (extra_pulls + (n_known - 2)) // (n_known - 1)
-                min_pulse_fb = m_cur + min_second
-            else:
-                min_pulse_fb = m_cur + 1
-            if self.zero_denom_fallbacks < min_pulse_fb:
-                raise ValueError(
-                    f"Contradictory PULSE-ext FixedBudgetResult: zero_denom_fallbacks={self.zero_denom_fallbacks} "
-                    f"< minimum unavoidable n<2 fallbacks {min_pulse_fb} for paid_cells={self.paid_cells}, M={m_cur}, N={n_known}."
-                )
-        elif self.method == "Native-PULSE-adapted":
-            if self.is_external_adaptation:
-                raise ValueError(
-                    "Contradictory Native-PULSE-adapted FixedBudgetResult: is_external_adaptation must be False."
-                )
-            # Native PULSE requires equal per-candidate warmup (>= M non-betting cells), so at most
-            # paid_cells - M post-warmup draws can invoke predictable_beta()!
-            if self.paid_cells < m_cur:
-                raise ValueError(
-                    f"Contradictory Native-PULSE-adapted FixedBudgetResult: paid_cells={self.paid_cells} "
-                    f"< mandatory equal warmup M={m_cur}."
-                )
-            max_native_fb = self.paid_cells - m_cur
-            if self.zero_denom_fallbacks > max_native_fb:
-                raise ValueError(
-                    f"Contradictory Native-PULSE-adapted FixedBudgetResult: zero_denom_fallbacks="
-                    f"{self.zero_denom_fallbacks} exceeds maximum post-warmup cells paid_cells-M={max_native_fb}."
-                )
         if self.requested_budget_cells < 1:
             raise ValueError(f"Budget violation: requested_budget_cells must be >= 1, got {self.requested_budget_cells}.")
         if (
@@ -197,6 +143,77 @@ class FixedBudgetResult:
                 raise ValueError(
                     f"Budget violation: effective_budget_cells={self.effective_budget_cells} != "
                     f"min(requested={self.requested_budget_cells}, N*M={self.n_tasks * m_cur})."
+                )
+        if self.method == "UCB-E":
+            if self.zero_denom_fallbacks != 0:
+                raise ValueError(
+                    f"Contradictory UCB-E FixedBudgetResult: zero_denom_fallbacks must be 0, "
+                    f"got {self.zero_denom_fallbacks}."
+                )
+            if self.is_external_adaptation:
+                raise ValueError("Contradictory UCB-E FixedBudgetResult: is_external_adaptation must be False.")
+            if any(not (0.0 <= s <= 1.0) for s in scores_f):
+                raise ValueError(
+                    f"Contradictory UCB-E FixedBudgetResult: empirical scores must lie in [0, 1], got {scores_f!r}."
+                )
+        elif self.method == "PULSE-ext":
+            if not self.is_external_adaptation:
+                raise ValueError("Contradictory PULSE-ext FixedBudgetResult: is_external_adaptation must be True.")
+            # Tight pigeonhole lower bound for PULSE-ext unavoidable n < 2 fallbacks:
+            # First min(paid_cells, M) pulls hit unpulled arms (n=0). Each arm is sampled WOR over
+            # the observed `paid_tasks` distinct opened tasks (<= N), so each arm has at most
+            # (paid_tasks - 1) pulls beyond its first; thus at least ceil((paid_cells - M) / (paid_tasks - 1))
+            # arms MUST receive a 2nd pull (n=1).
+            if self.paid_cells <= m_cur:
+                min_pulse_fb = self.paid_cells
+            else:
+                # paid_tasks * m_cur >= paid_cells > m_cur guarantees paid_tasks >= 2
+                extra_pulls = self.paid_cells - m_cur
+                min_second = (extra_pulls + (self.paid_tasks - 2)) // (self.paid_tasks - 1)
+                min_pulse_fb = m_cur + min_second
+            if self.zero_denom_fallbacks < min_pulse_fb:
+                raise ValueError(
+                    f"Contradictory PULSE-ext FixedBudgetResult: zero_denom_fallbacks={self.zero_denom_fallbacks} "
+                    f"< minimum unavoidable n<2 fallbacks {min_pulse_fb} for paid_cells={self.paid_cells}, "
+                    f"M={m_cur}, paid_tasks={self.paid_tasks}, N={self.n_tasks}."
+                )
+        elif self.method == "Native-PULSE-adapted":
+            if self.is_external_adaptation:
+                raise ValueError(
+                    "Contradictory Native-PULSE-adapted FixedBudgetResult: is_external_adaptation must be False."
+                )
+            # Native PULSE requires equal per-candidate warmup (w * M non-betting cells, w >= 1), so:
+            #   1) At most paid_cells - M post-warmup draws can invoke predictable_beta().
+            #   2) Whenever paid_cells % M != 0, EVERY valid equal warmup w <= paid_cells // M leaves
+            #      at least r_post = paid_cells % M post-warmup draws (with per-arm remaining cap
+            #      cap_post = paid_tasks - (paid_cells // M) >= 1), forcing unavoidable n < 2 fallbacks!
+            if self.paid_cells < m_cur:
+                raise ValueError(
+                    f"Contradictory Native-PULSE-adapted FixedBudgetResult: paid_cells={self.paid_cells} "
+                    f"< mandatory equal warmup M={m_cur}."
+                )
+            max_native_fb = self.paid_cells - m_cur
+            if self.zero_denom_fallbacks > max_native_fb:
+                raise ValueError(
+                    f"Contradictory Native-PULSE-adapted FixedBudgetResult: zero_denom_fallbacks="
+                    f"{self.zero_denom_fallbacks} exceeds maximum post-warmup cells paid_cells-M={max_native_fb}."
+                )
+            w_hi = (self.paid_cells - self.zero_denom_fallbacks) // m_cur
+            post_hi = self.paid_cells - w_hi * m_cur
+            if post_hi == 0:
+                min_native_fb = 0
+            else:
+                cap_post = self.paid_tasks - w_hi
+                if cap_post <= 1:
+                    min_native_fb = post_hi
+                else:
+                    min_native_fb = 2 * (post_hi // cap_post) + min(post_hi % cap_post, 2)
+            if w_hi < 1 or self.zero_denom_fallbacks < min_native_fb:
+                raise ValueError(
+                    f"Contradictory Native-PULSE-adapted FixedBudgetResult: zero_denom_fallbacks="
+                    f"{self.zero_denom_fallbacks} is mathematically infeasible (minimum unavoidable post-warmup "
+                    f"n<2 fallbacks {min_native_fb} at max feasible equal warmup w={w_hi}) for "
+                    f"paid_cells={self.paid_cells}, M={m_cur}, paid_tasks={self.paid_tasks}."
                 )
 
     @property
@@ -1477,19 +1494,20 @@ def evaluate_fixed_budget_curve(
                                 f"paid all N*M={expected_N * expected_M} cells yet returned winner={r_i.winner} != true_winner={true_winner}."
                             )
                 if expected_method == "PULSE-ext":
-                    if eff_b_i <= expected_M:
-                        min_fb_i = eff_b_i
-                    elif expected_N >= 2:
-                        extra_i = eff_b_i - expected_M
-                        min_fb_i = expected_M + ((extra_i + (expected_N - 2)) // (expected_N - 1))
-                    else:
-                        min_fb_i = eff_b_i
                     for r_i in grp_results:
+                        cap_i = min(expected_N, r_i.paid_tasks)
+                        if eff_b_i <= expected_M:
+                            min_fb_i = eff_b_i
+                        elif cap_i >= 2:
+                            extra_i = eff_b_i - expected_M
+                            min_fb_i = expected_M + ((extra_i + (cap_i - 2)) // (cap_i - 1))
+                        else:
+                            min_fb_i = eff_b_i
                         if r_i.zero_denom_fallbacks < min_fb_i:
                             raise ValueError(
                                 f"Contradictory PULSE-ext FixedBudgetResult at budget={req_b_i}: "
                                 f"zero_denom_fallbacks={r_i.zero_denom_fallbacks} < minimum unavoidable "
-                                f"{min_fb_i} for paid_cells={eff_b_i}, M={expected_M}, N={expected_N}."
+                                f"{min_fb_i} for paid_cells={eff_b_i}, M={expected_M}, paid_tasks={r_i.paid_tasks}, N={expected_N}."
                             )
         else:
             for req_b_i, eff_b_i, _ in all_curve_points:

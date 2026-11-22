@@ -56,6 +56,7 @@ VALID_X_EVIDENCE_KINDS: FrozenSet[str] = frozenset({
 })
 VALID_TIMING_PROVENANCE: FrozenSet[str] = frozenset({"simulated_model", "measured_wall"})
 VALID_REGIMES: FrozenSet[str] = frozenset({"A_same_oracle_deterministic", "B_deployment_normal"})
+VALID_RESAMPLING_DESIGNS: FrozenSet[str] = frozenset({"stratified_fixed_mixture", "random_cohort_pairs"})
 
 _SHA256_RE = re.compile(r"\A[0-9a-f]{64}\Z")
 
@@ -209,10 +210,12 @@ def _validate_cohorts_weights_and_strata(
         if not isinstance(cohort_strata, Mapping) or set(cohort_strata.keys()) != set(cids):
             raise ValueError("cohort_strata keys must match cohort_ids exactly.")
         grouped: Dict[str, List[int]] = {}
+        strata_snap: Dict[str, str] = {}
         for idx, c in enumerate(cids):
             sname = cohort_strata[c]
             if type(sname) is not str or not sname:
                 raise ValueError(f"cohort_strata[{c!r}] must be non-empty strict str.")
+            strata_snap[c] = sname
             grouped.setdefault(sname, []).append(idx)
         built: List[Tuple[str, Tuple[int, ...], Tuple[Fr, ...], Fr]] = []
         for sname in sorted(grouped.keys()):
@@ -225,7 +228,7 @@ def _validate_cohorts_weights_and_strata(
             s_mass = sum(s_w, Fr(0))
             built.append((sname, idxs, s_w, s_mass))
         strata_spec = tuple(built)
-        strata_sha = _sha256_json(sorted((c, cohort_strata[c]) for c in cids))
+        strata_sha = _sha256_json(sorted((c, strata_snap[c]) for c in cids))
     else:
         strata_sha = _sha256_json({"design": "random_cohort_pairs", "cohorts": sorted(cids)})
 
@@ -484,8 +487,26 @@ class BestFixedComparisonResult:
                 f"BestFixedComparisonResult.simultaneous_critical_value must be finite nonnegative float, "
                 f"got {self.simultaneous_critical_value!r}."
             )
+        if self.regime not in VALID_REGIMES:
+            raise ValueError(f"BestFixedComparisonResult.regime must be in {sorted(VALID_REGIMES)}, got {self.regime!r}.")
+        if self.timing_provenance not in VALID_TIMING_PROVENANCE:
+            raise ValueError(
+                f"BestFixedComparisonResult.timing_provenance must be in {sorted(VALID_TIMING_PROVENANCE)}, "
+                f"got {self.timing_provenance!r}."
+            )
+        if self.resampling_design not in VALID_RESAMPLING_DESIGNS:
+            raise ValueError(
+                f"BestFixedComparisonResult.resampling_design must be in {sorted(VALID_RESAMPLING_DESIGNS)}, "
+                f"got {self.resampling_design!r}."
+            )
+        if type(self.family_disjointness_verified) is not bool:
+            raise ValueError(
+                f"BestFixedComparisonResult.family_disjointness_verified must be strict bool, "
+                f"got {self.family_disjointness_verified!r}."
+            )
         if (
             not isinstance(self.cohort_ids, tuple)
+            or not _is_strict_int(self.n_cohorts)
             or self.n_cohorts != len(self.cohort_ids)
             or self.n_cohorts < 2
             or any(type(c) is not str or not c for c in self.cohort_ids)
@@ -516,6 +537,8 @@ class BestFixedComparisonResult:
                 or not _SHA256_RE.match(self.family_partition_sha256)
             ):
                 raise ValueError("Contradictory BestFixedComparisonResult family_disjointness_verified vs cohort_family_digests.")
+        elif self.family_partition_sha256 is not None:
+            raise ValueError("Contradictory BestFixedComparisonResult: family_partition_sha256 set when family_disjointness_verified=False.")
         if not (
             isinstance(self.ci_low_exact, Fr)
             and isinstance(self.point_ratio_exact, Fr)
@@ -727,8 +750,21 @@ def evaluate_policy_vs_best_fixed(
         raise ValueError(f"Unknown regime {regime!r}.")
     if timing_provenance not in VALID_TIMING_PROVENANCE:
         raise ValueError(f"Unknown timing_provenance {timing_provenance!r}.")
+    fam_snap: Optional[Dict[str, Tuple[str, ...]]] = None
+    if cohort_family_ids is not None:
+        if isinstance(cohort_ids, (str, bytes)):
+            raise ValueError("cohort_ids must be a sequence of non-empty strings.")
+        cids_pre = tuple(cohort_ids)
+        if not isinstance(cohort_family_ids, Mapping) or set(cohort_family_ids.keys()) != set(cids_pre):
+            raise ValueError("cohort_family_ids keys must match cohort_ids exactly.")
+        fam_snap = {}
+        for c in cids_pre:
+            raw_f = cohort_family_ids[c]
+            if isinstance(raw_f, (str, bytes)):
+                raise ValueError(f"cohort_family_ids[{c!r}] must be a sequence of family IDs.")
+            fam_snap[c] = tuple(raw_f)
     cids, w_frs, fam_ok, strata_spec, w_sha, s_sha, fam_sha = _validate_cohorts_weights_and_strata(
-        cohort_ids, weights, cohort_family_ids, cohort_strata, min_cohorts=2
+        cohort_ids, weights, fam_snap, cohort_strata, min_cohorts=2
     )
     alpha_fr = _validate_alpha_fr(alpha)
     alpha_f = float(alpha_fr)
@@ -1012,9 +1048,9 @@ def evaluate_policy_vs_best_fixed(
     ci_high_fr = max(per_arm_ci_fr[arm][1] for arm in arm_names)
 
     cohort_fam_digests: Dict[str, str] = {}
-    if cohort_family_ids is not None:
+    if fam_snap is not None:
         for c in cids:
-            cohort_fam_digests[c] = _sha256_json(sorted(set(cohort_family_ids[c])))
+            cohort_fam_digests[c] = _sha256_json(sorted(set(fam_snap[c])))
 
     return BestFixedComparisonResult(
         cohort_ids=cids,
@@ -1096,8 +1132,26 @@ class UtilityNoninferiorityResult:
             raise ValueError(f"UtilityNoninferiorityResult.n_bootstrap must be strict int >= 100, got {self.n_bootstrap!r}.")
         if not _is_strict_int(self.seed):
             raise ValueError(f"UtilityNoninferiorityResult.seed must be strict int, got {self.seed!r}.")
+        if self.regime not in VALID_REGIMES:
+            raise ValueError(f"UtilityNoninferiorityResult.regime must be in {sorted(VALID_REGIMES)}, got {self.regime!r}.")
+        if self.timing_provenance not in VALID_TIMING_PROVENANCE:
+            raise ValueError(
+                f"UtilityNoninferiorityResult.timing_provenance must be in {sorted(VALID_TIMING_PROVENANCE)}, "
+                f"got {self.timing_provenance!r}."
+            )
+        if self.resampling_design not in VALID_RESAMPLING_DESIGNS:
+            raise ValueError(
+                f"UtilityNoninferiorityResult.resampling_design must be in {sorted(VALID_RESAMPLING_DESIGNS)}, "
+                f"got {self.resampling_design!r}."
+            )
+        if type(self.family_disjointness_verified) is not bool:
+            raise ValueError(
+                f"UtilityNoninferiorityResult.family_disjointness_verified must be strict bool, "
+                f"got {self.family_disjointness_verified!r}."
+            )
         if (
             not isinstance(self.cohort_ids, tuple)
+            or not _is_strict_int(self.n_cohorts)
             or self.n_cohorts != len(self.cohort_ids)
             or self.n_cohorts < 2
             or any(type(c) is not str or not c for c in self.cohort_ids)
@@ -1114,6 +1168,10 @@ class UtilityNoninferiorityResult:
             type(self.family_partition_sha256) is not str or not _SHA256_RE.match(self.family_partition_sha256)
         ):
             raise ValueError(f"UtilityNoninferiorityResult.family_partition_sha256 must be None or 64-hex SHA-256, got {self.family_partition_sha256!r}.")
+        if self.family_disjointness_verified and self.family_partition_sha256 is None:
+            raise ValueError("Contradictory UtilityNoninferiorityResult: family_disjointness_verified=True requires family_partition_sha256.")
+        if not self.family_disjointness_verified and self.family_partition_sha256 is not None:
+            raise ValueError("Contradictory UtilityNoninferiorityResult: family_partition_sha256 set when family_disjointness_verified=False.")
         if not (
             isinstance(self.point_delta_exact, Fr)
             and isinstance(self.ci_low_exact, Fr)
@@ -1329,8 +1387,29 @@ class HypothesisHResult:
             raise ValueError(f"HypothesisHResult.n_bootstrap must be strict int >= 100, got {self.n_bootstrap!r}.")
         if not _is_strict_int(self.seed):
             raise ValueError(f"HypothesisHResult.seed must be strict int, got {self.seed!r}.")
+        if self.timing_provenance not in VALID_TIMING_PROVENANCE:
+            raise ValueError(
+                f"HypothesisHResult.timing_provenance must be in {sorted(VALID_TIMING_PROVENANCE)}, "
+                f"got {self.timing_provenance!r}."
+            )
+        if self.resampling_design not in VALID_RESAMPLING_DESIGNS:
+            raise ValueError(
+                f"HypothesisHResult.resampling_design must be in {sorted(VALID_RESAMPLING_DESIGNS)}, "
+                f"got {self.resampling_design!r}."
+            )
+        if type(self.family_disjointness_verified) is not bool:
+            raise ValueError(
+                f"HypothesisHResult.family_disjointness_verified must be strict bool, "
+                f"got {self.family_disjointness_verified!r}."
+            )
+        if type(self.oracle_derived_from_menu) is not bool:
+            raise ValueError(
+                f"HypothesisHResult.oracle_derived_from_menu must be strict bool, "
+                f"got {self.oracle_derived_from_menu!r}."
+            )
         if (
             not isinstance(self.cohort_ids, tuple)
+            or not _is_strict_int(self.n_cohorts)
             or self.n_cohorts != len(self.cohort_ids)
             or self.n_cohorts < 2
             or any(type(c) is not str or not c for c in self.cohort_ids)
@@ -1351,6 +1430,12 @@ class HypothesisHResult:
         ):
             if opt_val is not None and (type(opt_val) is not str or not _SHA256_RE.match(opt_val)):
                 raise ValueError(f"HypothesisHResult.{opt_name} must be None or a valid 64-hex SHA-256 string, got {opt_val!r}.")
+        if self.family_disjointness_verified and self.family_partition_sha256 is None:
+            raise ValueError("Contradictory HypothesisHResult: family_disjointness_verified=True requires family_partition_sha256.")
+        if not self.family_disjointness_verified and self.family_partition_sha256 is not None:
+            raise ValueError("Contradictory HypothesisHResult: family_partition_sha256 set when family_disjointness_verified=False.")
+        if self.oracle_derived_from_menu and self.locked_menu_sha256 is None:
+            raise ValueError("Contradictory HypothesisHResult: oracle_derived_from_menu=True requires locked_menu_sha256.")
         if not (
             isinstance(self.regret_diff_ci_high_exact, Fr)
             and isinstance(self.min_relative_reduction_exact, Fr)
@@ -1359,6 +1444,16 @@ class HypothesisHResult:
             raise ValueError("HypothesisHResult exact fields must be Fraction.")
         if not (Fr(0) <= self.min_relative_reduction_exact <= Fr(1)) or not (Fr(0) < self.alpha_exact < Fr(1, 2)):
             raise ValueError("Contradictory HypothesisHResult threshold or alpha.")
+        if (
+            type(self.regret_diff_ci_low_ms) is bool
+            or not isinstance(self.regret_diff_ci_low_ms, (int, float))
+            or not math.isfinite(float(self.regret_diff_ci_low_ms))
+            or type(self.regret_diff_ci_high_ms) is bool
+            or not isinstance(self.regret_diff_ci_high_ms, (int, float))
+            or not math.isfinite(float(self.regret_diff_ci_high_ms))
+            or float(self.regret_diff_ci_low_ms) > float(self.regret_diff_ci_high_ms)
+        ):
+            raise ValueError("Contradictory HypothesisHResult float regret CI bounds.")
         if self.regret_diff_ci_low_exact is not None:
             if not isinstance(self.regret_diff_ci_low_exact, Fr) or self.regret_diff_ci_low_exact > self.regret_diff_ci_high_exact:
                 raise ValueError("Contradictory HypothesisHResult regret CI bounds.")
@@ -1727,10 +1822,20 @@ class HypothesisXResult:
             raise ValueError(f"HypothesisXResult.seed must be strict int, got {self.seed!r}.")
         if self.evidence_kind not in VALID_X_EVIDENCE_KINDS:
             raise ValueError(f"Unknown evidence_kind {self.evidence_kind!r}.")
-        if self.is_constructed_only != (self.evidence_kind == "constructed_stress"):
+        if self.timing_provenance not in VALID_TIMING_PROVENANCE:
+            raise ValueError(
+                f"HypothesisXResult.timing_provenance must be in {sorted(VALID_TIMING_PROVENANCE)}, "
+                f"got {self.timing_provenance!r}."
+            )
+        if type(self.is_constructed_only) is not bool or self.is_constructed_only != (self.evidence_kind == "constructed_stress"):
             raise ValueError("Contradictory HypothesisXResult.is_constructed_only.")
-        if self.prespecified_signs_committed != (self.prespecified_manifest_sha256 is not None):
+        if type(self.prespecified_signs_committed) is not bool or self.prespecified_signs_committed != (self.prespecified_manifest_sha256 is not None):
             raise ValueError("Contradictory HypothesisXResult.prespecified_signs_committed.")
+        if type(self.family_disjointness_verified) is not bool:
+            raise ValueError(
+                f"HypothesisXResult.family_disjointness_verified must be strict bool, "
+                f"got {self.family_disjointness_verified!r}."
+            )
         if type(self.intervention_receipts_verified) is not bool:
             raise ValueError("HypothesisXResult.intervention_receipts_verified must be strict bool.")
         if self.intervention_receipts_verified:
@@ -1750,6 +1855,8 @@ class HypothesisXResult:
         if (
             not isinstance(self.row_wins_cohort_ids, tuple)
             or not isinstance(self.atom_wins_cohort_ids, tuple)
+            or not _is_strict_int(self.n_row_wins_cohorts)
+            or not _is_strict_int(self.n_atom_wins_cohorts)
             or self.n_row_wins_cohorts != len(self.row_wins_cohort_ids)
             or self.n_atom_wins_cohorts != len(self.atom_wins_cohort_ids)
             or self.n_row_wins_cohorts < 2
@@ -1760,6 +1867,20 @@ class HypothesisXResult:
             or len(set(self.atom_wins_cohort_ids)) != len(self.atom_wins_cohort_ids)
         ):
             raise ValueError("Contradictory HypothesisXResult cohort_ids (must be unique non-empty strings matching counts >= 2).")
+        if self.prespecified_manifest_sha256 is not None:
+            if type(self.prespecified_manifest_sha256) is not str or not _SHA256_RE.match(self.prespecified_manifest_sha256):
+                raise ValueError(
+                    f"HypothesisXResult.prespecified_manifest_sha256 must be None or a valid 64-hex SHA-256 string, "
+                    f"got {self.prespecified_manifest_sha256!r}."
+                )
+            exp_plan = compute_x_sign_plan_sha256(
+                self.evidence_kind, self.row_wins_cohort_ids, self.atom_wins_cohort_ids
+            )
+            if self.prespecified_manifest_sha256 != exp_plan:
+                raise ValueError(
+                    f"Contradictory HypothesisXResult.prespecified_manifest_sha256: "
+                    f"{self.prespecified_manifest_sha256} != expected sign-plan digest {exp_plan}."
+                )
         if self.evidence_kind == "native_regime_a":
             if set(self.row_wins_cohort_ids).intersection(set(self.atom_wins_cohort_ids)):
                 raise ValueError("Contradictory native_regime_a HypothesisXResult: overlapping cohort IDs.")
@@ -1811,38 +1932,32 @@ class HypothesisXResult:
             or float(self.atom_side_ci_high) > 1.0
         ):
             raise ValueError("Contradictory HypothesisXResult float CI ordering or domain (> 1.0).")
-        if self.row_side_ci_low_exact is not None and self.atom_side_ci_low_exact is not None:
+        exact_ci_fields = (
+            self.row_side_ci_low_exact,
+            self.row_side_ci_high_exact,
+            self.atom_side_ci_low_exact,
+            self.atom_side_ci_high_exact,
+        )
+        if any(x is not None for x in exact_ci_fields):
+            if any(not isinstance(x, Fr) for x in exact_ci_fields):
+                raise ValueError("HypothesisXResult exact CI fields must all be Fraction or all None.")
+            assert self.row_side_ci_low_exact is not None
+            assert self.row_side_ci_high_exact is not None
+            assert self.atom_side_ci_low_exact is not None
+            assert self.atom_side_ci_high_exact is not None
             if (
-                not isinstance(self.row_side_ci_low_exact, Fr)
-                or not isinstance(self.atom_side_ci_low_exact, Fr)
-                or self.row_side_ci_low_exact >= Fr(1)
-                or self.atom_side_ci_low_exact >= Fr(1)
-                or (
-                    self.row_side_ci_high_exact is not None
-                    and (
-                        not isinstance(self.row_side_ci_high_exact, Fr)
-                        or self.row_side_ci_low_exact > self.row_side_ci_high_exact
-                        or self.row_side_ci_high_exact >= Fr(1)
-                    )
-                )
-                or (
-                    self.atom_side_ci_high_exact is not None
-                    and (
-                        not isinstance(self.atom_side_ci_high_exact, Fr)
-                        or self.atom_side_ci_low_exact > self.atom_side_ci_high_exact
-                        or self.atom_side_ci_high_exact >= Fr(1)
-                    )
-                )
+                self.row_side_ci_low_exact > self.row_side_ci_high_exact
+                or self.atom_side_ci_low_exact > self.atom_side_ci_high_exact
+                or self.row_side_ci_high_exact >= Fr(1)
+                or self.atom_side_ci_high_exact >= Fr(1)
                 or not _float_matches_exact(self.row_side_ci_low, self.row_side_ci_low_exact)
+                or not _float_matches_exact(self.row_side_ci_high, self.row_side_ci_high_exact)
                 or not _float_matches_exact(self.atom_side_ci_low, self.atom_side_ci_low_exact)
-                or (self.row_side_ci_high_exact is not None and not _float_matches_exact(self.row_side_ci_high, self.row_side_ci_high_exact))
-                or (self.atom_side_ci_high_exact is not None and not _float_matches_exact(self.atom_side_ci_high, self.atom_side_ci_high_exact))
+                or not _float_matches_exact(self.atom_side_ci_high, self.atom_side_ci_high_exact)
             ):
                 raise ValueError("Contradictory HypothesisXResult exact vs float CI bounds.")
             if (
                 self.alpha_exact <= Fr(1, 5)
-                and self.row_side_ci_high_exact is not None
-                and self.atom_side_ci_high_exact is not None
                 and (
                     not (self.row_side_ci_low_exact <= self.row_side_rel_saving_exact <= self.row_side_ci_high_exact)
                     or not (self.atom_side_ci_low_exact <= self.atom_side_rel_saving_exact <= self.atom_side_ci_high_exact)
@@ -2004,16 +2119,39 @@ def _evaluate_hypothesis_X_impl(
     if not _is_strict_int(seed):
         raise ValueError("seed must be strict int.")
 
+    r_cids_snap = tuple(row_wins_cohort_ids)
+    a_cids_snap = tuple(atom_wins_cohort_ids)
+    r_fam_snap: Optional[Dict[str, Tuple[str, ...]]] = None
+    if row_wins_family_ids is not None:
+        if not isinstance(row_wins_family_ids, Mapping) or set(row_wins_family_ids.keys()) != set(r_cids_snap):
+            raise ValueError("row_wins_family_ids keys must match row_wins_cohort_ids exactly.")
+        r_fam_snap = {}
+        for c in r_cids_snap:
+            raw_f = row_wins_family_ids[c]
+            if isinstance(raw_f, (str, bytes)):
+                raise ValueError(f"row_wins_family_ids[{c!r}] must be a sequence of family IDs.")
+            r_fam_snap[c] = tuple(raw_f)
+    a_fam_snap: Optional[Dict[str, Tuple[str, ...]]] = None
+    if atom_wins_family_ids is not None:
+        if not isinstance(atom_wins_family_ids, Mapping) or set(atom_wins_family_ids.keys()) != set(a_cids_snap):
+            raise ValueError("atom_wins_family_ids keys must match atom_wins_cohort_ids exactly.")
+        a_fam_snap = {}
+        for c in a_cids_snap:
+            raw_f = atom_wins_family_ids[c]
+            if isinstance(raw_f, (str, bytes)):
+                raise ValueError(f"atom_wins_family_ids[{c!r}] must be a sequence of family IDs.")
+            a_fam_snap[c] = tuple(raw_f)
+
     if evidence_kind == "native_regime_a":
-        overlap_c = set(row_wins_cohort_ids).intersection(set(atom_wins_cohort_ids))
+        overlap_c = set(r_cids_snap).intersection(set(a_cids_snap))
         if overlap_c:
             raise ValueError(
                 f"evidence_kind='native_regime_a' requires disjoint cohorts between row-wins and atom-wins sides "
                 f"(overlapping={sorted(overlap_c)[:3]}); use 'same_matrix_intervention' for paired same-cohort runs."
             )
-        if row_wins_family_ids is not None and atom_wins_family_ids is not None:
-            r_fams = {f for fams in row_wins_family_ids.values() for f in fams}
-            a_fams = {f for fams in atom_wins_family_ids.values() for f in fams}
+        if r_fam_snap is not None and a_fam_snap is not None:
+            r_fams = {f for fams in r_fam_snap.values() for f in fams}
+            a_fams = {f for fams in a_fam_snap.values() for f in fams}
             overlap_f = r_fams.intersection(a_fams)
             if overlap_f:
                 raise ValueError(
@@ -2023,12 +2161,12 @@ def _evaluate_hypothesis_X_impl(
 
     rng = random.Random(seed)
     n_r, fam_r, r_rel_fr, r_lo_fr, r_hi_fr, r_lazy_mix_fr, r_atom_mix_fr = _eval_one_crossover_side(
-        row_wins_cohort_ids, row_wins_lazy_row_costs, row_wins_atomic_cell_costs,
-        row_wins_weights, row_wins_family_ids, alpha_fr, n_bootstrap, rng,
+        r_cids_snap, row_wins_lazy_row_costs, row_wins_atomic_cell_costs,
+        row_wins_weights, r_fam_snap, alpha_fr, n_bootstrap, rng,
     )
     n_a, fam_a, a_rel_fr, a_lo_fr, a_hi_fr, a_atom_mix_fr, a_lazy_mix_fr = _eval_one_crossover_side(
-        atom_wins_cohort_ids, atom_wins_atomic_cell_costs, atom_wins_lazy_row_costs,
-        atom_wins_weights, atom_wins_family_ids, alpha_fr, n_bootstrap, rng,
+        a_cids_snap, atom_wins_atomic_cell_costs, atom_wins_lazy_row_costs,
+        atom_wins_weights, a_fam_snap, alpha_fr, n_bootstrap, rng,
     )
 
     row_ok = (r_rel_fr >= min_eff_fr) and (r_lo_fr > 0)
@@ -2036,12 +2174,12 @@ def _evaluate_hypothesis_X_impl(
     crossover_ok = row_ok and atom_ok
 
     x_fam_digests: Dict[str, str] = {}
-    if row_wins_family_ids is not None:
-        for c in row_wins_cohort_ids:
-            x_fam_digests[c] = _sha256_json(sorted(set(row_wins_family_ids[c])))
-    if atom_wins_family_ids is not None:
-        for c in atom_wins_cohort_ids:
-            d_c = _sha256_json(sorted(set(atom_wins_family_ids[c])))
+    if r_fam_snap is not None:
+        for c in r_cids_snap:
+            x_fam_digests[c] = _sha256_json(sorted(set(r_fam_snap[c])))
+    if a_fam_snap is not None:
+        for c in a_cids_snap:
+            d_c = _sha256_json(sorted(set(a_fam_snap[c])))
             if c in x_fam_digests and x_fam_digests[c] != d_c:
                 raise ValueError(f"Conflicting family_ids for cohort {c!r} across row-wins and atom-wins sides.")
             x_fam_digests[c] = d_c
@@ -2496,18 +2634,31 @@ def evaluate_hypothesis_X_from_interventions(
         ],
     })
 
+    w_exact_proxy = MappingProxyType(w_exact_map)
+    fam_snap_iv: Optional[Mapping[str, Tuple[str, ...]]] = None
+    if cohort_family_ids is not None:
+        if not isinstance(cohort_family_ids, Mapping) or set(cohort_family_ids.keys()) != set(cids):
+            raise ValueError("cohort_family_ids keys must match intervention cohort_ids exactly.")
+        tmp_f: Dict[str, Tuple[str, ...]] = {}
+        for c in cids:
+            raw_f = cohort_family_ids[c]
+            if isinstance(raw_f, (str, bytes)):
+                raise ValueError(f"cohort_family_ids[{c!r}] must be a sequence of family IDs.")
+            tmp_f[c] = tuple(raw_f)
+        fam_snap_iv = MappingProxyType(tmp_f)
+
     return _evaluate_hypothesis_X_impl(
         evidence_kind="same_matrix_intervention",
         row_wins_cohort_ids=cids,
         row_wins_lazy_row_costs={c: by_cid_r[c].cold_record.total_critical_path_ms for c in cids},
         row_wins_atomic_cell_costs={c: by_cid_a[c].cold_record.total_critical_path_ms for c in cids},
-        row_wins_weights=weights,
-        row_wins_family_ids=cohort_family_ids,
+        row_wins_weights=w_exact_proxy,
+        row_wins_family_ids=fam_snap_iv,
         atom_wins_cohort_ids=cids,
         atom_wins_lazy_row_costs={c: by_cid_r[c].warm_record.total_critical_path_ms for c in cids},
         atom_wins_atomic_cell_costs={c: by_cid_a[c].warm_record.total_critical_path_ms for c in cids},
-        atom_wins_weights=weights,
-        atom_wins_family_ids=cohort_family_ids,
+        atom_wins_weights=w_exact_proxy,
+        atom_wins_family_ids=fam_snap_iv,
         timing_provenance=prov,
         prespecified_manifest_sha256=prespecified_manifest_sha256,
         min_relative_effect=min_relative_effect,
@@ -2781,6 +2932,14 @@ def evaluate_confirmatory_preregistered_decision(bundle: ConfirmatoryStudyBundle
 
     if bf.cohort_ids != ut.cohort_ids or bf.cohort_ids != hh.cohort_ids:
         reasons.append("mismatched_cohort_sets_across_best_fixed_utility_H")
+    if (
+        bf.resampling_design not in VALID_RESAMPLING_DESIGNS
+        or ut.resampling_design not in VALID_RESAMPLING_DESIGNS
+        or hh.resampling_design not in VALID_RESAMPLING_DESIGNS
+        or bf.resampling_design != ut.resampling_design
+        or bf.resampling_design != hh.resampling_design
+    ):
+        reasons.append("mismatched_or_invalid_resampling_design_across_best_fixed_utility_H")
     if not (_is_sha256(bf.weights_sha256) and _is_sha256(ut.weights_sha256) and _is_sha256(hh.weights_sha256)):
         reasons.append("invalid_locked_weights_digest_across_best_fixed_utility_H")
     elif bf.weights_sha256 != ut.weights_sha256 or bf.weights_sha256 != hh.weights_sha256:
@@ -2789,7 +2948,11 @@ def evaluate_confirmatory_preregistered_decision(bundle: ConfirmatoryStudyBundle
         reasons.append("invalid_strata_digest_across_best_fixed_utility_H")
     elif bf.strata_sha256 != ut.strata_sha256 or bf.strata_sha256 != hh.strata_sha256:
         reasons.append("mismatched_strata_across_best_fixed_utility_H")
-    if not (bf.family_disjointness_verified and ut.family_disjointness_verified and hh.family_disjointness_verified):
+    if (
+        bf.family_disjointness_verified is not True
+        or ut.family_disjointness_verified is not True
+        or hh.family_disjointness_verified is not True
+    ):
         reasons.append("unverified_family_disjointness")
     elif not (
         _is_sha256(bf.family_partition_sha256)
@@ -2814,7 +2977,7 @@ def evaluate_confirmatory_preregistered_decision(bundle: ConfirmatoryStudyBundle
     elif bf.locked_menu_sha256 != hh.locked_menu_sha256:
         reasons.append("mismatched_locked_menu_between_best_fixed_and_H")
     if xx.evidence_kind == "native_regime_a":
-        if not xx.family_disjointness_verified:
+        if xx.family_disjointness_verified is not True:
             reasons.append("unverified_family_disjointness_on_native_X")
         x_cids = set(xx.row_wins_cohort_ids) | set(xx.atom_wins_cohort_ids)
         study_cids = set(bf.cohort_ids)

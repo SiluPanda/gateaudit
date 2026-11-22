@@ -353,6 +353,7 @@ def _canonicalize_code(
     root_namespace: Optional[Dict[str, Any]] = None,
     keepalive: Optional[List[Any]] = None,
     reserved_val_ids: Optional[Dict[int, str]] = None,
+    detached_initial_builtins: Optional[Dict[Any, Any]] = None,
 ) -> Any:
     oid = id(code)
     if oid in active:
@@ -372,24 +373,24 @@ def _canonicalize_code(
     out = [
         "code",
         rid,
-        _canonicalize_value(code.co_name, ref_ids, active, root_namespace, keepalive, reserved_val_ids),
-        _canonicalize_value(qualname, ref_ids, active, root_namespace, keepalive, reserved_val_ids),
-        _canonicalize_value(code.co_filename, ref_ids, active, root_namespace, keepalive, reserved_val_ids),
-        _canonicalize_value(code.co_firstlineno, ref_ids, active, root_namespace, keepalive, reserved_val_ids),
-        _canonicalize_value(code.co_argcount, ref_ids, active, root_namespace, keepalive, reserved_val_ids),
-        _canonicalize_value(code.co_posonlyargcount, ref_ids, active, root_namespace, keepalive, reserved_val_ids),
-        _canonicalize_value(code.co_kwonlyargcount, ref_ids, active, root_namespace, keepalive, reserved_val_ids),
-        _canonicalize_value(code.co_nlocals, ref_ids, active, root_namespace, keepalive, reserved_val_ids),
-        _canonicalize_value(code.co_stacksize, ref_ids, active, root_namespace, keepalive, reserved_val_ids),
-        _canonicalize_value(code.co_flags, ref_ids, active, root_namespace, keepalive, reserved_val_ids),
-        _canonicalize_value(code.co_varnames, ref_ids, active, root_namespace, keepalive, reserved_val_ids),
-        _canonicalize_value(code.co_names, ref_ids, active, root_namespace, keepalive, reserved_val_ids),
-        _canonicalize_value(code.co_freevars, ref_ids, active, root_namespace, keepalive, reserved_val_ids),
-        _canonicalize_value(code.co_cellvars, ref_ids, active, root_namespace, keepalive, reserved_val_ids),
-        _canonicalize_value(code.co_code, ref_ids, active, root_namespace, keepalive, reserved_val_ids),
-        _canonicalize_value(exc_table, ref_ids, active, root_namespace, keepalive, reserved_val_ids),
-        _canonicalize_value(line_table, ref_ids, active, root_namespace, keepalive, reserved_val_ids),
-        _canonicalize_value(code.co_consts, ref_ids, active, root_namespace, keepalive, reserved_val_ids),
+        _canonicalize_value(code.co_name, ref_ids, active, root_namespace, keepalive, reserved_val_ids, detached_initial_builtins),
+        _canonicalize_value(qualname, ref_ids, active, root_namespace, keepalive, reserved_val_ids, detached_initial_builtins),
+        _canonicalize_value(code.co_filename, ref_ids, active, root_namespace, keepalive, reserved_val_ids, detached_initial_builtins),
+        _canonicalize_value(code.co_firstlineno, ref_ids, active, root_namespace, keepalive, reserved_val_ids, detached_initial_builtins),
+        _canonicalize_value(code.co_argcount, ref_ids, active, root_namespace, keepalive, reserved_val_ids, detached_initial_builtins),
+        _canonicalize_value(code.co_posonlyargcount, ref_ids, active, root_namespace, keepalive, reserved_val_ids, detached_initial_builtins),
+        _canonicalize_value(code.co_kwonlyargcount, ref_ids, active, root_namespace, keepalive, reserved_val_ids, detached_initial_builtins),
+        _canonicalize_value(code.co_nlocals, ref_ids, active, root_namespace, keepalive, reserved_val_ids, detached_initial_builtins),
+        _canonicalize_value(code.co_stacksize, ref_ids, active, root_namespace, keepalive, reserved_val_ids, detached_initial_builtins),
+        _canonicalize_value(code.co_flags, ref_ids, active, root_namespace, keepalive, reserved_val_ids, detached_initial_builtins),
+        _canonicalize_value(code.co_varnames, ref_ids, active, root_namespace, keepalive, reserved_val_ids, detached_initial_builtins),
+        _canonicalize_value(code.co_names, ref_ids, active, root_namespace, keepalive, reserved_val_ids, detached_initial_builtins),
+        _canonicalize_value(code.co_freevars, ref_ids, active, root_namespace, keepalive, reserved_val_ids, detached_initial_builtins),
+        _canonicalize_value(code.co_cellvars, ref_ids, active, root_namespace, keepalive, reserved_val_ids, detached_initial_builtins),
+        _canonicalize_value(code.co_code, ref_ids, active, root_namespace, keepalive, reserved_val_ids, detached_initial_builtins),
+        _canonicalize_value(exc_table, ref_ids, active, root_namespace, keepalive, reserved_val_ids, detached_initial_builtins),
+        _canonicalize_value(line_table, ref_ids, active, root_namespace, keepalive, reserved_val_ids, detached_initial_builtins),
+        _canonicalize_value(code.co_consts, ref_ids, active, root_namespace, keepalive, reserved_val_ids, detached_initial_builtins),
     ]
     active.remove(oid)
     return out
@@ -404,13 +405,16 @@ def _canonicalize_builtins_mapping(
     allow_root_shortcut: bool = True,
     keepalive: Optional[List[Any]] = None,
     reserved_val_ids: Optional[Dict[int, str]] = None,
+    detached_initial_builtins: Optional[Dict[Any, Any]] = None,
 ) -> Any:
     """Canonicalize a builtins dict/object preserving key insertion order, aliasing, and custom entries."""
     root_b = root_namespace.get("__builtins__") if root_namespace is not None else None
     if allow_root_shortcut and root_b is not None and b_map is root_b:
         return ["root_builtins"]
-    if b_map is builtins.__dict__ or b_map is builtins:
-        return ["std_builtins"]
+    if b_map is builtins.__dict__:
+        return ["std_builtins_dict"]
+    if b_map is builtins:
+        return ["std_builtins_module"]
     if type(b_map) is dict:
         bid = id(b_map)
         if bid in active:
@@ -427,17 +431,22 @@ def _canonicalize_builtins_mapping(
             # NEVER conflate a mutated root_b[bk] with builtins.__dict__[bk]!
             if type(bk) is str and bk in builtins.__dict__ and bv is builtins.__dict__[bk]:
                 b_items.append([
-                    _canonicalize_value(bk, ref_ids, active, root_namespace, keepalive, reserved_val_ids),
+                    _canonicalize_value(bk, ref_ids, active, root_namespace, keepalive, reserved_val_ids, detached_initial_builtins),
                     ["std_builtin_ref", bk],
                 ])
             else:
                 b_items.append([
-                    _canonicalize_value(bk, ref_ids, active, root_namespace, keepalive, reserved_val_ids),
-                    _canonicalize_value(bv, ref_ids, active, root_namespace, keepalive, reserved_val_ids),
+                    _canonicalize_value(bk, ref_ids, active, root_namespace, keepalive, reserved_val_ids, detached_initial_builtins),
+                    _canonicalize_value(bv, ref_ids, active, root_namespace, keepalive, reserved_val_ids, detached_initial_builtins),
                 ])
         active.remove(bid)
-        return ["custom_builtins_dict", b_rid, b_items]
-    return _canonicalize_value(b_map, ref_ids, active, root_namespace, keepalive, reserved_val_ids)
+        tag = (
+            "detached_initial_builtins_dict"
+            if (detached_initial_builtins is not None and b_map is detached_initial_builtins)
+            else "custom_builtins_dict"
+        )
+        return [tag, b_rid, b_items]
+    return _canonicalize_value(b_map, ref_ids, active, root_namespace, keepalive, reserved_val_ids, detached_initial_builtins)
 
 
 def _canonicalize_value(
@@ -447,15 +456,18 @@ def _canonicalize_value(
     root_namespace: Optional[Dict[str, Any]] = None,
     keepalive: Optional[List[Any]] = None,
     reserved_val_ids: Optional[Dict[int, str]] = None,
+    detached_initial_builtins: Optional[Dict[Any, Any]] = None,
 ) -> Any:
     """
     Canonically serialize supported Python namespace values independent of memory/process addresses,
     preserving full reference/alias graph topology (including reserved roots like TASK_ID/CLOCK,
-    namespace keys, code/function metadata, and immutable/mutable aliases), exact IEEE-754 64-bit
-    float bit patterns, exact live set iteration order when element hashes are deterministic,
-    nested code objects, defaults, kwdefaults, docstrings, function globals, and closure cells.
-    Explicitly raises TypeError (downgrading cleanly to DB-only digest) on unsupported objects or
-    sets/frozensets of size >= 2 whose live iteration order depends on memory addresses or PYTHONHASHSEED.
+    namespace keys, code/function metadata, closure tuples & cells, and immutable/mutable aliases),
+    exact IEEE-754 64-bit float bit patterns, exact live frozenset iteration order when element hashes
+    are deterministic, nested code objects, defaults, kwdefaults, docstrings, function globals, and
+    closure cells. Explicitly raises TypeError (downgrading cleanly to DB-only digest) on unsupported
+    objects, ALL mutable sets (whose CPython `so->finger` pop cursor and internal hash-table capacity
+    are unobservable via `iter()` yet alter future `pop()`/`add()` behavior), and frozensets of size
+    >= 2 whose live iteration order depends on memory addresses or PYTHONHASHSEED.
     """
     # Only true Python singletons (None, True, False) bypass object-identity tracking.
     if val is None or type(val) is bool:
@@ -463,11 +475,22 @@ def _canonicalize_value(
     oid = id(val)
     if reserved_val_ids is not None and oid in reserved_val_ids:
         return ["reserved_alias", reserved_val_ids[oid]]
+    if detached_initial_builtins is not None and val is detached_initial_builtins:
+        return _canonicalize_builtins_mapping(
+            val,
+            ref_ids,
+            active,
+            root_namespace,
+            allow_root_shortcut=False,
+            keepalive=keepalive,
+            reserved_val_ids=reserved_val_ids,
+            detached_initial_builtins=detached_initial_builtins,
+        )
     if isinstance(val, types.CodeType):
-        return _canonicalize_code(val, ref_ids, active, root_namespace, keepalive, reserved_val_ids)
+        return _canonicalize_code(val, ref_ids, active, root_namespace, keepalive, reserved_val_ids, detached_initial_builtins)
 
     # Track object identity / aliasing for ALL non-singleton objects (int, str, bytes, float,
-    # tuple, list, frozenset, set, dict, FunctionType) since `a is b` and `y in [x]` observe identity!
+    # tuple, list, frozenset, dict, CellType, FunctionType) since `a is b` observes identity!
     if oid in active:
         return ["cycle", ref_ids[oid]]
     if oid in ref_ids:
@@ -504,7 +527,11 @@ def _canonicalize_value(
         if keepalive is not None:
             keepalive.append(val)
         active.add(oid)
-        out = ["tuple", rid, [_canonicalize_value(x, ref_ids, active, root_namespace, keepalive, reserved_val_ids) for x in val]]
+        out = [
+            "tuple",
+            rid,
+            [_canonicalize_value(x, ref_ids, active, root_namespace, keepalive, reserved_val_ids, detached_initial_builtins) for x in val],
+        ]
         active.remove(oid)
         return out
     if type(val) is list:
@@ -513,7 +540,11 @@ def _canonicalize_value(
         if keepalive is not None:
             keepalive.append(val)
         active.add(oid)
-        out = ["list", rid, [_canonicalize_value(x, ref_ids, active, root_namespace, keepalive, reserved_val_ids) for x in val]]
+        out = [
+            "list",
+            rid,
+            [_canonicalize_value(x, ref_ids, active, root_namespace, keepalive, reserved_val_ids, detached_initial_builtins) for x in val],
+        ]
         active.remove(oid)
         return out
     if type(val) is frozenset:
@@ -527,23 +558,14 @@ def _canonicalize_value(
             keepalive.append(val)
         active.add(oid)
         # Preserve EXACT live iteration order (observable via list(fs)/next(iter(fs)))!
-        items = [_canonicalize_value(x, ref_ids, active, root_namespace, keepalive, reserved_val_ids) for x in val]
+        items = [_canonicalize_value(x, ref_ids, active, root_namespace, keepalive, reserved_val_ids, detached_initial_builtins) for x in val]
         active.remove(oid)
         return ["frozenset", rid, items]
     if type(val) is set:
-        if len(val) >= 2 and not all(_has_deterministic_hash(x) for x in val):
-            raise TypeError(
-                "Set of >= 2 elements with address/seed-dependent hash cannot be deterministically canonicalized."
-            )
-        rid = len(ref_ids)
-        ref_ids[oid] = rid
-        if keepalive is not None:
-            keepalive.append(val)
-        active.add(oid)
-        # Preserve EXACT live iteration order (distinguishes set([0, 8]) vs set([8, 0]))!
-        items = [_canonicalize_value(x, ref_ids, active, root_namespace, keepalive, reserved_val_ids) for x in val]
-        active.remove(oid)
-        return ["set", rid, items]
+        # CPython mutable sets carry unobservable C-level internal state (so->finger pop() cursor and
+        # hash-table capacity/tombstones, even when empty) that alters future pop()/add() behavior!
+        # Downgrade cleanly to DB-only digest rather than claiming full-state equivalence.
+        raise TypeError("Mutable set carries unobservable CPython hash-table capacity/cursor state.")
     if type(val) is dict:
         rid = len(ref_ids)
         ref_ids[oid] = rid
@@ -553,39 +575,42 @@ def _canonicalize_value(
         # Preserve exact Python 3.7+ dict insertion order (observable via list(d)/iter(d))!
         items = [
             [
-                _canonicalize_value(k, ref_ids, active, root_namespace, keepalive, reserved_val_ids),
-                _canonicalize_value(v, ref_ids, active, root_namespace, keepalive, reserved_val_ids),
+                _canonicalize_value(k, ref_ids, active, root_namespace, keepalive, reserved_val_ids, detached_initial_builtins),
+                _canonicalize_value(v, ref_ids, active, root_namespace, keepalive, reserved_val_ids, detached_initial_builtins),
             ]
             for k, v in val.items()
         ]
         active.remove(oid)
         return ["dict", rid, items]
+    if isinstance(val, types.CellType):
+        rid = len(ref_ids)
+        ref_ids[oid] = rid
+        if keepalive is not None:
+            keepalive.append(val)
+        active.add(oid)
+        try:
+            cell_val = val.cell_contents
+        except ValueError:
+            active.remove(oid)
+            return ["empty_cell", rid]
+        out = [
+            "cell",
+            rid,
+            _canonicalize_value(cell_val, ref_ids, active, root_namespace, keepalive, reserved_val_ids, detached_initial_builtins),
+        ]
+        active.remove(oid)
+        return out
     if isinstance(val, types.FunctionType):
         rid = len(ref_ids)
         ref_ids[oid] = rid
         if keepalive is not None:
             keepalive.append(val)
         active.add(oid)
-        closure_vals = None
-        if val.__closure__ is not None:
-            closure_vals = []
-            for cell in val.__closure__:
-                cid = id(cell)
-                if cid in ref_ids:
-                    closure_vals.append(["cell_alias", ref_ids[cid]])
-                else:
-                    cell_rid = len(ref_ids)
-                    ref_ids[cid] = cell_rid
-                    if keepalive is not None:
-                        keepalive.append(cell)
-                    try:
-                        closure_vals.append([
-                            "cell",
-                            cell_rid,
-                            _canonicalize_value(cell.cell_contents, ref_ids, active, root_namespace, keepalive, reserved_val_ids),
-                        ])
-                    except ValueError:
-                        closure_vals.append(["empty_cell", cell_rid])
+        # Canonicalize __closure__ directly as a tuple of CellType objects so BOTH shared vs cloned
+        # closure tuples (`f.__closure__ is g.__closure__`) AND shared vs distinct cells are tracked!
+        closure_vals = _canonicalize_value(
+            val.__closure__, ref_ids, active, root_namespace, keepalive, reserved_val_ids, detached_initial_builtins
+        )
         fn_globals: Any
         if root_namespace is not None and val.__globals__ is root_namespace:
             fn_globals = ["root_globals"]
@@ -606,15 +631,21 @@ def _canonicalize_value(
                 for gk, gv in g.items():
                     if gk == "__builtins__":
                         g_items.append([
-                            _canonicalize_value(gk, ref_ids, active, root_namespace, keepalive, reserved_val_ids),
+                            _canonicalize_value(gk, ref_ids, active, root_namespace, keepalive, reserved_val_ids, detached_initial_builtins),
                             _canonicalize_builtins_mapping(
-                                gv, ref_ids, active, root_namespace, keepalive=keepalive, reserved_val_ids=reserved_val_ids
+                                gv,
+                                ref_ids,
+                                active,
+                                root_namespace,
+                                keepalive=keepalive,
+                                reserved_val_ids=reserved_val_ids,
+                                detached_initial_builtins=detached_initial_builtins,
                             ),
                         ])
                     else:
                         g_items.append([
-                            _canonicalize_value(gk, ref_ids, active, root_namespace, keepalive, reserved_val_ids),
-                            _canonicalize_value(gv, ref_ids, active, root_namespace, keepalive, reserved_val_ids),
+                            _canonicalize_value(gk, ref_ids, active, root_namespace, keepalive, reserved_val_ids, detached_initial_builtins),
+                            _canonicalize_value(gv, ref_ids, active, root_namespace, keepalive, reserved_val_ids, detached_initial_builtins),
                         ])
                 active.remove(gid)
                 fn_globals = ["custom_globals", g_rid, g_items]
@@ -625,24 +656,25 @@ def _canonicalize_value(
             root_namespace,
             keepalive=keepalive,
             reserved_val_ids=reserved_val_ids,
+            detached_initial_builtins=detached_initial_builtins,
         )
         fn_type_params = getattr(val, "__type_params__", ())
         out = [
             "function",
             rid,
-            _canonicalize_value(val.__name__, ref_ids, active, root_namespace, keepalive, reserved_val_ids),
-            _canonicalize_value(val.__qualname__, ref_ids, active, root_namespace, keepalive, reserved_val_ids),
-            _canonicalize_value(val.__module__, ref_ids, active, root_namespace, keepalive, reserved_val_ids),
-            _canonicalize_value(val.__doc__, ref_ids, active, root_namespace, keepalive, reserved_val_ids),
-            _canonicalize_value(val.__defaults__, ref_ids, active, root_namespace, keepalive, reserved_val_ids),
-            _canonicalize_value(val.__kwdefaults__, ref_ids, active, root_namespace, keepalive, reserved_val_ids),
-            _canonicalize_value(val.__annotations__, ref_ids, active, root_namespace, keepalive, reserved_val_ids),
-            _canonicalize_value(val.__dict__, ref_ids, active, root_namespace, keepalive, reserved_val_ids),
-            _canonicalize_value(fn_type_params, ref_ids, active, root_namespace, keepalive, reserved_val_ids),
+            _canonicalize_value(val.__name__, ref_ids, active, root_namespace, keepalive, reserved_val_ids, detached_initial_builtins),
+            _canonicalize_value(val.__qualname__, ref_ids, active, root_namespace, keepalive, reserved_val_ids, detached_initial_builtins),
+            _canonicalize_value(val.__module__, ref_ids, active, root_namespace, keepalive, reserved_val_ids, detached_initial_builtins),
+            _canonicalize_value(val.__doc__, ref_ids, active, root_namespace, keepalive, reserved_val_ids, detached_initial_builtins),
+            _canonicalize_value(val.__defaults__, ref_ids, active, root_namespace, keepalive, reserved_val_ids, detached_initial_builtins),
+            _canonicalize_value(val.__kwdefaults__, ref_ids, active, root_namespace, keepalive, reserved_val_ids, detached_initial_builtins),
+            _canonicalize_value(val.__annotations__, ref_ids, active, root_namespace, keepalive, reserved_val_ids, detached_initial_builtins),
+            _canonicalize_value(val.__dict__, ref_ids, active, root_namespace, keepalive, reserved_val_ids, detached_initial_builtins),
+            _canonicalize_value(fn_type_params, ref_ids, active, root_namespace, keepalive, reserved_val_ids, detached_initial_builtins),
             fn_globals,
             fn_builtins,
             closure_vals,
-            _canonicalize_code(val.__code__, ref_ids, active, root_namespace, keepalive, reserved_val_ids),
+            _canonicalize_code(val.__code__, ref_ids, active, root_namespace, keepalive, reserved_val_ids, detached_initial_builtins),
         ]
         active.remove(oid)
         return out
@@ -749,6 +781,8 @@ class LocalSQLiteWorld:
             self._initial_builtins_dict: Dict[str, Any] = self.namespace["__builtins__"]
             self._initial_builtins_snapshot: Dict[str, Any] = dict(self._initial_builtins_dict)
             self._initial_builtins_keys: List[str] = list(self._initial_builtins_dict.keys())
+            self._initial_builtins_key_by_eq: Dict[str, str] = {k: k for k in self._initial_builtins_keys}
+            self._initial_ns_keys: List[str] = list(self.namespace.keys())
             self._initial_reserved: Dict[str, Any] = {
                 k: self.namespace[k]
                 for k in ("TASK_ID", "CLOCK", "api_set", "api_get", "api_touch_protected", "api_sleep")
@@ -826,23 +860,31 @@ class LocalSQLiteWorld:
             ref_ids: Dict[int, int] = {}
             active: Set[int] = set()
             keepalive: List[Any] = []
-            # Register ALL non-singleton initial reserved roots (root globals namespace, root builtins
-            # mapping, std builtins.__dict__, TASK_ID, CLOCK, api_* functions, and initial builtin
-            # keys/values) BEFORE canonicalizing user variables so aliasing ANY root container or
-            # value (`x = __builtins__` vs `x = dict(__builtins__)`, `x = f.__globals__` vs clone,
-            # `x = TASK_ID` vs copy) is strictly distinguished in the unified identity graph!
+            # Register ALL non-singleton initial reserved roots (root globals namespace, std builtins,
+            # TASK_ID, CLOCK, api_* functions, initial namespace keys, and initial builtin keys/values)
+            # BEFORE canonicalizing user variables so aliasing ANY root container/key/value is strictly
+            # distinguished in the unified identity graph! Register `_initial_builtins_dict` as a shortcut
+            # ONLY while it remains attached at `namespace['__builtins__']` (serialized via `builtins_delta`);
+            # if detached, serialize it live with its current mutated contents!
+            builtins_attached = self.namespace.get("__builtins__") is self._initial_builtins_dict
+            detached_init_b: Optional[Dict[Any, Any]] = None if builtins_attached else self._initial_builtins_dict
             reserved_val_ids: Dict[int, str] = {
                 id(self.namespace): "__root_namespace__",
-                id(self._initial_builtins_dict): "__initial_builtins_dict__",
                 id(builtins.__dict__): "__std_builtins_dict__",
+                id(builtins): "__std_builtins_module__",
             }
-            keepalive.extend([self.namespace, self._initial_builtins_dict, builtins.__dict__])
+            keepalive.extend([self.namespace, self._initial_builtins_dict, builtins.__dict__, builtins])
+            if builtins_attached:
+                reserved_val_ids[id(self._initial_builtins_dict)] = "__initial_builtins_dict__"
+            for nk in self._initial_ns_keys:
+                reserved_val_ids.setdefault(id(nk), f"__reserved_ns_key__:{nk}")
+                keepalive.append(nk)
             for rk in sorted(self._initial_reserved.keys()):
                 rv = self._initial_reserved[rk]
                 if rv is not None and type(rv) is not bool:
                     reserved_val_ids.setdefault(id(rv), rk)
                     keepalive.append(rv)
-            for bk in sorted(self._initial_builtins_snapshot.keys()):
+            for bk in self._initial_builtins_keys:
                 reserved_val_ids.setdefault(id(bk), f"__builtins_key__:{bk}")
                 keepalive.append(bk)
                 bv = self._initial_builtins_snapshot[bk]
@@ -856,21 +898,37 @@ class LocalSQLiteWorld:
             builtins_delta: Any = None
             if "__builtins__" not in self.namespace:
                 builtins_delta = ["deleted"]
-            elif self.namespace["__builtins__"] is self._initial_builtins_dict:
+            elif builtins_attached:
                 cur_b = self.namespace["__builtins__"]
                 cur_b_keys = list(cur_b.keys())
-                # Detect BOTH value/membership changes AND dict insertion-order changes!
-                if cur_b != self._initial_builtins_snapshot or cur_b_keys != self._initial_builtins_keys:
+                # Detect value/membership, insertion-order, AND key-identity changes (e.g. equal-valued
+                # replacement str keys via `__builtins__.clear(); __builtins__.update(...)`)!
+                builtins_unchanged = (
+                    len(cur_b_keys) == len(self._initial_builtins_keys)
+                    and all(
+                        ck is ik and cur_b[ck] is self._initial_builtins_snapshot[ik]
+                        for ck, ik in zip(cur_b_keys, self._initial_builtins_keys)
+                    )
+                )
+                if not builtins_unchanged:
+                    cur_b_keys_canon = [
+                        _canonicalize_value(k, ref_ids, active, self.namespace, keepalive, reserved_val_ids, detached_init_b)
+                        for k in cur_b_keys
+                    ]
                     del_b = sorted(k for k in self._initial_builtins_snapshot if k not in cur_b)
                     mod_b = [
                         [
-                            _canonicalize_value(k, ref_ids, active, self.namespace, keepalive, reserved_val_ids),
-                            _canonicalize_value(cur_b[k], ref_ids, active, self.namespace, keepalive, reserved_val_ids),
+                            _canonicalize_value(k, ref_ids, active, self.namespace, keepalive, reserved_val_ids, detached_init_b),
+                            _canonicalize_value(cur_b[k], ref_ids, active, self.namespace, keepalive, reserved_val_ids, detached_init_b),
                         ]
                         for k in cur_b_keys
-                        if k not in self._initial_builtins_snapshot or cur_b[k] is not self._initial_builtins_snapshot[k]
+                        if (
+                            k not in self._initial_builtins_key_by_eq
+                            or k is not self._initial_builtins_key_by_eq[k]
+                            or cur_b[k] is not self._initial_builtins_snapshot[k]
+                        )
                     ]
-                    builtins_delta = ["mutated", cur_b_keys, del_b, mod_b]
+                    builtins_delta = ["mutated", cur_b_keys_canon, del_b, mod_b]
             else:
                 builtins_delta = [
                     "replaced",
@@ -882,6 +940,7 @@ class LocalSQLiteWorld:
                         allow_root_shortcut=False,
                         keepalive=keepalive,
                         reserved_val_ids=reserved_val_ids,
+                        detached_initial_builtins=detached_init_b,
                     ),
                 ]
 
@@ -889,7 +948,7 @@ class LocalSQLiteWorld:
             # in the unified identity graph so `x is <namespace key>` vs copied string is distinguished!
             ns_keys_raw = list(self.namespace.keys())
             ns_key_order = [
-                _canonicalize_value(k, ref_ids, active, self.namespace, keepalive, reserved_val_ids)
+                _canonicalize_value(k, ref_ids, active, self.namespace, keepalive, reserved_val_ids, detached_init_b)
                 for k in ns_keys_raw
             ]
             for k in ns_keys_raw:
@@ -899,8 +958,8 @@ class LocalSQLiteWorld:
                     continue
                 # Include ALL user variables (including dunder names like `__memo`) AND any modified reserved keys!
                 user_vars.append((
-                    _canonicalize_value(k, ref_ids, active, self.namespace, keepalive, reserved_val_ids),
-                    _canonicalize_value(self.namespace[k], ref_ids, active, self.namespace, keepalive, reserved_val_ids),
+                    _canonicalize_value(k, ref_ids, active, self.namespace, keepalive, reserved_val_ids, detached_init_b),
+                    _canonicalize_value(self.namespace[k], ref_ids, active, self.namespace, keepalive, reserved_val_ids, detached_init_b),
                 ))
             payload = json.dumps(
                 {
