@@ -170,11 +170,19 @@ class HuggingFaceChatTokenizerAdapter:
         if not isinstance(tpl, str) or not tpl.strip():
             raise ValueError("hf_tokenizer must expose a non-empty string `chat_template`.")
         self._tok = hf_tokenizer
+        self._frozen_template = tpl
         self.model_id = model_id
         self.revision = revision
         self.tokenizer_id = f"{model_id}@{revision}"
         self.template_sha256 = hashlib.sha256(tpl.encode("utf-8")).hexdigest()
         self.is_mock = False
+
+    def _verify_chat_template_unmutated(self) -> None:
+        cur_tpl = getattr(self._tok, "chat_template", None)
+        if not isinstance(cur_tpl, str) or hashlib.sha256(cur_tpl.encode("utf-8")).hexdigest() != self.template_sha256:
+            raise RuntimeError(
+                "hf_tokenizer.chat_template was mutated after HuggingFaceChatTokenizerAdapter initialization."
+            )
 
     def encode_text(self, text: str) -> Tuple[int, ...]:
         if type(text) is not str:
@@ -187,21 +195,32 @@ class HuggingFaceChatTokenizerAdapter:
     ) -> Tuple[str, Tuple[int, ...]]:
         if type(enable_thinking) is not bool:
             raise ValueError("enable_thinking must be strict bool.")
-        cur_tpl = getattr(self._tok, "chat_template", None)
-        if not isinstance(cur_tpl, str) or hashlib.sha256(cur_tpl.encode("utf-8")).hexdigest() != self.template_sha256:
-            raise RuntimeError(
-                "hf_tokenizer.chat_template was mutated after HuggingFaceChatTokenizerAdapter initialization."
-            )
+        self._verify_chat_template_unmutated()
         hf_msgs = [{"role": r, "content": c} for r, c in messages]
         rendered = self._tok.apply_chat_template(
-            hf_msgs, tokenize=False, add_generation_prompt=True, enable_thinking=enable_thinking
+            hf_msgs,
+            tokenize=False,
+            add_generation_prompt=True,
+            enable_thinking=enable_thinking,
+            chat_template=self._frozen_template,
         )
+        # Re-verify template integrity BETWEEN the text and token-ID renders!
+        self._verify_chat_template_unmutated()
         raw_ids = self._tok.apply_chat_template(
-            hf_msgs, tokenize=True, add_generation_prompt=True, enable_thinking=enable_thinking, return_dict=False
+            hf_msgs,
+            tokenize=True,
+            add_generation_prompt=True,
+            enable_thinking=enable_thinking,
+            return_dict=False,
+            chat_template=self._frozen_template,
         )
+        # Re-verify template integrity AFTER both renders!
+        self._verify_chat_template_unmutated()
+        if type(rendered) is not str:
+            raise ValueError(f"HF apply_chat_template(tokenize=False) must return str, got {type(rendered).__name__}.")
         if isinstance(raw_ids, Mapping) and "input_ids" in raw_ids:
             raw_ids = raw_ids["input_ids"]
-        return str(rendered), _validate_token_ids(raw_ids, "hf_chat_template")
+        return rendered, _validate_token_ids(raw_ids, "hf_chat_template")
 
 
 @dataclass(frozen=True)
@@ -218,6 +237,7 @@ class SummarizerOutput:
     completion_tokens: int
     wall_ms: float
     is_mock: bool = False
+    completion_token_ids: Optional[Tuple[int, ...]] = None
 
     def __post_init__(self) -> None:
         if type(self.summary_text) is not str:
@@ -235,6 +255,13 @@ class SummarizerOutput:
             raise ValueError(f"wall_ms must be finite nonnegative number, got {self.wall_ms!r}.")
         if type(self.is_mock) is not bool:
             raise ValueError(f"is_mock must be strict bool, got {self.is_mock!r}.")
+        if self.completion_token_ids is not None:
+            c_ids = _validate_token_ids(self.completion_token_ids, "completion_token_ids")
+            if len(c_ids) != self.completion_tokens:
+                raise ValueError(
+                    f"len(completion_token_ids)={len(c_ids)} != completion_tokens={self.completion_tokens}."
+                )
+            object.__setattr__(self, "completion_token_ids", c_ids)
 
 
 # Summarizer receives (summarizer_system_prompt, protected_task_instruction, turns_to_compact)
@@ -447,13 +474,14 @@ def make_mock_test_summarizer(tokenizer: ChatTemplateTokenizer) -> SummarizerFn:
         parts = [f"s{t.step_index}:{t.assistant_text[:32]}->{t.tool_output[:32]}" for t in turns]
         summary = "[WORKING_MEMORY_SUMMARY]\n" + "\n".join(parts)
         p_toks = len(rendered_ids)
-        c_toks = len(tokenizer.encode_text(summary))
+        c_ids = tokenizer.encode_text(summary)
         return SummarizerOutput(
             summary_text=summary,
             prompt_tokens=p_toks,
-            completion_tokens=c_toks,
+            completion_tokens=len(c_ids),
             wall_ms=(time.perf_counter() - t0) * 1000.0,
             is_mock=True,
+            completion_token_ids=c_ids,
         )
 
     return _summarize
@@ -483,8 +511,13 @@ class HarnessContextBuilder:
         self.task_id = task_id
         self.task_instruction = task_instruction
         self.tokenizer = tokenizer
-        if config.strategy == "working_memory" and summarizer is None:
-            raise ValueError("working_memory strategy requires an explicit summarizer (use make_mock_test_summarizer in tests).")
+        if config.strategy == "working_memory" and (summarizer is None or not callable(summarizer)):
+            raise ValueError(
+                "working_memory strategy requires an explicit callable summarizer "
+                "(use make_mock_test_summarizer in tests)."
+            )
+        if summarizer is not None and not callable(summarizer):
+            raise ValueError(f"summarizer must be None or callable, got {type(summarizer).__name__}.")
         self.summarizer = summarizer
 
         self._turns: List[TurnRecord] = []
@@ -715,7 +748,11 @@ class HarnessContextBuilder:
                         self.total_summarizer_completion_tokens = None
                     raise ValueError(f"Summarizer must return SummarizerOutput, got {type(s_out).__name__}.")
 
-                if s_out.prompt_tokens < rendered_req_tokens or (s_out.summary_text and s_out.completion_tokens < 1):
+                rendered_summary_tokens = len(self.tokenizer.encode_text(s_out.summary_text)) if s_out.summary_text else 0
+                if (
+                    s_out.prompt_tokens < rendered_req_tokens
+                    or s_out.completion_tokens < rendered_summary_tokens
+                ):
                     with self._summ_lock:
                         self.total_summarizer_calls_failed += 1
                         self.total_summarizer_wall_ms += max(float(s_out.wall_ms), elapsed_sum_ms)
@@ -725,7 +762,8 @@ class HarnessContextBuilder:
                         self.total_summarizer_completion_tokens = None
                     raise ValueError(
                         f"Summarizer underbilled usage: reported prompt_tokens={s_out.prompt_tokens} "
-                        f"(rendered request length={rendered_req_tokens}), completion_tokens={s_out.completion_tokens}."
+                        f"(rendered request length={rendered_req_tokens}), completion_tokens={s_out.completion_tokens} "
+                        f"(encoded summary length={rendered_summary_tokens})."
                     )
 
                 if s_out.prompt_tokens > self.config.max_summarizer_input_tokens:

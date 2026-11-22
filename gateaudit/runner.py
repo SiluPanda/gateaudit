@@ -330,7 +330,7 @@ class Phase2ReleaseAuthorization:
 @dataclass(frozen=True)
 class RegimeBConfig:
     """Explicit preregistered deployment contract required for Regime B (`B_deployment_normal`)."""
-    utility_noninferiority_margin: float = 0.01
+    utility_noninferiority_margin: Any = Fr(1, 100)
     min_repetitions_per_cohort: int = 1
     serving_engine_manifest_sha256: str = ""
 
@@ -342,7 +342,8 @@ class RegimeBConfig:
                 f"utility_noninferiority_margin must lie in (0, {MAX_PREREGISTERED_REGIME_B_MARGIN}] "
                 f"per preregistered §4.5, got {self.utility_noninferiority_margin!r}."
             )
-        object.__setattr__(self, "utility_noninferiority_margin", float(m_fr))
+        # Preserve EXACT rational margin (zero float64 rounding of 0.01 - 1e-40 -> 0.01 or 1e-400 -> 0.0!)
+        object.__setattr__(self, "utility_noninferiority_margin", m_fr)
         if not _is_strict_int(self.min_repetitions_per_cohort) or self.min_repetitions_per_cohort < 1:
             raise ValueError("min_repetitions_per_cohort must be positive strict int.")
         if type(self.serving_engine_manifest_sha256) is not str or not _SHA256_RE.match(self.serving_engine_manifest_sha256):
@@ -582,14 +583,43 @@ class SealedCohortRecord:
         ):
             if type(getattr(self, bname)) is not bool:
                 raise ValueError(f"{bname} must be strict bool.")
+        if self.early_certificate and self.used_completion:
+            raise ValueError(
+                "Contradictory SealedCohortRecord: early_certificate=True and used_completion=True are mutually exclusive."
+            )
         if self.globally_determined and self.oracle_correct_vs_cohort_winner is False:
             raise ValueError(
                 "Contradictory SealedCohortRecord: globally_determined=True cannot coexist with "
                 "oracle_correct_vs_cohort_winner=False."
             )
+        is_full_action = self.final_action in ("full_forked_no_proxy", "complete_full")
+        is_full_grid = self.paid_cells == self.n_tasks * self.n_candidates
+        if is_full_action:
+            if (
+                not is_full_grid
+                or self.paid_tasks != self.n_tasks
+                or not self.globally_determined
+                or not self.determined_among_survivors
+                or self.early_certificate
+                or self.used_completion
+                or self.used_statistical_elimination
+                or self.oracle_correct_vs_cohort_winner is False
+            ):
+                raise ValueError(
+                    f"Contradictory full-census SealedCohortRecord for final_action={self.final_action!r}: "
+                    f"paid_cells={self.paid_cells}/{self.n_tasks * self.n_candidates}, "
+                    f"globally_determined={self.globally_determined}, "
+                    f"oracle_correct={self.oracle_correct_vs_cohort_winner}."
+                )
+        elif is_full_grid:
+            if not self.globally_determined or self.oracle_correct_vs_cohort_winner is False:
+                raise ValueError(
+                    "Contradictory full-grid SealedCohortRecord: all N*M cells purchased requires "
+                    "globally_determined=True and oracle_correct_vs_cohort_winner != False."
+                )
         if self.paid_cells == 0:
-            if self.paid_tasks != 0 or self.paid_waves != 0 or self.max_executed_batch != 0:
-                raise ValueError("Impossible zero-cell SealedCohortRecord counters.")
+            if self.paid_tasks != 0 or self.paid_waves != 0 or self.max_executed_batch != 0 or self.early_certificate or self.used_completion:
+                raise ValueError("Impossible zero-cell SealedCohortRecord counters/flags.")
         else:
             if (
                 self.paid_tasks < 1
@@ -1186,10 +1216,11 @@ def _run_sealed_cohort_policy_internal(
     if regime == "B_deployment_normal":
         if not isinstance(regime_b_config, RegimeBConfig):
             raise ValueError("Regime 'B_deployment_normal' requires an explicit RegimeBConfig.")
+        m_rb = regime_b_config.utility_noninferiority_margin
         regime_b_manifest_hash = hashlib.sha256(
             json.dumps(
                 {
-                    "utility_noninferiority_margin": regime_b_config.utility_noninferiority_margin,
+                    "utility_noninferiority_margin_rational": f"{m_rb.numerator}/{m_rb.denominator}",
                     "min_repetitions_per_cohort": regime_b_config.min_repetitions_per_cohort,
                     "serving_engine_manifest_sha256": regime_b_config.serving_engine_manifest_sha256,
                 },
@@ -1471,17 +1502,20 @@ def _run_sealed_cohort_policy_internal(
             exec_ms_acc[0] += w_ms_f
             if not isinstance(res_map, Mapping):
                 raise ValueError("execute_cell_batch must return a Mapping of {(i, c): 0|1}.")
-            # Snapshot exact returned (cell, value) pairs in logical request order for invariance digest
+            # Snapshot exact returned (cell, value) pairs via ONE single res_map[coord] read
+            # (never calling `coord in res_map`, because collections.abc.Mapping.__contains__ reads twice!)
             snap_pairs: List[Tuple[Tuple[int, int], int]] = []
             for coord in req_snap:
-                if coord not in res_map:
-                    raise ValueError(f"Backend omitted requested cell {coord!r}.")
-                val = res_map[coord]
+                try:
+                    val = res_map[coord]
+                except KeyError as exc:
+                    raise ValueError(f"Backend omitted requested cell {coord!r}.") from exc
                 if not _is_strict_binary(val):
                     raise ValueError(f"Backend returned non-binary outcome {val!r} for cell {coord!r}.")
                 snap_pairs.append((coord, val))
             ordered_batch_outcomes.append(tuple(snap_pairs))
-            return dict(res_map)
+            # Return the EXACT single-read immutable snapshot (NEVER re-read res_map a second time!)
+            return dict(snap_pairs)
 
         if final_action == "lazy_row":
             assert cheap_mat is not None
@@ -1698,6 +1732,7 @@ class ResidencyInterventionResult:
     invariance_failures: Tuple[str, ...]
     warm_to_cold_delta_ms: Optional[float]  # None whenever invariance_verified is False!
     purchased_cells: Tuple[Tuple[int, int], ...] = ()
+    ordered_batch_outcomes: Tuple[Tuple[Tuple[Tuple[int, int], int], ...], ...] = ()
 
 
 def run_same_matrix_residency_intervention(
@@ -1932,18 +1967,26 @@ def run_same_matrix_residency_intervention(
             has_complete_cell_traces = True
 
     # Contradictory full-oracle commitments ALWAYS fail invariance (even when require_full_matrix_commitment=False!)
+    is_full_census = policy_arm == "fixed_full_no_proxy"
     has_oracle_commits = (oracle_commits["warm"] is not None) and (oracle_commits["cold"] is not None)
     oracle_contradiction = has_oracle_commits and (oracle_commits["warm"] != oracle_commits["cold"])
     if oracle_contradiction:
         obs_failures.append(
             "independent full-oracle matrix commitment mismatch across residency states (contradictory underlying matrix)"
         )
+    if is_full_census:
+        if (oracle_commits["warm"] is not None and oracle_commits["warm"] != w_rec.outcome_digest_sha256) or (
+            oracle_commits["cold"] is not None and oracle_commits["cold"] != c_rec.outcome_digest_sha256
+        ):
+            oracle_contradiction = True
+            obs_failures.append(
+                "full-census outcome_digest_sha256 contradicts independent oracle_matrix_commitment_sha256"
+            )
 
     obs_ok = len(obs_failures) == 0
     all_failures = list(obs_failures)
 
     # Full-matrix commitment check (full census covers all cells; lazy audits require independent oracle digest!)
-    is_full_census = policy_arm == "fixed_full_no_proxy"
     common_oracle_sha: Optional[str] = None
     if not (has_trace_digests and has_complete_cell_traces):
         scope = "score_only_unverified_trace"
@@ -1984,6 +2027,7 @@ def run_same_matrix_residency_intervention(
         invariance_failures=tuple(all_failures),
         warm_to_cold_delta_ms=delta_ms,
         purchased_cells=tuple(sorted(purchased_cells_by_state["warm"])) if purchased_cells_by_state["warm"] == purchased_cells_by_state["cold"] else (),
+        ordered_batch_outcomes=(batch_outcomes["warm"] if batch_outcomes["warm"] == batch_outcomes["cold"] else ()),
     )
 
 
@@ -2083,11 +2127,8 @@ def write_sealed_ledger_jsonl(path: pathlib.Path, records: Sequence[SealedCohort
         with os.fdopen(fd, "w", encoding="utf-8") as fp:
             for rec in records:
                 payload = _serialize_sealed_record_allowlist(rec)
-                if rec.globally_determined and rec.oracle_correct_vs_cohort_winner is False:
-                    raise ValueError(
-                        f"Refusing to export contradictory SealedCohortRecord for {rec.cohort_id!r}: "
-                        f"globally_determined=True with oracle_correct_vs_cohort_winner=False."
-                    )
+                # Re-verify census & consistency invariants on export (catches post-init tampering!)
+                rec.__post_init__()
                 if not verify_serialized_record_route_commit(payload):
                     raise ValueError(
                         f"Refusing to export SealedCohortRecord for {rec.cohort_id!r}: route_commit_sha256 verification failed."

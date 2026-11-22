@@ -431,6 +431,21 @@ class BestFixedComparisonResult:
     n_bootstrap: int
     seed: int
 
+    def __post_init__(self) -> None:
+        if type(self) is not BestFixedComparisonResult:
+            raise TypeError("BestFixedComparisonResult subclasses are not permitted.")
+        if not isinstance(self.cohort_ids, tuple) or self.n_cohorts != len(self.cohort_ids) or self.n_cohorts < 2:
+            raise ValueError("Contradictory BestFixedComparisonResult cohort count.")
+        if not (isinstance(self.ci_low_exact, Fr) and isinstance(self.point_ratio_exact, Fr) and isinstance(self.ci_high_exact, Fr)):
+            raise ValueError("BestFixedComparisonResult exact ratio/CI fields must be Fraction.")
+        if not (Fr(0) < self.ci_low_exact <= self.point_ratio_exact <= self.ci_high_exact):
+            raise ValueError(
+                f"Contradictory BestFixedComparisonResult bounds: "
+                f"ci_low={self.ci_low_exact}, point={self.point_ratio_exact}, ci_high={self.ci_high_exact}."
+            )
+        if self.best_fixed_arm not in self.fixed_arm_mixture_costs:
+            raise ValueError(f"best_fixed_arm={self.best_fixed_arm!r} missing from fixed_arm_mixture_costs.")
+
 
 def evaluate_policy_vs_best_fixed(
     cohort_ids: Sequence[str],
@@ -800,6 +815,25 @@ class UtilityNoninferiorityResult:
     n_bootstrap: int
     seed: int
 
+    def __post_init__(self) -> None:
+        if type(self) is not UtilityNoninferiorityResult:
+            raise TypeError("UtilityNoninferiorityResult subclasses are not permitted.")
+        if not isinstance(self.cohort_ids, tuple) or self.n_cohorts != len(self.cohort_ids) or self.n_cohorts < 2:
+            raise ValueError("Contradictory UtilityNoninferiorityResult cohort count.")
+        if not (
+            isinstance(self.ci_low_exact, Fr)
+            and isinstance(self.ci_high_exact, Fr)
+            and isinstance(self.noninferiority_margin_exact, Fr)
+        ):
+            raise ValueError("UtilityNoninferiorityResult exact fields must be Fraction.")
+        if self.ci_low_exact > self.ci_high_exact or self.noninferiority_margin_exact <= 0:
+            raise ValueError("Contradictory UtilityNoninferiorityResult CI or margin.")
+        if type(self.passed) is not bool or self.passed != (self.ci_low_exact >= -self.noninferiority_margin_exact):
+            raise ValueError(
+                f"Contradictory UtilityNoninferiorityResult: passed={self.passed} disagrees with "
+                f"ci_low_exact={self.ci_low_exact} vs -margin={-self.noninferiority_margin_exact}."
+            )
+
 
 def check_regime_b_utility_noninferiority(
     cohort_ids: Sequence[str],
@@ -935,6 +969,31 @@ class HypothesisHResult:
     alpha_exact: Fr
     n_bootstrap: int
     seed: int
+    regret_diff_ci_low_exact: Optional[Fr] = None
+
+    def __post_init__(self) -> None:
+        if type(self) is not HypothesisHResult:
+            raise TypeError("HypothesisHResult subclasses are not permitted.")
+        if not isinstance(self.cohort_ids, tuple) or self.n_cohorts != len(self.cohort_ids) or self.n_cohorts < 2:
+            raise ValueError("Contradictory HypothesisHResult cohort count.")
+        if not isinstance(self.regret_diff_ci_high_exact, Fr) or not isinstance(self.min_relative_reduction_exact, Fr):
+            raise ValueError("HypothesisHResult exact fields must be Fraction.")
+        if self.regret_diff_ci_low_exact is not None:
+            if not isinstance(self.regret_diff_ci_low_exact, Fr) or self.regret_diff_ci_low_exact > self.regret_diff_ci_high_exact:
+                raise ValueError("Contradictory HypothesisHResult regret CI bounds.")
+        if self.relative_regret_reduction_exact is not None and not isinstance(self.relative_regret_reduction_exact, Fr):
+            raise ValueError("relative_regret_reduction_exact must be None or Fraction.")
+        exp_holds = (
+            self.relative_regret_reduction_exact is not None
+            and self.relative_regret_reduction_exact >= self.min_relative_reduction_exact
+            and self.regret_diff_ci_high_exact < 0
+        )
+        if type(self.holds) is not bool or self.holds != exp_holds:
+            raise ValueError(
+                f"Contradictory HypothesisHResult: holds={self.holds} disagrees with exact test statistics "
+                f"(rel_red={self.relative_regret_reduction_exact}, min={self.min_relative_reduction_exact}, "
+                f"ci_high={self.regret_diff_ci_high_exact})."
+            )
 
 
 def evaluate_hypothesis_H(
@@ -1049,6 +1108,7 @@ def evaluate_hypothesis_H(
         alpha_exact=alpha_fr,
         n_bootstrap=n_bootstrap,
         seed=seed,
+        regret_diff_ci_low_exact=ci_lo_fr,
     )
 
 
@@ -1132,6 +1192,46 @@ class HypothesisXResult:
     alpha_exact: Fr
     n_bootstrap: int
     seed: int
+    row_side_ci_low_exact: Optional[Fr] = None
+    row_side_ci_high_exact: Optional[Fr] = None
+    atom_side_ci_low_exact: Optional[Fr] = None
+    atom_side_ci_high_exact: Optional[Fr] = None
+
+    def __post_init__(self) -> None:
+        if type(self) is not HypothesisXResult:
+            raise TypeError("HypothesisXResult subclasses are not permitted.")
+        if self.evidence_kind not in VALID_X_EVIDENCE_KINDS:
+            raise ValueError(f"Unknown evidence_kind {self.evidence_kind!r}.")
+        if self.is_constructed_only != (self.evidence_kind == "constructed_stress"):
+            raise ValueError("Contradictory HypothesisXResult.is_constructed_only.")
+        if self.prespecified_signs_committed != (self.prespecified_manifest_sha256 is not None):
+            raise ValueError("Contradictory HypothesisXResult.prespecified_signs_committed.")
+        if self.n_row_wins_cohorts != len(self.row_wins_cohort_ids) or self.n_atom_wins_cohorts != len(self.atom_wins_cohort_ids):
+            raise ValueError("Contradictory HypothesisXResult cohort counts.")
+        if self.evidence_kind == "native_regime_a":
+            if set(self.row_wins_cohort_ids).intersection(set(self.atom_wins_cohort_ids)):
+                raise ValueError("Contradictory native_regime_a HypothesisXResult: overlapping cohort IDs.")
+        if self.row_side_ci_low_exact is not None and self.atom_side_ci_low_exact is not None:
+            if (
+                not isinstance(self.row_side_ci_low_exact, Fr)
+                or not isinstance(self.atom_side_ci_low_exact, Fr)
+                or (self.row_side_ci_high_exact is not None and self.row_side_ci_low_exact > self.row_side_ci_high_exact)
+                or (self.atom_side_ci_high_exact is not None and self.atom_side_ci_low_exact > self.atom_side_ci_high_exact)
+            ):
+                raise ValueError("Contradictory HypothesisXResult exact CI bounds.")
+            exp_cross = (
+                self.row_side_rel_saving_exact >= self.min_relative_effect_exact
+                and self.row_side_ci_low_exact > 0
+                and self.atom_side_rel_saving_exact >= self.min_relative_effect_exact
+                and self.atom_side_ci_low_exact > 0
+            )
+            if type(self.crossover_verified) is not bool or self.crossover_verified != exp_cross:
+                raise ValueError("Contradictory HypothesisXResult.crossover_verified vs exact statistics.")
+        if type(self.same_oracle_X_holds) is not bool or self.same_oracle_X_holds != self.crossover_verified:
+            raise ValueError("Contradictory HypothesisXResult.same_oracle_X_holds.")
+        exp_native = self.crossover_verified and (self.evidence_kind == "native_regime_a")
+        if type(self.native_X_holds) is not bool or self.native_X_holds != exp_native:
+            raise ValueError("Contradictory HypothesisXResult.native_X_holds.")
 
 
 def _eval_one_crossover_side(
@@ -1328,6 +1428,10 @@ def evaluate_hypothesis_X(
         alpha_exact=alpha_fr,
         n_bootstrap=n_bootstrap,
         seed=seed,
+        row_side_ci_low_exact=r_lo_fr,
+        row_side_ci_high_exact=r_hi_fr,
+        atom_side_ci_low_exact=a_lo_fr,
+        atom_side_ci_high_exact=a_hi_fr,
     )
 
 
@@ -1351,13 +1455,17 @@ def evaluate_hypothesis_X_from_interventions(
         `tie_ranks`, `delta_rational`, `eta_rational`, `b_cells`, achieved warm/cold residencies,
         single timing_provenance across BOTH warm & cold records, and valid route commitments!
     """
-    from gateaudit.runner import ResidencyInterventionResult, verify_record_route_commit
+    from gateaudit.runner import (
+        ResidencyInterventionResult,
+        _hash_revealed_outcomes,
+        verify_record_route_commit,
+    )
 
     r_list = tuple(row_interventions)
     a_list = tuple(atom_interventions)
     if len(r_list) < 2 or len(r_list) != len(a_list):
         raise ValueError("Need >= 2 paired row and atomic ResidencyInterventionResult entries.")
-    def _verify_one_intervention(iv: Any, expected_arm: str) -> None:
+    def _verify_one_intervention(iv: Any, expected_arm: str) -> Dict[Tuple[int, int], int]:
         if type(iv) is not ResidencyInterventionResult or iv.policy_arm != expected_arm:
             raise ValueError(f"Expected {expected_arm} ResidencyInterventionResult instance.")
         if not iv.full_matrix_invariance_verified or not iv.invariance_verified or iv.oracle_matrix_commitment_sha256 is None:
@@ -1380,27 +1488,65 @@ def evaluate_hypothesis_X_from_interventions(
                 raise ValueError(f"{expected_arm} intervention on {iv.cohort_id!r} has invalid cell trace key {ck!r}.")
             if type(cv) is not str or not _SHA256_RE.match(cv):
                 raise ValueError(f"{expected_arm} intervention on {iv.cohort_id!r} has invalid 64-hex trace digest for {ck!r}.")
-        p_cells = tuple(getattr(iv, "purchased_cells", ()))
-        if (
-            len(p_cells) != w_r.paid_cells
-            or len(set(p_cells)) != w_r.paid_cells
-            or any(
-                not (
+        # Cryptographically bind purchased_cells to outcome_digest_sha256 via ordered_batch_outcomes!
+        obs_batches = getattr(iv, "ordered_batch_outcomes", ())
+        if not isinstance(obs_batches, tuple) or not obs_batches:
+            raise ValueError(
+                f"{expected_arm} intervention on {iv.cohort_id!r} is missing ordered_batch_outcomes "
+                f"required to verify purchased-cell membership against outcome_digest_sha256."
+            )
+        auth_scores: Dict[Tuple[int, int], int] = {}
+        auth_tasks: set[int] = set()
+        max_b_obs = 0
+        for batch in obs_batches:
+            if not isinstance(batch, tuple) or not batch:
+                raise ValueError(f"{expected_arm} intervention on {iv.cohort_id!r} has malformed ordered_batch_outcomes.")
+            max_b_obs = max(max_b_obs, len(batch))
+            for item in batch:
+                if not (isinstance(item, tuple) and len(item) == 2):
+                    raise ValueError(f"{expected_arm} intervention on {iv.cohort_id!r} has malformed batch outcome entry.")
+                ck, val = item
+                if not (
                     isinstance(ck, tuple)
                     and len(ck) == 2
                     and _is_strict_int(ck[0])
                     and _is_strict_int(ck[1])
                     and 0 <= ck[0] < w_r.n_tasks
                     and 0 <= ck[1] < w_r.n_candidates
-                )
-                for ck in p_cells
+                ):
+                    raise ValueError(f"{expected_arm} intervention on {iv.cohort_id!r} has out-of-bounds cell {ck!r} in ordered_batch_outcomes.")
+                if type(val) is not int or val not in (0, 1):
+                    raise ValueError(f"{expected_arm} intervention on {iv.cohort_id!r} has non-binary score {val!r} in ordered_batch_outcomes.")
+                if ck in auth_scores:
+                    raise ValueError(f"{expected_arm} intervention on {iv.cohort_id!r} has duplicate cell {ck!r} in ordered_batch_outcomes.")
+                auth_scores[ck] = val
+                auth_tasks.add(ck[0])
+        if _hash_revealed_outcomes(obs_batches) != w_r.outcome_digest_sha256:
+            raise ValueError(
+                f"{expected_arm} intervention on {iv.cohort_id!r}: ordered_batch_outcomes hash does not match "
+                f"warm_record.outcome_digest_sha256 (purchased-cell provenance tampered!)."
             )
-            or not set(p_cells).issubset(iv.cell_trace_digests_sha256.keys())
+        if (
+            len(auth_scores) != w_r.paid_cells
+            or len(auth_tasks) != w_r.paid_tasks
+            or len(obs_batches) != w_r.paid_waves
+            or max_b_obs != w_r.max_executed_batch
+        ):
+            raise ValueError(
+                f"{expected_arm} intervention on {iv.cohort_id!r}: ordered_batch_outcomes counters do not match "
+                f"sealed record (cells/tasks/waves/max_batch)."
+            )
+        p_cells = tuple(getattr(iv, "purchased_cells", ()))
+        if (
+            len(p_cells) != w_r.paid_cells
+            or set(p_cells) != set(auth_scores.keys())
+            or not set(auth_scores.keys()).issubset(iv.cell_trace_digests_sha256.keys())
             or len(iv.cell_trace_digests_sha256) < w_r.paid_cells
         ):
             raise ValueError(
-                f"{expected_arm} intervention on {iv.cohort_id!r} has incomplete per-cell trace coverage "
-                f"(reported={len(iv.cell_trace_digests_sha256)}, purchased_cells={len(set(p_cells))}, paid_cells={w_r.paid_cells})."
+                f"{expected_arm} intervention on {iv.cohort_id!r} has tampered or incomplete per-cell trace coverage "
+                f"(reported={len(iv.cell_trace_digests_sha256)}, purchased_cells={len(set(p_cells))}, "
+                f"authentic_cells={len(auth_scores)}, paid_cells={w_r.paid_cells})."
             )
         # Prevent swapped warm/cold records from another cohort, arm, or audit seed!
         if w_r.cohort_id != f"{iv.cohort_id}_warm" or c_r.cohort_id != f"{iv.cohort_id}_cold":
@@ -1424,11 +1570,14 @@ def evaluate_hypothesis_X_from_interventions(
             raise ValueError(f"{expected_arm} intervention on {iv.cohort_id!r} warm/cold records do not match.")
         if iv.achieved_warm_residency <= iv.achieved_cold_residency:
             raise ValueError(f"{expected_arm} intervention on {iv.cohort_id!r} lacks positive warm > cold residency contrast.")
+        return auth_scores
 
+    row_scores_by_cid: Dict[str, Dict[Tuple[int, int], int]] = {}
+    atom_scores_by_cid: Dict[str, Dict[Tuple[int, int], int]] = {}
     for r in r_list:
-        _verify_one_intervention(r, "fixed_lazy_row")
+        row_scores_by_cid[r.cohort_id] = _verify_one_intervention(r, "fixed_lazy_row")
     for a in a_list:
-        _verify_one_intervention(a, "fixed_atomic_cell")
+        atom_scores_by_cid[a.cohort_id] = _verify_one_intervention(a, "fixed_atomic_cell")
 
     by_cid_r = {r.cohort_id: r for r in r_list}
     by_cid_a = {a.cohort_id: a for a in a_list}
@@ -1470,7 +1619,13 @@ def evaluate_hypothesis_X_from_interventions(
             raise ValueError(f"Cohort {c!r}: row vs. atomic harness_roster_sha256 differ.")
         if rr.warm_record.p1_matrix_sha256 != aa.warm_record.p1_matrix_sha256:
             raise ValueError(f"Cohort {c!r}: row vs. atomic p1_matrix_sha256 differ.")
-        # Verify shared purchased cells executed identically across Row and Atomic arms!
+        # Verify shared purchased cells executed identically (both scores AND trace digests!) across Row & Atomic!
+        shared_auth = set(row_scores_by_cid[c].keys()).intersection(atom_scores_by_cid[c].keys())
+        for cell_key in sorted(shared_auth):
+            if row_scores_by_cid[c][cell_key] != atom_scores_by_cid[c][cell_key]:
+                raise ValueError(
+                    f"Cohort {c!r}: shared cell {cell_key} binary score differs between Row and Atomic arms!"
+                )
         shared_cells = set(rr.cell_trace_digests_sha256.keys()).intersection(aa.cell_trace_digests_sha256.keys())
         for cell_key in sorted(shared_cells):
             if rr.cell_trace_digests_sha256[cell_key] != aa.cell_trace_digests_sha256[cell_key]:
@@ -1834,7 +1989,16 @@ def evaluate_confirmatory_preregistered_decision(bundle: ConfirmatoryStudyBundle
     if xx.min_relative_effect_exact < PREREGISTERED_MIN_EFFECT:
         reasons.append(f"relaxed_X_threshold({float(xx.min_relative_effect_exact)}<0.05)")
 
-    # 6. Provenance of H, X, and dev screen manifest
+    # 6. Provenance of H, X, dev screen manifest, AND internal self-consistency of all 4 result receipts!
+    for lbl, obj in (("best_fixed", bf), ("utility", ut), ("H", hh), ("X", xx)):
+        try:
+            obj.__post_init__()
+        except Exception:
+            reasons.append(f"internally_contradictory_{lbl}_result")
+    if hh.regret_diff_ci_low_exact is None:
+        reasons.append("H_missing_exact_ci_low")
+    if xx.row_side_ci_low_exact is None or xx.atom_side_ci_low_exact is None:
+        reasons.append("X_missing_exact_side_ci_low")
     if not hh.oracle_derived_from_menu:
         reasons.append("H_oracle_not_derived_from_locked_menu")
     if not xx.prespecified_signs_committed or xx.prespecified_manifest_sha256 is None:

@@ -23,6 +23,7 @@ Design invariants (matching official AppWorld parallelization rules & GateAudit 
 """
 from __future__ import annotations
 
+import builtins
 from dataclasses import dataclass
 import hashlib
 import json
@@ -334,7 +335,10 @@ def _ensure_local_fixture_db(fixture_dir: pathlib.Path, task_id: str) -> pathlib
 
 
 def _canonicalize_code(
-    code: types.CodeType, ref_ids: Dict[int, int], active: Set[int]
+    code: types.CodeType,
+    ref_ids: Dict[int, int],
+    active: Set[int],
+    root_namespace: Optional[Dict[str, Any]] = None,
 ) -> Any:
     return [
         "code",
@@ -348,17 +352,22 @@ def _canonicalize_code(
         list(code.co_freevars),
         list(code.co_cellvars),
         hashlib.sha256(code.co_code).hexdigest(),
-        [_canonicalize_value(c, ref_ids, active) for c in code.co_consts],
+        [_canonicalize_value(c, ref_ids, active, root_namespace) for c in code.co_consts],
     ]
 
 
 def _canonicalize_value(
-    val: Any, ref_ids: Dict[int, int], active: Set[int]
+    val: Any,
+    ref_ids: Dict[int, int],
+    active: Set[int],
+    root_namespace: Optional[Dict[str, Any]] = None,
 ) -> Any:
     """
     Canonically serialize supported Python namespace values independent of memory/process addresses,
     preserving full mutable-reference / alias graph topology (`a=[]; b=a` vs `a=[]; b=[]`),
-    nested code objects, defaults, kwdefaults, and closure cell contents.
+    nested code objects, defaults, kwdefaults, docstrings, function globals, and closure cell contents.
+    Explicitly raises TypeError (downgrading cleanly to DB-only digest) on unsupported objects or
+    ambiguous equal-key set elements whose traversal order would depend on memory addresses.
     """
     if val is None or type(val) in (bool, int, str):
         return [type(val).__name__, val]
@@ -371,9 +380,9 @@ def _canonicalize_value(
     if type(val) is bytes:
         return ["bytes", hashlib.sha256(val).hexdigest()]
     if isinstance(val, types.CodeType):
-        return _canonicalize_code(val, ref_ids, active)
+        return _canonicalize_code(val, ref_ids, active, root_namespace)
     if type(val) is tuple:
-        return ["tuple", [_canonicalize_value(x, ref_ids, active) for x in val]]
+        return ["tuple", [_canonicalize_value(x, ref_ids, active, root_namespace) for x in val]]
 
     oid = id(val)
     if oid in active:
@@ -385,30 +394,31 @@ def _canonicalize_value(
         rid = len(ref_ids)
         ref_ids[oid] = rid
         active.add(oid)
-        out = ["list", rid, [_canonicalize_value(x, ref_ids, active) for x in val]]
+        out = ["list", rid, [_canonicalize_value(x, ref_ids, active, root_namespace) for x in val]]
         active.remove(oid)
         return out
     if type(val) is frozenset:
-        # Sort elements by an address- and iteration-order-independent canonical probe key BEFORE
-        # traversing with the live (ref_ids, active) maps so ref IDs never depend on hash order!
         pairs = [
-            (json.dumps(_canonicalize_value(x, dict(ref_ids), set(active)), sort_keys=True), x)
+            (json.dumps(_canonicalize_value(x, dict(ref_ids), set(active), root_namespace), sort_keys=True), x)
             for x in val
         ]
         pairs.sort(key=lambda p: p[0])
-        return ["frozenset", [_canonicalize_value(x, ref_ids, active) for _, x in pairs]]
+        if any(pairs[i][0] == pairs[i + 1][0] for i in range(len(pairs) - 1)):
+            raise TypeError("Ambiguous equal-key objects in frozenset cannot be uniquely canonicalized.")
+        return ["frozenset", [_canonicalize_value(x, ref_ids, active, root_namespace) for _, x in pairs]]
     if type(val) is set:
         rid = len(ref_ids)
         ref_ids[oid] = rid
         active.add(oid)
-        # Compute deterministic standalone probe keys using copies of (ref_ids, active) BEFORE
-        # assigning live ref_ids to set elements (fixes unordered {f, g} hash-order nondeterminism!).
         pairs = [
-            (json.dumps(_canonicalize_value(x, dict(ref_ids), set(active)), sort_keys=True), x)
+            (json.dumps(_canonicalize_value(x, dict(ref_ids), set(active), root_namespace), sort_keys=True), x)
             for x in val
         ]
         pairs.sort(key=lambda p: p[0])
-        items = [_canonicalize_value(x, ref_ids, active) for _, x in pairs]
+        if any(pairs[i][0] == pairs[i + 1][0] for i in range(len(pairs) - 1)):
+            active.remove(oid)
+            raise TypeError("Ambiguous equal-key objects in set cannot be uniquely canonicalized.")
+        items = [_canonicalize_value(x, ref_ids, active, root_namespace) for _, x in pairs]
         active.remove(oid)
         return ["set", rid, items]
     if type(val) is dict:
@@ -417,7 +427,10 @@ def _canonicalize_value(
         active.add(oid)
         # Preserve exact Python 3.7+ dict insertion order (observable via list(d)/iter(d))!
         items = [
-            [_canonicalize_value(k, ref_ids, active), _canonicalize_value(v, ref_ids, active)]
+            [
+                _canonicalize_value(k, ref_ids, active, root_namespace),
+                _canonicalize_value(v, ref_ids, active, root_namespace),
+            ]
             for k, v in val.items()
         ]
         active.remove(oid)
@@ -437,21 +450,57 @@ def _canonicalize_value(
                     cell_rid = len(ref_ids)
                     ref_ids[cid] = cell_rid
                     try:
-                        closure_vals.append(["cell", cell_rid, _canonicalize_value(cell.cell_contents, ref_ids, active)])
+                        closure_vals.append([
+                            "cell",
+                            cell_rid,
+                            _canonicalize_value(cell.cell_contents, ref_ids, active, root_namespace),
+                        ])
                     except ValueError:
                         closure_vals.append(["empty_cell", cell_rid])
+        fn_globals: Any
+        if root_namespace is not None and val.__globals__ is root_namespace:
+            fn_globals = ["root_globals"]
+        else:
+            g = val.__globals__
+            gid = id(g)
+            if gid in active:
+                fn_globals = ["globals_cycle", ref_ids[gid]]
+            elif gid in ref_ids:
+                fn_globals = ["globals_alias", ref_ids[gid]]
+            else:
+                g_rid = len(ref_ids)
+                ref_ids[gid] = g_rid
+                active.add(gid)
+                root_b = root_namespace.get("__builtins__") if root_namespace is not None else None
+                g_items: List[Any] = []
+                for gk, gv in g.items():
+                    if gk == "__builtins__" and (
+                        gv is builtins.__dict__
+                        or gv is builtins
+                        or (root_b is not None and gv is root_b)
+                    ):
+                        g_items.append(["__builtins__", ["std_builtins"]])
+                    else:
+                        g_items.append([
+                            _canonicalize_value(gk, ref_ids, active, root_namespace),
+                            _canonicalize_value(gv, ref_ids, active, root_namespace),
+                        ])
+                active.remove(gid)
+                fn_globals = ["custom_globals", g_rid, g_items]
         out = [
             "function",
             rid,
             val.__name__,
             val.__qualname__,
             val.__module__,
-            _canonicalize_value(val.__defaults__, ref_ids, active),
-            _canonicalize_value(val.__kwdefaults__, ref_ids, active),
-            _canonicalize_value(val.__annotations__, ref_ids, active),
-            _canonicalize_value(val.__dict__, ref_ids, active),
+            _canonicalize_value(val.__doc__, ref_ids, active, root_namespace),
+            _canonicalize_value(val.__defaults__, ref_ids, active, root_namespace),
+            _canonicalize_value(val.__kwdefaults__, ref_ids, active, root_namespace),
+            _canonicalize_value(val.__annotations__, ref_ids, active, root_namespace),
+            _canonicalize_value(val.__dict__, ref_ids, active, root_namespace),
+            fn_globals,
             closure_vals,
-            _canonicalize_code(val.__code__, ref_ids, active),
+            _canonicalize_code(val.__code__, ref_ids, active, root_namespace),
         ]
         active.remove(oid)
         return out
@@ -645,21 +694,26 @@ class LocalSQLiteWorld:
                 if cur_b != self._initial_builtins_snapshot:
                     del_b = sorted(k for k in self._initial_builtins_snapshot if k not in cur_b)
                     mod_b = [
-                        [k, _canonicalize_value(cur_b[k], ref_ids, active)]
-                        for k in sorted(cur_b.keys())
+                        [k, _canonicalize_value(cur_b[k], ref_ids, active, self.namespace)]
+                        for k in cur_b.keys()
                         if k not in self._initial_builtins_snapshot or cur_b[k] is not self._initial_builtins_snapshot[k]
                     ]
                     builtins_delta = ["mutated", del_b, mod_b]
             else:
-                builtins_delta = ["replaced", _canonicalize_value(self.namespace["__builtins__"], ref_ids, active)]
+                builtins_delta = [
+                    "replaced",
+                    _canonicalize_value(self.namespace["__builtins__"], ref_ids, active, self.namespace),
+                ]
 
-            for k in sorted(self.namespace.keys()):
+            # Preserve EXACT Python 3.7+ namespace insertion order (observable via list(globals())!)
+            ns_key_order = list(self.namespace.keys())
+            for k in ns_key_order:
                 if k == "__builtins__":
                     continue
                 if k in self._initial_reserved and self.namespace[k] is self._initial_reserved[k]:
                     continue
                 # Include ALL user variables (including dunder names like `__memo`) AND any modified reserved keys!
-                user_vars.append((k, _canonicalize_value(self.namespace[k], ref_ids, active)))
+                user_vars.append((k, _canonicalize_value(self.namespace[k], ref_ids, active, self.namespace)))
             payload = json.dumps(
                 {
                     "version": LOCAL_STATE_DIGEST_VERSION,
@@ -669,6 +723,7 @@ class LocalSQLiteWorld:
                     "kv": kv_rows,
                     "protected": prot_rows,
                     "vars": user_vars,
+                    "ns_key_order": ns_key_order,
                     "deleted_reserved": deleted_reserved,
                     "builtins_delta": builtins_delta,
                 },
@@ -1187,6 +1242,21 @@ def _verify_reply_envelope(
         raise RuntimeError(f"Worker reply task_id mismatch: {msg.get('task_id')!r} != {expected_tid!r}")
 
 
+# Process-wide registry of timed-out interactive callback / cancellation threads so a callback
+# left running across `pool.close()` + fresh `IsolatedAppWorldPool(...)` can NEVER silently
+# overlap or contaminate a subsequent measured run!
+_PROCESS_CB_LOCK = threading.Lock()
+_PROCESS_OUTSTANDING_CALLBACKS: List[Tuple[threading.Thread, str, str, float]] = []
+
+
+def _register_process_outstanding_callback(entry: Tuple[threading.Thread, str, str, float]) -> None:
+    with _PROCESS_CB_LOCK:
+        _PROCESS_OUTSTANDING_CALLBACKS[:] = [
+            e for e in _PROCESS_OUTSTANDING_CALLBACKS if e[0].is_alive()
+        ]
+        _PROCESS_OUTSTANDING_CALLBACKS.append(entry)
+
+
 class IsolatedAppWorldPool:
     """
     Persistent pool of isolated OS worker processes with unified cross-call slot & key leasing,
@@ -1238,6 +1308,7 @@ class IsolatedAppWorldPool:
         self._outstanding_callbacks: List[Tuple[threading.Thread, str, str, float]] = []
         self._next_req_id = 1
         self._closed = False
+        self.closed_with_outstanding_callbacks = 0
         self.total_respawn_ms = 0.0
 
         self._ctx = mp.get_context("spawn")
@@ -1268,12 +1339,19 @@ class IsolatedAppWorldPool:
             self._outstanding_callbacks = [
                 entry for entry in self._outstanding_callbacks if entry[0].is_alive()
             ]
-            return len(self._outstanding_callbacks)
+            local_ids = {id(e[0]) for e in self._outstanding_callbacks}
+        with _PROCESS_CB_LOCK:
+            _PROCESS_OUTSTANDING_CALLBACKS[:] = [
+                entry for entry in _PROCESS_OUTSTANDING_CALLBACKS if entry[0].is_alive()
+            ]
+            all_ids = local_ids | {id(e[0]) for e in _PROCESS_OUTSTANDING_CALLBACKS}
+        return len(all_ids)
 
     def drain_outstanding_callbacks(self, timeout_s: Optional[float] = None) -> int:
         """
-        Wait up to `timeout_s` (defaults to `callback_drain_timeout_s`) for any timed-out
-        interactive callback threads to finish before returning the count still alive.
+        Wait up to `timeout_s` (defaults to `callback_drain_timeout_s`) for ANY timed-out
+        interactive callback or cancellation threads (both on this pool AND process-wide from
+        prior closed pools) to finish before returning the count still alive.
         """
         wait_budget = (
             _validate_positive_finite(timeout_s, "timeout_s")
@@ -1286,17 +1364,22 @@ class IsolatedAppWorldPool:
                 self._outstanding_callbacks = [
                     entry for entry in self._outstanding_callbacks if entry[0].is_alive()
                 ]
-                pending = list(self._outstanding_callbacks)
+                pending_map: Dict[int, threading.Thread] = {
+                    id(e[0]): e[0] for e in self._outstanding_callbacks
+                }
+            with _PROCESS_CB_LOCK:
+                _PROCESS_OUTSTANDING_CALLBACKS[:] = [
+                    entry for entry in _PROCESS_OUTSTANDING_CALLBACKS if entry[0].is_alive()
+                ]
+                for e in _PROCESS_OUTSTANDING_CALLBACKS:
+                    pending_map[id(e[0])] = e[0]
+            pending = list(pending_map.values())
             if not pending:
                 return 0
             rem = deadline - time.perf_counter()
             if rem <= 0.0:
-                with self._lock:
-                    self._outstanding_callbacks = [
-                        entry for entry in self._outstanding_callbacks if entry[0].is_alive()
-                    ]
-                    return len(self._outstanding_callbacks)
-            for thr, _, _, _ in pending:
+                return self.outstanding_callback_count
+            for thr in pending:
                 rem_t = deadline - time.perf_counter()
                 if rem_t <= 0.0:
                     break
@@ -1324,11 +1407,18 @@ class IsolatedAppWorldPool:
             if self._closed:
                 return
             self._closed = True
-        self.drain_outstanding_callbacks(min(0.2, self._callback_drain_timeout_s))
-        for slot in self._slots:
-            slot.shutdown()
-        if self._tmp_dir is not None:
-            self._tmp_dir.cleanup()
+        try:
+            # Drain for the full callback_drain_timeout_s (not truncated to 0.2s!) so normal
+            # timed-out callbacks finish before close() returns; any truly hung callback stays
+            # tracked in _PROCESS_OUTSTANDING_CALLBACKS so a reopened pool MUST drain or refuse!
+            self.closed_with_outstanding_callbacks = self.drain_outstanding_callbacks(
+                self._callback_drain_timeout_s
+            )
+        finally:
+            for slot in self._slots:
+                slot.shutdown()
+            if self._tmp_dir is not None:
+                self._tmp_dir.cleanup()
 
     def _alloc_req_id(self) -> int:
         with self._lock:
@@ -1725,17 +1815,29 @@ class IsolatedAppWorldPool:
                 if cb_thread.is_alive() or self._clock() >= turn_deadline:
                     still_running = cb_thread.is_alive()
                     if still_running and on_callback_timeout is not None:
-                        try:
-                            on_callback_timeout()
-                        except Exception:
-                            pass
+                        # Bound cancellation hook on a daemon thread so a blocking cancel_active()
+                        # can NEVER prevent the timeout receipt from returning promptly on deadline!
+                        def _run_cancel() -> None:
+                            try:
+                                on_callback_timeout()
+                            except Exception:
+                                pass
+
+                        cancel_thr = threading.Thread(target=_run_cancel, daemon=True)
+                        cancel_thr.start()
+                        cancel_thr.join(timeout=0.01)
+                        if cancel_thr.is_alive():
+                            cancel_entry = (cancel_thr, experiment_name, task_id, self._clock())
+                            with self._lock:
+                                self._outstanding_callbacks.append(cancel_entry)
+                            _register_process_outstanding_callback(cancel_entry)
                         cb_thread.join(timeout=0.005)
                         still_running = cb_thread.is_alive()
                     if still_running:
+                        cb_entry = (cb_thread, experiment_name, task_id, self._clock())
                         with self._lock:
-                            self._outstanding_callbacks.append(
-                                (cb_thread, experiment_name, task_id, self._clock())
-                            )
+                            self._outstanding_callbacks.append(cb_entry)
+                        _register_process_outstanding_callback(cb_entry)
                     return WorldEvalResult(
                         task_id, experiment_name, "timeout", None, None, "", "none",
                         attempted, completed, tuple(rec_errors), True,

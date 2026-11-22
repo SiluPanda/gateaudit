@@ -215,6 +215,33 @@ def test_s1_r9_c3_rendered_summarizer_cap_and_pinned_hf_revision():
     assert b_to.total_summarizer_prompt_tokens is None and b_to.total_summarizer_completion_tokens is None
     assert b_to.total_summarizer_min_sent_prompt_tokens > 0
 
+    # 3c. S1-R13 M4 regressions:
+    #     a) 200-token summary billed as 1 completion token MUST be rejected as underbilled (unknown usage)!
+    def underbill_comp_summarizer(system, task_inst, turns):
+        _, r_ids = tok.render_and_tokenize(format_summarizer_messages(system, task_inst, turns), enable_thinking=False)
+        return SummarizerOutput("x" * 200, len(r_ids), 1, 1.0, is_mock=True)
+
+    b_uc = HarnessContextBuilder(c3_tight, "t1", "Short task.", tok, summarizer=underbill_comp_summarizer)
+    b_uc.build_next_prompt(); b_uc.record_turn(1, "act_1", "x" * 100)
+    b_uc.build_next_prompt(); b_uc.record_turn(2, "act_2", "x" * 100)
+    with pytest.raises(ValueError, match="underbilled"):
+        b_uc.build_next_prompt()
+    assert b_uc.has_unknown_summarizer_usage is True and b_uc.total_summarizer_completion_tokens is None
+
+    #     b) HF chat_template mutated BETWEEN text render and token-ID render MUST raise RuntimeError!
+    class _MidMutateHF:
+        chat_template = "{% for m in messages %}{{ m.content }}{% endfor %}"
+
+        def apply_chat_template(self, msgs, tokenize=False, **kw):
+            if not tokenize:
+                self.chat_template = "MUTATED_MID_CALL"
+                return "ok"
+            return [1, 2]
+
+    mid_adapter = HuggingFaceChatTokenizerAdapter(_MidMutateHF(), "Qwen/Qwen3-8B", PINNED_QWEN3_REVISION)
+    with pytest.raises(RuntimeError, match="mutated"):
+        mid_adapter.render_and_tokenize([("user", "hi")], enable_thinking=False)
+
     # 4. HuggingFaceChatTokenizerAdapter rejects unpinned "main", empty chat_template, AND post-init template mutation!
     class _DummyHF:
         chat_template = "{% for m in messages %}{{ m.content }}{% endfor %}"

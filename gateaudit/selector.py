@@ -600,10 +600,15 @@ def fit_transition_model_from_dev(
             prior_vec.append((v, pv))
             prior_sum += pv
         norm_prior = [(v, pv / prior_sum) for v, pv in prior_vec]
-        if any(prob <= 0.0 for _, prob in norm_prior):
-            raise ValueError(
-                f"prior_diag={prior_diag!r} underflows positive transition prior support in float64 for M={M}."
-            )
+        acc_p = 0.0
+        for _, prob in norm_prior:
+            next_acc = acc_p + prob
+            if prob <= 0.0 or (1.0 + prob) <= 1.0 or next_acc <= acc_p:
+                raise ValueError(
+                    f"prior_diag={prior_diag!r} produces an unsampleable/underflowed prior CDF bin "
+                    f"in float64 for M={M}."
+                )
+            acc_p = next_acc
 
         n_u = cheap_counts[u]
         if n_u == 0:
@@ -619,21 +624,32 @@ def fit_transition_model_from_dev(
                 mixed.append((v, pm))
                 tot_m += pm
             norm_dist = tuple((v, pm / tot_m) for v, pm in mixed)
-            if alpha > 0.0 and any(prob <= 0.0 for _, prob in norm_dist):
-                raise ValueError(
-                    f"prior_strength={prior_strength!r} underflows positive transition support in float64 "
-                    f"for seen cheap pattern {u} (n_u={n_u}); use a larger positive prior_strength."
-                )
+            if alpha > 0.0:
+                acc_m = 0.0
+                for _, prob in norm_dist:
+                    next_acc = acc_m + prob
+                    if prob <= 0.0 or (1.0 + prob) <= 1.0 or next_acc <= acc_m:
+                        raise ValueError(
+                            f"prior_strength={prior_strength!r} produces an unsampleable/underflowed "
+                            f"transition CDF bin in float64 for seen cheap pattern {u} (n_u={n_u}); "
+                            f"use a larger positive prior_strength."
+                        )
+                    acc_m = next_acc
             transitions[u] = norm_dist
 
     per_pat_prior = c_mass / len(all_pats)
     c_denom = N + c_mass
     cheap_probs = tuple((u, (cheap_counts[u] + per_pat_prior) / c_denom) for u in all_pats)
-    if c_mass > 0.0 and any(prob <= 0.0 for _, prob in cheap_probs):
-        raise ValueError(
-            f"cheap_prior_total_mass={cheap_prior_total_mass!r} underflows positive cheap-pattern "
-            f"support in float64 (N={N}, patterns={len(all_pats)}); use a larger positive mass."
-        )
+    if c_mass > 0.0:
+        acc_c = 0.0
+        for _, prob in cheap_probs:
+            next_acc = acc_c + prob
+            if prob <= 0.0 or (1.0 + prob) <= 1.0 or next_acc <= acc_c:
+                raise ValueError(
+                    f"cheap_prior_total_mass={cheap_prior_total_mass!r} produces an unsampleable/underflowed "
+                    f"cheap-pattern CDF bin in float64 (N={N}, patterns={len(all_pats)}); use a larger positive mass."
+                )
+            acc_c = next_acc
 
     fam_blocks: List[Tuple[Tuple[Tuple[int, ...], Tuple[int, ...]], ...]] = []
     if dev_family_ids is not None:

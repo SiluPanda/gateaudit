@@ -523,3 +523,37 @@ def test_s1_r9_mixture_binding_cross_arm_intervention_pairing_and_sub_ulp_ni():
     assert bf_ext.point_ratio_exact < Fr(4, 5)
     assert bf_ext.simultaneous_critical_value > 0.0
     assert bf_ext.ci_low_exact < bf_ext.point_ratio_exact < Fr(4, 5) < bf_ext.ci_high_exact
+
+    # 10. S1-R13 M8 regressions:
+    #     a) Stale/contradictory UtilityNoninferiorityResult (ci_low=-2/100 with passed=True) rejected!
+    with pytest.raises(ValueError, match="Contradictory UtilityNoninferiorityResult"):
+        dataclasses.replace(ut_ok, ci_low=-0.02, ci_high=-0.02, ci_low_exact=Fr(-2, 100), ci_high_exact=Fr(-2, 100), passed=True)
+    #     Even bypassing __post_init__ via object.__setattr__ MUST still be HELD at Row 1!
+    ut_forged = dataclasses.replace(ut_ok)
+    object.__setattr__(ut_forged, "ci_low_exact", Fr(-2, 100))
+    object.__setattr__(ut_forged, "ci_high_exact", Fr(-2, 100))
+    d_forged_ut = evaluate_confirmatory_preregistered_decision(ConfirmatoryStudyBundle(
+        regime_b_best_fixed=bf_full, regime_b_utility=ut_forged, hypothesis_H=hh_full, hypothesis_X=xx,
+        required_fixed_menu=frozenset(full_menu.keys()), dev_screen_manifest_sha256=SHA_DUMMY,
+        integrity_invariance_passed=True, dev_separation_and_proxy_passed=True,
+        committed_regime_b_margin=0.01,
+    ))
+    assert d_forged_ut.precedence_row == 1 and "internally_contradictory_utility_result" in d_forged_ut.hold_reasons
+
+    #     b) Swapping a genuinely purchased cell out of purchased_cells & cell_trace_digests_sha256 for an
+    #        unpurchased cell (keeping paid_cells & outcome_digest_sha256 unchanged!) MUST be rejected!
+    assert len(r_int0.purchased_cells) < 12 * 4
+    unpurchased = next(
+        (i, c) for i in range(12) for c in range(4) if (i, c) not in set(r_int0.purchased_cells)
+    )
+    dropped = r_int0.purchased_cells[0]
+    swapped_pcells = tuple(sorted((set(r_int0.purchased_cells) - {dropped}) | {unpurchased}))
+    swapped_ct = {k: v for k, v in r_int0.cell_trace_digests_sha256.items() if k != dropped}
+    swapped_ct[unpurchased] = "0" * 64
+    r_swapped_cell = dataclasses.replace(r_int0, purchased_cells=swapped_pcells, cell_trace_digests_sha256=swapped_ct)
+    a_int0_ok = run_same_matrix_residency_intervention("c0", dev_t[:12], 4, [3, 0, 1, 2], "fixed_atomic_cell", be12, harness_roster_sha256=roster_sha)
+    with pytest.raises(ValueError, match="tampered or incomplete"):
+        evaluate_hypothesis_X_from_interventions(
+            [r_swapped_cell, r_int1], [a_int0_ok, a_int1], {"c0": Fr(1, 2), "c1": Fr(1, 2)},
+            prespecified_manifest_sha256=x_int_plan_sha, n_bootstrap=100,
+        )

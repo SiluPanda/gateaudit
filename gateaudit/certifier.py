@@ -1216,6 +1216,10 @@ def summarize_records_direct(records: Iterable[Dict[str, Any]]) -> Dict[Tuple[in
             raise ValueError(f"Invalid record early_certificate={early_cert!r}.")
         if not _is_strict_bool(used_comp):
             raise ValueError(f"Invalid record used_completion={used_comp!r}.")
+        if early_cert and used_comp:
+            raise ValueError(
+                "Impossible record flags: early_certificate=True and used_completion=True are mutually exclusive."
+            )
 
         has_tasks = "paid_tasks" in rec
         has_docs = "paid_docs" in rec
@@ -1236,9 +1240,10 @@ def summarize_records_direct(records: Iterable[Dict[str, Any]]) -> Dict[Tuple[in
         if paid_tasks < 0:
             raise ValueError(f"Invalid negative paid_tasks={paid_tasks}.")
         if paid_cells == 0:
-            if paid_tasks != 0 or paid_waves != 0:
+            if paid_tasks != 0 or paid_waves != 0 or early_cert or used_comp:
                 raise ValueError(
-                    f"Impossible zero-cell record counters: N={N}, cells=0, tasks={paid_tasks}, waves={paid_waves}."
+                    f"Impossible zero-cell record counters/flags: N={N}, cells=0, tasks={paid_tasks}, "
+                    f"waves={paid_waves}, early_certificate={early_cert}, used_completion={used_comp}."
                 )
         else:
             if paid_tasks < 1 or paid_tasks > paid_cells or paid_tasks > N or paid_waves < 1 or paid_waves > paid_cells:
@@ -1307,6 +1312,16 @@ def prop3_breakeven_exact(row_stats: Dict[str, Any], atom_stats: Dict[str, Any])
     a_cells = _to_exact_fraction(atom_stats["mean_cells"], "atom_stats['mean_cells']")
     r_waves = _to_exact_fraction(row_stats["mean_waves"], "row_stats['mean_waves']")
     a_waves = _to_exact_fraction(atom_stats["mean_waves"], "atom_stats['mean_waves']")
+    for name, val in (
+        ("row_stats['mean_tasks']", r_tasks),
+        ("atom_stats['mean_tasks']", a_tasks),
+        ("row_stats['mean_cells']", r_cells),
+        ("atom_stats['mean_cells']", a_cells),
+        ("row_stats['mean_waves']", r_waves),
+        ("atom_stats['mean_waves']", a_waves),
+    ):
+        if val < 0:
+            raise ValueError(f"{name} must be nonnegative, got {val}.")
     dd = a_tasks - r_tasks
     if dd <= 0:
         raise ValueError(f"Expected Atomic-Cell to open more tasks than Lazy-Row, got delta_tasks={dd}.")

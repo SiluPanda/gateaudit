@@ -382,9 +382,19 @@ def test_s1_r12_summarize_records_rejects_impossible_max_executed_batch():
     }
     with pytest.raises(ValueError, match="Impossible wave-shape"):
         summarize_records_direct([bad_rec])
-    bad_zero = dict(bad_rec, paid_cells=0, paid_tasks=0, paid_waves=0, max_executed_batch=1)
+    bad_zero = dict(bad_rec, paid_cells=0, paid_tasks=0, paid_waves=0, max_executed_batch=1, early_certificate=False)
     with pytest.raises(ValueError, match="Impossible zero-cell max_executed_batch"):
         summarize_records_direct([bad_zero])
+    # S1-R13 M1 regressions: mutually exclusive flags, zero-cell positive flags, negative prop3 means rejected!
+    with pytest.raises(ValueError, match="mutually exclusive"):
+        summarize_records_direct([dict(bad_rec, paid_cells=7, early_certificate=True, used_completion=True)])
+    with pytest.raises(ValueError, match="Impossible zero-cell"):
+        summarize_records_direct([dict(bad_rec, paid_cells=0, paid_tasks=0, paid_waves=0, max_executed_batch=0, early_certificate=True, used_completion=False)])
+    with pytest.raises(ValueError, match="nonnegative"):
+        prop3_breakeven_exact(
+            {"mean_tasks": -1, "mean_cells": 5, "mean_waves": 2},
+            {"mean_tasks": 2, "mean_cells": 3, "mean_waves": 1},
+        )
     ok_rec = dict(bad_rec, paid_cells=7, paid_tasks=2, paid_waves=4, max_executed_batch=4)
     summary = summarize_records_direct([ok_rec])
     assert summary[(4, "r1", "row")]["mean_cells"] == Fr(7, 1)

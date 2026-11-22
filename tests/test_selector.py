@@ -106,10 +106,14 @@ def test_m6_3_m6_4_m6_6_immutability_numerical_stability_and_wave_occupancy():
             dev_family_blocks=(), dev_fingerprint_sha256="a" * 64,
         )
 
-    # M6-4 / S1-R11: subnormal 5e-324 prior underflows float64 support on seen strata -> rejected;
-    # positive 1e-12 prior preserves strictly positive support cleanly!
-    with pytest.raises(ValueError, match="underflows positive transition support"):
+    # M6-4 / S1-R11 / S1-R13: subnormal 5e-324 AND unsampleable 1e-300 CDF bins rejected strictly;
+    # positive 1e-12 prior preserves strictly sampleable support cleanly!
+    with pytest.raises(ValueError, match="unsampleable/underflowed"):
         fit_transition_model_from_dev([[0, 0]], [[1, 1]], prior_strength=5e-324)
+    with pytest.raises(ValueError, match="unsampleable/underflowed"):
+        fit_transition_model_from_dev([[0, 0]], [[1, 1]], prior_strength=1e-300)
+    with pytest.raises(ValueError, match="unsampleable/underflowed"):
+        fit_transition_model_from_dev([[0, 0]], [[1, 1]], cheap_prior_total_mass=1e-300)
     tm_tiny = fit_transition_model_from_dev([[0, 0]], [[1, 1]], prior_strength=1e-12)
     assert all(p > 0.0 for _, p in tm_tiny.transitions[(0, 0)])
     assert abs(sum(p for _, p in tm_tiny.transitions[(1, 1)]) - 1.0) < 1e-12

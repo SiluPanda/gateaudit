@@ -48,7 +48,8 @@ def test_m5_1_and_m5_2_chained_compaction_preserved_and_zero_duplicate_summarize
             _, req_ids = tok.render_and_tokenize(
                 format_summarizer_messages(system, task_inst, turns), enable_thinking=False
             )
-            return SummarizerOutput(text, len(req_ids), 2, 1.0, is_mock=True)
+            c_ids = tok.encode_text(text)
+            return SummarizerOutput(text, len(req_ids), len(c_ids), 1.0, is_mock=True, completion_token_ids=c_ids)
 
         return _sum, calls
 
@@ -429,9 +430,49 @@ def test_s1_r9_roster_hash_step_status_replay_completion_tokens_and_late_branch_
             ),
         )
         llm_zero = MockDeterministicLLM(lambda ids, p, s: ("Done", None))
-        with pytest.raises(ValueError, match="requires an explicit summarizer"):
+        with pytest.raises(ValueError, match="explicit callable summarizer"):
             run_independent_full_task(pool, task, h_ind_bad, tok, llm_zero, experiment_prefix="r12_upfront")
         assert llm_zero.total_calls == 0
+
+        # S1-R13 M5 regressions:
+        #   f) Noncallable C3 summarizer MUST fail upfront with 0 LLM calls in BOTH independent & forked!
+        with pytest.raises(ValueError, match="explicit callable summarizer"):
+            run_independent_full_task(
+                pool, task, h_ind_bad, tok, llm_zero, summarizers={"C3": "not_callable"},  # type: ignore[dict-item]
+                experiment_prefix="r13_noncall_i",
+            )
+        with pytest.raises(ValueError, match="explicit callable summarizer"):
+            run_forked_full_task(
+                pool, task, h_ind_bad, tok, llm_zero, summarizers={"C3": 123},  # type: ignore[dict-item]
+                experiment_prefix="r13_noncall_f",
+            )
+        assert llm_zero.total_calls == 0
+
+        #   g) Incomplete/fabricated replay counts (2,1,1), (2,2,0), (0,0,0), (1,0,99) MUST NEVER certify equivalent!
+        ind_rep_ok = run_independent_full_task(
+            pool, task, h_pair, tok, MockDeterministicLLM(three_step_policy), experiment_prefix="r13_rep_i"
+        )
+        frk_rep_ok = run_forked_full_task(
+            pool, task, h_pair, tok, MockDeterministicLLM(three_step_policy), experiment_prefix="r13_rep_f"
+        )
+        assert verify_fork_equivalence(ind_rep_ok, frk_rep_ok).verdict == "equivalent"
+        c1_tr = frk_rep_ok.traces["C1"]
+        assert c1_tr.fork_step is not None and c1_tr.fork_replay_issued >= 1
+        for bad_counts, exp_verdict in (
+            ((c1_tr.fork_replay_issued, c1_tr.fork_replay_completed - 1, c1_tr.fork_replay_verified - 1), "inconclusive"),
+            ((c1_tr.fork_replay_issued, c1_tr.fork_replay_completed, 0), "inconclusive"),
+            ((0, 0, 0), "inconclusive"),
+            ((1, 0, 99), "mismatch"),
+        ):
+            bad_c1 = dataclasses.replace(
+                c1_tr,
+                fork_replay_issued=bad_counts[0],
+                fork_replay_completed=bad_counts[1],
+                fork_replay_verified=bad_counts[2],
+            )
+            bad_frk = dataclasses.replace(frk_rep_ok, traces={**frk_rep_ok.traces, "C1": bad_c1})
+            rep_bad = verify_fork_equivalence(ind_rep_ok, bad_frk)
+            assert rep_bad.verdict == exp_verdict and rep_bad.equivalent is False
 
         #    c) Timed-out prefix replay MUST NOT copy unexecuted expected prefix outputs/statuses!
         class TimeoutFirstReplayWrapper:

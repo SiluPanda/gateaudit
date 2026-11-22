@@ -335,6 +335,74 @@ def test_m3_3_m3_4_m3_7_parallel_isolation_timeout_error_accounting_and_transcri
             set_digests.add(ds)
         assert len(set_digests) == 1
 
+        # S1-R13 M3 digest regressions:
+        #   a) Equal-key anonymous functions in a set cleanly downgrade to DB-only (NEVER flaky 39/21!)
+        eq_digests = set()
+        for idx in range(15):
+            weq = LocalSQLiteWorld("dev_fam_000_1", f"eqfn_{idx}", tp / "f", tp / "w")
+            weq.execute("def mk():\n  a = (lambda: 1)\n  b = (lambda: 1)\n  return {a, b}, a\ns, z = mk()\ndel mk")
+            deq, keq = weq.state_digest_with_kind()
+            weq.close()
+            assert keq == LOCAL_DB_ONLY_DIGEST_VERSION
+            eq_digests.add(deq)
+        assert len(eq_digests) == 1
+
+        #   b) Function custom __globals__, mutated __doc__, and namespace insertion order ALL distinguish digests!
+        def _run_dig(code_str, tag):
+            wx = LocalSQLiteWorld("dev_fam_000_1", tag, tp / "f", tp / "w")
+            wx.execute(code_str)
+            res = wx.state_digest_with_kind()
+            wx.close()
+            return res
+
+        dg1, kg1 = _run_dig("def t(): return m\nf = t.__class__(t.__code__, {'m': 1})\ndel t", "glob1")
+        dg2, kg2 = _run_dig("def t(): return m\nf = t.__class__(t.__code__, {'m': 2})\ndel t", "glob2")
+        assert kg1 == kg2 == LOCAL_STATE_DIGEST_VERSION and dg1 != dg2
+
+        dd1, kd1 = _run_dig("def f(): return 1\nf.__doc__ = 'doc_a'", "doc1")
+        dd2, kd2 = _run_dig("def f(): return 1\nf.__doc__ = 'doc_b'", "doc2")
+        assert kd1 == kd2 == LOCAL_STATE_DIGEST_VERSION and dd1 != dd2
+
+        do1, ko1 = _run_dig("a = 1\nb = 2", "ord1")
+        do2, ko2 = _run_dig("b = 2\na = 1", "ord2")
+        assert ko1 == ko2 == LOCAL_STATE_DIGEST_VERSION and do1 != do2
+
+    # S1-R13 M3 timeout regressions:
+    #   a) Blocking on_callback_timeout MUST NOT delay timeout return past deadline!
+    blk_cancel = threading.Event()
+    blk_cb = threading.Event()
+    with IsolatedAppWorldPool(num_workers=1, backend="local_sqlite", callback_drain_timeout_s=0.05) as p_bc:
+        t_bc = time.perf_counter()
+        res_bc = p_bc.run_interactive_session(
+            0, "dev_fam_000_1", "bc_exp", lambda s, o: (blk_cb.wait(5.0), None)[1],
+            max_steps=2, step_timeout_s=0.04, on_callback_timeout=lambda: blk_cancel.wait(5.0),
+        )
+        assert res_bc.status == "timeout" and (time.perf_counter() - t_bc) < 0.25
+        blk_cancel.set()
+        blk_cb.set()
+        p_bc.drain_outstanding_callbacks(2.0)
+
+    #   b) Cross-pool reopen while an earlier closed pool's callback is still alive MUST fail closed!
+    blk_cross = threading.Event()
+    p_old = IsolatedAppWorldPool(num_workers=1, backend="local_sqlite", callback_drain_timeout_s=0.05)
+    res_old = p_old.run_interactive_session(
+        0, "dev_fam_000_1", "cross_old", lambda s, o: (blk_cross.wait(5.0), None)[1],
+        max_steps=2, step_timeout_s=0.03,
+    )
+    assert res_old.status == "timeout" and res_old.callback_still_running is True
+    p_old.close()
+    assert p_old.closed_with_outstanding_callbacks >= 1
+    with IsolatedAppWorldPool(num_workers=1, backend="local_sqlite", callback_drain_timeout_s=0.05) as p_new:
+        with pytest.raises(PoolUnavailableError, match="timed-out callback"):
+            p_new.run_interactive_session(0, "dev_fam_000_1", "cross_new", lambda s, o: None, max_steps=2, step_timeout_s=1.0)
+        blk_cross.set()
+        p_new.drain_outstanding_callbacks(2.0)
+        res_clean = p_new.run_interactive_session(
+            0, "dev_fam_000_1", "cross_ok", lambda s, o: "api_set('status','done:dev_fam_000_1')" if s == 1 else None,
+            max_steps=2, step_timeout_s=5.0,
+        )
+        assert res_clean.status == "ok" and res_clean.tgc_pass == 1
+
     # Typed PoolClosedError and PoolUnavailableError (zero string matching!)
     p2 = IsolatedAppWorldPool(num_workers=1, backend="local_sqlite")
     p2._slots[0].quarantined = True

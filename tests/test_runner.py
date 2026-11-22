@@ -671,3 +671,61 @@ def test_s1_r9_runner_entropy_protected_challenge_phase2_auth_hex_and_full_censu
     assert res_partial_ct.invariance_verified is False
     assert res_partial_ct.full_matrix_invariance_verified is False
     assert any("incomplete cell_trace_digests_sha256 coverage" in f for f in res_partial_ct.invariance_failures)
+
+    # S1-R13 M7 regressions:
+    #   a) Mutable Mapping backend read ONCE (cannot log [1,0] rows and return winner=1!)
+    from collections.abc import Mapping as _AbcMapping
+
+    class MutatingOnSecondReadMap(_AbcMapping):
+        def __init__(self, first_vals, second_vals):
+            self._first = dict(first_vals)
+            self._second = dict(second_vals)
+            self._reads = {}
+
+        def __getitem__(self, k):
+            n = self._reads.get(k, 0)
+            self._reads[k] = n + 1
+            return self._first[k] if n == 0 else self._second[k]
+
+        def __iter__(self):
+            return iter(self._first)
+
+        def __len__(self):
+            return len(self._first)
+
+    class TwoFaceBackend(SimulatedServingBackend):
+        def execute_cell_batch(self, tasks, batch):
+            out, ms = super().execute_cell_batch(tasks, batch)
+            flipped = {k: 1 - v for k, v in out.items()}
+            return MutatingOnSecondReadMap(out, flipped), ms
+
+    rec_2f = run_sealed_cohort_policy(
+        "dev_2face", dev_c[:3], 2, [0, 1], "A_same_oracle_deterministic", "fixed_lazy_row",
+        TwoFaceBackend([(1, 0)] * 3, [(1, 0)] * 3, cm), harness_roster_sha256=ROSTER_SHA, b_cells=2,
+    )
+    assert rec_2f.winner == 0  # Scored strictly from the single-read logged snapshot!
+
+    #   b) Full census with conflicting independent oracle_matrix_commitment_sha256 FAILS invariance!
+    class WrongOracleFullBackend(SimulatedServingBackend):
+        def oracle_matrix_commitment_sha256(self, tasks):
+            return "9" * 64  # disagrees with actual full-census matrix digest!
+
+    res_wo = run_same_matrix_residency_intervention(
+        "dev_wo", dev_c[:3], 2, [0, 1], "fixed_full_no_proxy",
+        WrongOracleFullBackend([(1, 0)] * 3, [(1, 0)] * 3, cm),
+        harness_roster_sha256=ROSTER_SHA, warm_residency=0.95, cold_residency=0.0, b_cells=2,
+    )
+    assert res_wo.invariance_verified is False and res_wo.full_matrix_invariance_verified is False
+    assert any("contradicts independent oracle_matrix_commitment_sha256" in f for f in res_wo.invariance_failures)
+
+    #   c) Toggling globally_determined=False on a full-census record with oracle_correct=False rejected!
+    with pytest.raises(ValueError, match="Contradictory full-census"):
+        replace(rec_tn_auth, globally_determined=False, oracle_correct_vs_cohort_winner=False)
+
+    #   d) RegimeBConfig preserves exact rational margin without float64 rounding or underflow!
+    m_sub = Fr(1, 100) - Fr(1, 10**40)
+    m_tiny = Fr(1, 10**400)
+    cfg_sub = RegimeBConfig(utility_noninferiority_margin=m_sub, serving_engine_manifest_sha256="a" * 64)
+    cfg_tiny = RegimeBConfig(utility_noninferiority_margin=m_tiny, serving_engine_manifest_sha256="a" * 64)
+    assert cfg_sub.utility_noninferiority_margin == m_sub and cfg_sub.utility_noninferiority_margin != Fr(1, 100)
+    assert cfg_tiny.utility_noninferiority_margin == m_tiny and cfg_tiny.utility_noninferiority_margin > 0

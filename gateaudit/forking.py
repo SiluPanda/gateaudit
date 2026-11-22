@@ -218,6 +218,7 @@ class BranchExecutionTrace:
     summarizer_calls_outstanding: int = 0
     has_unknown_summarizer_usage: bool = False
     summarizer_min_sent_prompt_tokens: int = 0
+    shared_worker_leader: Optional[str] = None
 
     @property
     def fork_replay_steps(self) -> int:
@@ -771,6 +772,7 @@ def _run_subgroup_tree(
             summarizer_calls_outstanding=f_sum["outstanding"],
             has_unknown_summarizer_usage=f_sum["has_unknown_usage"],
             summarizer_min_sent_prompt_tokens=f_sum["min_sent_prompt_tokens"],
+            shared_worker_leader=active_group[0].name,
         )
 
     # Recurse sequentially onto every forked sibling subgroup with their LIVE preserved builders!
@@ -1050,6 +1052,63 @@ def verify_fork_equivalence(
                 or tf.has_unknown_summarizer_usage
             ):
                 inconclusive.append(f"{name}: incomplete/unknown LLM or summarizer usage prevents certifying equivalence")
+
+            # Verify replay counters against the required prefix length before certifying equivalence!
+            if (
+                ti.fork_step is not None
+                or (ti.fork_replay_issued, ti.fork_replay_completed, ti.fork_replay_verified) != (0, 0, 0)
+            ):
+                mismatches.append(
+                    f"{name}: independent trace carries unexpected fork/replay provenance "
+                    f"(fork_step={ti.fork_step}, replay=({ti.fork_replay_issued},{ti.fork_replay_completed},{ti.fork_replay_verified}))"
+                )
+            ri, rc, rv = tf.fork_replay_issued, tf.fork_replay_completed, tf.fork_replay_verified
+            if (
+                any(type(x) is not int or x < 0 for x in (ri, rc, rv))
+                or rc > ri
+                or rv > ri
+            ):
+                mismatches.append(
+                    f"{name}: impossible forked replay counters (issued={ri}, completed={rc}, verified={rv})"
+                )
+            elif tf.fork_step is None:
+                if (ri, rc, rv) != (0, 0, 0):
+                    mismatches.append(
+                        f"{name}: non-forked branch carries nonzero replay counters ({ri}, {rc}, {rv})"
+                    )
+            else:
+                if type(tf.fork_step) is not int or tf.fork_step < 1:
+                    mismatches.append(f"{name}: invalid fork_step={tf.fork_step!r}")
+                else:
+                    req_prefix = tf.fork_step - 1
+                    if req_prefix > len(tf.actions) or req_prefix > len(tf.step_statuses):
+                        mismatches.append(
+                            f"{name}: fork_step={tf.fork_step} exceeds recorded trajectory length "
+                            f"(actions={len(tf.actions)}, statuses={len(tf.step_statuses)})"
+                        )
+                    elif tf.shared_worker_leader is not None:
+                        ldr_name = tf.shared_worker_leader
+                        ldr = forked.traces.get(ldr_name)
+                        if (
+                            ldr is None
+                            or ldr_name == name
+                            or ldr.shared_worker_leader is not None
+                            or ldr.fork_step != tf.fork_step
+                            or ldr.prompt_token_hashes != tf.prompt_token_hashes
+                            or ldr.actions != tf.actions
+                            or (ri, rc, rv) != (0, 0, 0)
+                        ):
+                            mismatches.append(
+                                f"{name}: invalid shared_worker_leader={ldr_name!r} replay delegation"
+                            )
+                    else:
+                        exp_comp = sum(1 for ok in tf.step_statuses[:req_prefix] if ok)
+                        if ri != req_prefix or rv != req_prefix or rc != exp_comp:
+                            inconclusive.append(
+                                f"{name}: incomplete/unverified fork replay for fork_step={tf.fork_step} "
+                                f"(got issued={ri}, completed={rc}, verified={rv}; "
+                                f"expected issued={req_prefix}, completed={exp_comp}, verified={req_prefix})"
+                            )
 
             if ti.eval_result.tgc_pass != tf.eval_result.tgc_pass:
                 mismatches.append(f"{name}: tgc_pass {ti.eval_result.tgc_pass} != {tf.eval_result.tgc_pass}")

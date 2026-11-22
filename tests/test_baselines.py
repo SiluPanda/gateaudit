@@ -245,7 +245,7 @@ def test_m2_4_evaluate_fixed_budget_curve_immutable_and_validates():
             [4], [0, 0], true_winner=0,
             runner_factory=lambda b, s: run_ucbe_fixed_budget(N, M, ora, [0, 1], budget_cells=b, b_cells=2, seed=s),
         )
-    with pytest.raises(ValueError, match="Impossible"):
+    with pytest.raises(ValueError, match="Budget violation"):
         evaluate_fixed_budget_curve(
             [4], [0], true_winner=0,
             runner_factory=lambda b, s: FixedBudgetResult(
@@ -278,8 +278,9 @@ def test_m2_4_evaluate_fixed_budget_curve_immutable_and_validates():
             [4], [11, 22, 33, 44], true_winner=0,
             runner_factory=lambda b, s: run_ucbe_fixed_budget(N, M, ora, [0, 1], budget_cells=b, b_cells=2, seed=0),
         )
-    # S1-R11/R12 M2 regressions: zero paid_cells AND zero effective_budget_cells on positive budget rejected!
-    with pytest.raises(ValueError, match="Impossible zero-cell"):
+    # S1-R11/R12/R13 M2 regressions: zero paid_cells, zero effective_budget_cells, AND under-spent
+    # effective_budget=20 / paid_cells=1 receipts ALL rejected!
+    with pytest.raises(ValueError, match="Budget violation"):
         evaluate_fixed_budget_curve(
             [20], [0], true_winner=0,
             runner_factory=lambda b, s: FixedBudgetResult(
@@ -294,6 +295,15 @@ def test_m2_4_evaluate_fixed_budget_curve_immutable_and_validates():
             runner_factory=lambda b, s: FixedBudgetResult(
                 method="UCB-E", winner=0, requested_budget_cells=b, effective_budget_cells=0,
                 paid_cells=0, paid_tasks=0, paid_waves=0, max_executed_batch=0,
+                estimated_scores=(1.0, 0.0), zero_denom_fallbacks=0, is_external_adaptation=False, seed=s,
+            ),
+        )
+    with pytest.raises(ValueError, match="Budget violation"):
+        evaluate_fixed_budget_curve(
+            [20], [0], true_winner=0,
+            runner_factory=lambda b, s: FixedBudgetResult(
+                method="UCB-E", winner=0, requested_budget_cells=b, effective_budget_cells=20,
+                paid_cells=1, paid_tasks=1, paid_waves=1, max_executed_batch=1,
                 estimated_scores=(1.0, 0.0), zero_denom_fallbacks=0, is_external_adaptation=False, seed=s,
             ),
         )
