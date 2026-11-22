@@ -1396,3 +1396,62 @@ def test_s1_r9_roster_hash_step_status_replay_completion_tokens_and_late_branch_
         p_w29.drain_outstanding_callbacks(2.0)
         assert p_ev29.is_set()
         assert rec_w29.total_llm_calls_issued == 0 and calls_29 == []
+
+    # S1-R30 M5 regressions:
+    #   a) Failing second summarizer call raises ForkExecutionError (NOT TypeError) with completed summary subtotals!
+    ro_r30s = (
+        HarnessConfig("S30a", "working_memory", max_steps=6, compaction_trigger_tokens=1, compaction_keep_recent=1),
+        HarnessConfig("S30b", "working_memory", max_steps=6, compaction_trigger_tokens=1, compaction_keep_recent=1),
+    )
+    sc30 = [0]
+    def _fail2_sum(sys_p, inst, turns):
+        sc30[0] += 1
+        if sc30[0] == 2:
+            raise RuntimeError("boom_sum2")
+        _, sids = tok.render_and_tokenize(_fmt_sm(sys_p, inst, turns), False)
+        return _SO("sum", len(sids), 3, 0.1, True, (1, 2, 3))
+    with IsolatedAppWorldPool(num_workers=1, backend="local_sqlite") as p_r30s:
+        with pytest.raises(ForkExecutionError) as exc_r30s:
+            run_independent_full_task(
+                p_r30s, task, ro_r30s, tok, MockDeterministicLLM(lambda *a: ("go", "print(1)")),
+                {"S30a": _fail2_sum, "S30b": make_mock_test_summarizer(tok)}, experiment_prefix="r30_sfail",
+            )
+        pr_r30s = exc_r30s.value.partial_receipt
+        assert pr_r30s.has_unknown_usage is True
+        assert pr_r30s.completed_summarizer_prompt_tokens_incurred > 0
+        assert pr_r30s.completed_summarizer_completion_tokens_incurred == 3
+
+        #   b) Slow summarizer request tokenizer timing out MUST NOT invoke self.summarizer after timeout!
+        p_tok30 = _thr.Event()
+        r_tok30 = _thr.Event()
+        late_sum_calls = []
+        class _SlowSumTok(MockTestTokenizer):
+            def render_and_tokenize(self, msgs, enable_thinking):
+                if not enable_thinking and not p_tok30.is_set():
+                    p_tok30.set()
+                    r_tok30.wait(3.0)
+                return super().render_and_tokenize(msgs, enable_thinking)
+        def _rec_sum(sys_p, inst, turns):
+            late_sum_calls.append(_t.perf_counter())
+            return _SO("sum", 50, 3, 0.1, True, (1, 2, 3))
+        res_holder30 = []
+        def _run_ls():
+            res_holder30.append(
+                run_forked_full_task(
+                    p_r30s, task, ro_r30s, _SlowSumTok(), MockDeterministicLLM(lambda *a: ("go", "print(1)")),
+                    {h.name: _rec_sum for h in ro_r30s}, experiment_prefix="r30_latesum", step_timeout_s=0.12,
+                )
+            )
+        th_ls = _thr.Thread(target=_run_ls)
+        th_ls.start()
+        try:
+            assert p_tok30.wait(3.0)
+            th_ls.join(3.0)
+            assert not th_ls.is_alive()
+            r_tok30.set()
+            _t.sleep(0.05)
+        finally:
+            r_tok30.set()
+            th_ls.join(3.0)
+        p_r30s.drain_outstanding_callbacks(2.0)
+        assert late_sum_calls == [] and res_holder30[0].total_summarizer_calls == 0

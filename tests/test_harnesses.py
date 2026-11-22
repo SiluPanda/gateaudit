@@ -9,6 +9,7 @@ from gateaudit.harnesses import (
     SummarizerOutput,
     diagnose_proxy_separation,
     first_prompt_divergence_step,
+    format_summarizer_messages,
     longest_common_prefix_tokens,
     make_default_full_harnesses,
     make_default_p1_harnesses,
@@ -351,3 +352,28 @@ def test_m4_7_divergence_step_alignment_and_censoring_distinction():
 
     # Default full & P1 factories remain aligned
     assert len(make_default_full_harnesses()) == 4 and len(make_default_p1_harnesses()) == 4
+
+    # S1-R30 M4 regression: completed_prompt_tokens / completed_completion_tokens remain exact ints
+    # even after a subsequent summarizer failure marks total prompt_tokens/completion_tokens as None!
+    tok_r30 = MockTestTokenizer()
+    cfg_r30 = HarnessConfig("C3_r30", "working_memory", max_steps=6, compaction_trigger_tokens=1, compaction_keep_recent=1)
+    call_r30 = [0]
+    def _flaky_sum(sys_p, inst, turns):
+        call_r30[0] += 1
+        if call_r30[0] == 2:
+            raise RuntimeError("second summary fails")
+        _, rids = tok_r30.render_and_tokenize(format_summarizer_messages(sys_p, inst, turns), False)
+        cids = tok_r30.encode_text("ok sum")
+        return SummarizerOutput("ok sum", len(rids), len(cids), 0.1, True, tuple(cids))
+    b_r30 = HarnessContextBuilder(cfg_r30, "dev_fam_000_1", "inst", tok_r30, summarizer=_flaky_sum)
+    b_r30.record_turn(1, "a1", "o1 " * 20)
+    b_r30.record_turn(2, "a2", "o2 " * 20)
+    b_r30.build_next_prompt()
+    snap1 = b_r30.summarizer_usage_snapshot()
+    assert snap1["completed_prompt_tokens"] == snap1["prompt_tokens"] > 0 and snap1["completed_completion_tokens"] == 6
+    b_r30.record_turn(3, "a3", "o3 " * 20)
+    with pytest.raises(RuntimeError, match="second summary fails"):
+        b_r30.build_next_prompt()
+    snap2 = b_r30.summarizer_usage_snapshot()
+    assert snap2["has_unknown_usage"] is True and snap2["prompt_tokens"] is None
+    assert snap2["completed_prompt_tokens"] == snap1["completed_prompt_tokens"] and snap2["completed_completion_tokens"] == 6

@@ -626,7 +626,19 @@ class BestFixedComparisonResult:
         if not math.isclose(arm_costs_f[self.best_fixed_arm], best_f, rel_tol=1e-9, abs_tol=0.0):
             raise ValueError("fixed_arm_mixture_costs[best_fixed_arm] disagrees with best_fixed_mixture_cost.")
 
-        # Reconcile mixture cost ratios down to ALL positive float64 values (including 1e-301 / 1e-320 subnormals!)
+        # Reconcile mixture cost ratios down to ALL positive float64 values (including 1e-301 / 1e-320 subnormals!).
+        # Float 0.0 is ONLY valid as binary64 underflow of a strictly positive exact Fraction cost; when exact
+        # mixture-cost receipts are absent, zero numerator or denominator mixture costs are strictly rejected!
+        if prosp_f == 0.0 or best_f == 0.0 or any(ac_f == 0.0 for ac_f in arm_costs_f.values()):
+            if (
+                self.prospective_mixture_cost_exact is None
+                or self.best_fixed_mixture_cost_exact is None
+                or self.fixed_arm_mixture_costs_exact is None
+            ):
+                raise ValueError(
+                    "Contradictory BestFixedComparisonResult: zero float mixture cost (numerator or denominator) "
+                    "is forbidden unless verified as binary64 underflow of strictly positive exact Fraction receipts."
+                )
         if prosp_f > 0.0 and best_f > 0.0:
             if not _positive_float_ratio_matches(prosp_f, best_f, self.point_ratio_exact):
                 raise ValueError(

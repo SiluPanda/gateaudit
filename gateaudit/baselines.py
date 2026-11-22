@@ -396,12 +396,104 @@ def _native_pulse_jointly_feasible(
     return any(_w_ok(w_c) for w_c in range(2, min(w_hi, 1 + span)))
 
 
+def _two_var_diophantine_feasible(
+    lo0: int, hi0: int, d0: int, lo1: int, hi1: int, d1: int, target: int
+) -> bool:
+    """Exact O(log d) check: exists n0 in [lo0, hi0] (d0 | n0), n1 in [lo1, hi1] (d1 | n1) with n0 + n1 == target."""
+    g = math.gcd(d0, d1)
+    if target % g != 0:
+        return False
+    d0p = d0 // g
+    d1p = d1 // g
+    tp = target // g
+    a0 = (tp * pow(d0p, -1, d1p)) % d1p
+    base_n0 = a0 * d0
+    lcm_d = d0p * d1
+    L = max(lo0, target - hi1)
+    R = min(hi0, target - lo1)
+    if L > R:
+        return False
+    first_n0 = L + ((base_n0 - L) % lcm_d)
+    return first_n0 <= R
+
+
+def _mult_sum_feasible(
+    steps: Sequence[Tuple[int, int, int]],
+    ones_count: int,
+    one_lo: int,
+    one_hi: int,
+    target: int,
+) -> bool:
+    """
+    Check if there exist integers x_i in [lo_i, hi_i] (x_i % step_i == 0) for each (lo_i, hi_i, step_i)
+    in `steps`, plus `ones_count` integers in [one_lo, one_hi], summing to `target`.
+    Uses O(1) exact modular / Linear Diophantine checks for <= 2 non-unit steps (ANY target size!)
+    and exact bitmask DP for target <= 4096.
+    """
+    min_ones = ones_count * one_lo
+    max_ones = ones_count * one_hi
+    if not steps:
+        return min_ones <= target <= max_ones
+    lo_non = sum(lo for lo, _, _ in steps)
+    hi_non = sum(hi for _, hi, _ in steps)
+    if lo_non + min_ones > target or hi_non + max_ones < target:
+        return False
+    if ones_count == 0:
+        g_all = math.gcd(*(st for _, _, st in steps))
+        if target % g_all != 0:
+            return False
+    if len(steps) == 1:
+        lo0, hi0, st0 = steps[0]
+        L = max(lo0, target - max_ones)
+        R = min(hi0, target - min_ones)
+        if L > R:
+            return False
+        first_x = ((L + st0 - 1) // st0) * st0
+        return first_x <= R
+    if len(steps) == 2 and ones_count == 0:
+        (lo0, hi0, st0), (lo1, hi1, st1) = steps
+        return _two_var_diophantine_feasible(lo0, hi0, st0, lo1, hi1, st1, target)
+    if target <= 4096:
+        mask = (1 << (target + 1)) - 1
+        reach = 1
+        for lo, hi, st in steps:
+            nxt = 0
+            for val in range(lo, hi + 1, st):
+                nxt |= (reach << val) & mask
+            reach = nxt
+            if reach == 0:
+                return False
+        lo_rem = max(0, target - max_ones)
+        hi_rem = target - min_ones
+        if hi_rem < lo_rem:
+            return False
+        window = ((1 << (hi_rem - lo_rem + 1)) - 1) << lo_rem
+        return (reach & window) != 0
+    return True
+
+
+def _ucbe_wave_k_prog(base_val: int, B: int, d_c: int, k_cap: int) -> Optional[Tuple[int, int, int]]:
+    """Return (k0, k_hi, step_k) for valid k in [0, k_cap] with (base_val + k*B) % d_c == 0, or None."""
+    if k_cap < 0:
+        return None
+    g = math.gcd(B, d_c)
+    if base_val % g != 0:
+        return None
+    step_k = d_c // g
+    k0 = ((-base_val // g) * pow(B // g, -1, step_k)) % step_k
+    if k0 > k_cap:
+        return None
+    k_hi = k0 + ((k_cap - k0) // step_k) * step_k
+    return k0, k_hi, step_k
+
+
 def _ucbe_scores_jointly_feasible(
     scores_f: Tuple[float, ...],
     paid_cells: int,
     paid_tasks: int,
     paid_waves: int,
     max_batch: int,
+    eff_n_tasks: Optional[int] = None,
 ) -> bool:
     """
     Verify that UCB-E empirical binary means `scores_f` are jointly achievable by a valid integer
@@ -410,8 +502,12 @@ def _ucbe_scores_jointly_feasible(
       - When paid_cells >= M: Wave 1 pulls all M arms round-robin for `max_batch` draws (and later
         waves pull any remaining unpulled arms), so every arm has n_min <= n_c <= n_max where
         n_min = max(1, max_batch // M) and n_max = min(paid_tasks, paid_cells - (M - 1) * n_min).
-        Each score s_c = k_c / n_c requires d_min(s_c) | n_c, checked exactly for single-wave runs
-        and via exact multiple-sum bounds + GCD + bitmask DP (paid_cells <= 4096) for multi-wave runs.
+        Each score s_c = k_c / n_c requires d_min(s_c) | n_c, enforced against:
+          (1) exact single-wave round-robin counts when paid_waves == 1,
+          (2) exact non-saturating wave-block counts (+max_batch per post-wave, plus optional tail)
+              whenever eff_n_tasks is known and paid_tasks < eff_n_tasks (zero spillover possible), and
+          (3) exact general multiple-sum feasibility (O(log d) Linear Diophantine for M=2 of any size +
+              exact bitmask DP for paid_cells <= 4096).
     """
     m_cur = len(scores_f)
     if any(not (0.0 <= s <= 1.0) for s in scores_f):
@@ -458,6 +554,90 @@ def _ucbe_scores_jointly_feasible(
                 can_q1_cnt += 1
         return must_q1 <= r_w <= can_q1_cnt
 
+    # Exact wave-block allocation check whenever saturation spillover is impossible (paid_tasks < N)
+    # and Wave 1 covers all M arms (max_batch >= M): each full post-wave adds +max_batch to ONE arm!
+    if eff_n_tasks is not None and paid_tasks < eff_n_tasks and max_batch >= m_cur:
+        B = max_batch
+        q1, r1 = divmod(B, m_cur)
+        rem_post = paid_cells - B
+        n_full, tail = divmod(rem_post, B)
+
+        def _check_r1_zero(tail_arm: Optional[int]) -> bool:
+            k0_sum = 0
+            steps_k: List[Tuple[int, int, int]] = []
+            ones_k = 0
+            # Note: with different per-arm k_cap when tail_arm is set, track each arm explicitly
+            arm_progs: List[Tuple[int, int, int]] = []
+            for idx_a, d_c in enumerate(d_mins):
+                bv = q1 + (tail if idx_a == tail_arm else 0)
+                k_cap = min(n_full, (paid_tasks - bv) // B)
+                prog = _ucbe_wave_k_prog(bv, B, d_c, k_cap)
+                if prog is None:
+                    return False
+                arm_progs.append(prog)
+            k0_sum = sum(p[0] for p in arm_progs)
+            rem_k = n_full - k0_sum
+            if rem_k < 0:
+                return False
+            # Shift each arm by k0 -> need m_i * step_i in [0, k_hi - k0] summing to rem_k
+            # If all unit-step arms share the same cap (always true when tail_arm is None or unit cap uniform):
+            non_unit = [(0, hi - lo, st) for lo, hi, st in arm_progs if st > 1]
+            unit_caps = [hi - lo for lo, hi, st in arm_progs if st == 1]
+            if not unit_caps:
+                return _mult_sum_feasible(non_unit, 0, 0, 0, rem_k)
+            if len(set(unit_caps)) == 1:
+                return _mult_sum_feasible(non_unit, len(unit_caps), 0, unit_caps[0], rem_k)
+            # Unit-step arms have heterogeneous upper bounds: sum of intervals [0, cap_j] IS [0, sum(unit_caps)]!
+            tot_u_cap = sum(unit_caps)
+            return _mult_sum_feasible(non_unit, 1, 0, tot_u_cap, rem_k)
+
+        if r1 == 0:
+            if tail == 0:
+                if not _check_r1_zero(None):
+                    return False
+            else:
+                tried_d: set[int] = set()
+                ok_tail = False
+                for idx_t, d_t in enumerate(d_mins):
+                    if d_t in tried_d:
+                        continue
+                    tried_d.add(d_t)
+                    if _check_r1_zero(idx_t):
+                        ok_tail = True
+                        break
+                if not ok_tail:
+                    return False
+        elif m_cur <= 16 and n_full <= 512:
+            need_t = 1 if tail > 0 else 0
+            mask_k = (1 << (n_full + 1)) - 1
+            dp: Dict[Tuple[int, int], int] = {(0, 0): 1}
+            for d_c in d_mins:
+                nxt_dp: Dict[Tuple[int, int], int] = {}
+                for (ur, ut), bits in dp.items():
+                    for dr in (0, 1):
+                        if ur + dr > r1:
+                            continue
+                        for dt in ((0, 1) if need_t else (0,)):
+                            if ut + dt > need_t:
+                                continue
+                            bv = q1 + dr + (tail if dt else 0)
+                            k_cap = min(n_full, (paid_tasks - bv) // B)
+                            prog = _ucbe_wave_k_prog(bv, B, d_c, k_cap)
+                            if prog is None:
+                                continue
+                            k0, k_hi, st = prog
+                            shifted = 0
+                            for kv in range(k0, k_hi + 1, st):
+                                shifted |= (bits << kv) & mask_k
+                            if shifted:
+                                key_st = (ur + dr, ut + dt)
+                                nxt_dp[key_st] = nxt_dp.get(key_st, 0) | shifted
+                dp = nxt_dp
+                if not dp:
+                    return False
+            if not ((dp.get((r1, need_t), 0) >> n_full) & 1):
+                return False
+
     lows: List[int] = []
     highs: List[int] = []
     for d in d_mins:
@@ -467,33 +647,9 @@ def _ucbe_scores_jointly_feasible(
             return False
         lows.append(lo)
         highs.append(hi)
-    if sum(lows) > paid_cells or sum(highs) < paid_cells:
-        return False
-    g_all = math.gcd(*d_mins)
-    if paid_cells % g_all != 0:
-        return False
-    if paid_cells <= 4096:
-        ones = sum(1 for d in d_mins if d == 1)
-        non_ones = [(lo, hi, d) for lo, hi, d in zip(lows, highs, d_mins) if d >= 2]
-        mask = (1 << (paid_cells + 1)) - 1
-        reach = 1
-        for lo, hi, step in non_ones:
-            nxt = 0
-            for m_val in range(lo, hi + 1, step):
-                nxt |= (reach << m_val) & mask
-            reach = nxt
-            if reach == 0:
-                return False
-        min_ones = ones * n_min_arm
-        max_ones = ones * n_max_arm
-        lo_rem = max(0, paid_cells - max_ones)
-        hi_rem = paid_cells - min_ones
-        if hi_rem < lo_rem:
-            return False
-        window = ((1 << (hi_rem - lo_rem + 1)) - 1) << lo_rem
-        if (reach & window) == 0:
-            return False
-    return True
+    ones = sum(1 for d in d_mins if d == 1)
+    non_ones = [(lo, hi, d) for lo, hi, d in zip(lows, highs, d_mins) if d >= 2]
+    return _mult_sum_feasible(non_ones, ones, n_min_arm, n_max_arm, paid_cells)
 
 
 @dataclass(frozen=True)
@@ -640,15 +796,6 @@ class FixedBudgetResult:
                     f"Contradictory UCB-E FixedBudgetResult wave partition: paid_waves={self.paid_waves} != "
                     f"ceil(paid_cells={self.paid_cells} / max_batch={self.max_executed_batch})={exp_waves}."
                 )
-            if not _ucbe_scores_jointly_feasible(
-                scores_f, self.paid_cells, self.paid_tasks, self.paid_waves, self.max_executed_batch
-            ):
-                raise ValueError(
-                    f"Contradictory UCB-E FixedBudgetResult: empirical binary mean scores {scores_f!r} are not jointly "
-                    f"realizable by any valid integer per-arm pull counts summing to paid_cells={self.paid_cells} "
-                    f"(M={m_cur}, paid_tasks={self.paid_tasks}, paid_waves={self.paid_waves}, "
-                    f"max_batch={self.max_executed_batch})."
-                )
             if eff_n_tasks is not None:
                 min_tasks = _min_single_loop_max_arm(self.paid_cells, m_cur, self.max_executed_batch, eff_n_tasks)
                 if self.paid_tasks < min_tasks:
@@ -657,6 +804,15 @@ class FixedBudgetResult:
                         f"minimum reachable max-arm pulls {min_tasks} for paid_cells={self.paid_cells}, "
                         f"M={m_cur}, max_batch={self.max_executed_batch}, N={eff_n_tasks}."
                     )
+            if not _ucbe_scores_jointly_feasible(
+                scores_f, self.paid_cells, self.paid_tasks, self.paid_waves, self.max_executed_batch, eff_n_tasks
+            ):
+                raise ValueError(
+                    f"Contradictory UCB-E FixedBudgetResult: empirical binary mean scores {scores_f!r} are not jointly "
+                    f"realizable by any valid integer per-arm pull counts summing to paid_cells={self.paid_cells} "
+                    f"(M={m_cur}, paid_tasks={self.paid_tasks}, paid_waves={self.paid_waves}, "
+                    f"max_batch={self.max_executed_batch})."
+                )
         elif self.method == "PULSE-ext":
             if not self.is_external_adaptation:
                 raise ValueError("Contradictory PULSE-ext FixedBudgetResult: is_external_adaptation must be True.")

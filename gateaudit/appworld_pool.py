@@ -203,6 +203,35 @@ def _deep_process_globals_digest(
     mnames = sorted(sys.modules.keys())
     nodes_visited = 0
     max_nodes = 1_000_000
+    def _push_instance_state(obj_in: Any, t_in: type, stack_in: List[Any]) -> None:
+        obj_d = getattr(obj_in, "__dict__", None)
+        if isinstance(obj_d, dict):
+            stack_in.append(obj_d)
+        for cls_m in t_in.__mro__:
+            sl = cls_m.__dict__.get("__slots__")
+            if not sl:
+                continue
+            sl_names = (sl,) if isinstance(sl, str) else sl
+            for raw_sname in sl_names:
+                if raw_sname in ("__dict__", "__weakref__"):
+                    continue
+                # Apply Python's private-attribute name mangling for double-underscore slots (e.g. `__value` -> `_Cls__value`)!
+                sname = raw_sname
+                if sname.startswith("__") and not sname.endswith("__"):
+                    cname = cls_m.__name__.lstrip("_")
+                    if cname:
+                        sname = f"_{cname}{sname}"
+                try:
+                    sval = object.__getattribute__(obj_in, sname)
+                except AttributeError:
+                    h.update(b"U")
+                else:
+                    stack_in.append(sval)
+                    h.update(b"k")
+                    eb_sn = sname.encode("utf-8", "surrogatepass")
+                    h.update(len(eb_sn).to_bytes(4, "little"))
+                    h.update(eb_sn)
+
     for mname in mnames:
         mod = sys.modules.get(mname)
         if not isinstance(mod, types.ModuleType) or not _should_monitor_module(mname, include_main=include_main):
@@ -221,34 +250,14 @@ def _deep_process_globals_digest(
                 h.update(b"X")
                 continue
             t = type(obj)
-            # Hash immutable primitive leaves directly WITHOUT inserting into `seen`, preventing
-            # CPython address-reuse of transient getter strings/ints/tuples from creating nondeterministic refs!
+            # Singletons None/bool bypass `seen`; ALL stored non-singleton values (including str/int/float/bytes)
+            # enter `seen` WITH `keepalive` so aliasing (`alias[0] is alias[1]` vs equal copy) is distinguished
+            # while C-getter metadata strings are hashed directly without entering `seen` (zero address reuse!).
             if obj is None:
                 h.update(b"N")
                 continue
             if t is bool:
                 h.update(b"B1" if obj else b"B0")
-                continue
-            if t is int:
-                blen = max(1, (obj.bit_length() + 8) // 8)
-                h.update(b"I")
-                h.update(blen.to_bytes(4, "little"))
-                h.update(obj.to_bytes(blen, "little", signed=True))
-                continue
-            if t is float:
-                h.update(b"F")
-                h.update(struct.pack(">d", obj))
-                continue
-            if t is str:
-                eb = obj.encode("utf-8", "surrogatepass")
-                h.update(b"S")
-                h.update(len(eb).to_bytes(4, "little"))
-                h.update(eb)
-                continue
-            if t is bytes:
-                h.update(b"Y")
-                h.update(len(obj).to_bytes(4, "little"))
-                h.update(obj)
                 continue
             prev_ref = seen.get(oid)
             if prev_ref is not None:
@@ -263,7 +272,24 @@ def _deep_process_globals_digest(
             keepalive.append(obj)
             h.update(b"T")
             h.update(t.__qualname__.encode("utf-8", "surrogatepass"))
-            if t is bytearray:
+            if t is int:
+                blen = max(1, (obj.bit_length() + 8) // 8)
+                h.update(b"I")
+                h.update(blen.to_bytes(4, "little"))
+                h.update(obj.to_bytes(blen, "little", signed=True))
+            elif t is float:
+                h.update(b"F")
+                h.update(struct.pack(">d", obj))
+            elif t is str:
+                eb = obj.encode("utf-8", "surrogatepass")
+                h.update(b"S")
+                h.update(len(eb).to_bytes(4, "little"))
+                h.update(eb)
+            elif t is bytes:
+                h.update(b"Y")
+                h.update(len(obj).to_bytes(4, "little"))
+                h.update(obj)
+            elif t is bytearray:
                 b_obj = bytes(obj)
                 h.update(b"A")
                 h.update(len(b_obj).to_bytes(4, "little"))
@@ -274,6 +300,8 @@ def _deep_process_globals_digest(
                 h.update(obj.typecode.encode("ascii"))
                 h.update(len(b_arr).to_bytes(4, "little"))
                 h.update(b_arr)
+                if t is not array.array:
+                    _push_instance_state(obj, t, stack)
             elif lsw_cls is not None and isinstance(obj, lsw_cls):
                 h.update(b"W")
             elif isinstance(obj, (sqlite3.Connection, sqlite3.Cursor)):
@@ -311,10 +339,14 @@ def _deep_process_globals_digest(
                 for base_cls in bases:
                     h.update(id(base_cls).to_bytes(8, "little", signed=False))
                     stack.append(base_cls)
-                stack.append(obj.__name__)
-                stack.append(obj.__qualname__)
-                stack.append(obj.__module__)
-                stack.append(getattr(obj, "__type_params__", ()))
+                for meta_s in (obj.__name__, obj.__qualname__, obj.__module__):
+                    eb_m = str(meta_s).encode("utf-8", "surrogatepass")
+                    h.update(b"M")
+                    h.update(len(eb_m).to_bytes(4, "little"))
+                    h.update(eb_m)
+                tp_c = getattr(obj, "__type_params__", ())
+                if tp_c:
+                    stack.append(tp_c)
                 for k, v in obj.__dict__.items():
                     if k in ("__weakref__", "__dict__", "_abc_impl"):
                         continue
@@ -326,12 +358,16 @@ def _deep_process_globals_digest(
                 for k, v in obj.items():
                     stack.append(v)
                     stack.append(k)
-            elif t is list or t is tuple or isinstance(obj, collections.deque):
+                if t is not dict:
+                    _push_instance_state(obj, t, stack)
+            elif isinstance(obj, (list, tuple, collections.deque)):
                 h.update(b"l")
                 h.update(len(obj).to_bytes(4, "little"))
                 for item in obj:
                     stack.append(item)
-            elif t is set or t is frozenset:
+                if t not in (list, tuple, collections.deque):
+                    _push_instance_state(obj, t, stack)
+            elif isinstance(obj, (set, frozenset)):
                 h.update(b"s")
                 h.update(len(obj).to_bytes(4, "little"))
                 try:
@@ -340,6 +376,8 @@ def _deep_process_globals_digest(
                     ordered_s = list(obj)
                 for item in ordered_s:
                     stack.append(item)
+                if t not in (set, frozenset):
+                    _push_instance_state(obj, t, stack)
             elif isinstance(obj, types.FunctionType):
                 h.update(b"f")
                 h.update(id(obj.__code__).to_bytes(8, "little", signed=False))
@@ -351,16 +389,20 @@ def _deep_process_globals_digest(
                 else:
                     h.update(b"gd")
                     stack.append(g_dict)
+                for meta_s in (obj.__name__, obj.__qualname__, obj.__module__):
+                    eb_m = str(meta_s).encode("utf-8", "surrogatepass")
+                    h.update(b"M")
+                    h.update(len(eb_m).to_bytes(4, "little"))
+                    h.update(eb_m)
                 stack.append(obj.__dict__)
                 stack.append(obj.__doc__)
                 stack.append(obj.__defaults__)
                 stack.append(obj.__kwdefaults__)
                 stack.append(obj.__annotations__)
                 stack.append(obj.__closure__)
-                stack.append(obj.__name__)
-                stack.append(obj.__qualname__)
-                stack.append(obj.__module__)
-                stack.append(getattr(obj, "__type_params__", ()))
+                tp_f = getattr(obj, "__type_params__", ())
+                if tp_f:
+                    stack.append(tp_f)
             elif isinstance(obj, types.MethodType):
                 h.update(b"b")
                 stack.append(obj.__func__)
@@ -393,24 +435,7 @@ def _deep_process_globals_digest(
                 stack.append(obj.fset)
                 stack.append(obj.fdel)
             else:
-                obj_d = getattr(obj, "__dict__", None)
-                if isinstance(obj_d, dict):
-                    stack.append(obj_d)
-                for cls_m in t.__mro__:
-                    sl = cls_m.__dict__.get("__slots__")
-                    if not sl:
-                        continue
-                    sl_names = (sl,) if isinstance(sl, str) else sl
-                    for sname in sl_names:
-                        if sname in ("__dict__", "__weakref__"):
-                            continue
-                        try:
-                            sval = object.__getattribute__(obj, sname)
-                        except AttributeError:
-                            h.update(b"U")
-                        else:
-                            stack.append(sval)
-                            stack.append(sname)
+                _push_instance_state(obj, t, stack)
     return h.hexdigest()
 
 
@@ -1507,6 +1532,7 @@ class LocalSQLiteWorld:
                 int(self.conn.execute("PRAGMA temp_store").fetchone()[0]),
                 int(self.conn.execute("PRAGMA writable_schema").fetchone()[0]),
                 self._canon_sql_val(self.conn.execute("PRAGMA encoding").fetchone()[0]),
+                int(self.conn.execute("SELECT ('a' LIKE 'A')").fetchone()[0]),
                 self._canon_sql_val(last_rowid),
                 self._canon_sql_val(last_changes),
             ]
@@ -2876,8 +2902,16 @@ class IsolatedAppWorldPool:
                 if on_callback_timeout is not None:
                     arm_deadline = getattr(on_callback_timeout, "arm_turn_deadline", None)
                     if callable(arm_deadline):
+                        now_p = time.perf_counter()
+                        now_c = self._clock()
+                        perf_dl = turn_deadline if self._clock is time.perf_counter else (now_p + max(0.0, turn_deadline - now_c))
                         try:
-                            arm_deadline(turn_deadline, self._clock)
+                            arm_deadline(turn_deadline, self._clock, perf_dl)
+                        except TypeError:
+                            try:
+                                arm_deadline(turn_deadline, self._clock)
+                            except Exception:
+                                pass
                         except Exception:
                             pass
 
@@ -2903,6 +2937,15 @@ class IsolatedAppWorldPool:
                             except Exception:
                                 pass
                     still_running = cb_thread.is_alive()
+                    if still_running:
+                        # Atomically publish the timed-out callback into BOTH process-wide AND local
+                        # registries under _PROCESS_CB_LOCK BEFORE running bounded cancel hooks so another
+                        # pool can NEVER observe local_pending=1 while global_pending=0!
+                        cb_entry = (cb_thread, experiment_name, task_id, self._clock())
+                        with self._lock:
+                            with _PROCESS_CB_LOCK:
+                                _PROCESS_OUTSTANDING_CALLBACKS.append(cb_entry)
+                                self._outstanding_callbacks.append(cb_entry)
                     if still_running and on_callback_timeout is not None:
                         # Bound cancellation hook on a daemon thread so a blocking cancel_active()
                         # can NEVER prevent the timeout receipt from returning promptly on deadline!
@@ -2918,15 +2961,11 @@ class IsolatedAppWorldPool:
                         if cancel_thr.is_alive():
                             cancel_entry = (cancel_thr, experiment_name, task_id, self._clock())
                             with self._lock:
-                                self._outstanding_callbacks.append(cancel_entry)
-                            _register_process_outstanding_callback(cancel_entry)
+                                with _PROCESS_CB_LOCK:
+                                    _PROCESS_OUTSTANDING_CALLBACKS.append(cancel_entry)
+                                    self._outstanding_callbacks.append(cancel_entry)
                         cb_thread.join(timeout=0.005)
                         still_running = cb_thread.is_alive()
-                    if still_running:
-                        cb_entry = (cb_thread, experiment_name, task_id, self._clock())
-                        with self._lock:
-                            self._outstanding_callbacks.append(cb_entry)
-                        _register_process_outstanding_callback(cb_entry)
                     return WorldEvalResult(
                         task_id, experiment_name, "timeout", None, None, "", "none",
                         attempted, completed, tuple(rec_errors), True,

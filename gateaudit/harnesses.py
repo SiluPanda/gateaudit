@@ -15,14 +15,21 @@ Four explicitly distinct harnesses sharing identical protected system/task promp
 from __future__ import annotations
 
 from dataclasses import asdict, dataclass, replace
+import functools
 import hashlib
+import itertools
 import json
 import math
+import operator
 import threading
 import time
 from typing import Any, Callable, Dict, List, Mapping, Optional, Protocol, Sequence, Tuple
 
 from gateaudit.certifier import _materialize_binary_matrix, exact_winner
+
+
+class _TurnDispatchCancelled(Exception):
+    """Internal control-flow signal raised when a turn deadline/gate closes right before summarizer dispatch."""
 
 
 PINNED_QWEN3_REVISION = "b968826d9c46dd6066d109eabc6255188de91218"
@@ -542,10 +549,13 @@ class HarnessContextBuilder:
         self.total_summarizer_min_sent_prompt_tokens: int = 0
         self.total_summarizer_prompt_tokens: Optional[int] = 0
         self.total_summarizer_completion_tokens: Optional[int] = 0
+        self.completed_summarizer_prompt_tokens: int = 0
+        self.completed_summarizer_completion_tokens: int = 0
         self.total_summarizer_wall_ms: float = 0.0
         self.total_summarizer_observed_wall_ms: float = 0.0
         self.total_summarizer_reported_wall_ms: float = 0.0
         self._active_summarizer_started_ts: Optional[float] = None
+        self._dispatch_gate: Optional[Tuple[Any, ...]] = None
 
     def summarizer_usage_snapshot(self) -> Dict[str, Any]:
         """Thread-safe snapshot of summarizer call accounting (including any in-flight call)."""
@@ -570,8 +580,8 @@ class HarnessContextBuilder:
                 "min_sent_prompt_tokens": self.total_summarizer_min_sent_prompt_tokens,
                 "prompt_tokens": None if unknown else self.total_summarizer_prompt_tokens,
                 "completion_tokens": None if unknown else self.total_summarizer_completion_tokens,
-                "completed_prompt_tokens": self.total_summarizer_prompt_tokens,
-                "completed_completion_tokens": self.total_summarizer_completion_tokens,
+                "completed_prompt_tokens": self.completed_summarizer_prompt_tokens,
+                "completed_completion_tokens": self.completed_summarizer_completion_tokens,
                 "wall_ms": self.total_summarizer_wall_ms + in_flight_ms,
                 "observed_wall_ms": self.total_summarizer_observed_wall_ms + in_flight_ms,
                 "reported_wall_ms": self.total_summarizer_reported_wall_ms,
@@ -729,26 +739,108 @@ class HarnessContextBuilder:
                     return rp
 
                 # Account for the summarizer call BEFORE dispatch so exceptions/timeouts NEVER hide
-                # an issued request or silently record zero usage!
-                t_sum0 = time.perf_counter()
-                with self._summ_lock:
-                    self.total_summarizer_calls += 1
-                    self.total_summarizer_calls_issued += 1
-                    self.total_summarizer_min_sent_prompt_tokens += rendered_req_tokens
-                    self._active_summarizer_started_ts = t_sum0
-                try:
-                    s_out = self.summarizer(PINNED_SUMMARIZER_PROMPT, self.task_instruction, tuple(bounded_turns))
-                except BaseException:
-                    elapsed_sum_ms = (time.perf_counter() - t_sum0) * 1000.0
+                # an issued request or silently record zero usage! When an interactive turn gate is
+                # attached, check cancellation + shared monotonic/perf_counter deadlines atomically
+                # right before accounting & invoking `self.summarizer(...)` so late summarizer calls
+                # cannot fire after turn timeout / gate closure!
+                gate = self._dispatch_gate
+                if gate is not None:
+                    cb_cancelled_box, turn_deadline_box, clock_fn_box, perf_deadline_box, sum_slots = gate
+                    cur_deadline = turn_deadline_box[0]
+                    cur_clock = clock_fn_box[0]
+                    cur_perf_deadline = perf_deadline_box[0]
+                    if (
+                        cb_cancelled_box[0]
+                        or cur_clock() >= cur_deadline
+                        or time.perf_counter() >= cur_perf_deadline
+                    ):
+                        raise _TurnDispatchCancelled()
+                    t_sum0_box: List[Optional[float]] = [None]
+
+                    def _begin_sum_accounting() -> None:
+                        t_now = time.perf_counter()
+                        t_sum0_box[0] = t_now
+                        with self._summ_lock:
+                            self.total_summarizer_calls += 1
+                            self.total_summarizer_calls_issued += 1
+                            self.total_summarizer_min_sent_prompt_tokens += rendered_req_tokens
+                            self._active_summarizer_started_ts = t_now
+
+                    sum_pack = (
+                        _begin_sum_accounting,
+                        functools.partial(
+                            self.summarizer,
+                            PINNED_SUMMARIZER_PROMPT,
+                            self.task_instruction,
+                            tuple(bounded_turns),
+                        ),
+                    )
+                    sum_slots[:] = [sum_pack]
+                    if (
+                        cb_cancelled_box[0]
+                        or cur_clock() >= cur_deadline
+                        or time.perf_counter() >= cur_perf_deadline
+                    ):
+                        sum_slots.clear()
+                        raise _TurnDispatchCancelled()
+                    try:
+                        sum_stream = itertools.chain.from_iterable(
+                            map(
+                                operator.itemgetter(3),
+                                zip(
+                                    sum_slots,
+                                    itertools.takewhile(
+                                        functools.partial(operator.gt, cur_deadline),
+                                        map(operator.call, (cur_clock,)),
+                                    ),
+                                    itertools.takewhile(
+                                        functools.partial(operator.gt, cur_perf_deadline),
+                                        map(operator.call, (time.perf_counter,)),
+                                    ),
+                                    sum_slots,
+                                ),
+                            )
+                        )
+                        sum_res = tuple(map(operator.call, sum_stream))
+                        sum_slots.clear()
+                    except BaseException:
+                        sum_slots.clear()
+                        if t_sum0_box[0] is not None:
+                            elapsed_sum_ms = (time.perf_counter() - t_sum0_box[0]) * 1000.0
+                            with self._summ_lock:
+                                self.total_summarizer_calls_failed += 1
+                                self.total_summarizer_wall_ms += elapsed_sum_ms
+                                self.total_summarizer_observed_wall_ms += elapsed_sum_ms
+                                self._active_summarizer_started_ts = None
+                                self.has_unknown_summarizer_usage = True
+                                self.total_summarizer_prompt_tokens = None
+                                self.total_summarizer_completion_tokens = None
+                        raise
+                    if not sum_res:
+                        raise _TurnDispatchCancelled()
+                    assert t_sum0_box[0] is not None
+                    t_sum0 = t_sum0_box[0]
+                    s_out = sum_res[1]
+                else:
+                    t_sum0 = time.perf_counter()
                     with self._summ_lock:
-                        self.total_summarizer_calls_failed += 1
-                        self.total_summarizer_wall_ms += elapsed_sum_ms
-                        self.total_summarizer_observed_wall_ms += elapsed_sum_ms
-                        self._active_summarizer_started_ts = None
-                        self.has_unknown_summarizer_usage = True
-                        self.total_summarizer_prompt_tokens = None
-                        self.total_summarizer_completion_tokens = None
-                    raise
+                        self.total_summarizer_calls += 1
+                        self.total_summarizer_calls_issued += 1
+                        self.total_summarizer_min_sent_prompt_tokens += rendered_req_tokens
+                        self._active_summarizer_started_ts = t_sum0
+                    try:
+                        s_out = self.summarizer(PINNED_SUMMARIZER_PROMPT, self.task_instruction, tuple(bounded_turns))
+                    except BaseException:
+                        elapsed_sum_ms = (time.perf_counter() - t_sum0) * 1000.0
+                        with self._summ_lock:
+                            self.total_summarizer_calls_failed += 1
+                            self.total_summarizer_wall_ms += elapsed_sum_ms
+                            self.total_summarizer_observed_wall_ms += elapsed_sum_ms
+                            self._active_summarizer_started_ts = None
+                            self.has_unknown_summarizer_usage = True
+                            self.total_summarizer_prompt_tokens = None
+                            self.total_summarizer_completion_tokens = None
+                        raise
 
                 elapsed_sum_ms = (time.perf_counter() - t_sum0) * 1000.0
                 if not isinstance(s_out, SummarizerOutput):
@@ -817,6 +909,8 @@ class HarnessContextBuilder:
 
                 with self._summ_lock:
                     self.total_summarizer_calls_completed += 1
+                    self.completed_summarizer_prompt_tokens += s_out.prompt_tokens
+                    self.completed_summarizer_completion_tokens += s_out.completion_tokens
                     if self.total_summarizer_prompt_tokens is not None:
                         self.total_summarizer_prompt_tokens += s_out.prompt_tokens
                     if self.total_summarizer_completion_tokens is not None:

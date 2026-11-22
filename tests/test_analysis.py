@@ -1063,3 +1063,19 @@ def test_s1_r9_mixture_binding_cross_arm_intervention_pairing_and_sub_ulp_ni():
             xx,
             cohort_family_digests={cid: SHA_DUMMY for cid in set(xx.row_wins_cohort_ids) | set(xx.atom_wins_cohort_ids)},
         )
+
+    # 24. S1-R30 M8 regression: BestFixedComparisonResult rejects zero float denominator when exact receipts are absent!
+    bf_r30_ok = evaluate_policy_vs_best_fixed(
+        ("a", "b"), {"a": 75, "b": 75}, {"fixed": {"a": 160, "b": 160}}, {"a": Fr(1, 2), "b": Fr(1, 2)}, n_bootstrap=100,
+    )
+    with pytest.raises(ValueError, match="zero float mixture cost"):
+        dataclasses.replace(
+            bf_r30_ok,
+            best_fixed_mixture_cost=0,
+            fixed_arm_mixture_costs={"fixed": 0},
+            prospective_mixture_cost_exact=None,
+            best_fixed_mixture_cost_exact=None,
+            fixed_arm_mixture_costs_exact=None,
+            per_arm_point_ratio_exact=None,
+            per_arm_simultaneous_ci_exact=None,
+        )

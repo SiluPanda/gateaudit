@@ -48,6 +48,7 @@ from gateaudit.harnesses import (
     HarnessConfig,
     HarnessContextBuilder,
     SummarizerFn,
+    _TurnDispatchCancelled,
     compute_harness_roster_sha256,
 )
 
@@ -489,27 +490,42 @@ def _run_subgroup_tree(
     cb_cancelled = threading.Event()
     cb_cancelled_box: List[bool] = [False]
     turn_deadline_box: List[float] = [math.inf]
+    perf_deadline_box: List[float] = [math.inf]
     clock_fn_box: List[Callable[[], float]] = [time.perf_counter]
     dispatch_slots: List[Tuple[Callable[[], Any], ...]] = []
+    sum_dispatch_slots: List[Tuple[Callable[[], Any], ...]] = []
+    sum_gate_tuple = (cb_cancelled_box, turn_deadline_box, clock_fn_box, perf_deadline_box, sum_dispatch_slots)
 
-    def _arm_turn_deadline(deadline_ts: float, clock_fn: Callable[[], float]) -> None:
+    def _arm_turn_deadline(
+        deadline_ts: float,
+        clock_fn: Callable[[], float],
+        perf_deadline_ts: Optional[float] = None,
+    ) -> None:
         if not cb_cancelled_box[0]:
             clock_fn_box[0] = clock_fn
             turn_deadline_box[0] = deadline_ts
+            if perf_deadline_ts is not None:
+                perf_deadline_box[0] = perf_deadline_ts
+            elif clock_fn is time.perf_counter:
+                perf_deadline_box[0] = deadline_ts
+            else:
+                now_p = time.perf_counter()
+                now_c = clock_fn()
+                perf_deadline_box[0] = now_p + max(0.0, deadline_ts - now_c)
 
     def _cancel_dispatch_gate() -> None:
         # Shared-deadline + Dekker/Peterson cancellation barrier paired with step_cb's pure-C dispatch loop:
         #   - Controller enforces `clock() >= turn_deadline` BEFORE entering the timeout branch AND calls
         #     _cancel_dispatch_gate() synchronously.
-        #   - step_cb checks BOTH `dispatch_slots` AND `turn_deadline > clock()` inside ONE uninterrupted
-        #     C `tuple(map(operator.call, chain.from_iterable(map(itemgetter(0), zip(dispatch_slots, takewhile(...))))))`
-        #     sequence right before accounting + entering llm.generate_from_token_ids!
-        # By clock monotonicity (t_enter < turn_deadline <= t_timeout_decision), NO generation can start
-        # after the controller decides timeout even if paused between timeout decision and close_gate()!
+        #   - step_cb and HarnessContextBuilder check `dispatch_slots`, `turn_deadline > clock()`,
+        #     `perf_deadline > time.perf_counter()` (pure C, unpreemptible even for Python wrapper clocks!),
+        #     and post-clock `dispatch_slots` inside ONE uninterrupted C `tuple(map(operator.call, ...))`!
         cb_cancelled_box[0] = True
         turn_deadline_box[0] = -math.inf
+        perf_deadline_box[0] = -math.inf
         cb_cancelled.set()
         dispatch_slots.clear()
+        sum_dispatch_slots.clear()
 
     last_asst = [""]
     last_action = [""]
@@ -564,10 +580,17 @@ def _run_subgroup_tree(
         # 3. Live lockstep step: prepare next prompt for every harness in active_group (idempotently cached!)
         rps: Dict[str, Any] = {}
         for h in active_group:
-            if cb_cancelled.is_set():
+            if cb_cancelled_box[0] or cb_cancelled.is_set():
                 return None
-            rps[h.name] = builders[h.name].build_next_prompt()
-        if cb_cancelled.is_set():
+            b_h = builders[h.name]
+            b_h._dispatch_gate = sum_gate_tuple
+            try:
+                rps[h.name] = b_h.build_next_prompt()
+            except _TurnDispatchCancelled:
+                return None
+            finally:
+                b_h._dispatch_gate = None
+        if cb_cancelled_box[0] or cb_cancelled.is_set():
             return None
 
         # Partition active_group into exact equivalence buckets by (is_terminal, terminal_reason, token_ids, decode_cfg)
@@ -652,27 +675,30 @@ def _run_subgroup_tree(
             functools.partial(group_prompt_counts.append, prompt_len),
             functools.partial(gen_fn, **gen_kwargs),
         )
-        # (S1) Arm dispatch slot, (S2) check cancellation & shared turn deadline, then (S3) execute
-        # pure-C 3-way zip(dispatch_slots, takewhile(deadline > clock()), dispatch_slots) + accounting + gen_fn!
-        # Checking `dispatch_slots` in pure C BOTH BEFORE and STRICTLY AFTER `cur_clock()` returns ensures
-        # zero Python bytecode between `cur_clock()` return and `listiter_next(dispatch_slots)`, so even an
-        # injectable Python clock wrapper preempted right after sampling time sees the cleared slot after
-        # controller `close_gate()` and invokes ZERO backend calls!
+        # (S1) Arm dispatch slot, (S2) check cancellation & shared turn/perf deadlines, then (S3) execute
+        # pure-C 4-way zip(dispatch_slots, takewhile(deadline > clock()), takewhile(perf_deadline > perf_counter()),
+        # dispatch_slots) + accounting + gen_fn! Checking C `time.perf_counter()` AND `dispatch_slots` STRICTLY
+        # AFTER `cur_clock()` returns closes BOTH post-close AND pre-close preemption even for Python wrapper clocks!
         cur_deadline = turn_deadline_box[0]
+        cur_perf_deadline = perf_deadline_box[0]
         cur_clock = clock_fn_box[0]
         dispatch_slots[:] = [dispatch_pack]
-        if cb_cancelled_box[0] or cur_clock() >= cur_deadline:
+        if cb_cancelled_box[0] or cur_clock() >= cur_deadline or time.perf_counter() >= cur_perf_deadline:
             dispatch_slots.clear()
             return None
         try:
             gate_stream = itertools.chain.from_iterable(
                 map(
-                    operator.itemgetter(2),
+                    operator.itemgetter(3),
                     zip(
                         dispatch_slots,
                         itertools.takewhile(
                             functools.partial(operator.gt, cur_deadline),
                             map(operator.call, (cur_clock,)),
+                        ),
+                        itertools.takewhile(
+                            functools.partial(operator.gt, cur_perf_deadline),
+                            map(operator.call, (time.perf_counter,)),
                         ),
                         dispatch_slots,
                     ),

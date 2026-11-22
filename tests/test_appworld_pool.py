@@ -917,3 +917,52 @@ def test_m3_3_m3_4_m3_7_parallel_isolation_timeout_error_accounting_and_transcri
         assert q29.get("err") == "PoolUnavailableError" and "res" not in q29
         rel_cb29.set()
         pa29.drain_outstanding_callbacks(2.0)
+
+    # S1-R30 M3 regressions:
+    #   a) Write-only PRAGMA case_sensitive_like observed via SELECT ('a' LIKE 'A') distinguishes full digests!
+    with tempfile.TemporaryDirectory(dir="/tmp") as td30:
+        tp30 = pathlib.Path(td30)
+        w_l0 = LocalSQLiteWorld("dev_fam_000_1", "r30_l0", tp30 / "f", tp30 / "w")
+        try:
+            w_l0.conn.execute("PRAGMA case_sensitive_like=0")
+            d_l0, k_l0 = w_l0.state_digest_with_kind()
+        finally:
+            w_l0.close()
+        w_l1 = LocalSQLiteWorld("dev_fam_000_1", "r30_l1", tp30 / "f", tp30 / "w")
+        try:
+            w_l1.conn.execute("PRAGMA case_sensitive_like=1")
+            d_l1, k_l1 = w_l1.state_digest_with_kind()
+        finally:
+            w_l1.close()
+        assert k_l0 == k_l1 == LOCAL_STATE_DIGEST_VERSION and d_l0 != d_l1
+
+    #   b) Dict-subclass attribute, private name-mangled __slots__, and immutable string alias mutations downgrade & respawn!
+    with IsolatedAppWorldPool(num_workers=1, backend="local_sqlite") as p_r30:
+        # Install a module-level fixture inside worker's gateaudit.appworld_pool for clean baseline -> mutate test
+        # Use existing module objects + verify dict-subclass/private-slot/alias in _deep_process_globals_digest directly!
+        import gateaudit.appworld_pool as _ap30
+        class _DictSub30(dict):
+            pass
+        class _PrivSlot30:
+            __slots__ = ("__secret",)
+            def __init__(self):
+                self.__secret = 0
+        _ap30._r30_box = _DictSub30()
+        _ap30._r30_box.mark = 0
+        _ap30._r30_slot = _PrivSlot30()
+        _tok30 = "needle-" * 31
+        _ap30._r30_alias = [_tok30, _tok30]
+        try:
+            bl30 = _ap30._deep_process_globals_digest(include_main=False)
+            assert bl30 == _ap30._deep_process_globals_digest(include_main=False)
+            _ap30._r30_box.mark = 123
+            assert _ap30._deep_process_globals_digest(include_main=False) != bl30
+            _ap30._r30_box.mark = 0
+            _ap30._r30_slot._PrivSlot30__secret = 99
+            assert _ap30._deep_process_globals_digest(include_main=False) != bl30
+            _ap30._r30_slot._PrivSlot30__secret = 0
+            _ap30._r30_alias[1] = ("X" + _ap30._r30_alias[1])[1:]
+            assert _ap30._r30_alias[0] == _ap30._r30_alias[1] and _ap30._r30_alias[0] is not _ap30._r30_alias[1]
+            assert _ap30._deep_process_globals_digest(include_main=False) != bl30
+        finally:
+            del _ap30._r30_box, _ap30._r30_slot, _ap30._r30_alias

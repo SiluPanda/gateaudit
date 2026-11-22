@@ -599,6 +599,14 @@ def test_m2_4_evaluate_fixed_budget_curve_immutable_and_validates():
                 zero_denom_fallbacks=0, is_external_adaptation=False, seed=s, n_tasks=2,
             ),
         )
+    # S1-R30 M2 regressions: UCB-E wave-block pull counts (no saturation spillover) & large M=2 Linear Diophantine!
+    for bad_ucbe_args in (
+        ("UCB-E", 0, 32, 22, 2, 16, 32, 32, (0.125, 0.125, 0.125, 0.125), False, 0, 41, 57),
+        ("UCB-E", 0, 4, 3, 2, 2, 4, 4, (0.5, 0.5), False, 0, 12, 5),
+        ("UCB-E", 0, 5001, 4000, 5001, 1, 5001, 5001, (1 / 1100, 1 / 1301), False, 0, 12, 5000),
+    ):
+        with pytest.raises(ValueError, match="not jointly realizable"):
+            FixedBudgetResult(*bad_ucbe_args)
     for m_p, ext_p, fb_p in (("PULSE-ext", True, 2), ("Native-PULSE-adapted", False, 0)):
         with pytest.raises(ValueError, match="exact binary mean"):
             FixedBudgetResult(

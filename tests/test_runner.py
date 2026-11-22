@@ -1160,3 +1160,25 @@ def test_s1_r9_runner_entropy_protected_challenge_phase2_auth_hex_and_full_censu
         assert verify_record_route_commit(rec_r3) is True
     with pytest.raises(ValueError, match="p1_wave1_positive_units"):
         replace(rec_rp9, p1_wave1_positive_units=3)
+
+    # S1-R30 M7 regression: multi-wave non-completion row actions require paid_cells >= fw_cells + 2*(paid_tasks - fw_rows)!
+    dev_57 = make_synthetic_appworld_split("dev")
+    mat_57 = [(1, 0, 0, 0)] * 57
+    for arm_r30 in ("fixed_lazy_row", "fixed_row_poll"):
+        rec_r30 = run_sealed_cohort_policy(
+            f"dev_r30_{arm_r30}", dev_57, 4, [0, 1, 2, 3], "A_same_oracle_deterministic", arm_r30,
+            SimulatedServingBackend(mat_57, mat_57, cm),
+            harness_roster_sha256=ROSTER_SHA, b_cells=16, audit_seed_provider=lambda _: 1,
+        )
+        assert rec_r30.paid_tasks == 8 and rec_r30.paid_cells == 32 and rec_r30.used_completion is False
+        with pytest.raises(ValueError, match="row floor"):
+            replace(rec_r30, paid_cells=17)
+        with pytest.raises(ValueError, match="row floor"):
+            replace(rec_r30, paid_cells=23)
+    rec_m2_r30 = run_sealed_cohort_policy(
+        "dev_r30_m2", dev_c[:6], 2, [0, 1], "A_same_oracle_deterministic", "fixed_lazy_row",
+        SimulatedServingBackend([(1, 0)] * 6, [(1, 0)] * 6, cm),
+        harness_roster_sha256=ROSTER_SHA, b_cells=2, audit_seed_provider=lambda _: 17,
+    )
+    with pytest.raises(ValueError, match="row floor"):
+        replace(rec_m2_r30, paid_cells=7, paid_tasks=4, paid_waves=4, max_executed_batch=2)

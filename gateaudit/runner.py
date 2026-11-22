@@ -981,16 +981,21 @@ class SealedCohortRecord:
         if self.final_action == "row_poll":
             fw_rows = min(self.n_tasks, self.b_cells // self.n_candidates)
             fw_cells = fw_rows * self.n_candidates
+            # Wave 1 opens fw_rows full rows of M cells; every additional non-completion row opens >= 2
+            # surviving candidates (and >= 1 cell even under chunked survivor completion)!
+            extra_rows = max(0, self.paid_tasks - fw_rows)
+            min_total_row_cells = fw_cells + (extra_rows if self.used_completion else 2 * extra_rows)
             if (
                 self.paid_tasks < fw_rows
-                or self.paid_cells < fw_cells
+                or self.paid_cells < min_total_row_cells
                 or self.max_executed_batch < fw_cells
                 or (self.paid_waves == 1 and (self.paid_tasks != fw_rows or self.paid_cells != fw_cells or self.max_executed_batch != fw_cells))
             ):
                 raise ValueError(
-                    f"Impossible SealedCohortRecord wave-1 floor for final_action='row_poll' "
-                    f"(N={self.n_tasks}, M={self.n_candidates}, b_cells={self.b_cells}): Wave 1 buys "
-                    f"{fw_rows} rows ({fw_cells} cells), got paid_tasks={self.paid_tasks}, "
+                    f"Impossible SealedCohortRecord wave-1 floor / row floor for final_action='row_poll' "
+                    f"(N={self.n_tasks}, M={self.n_candidates}, b_cells={self.b_cells}, used_completion={self.used_completion}): "
+                    f"Wave 1 buys {fw_rows} rows ({fw_cells} cells) and {extra_rows} additional row(s) require "
+                    f"paid_cells >= {min_total_row_cells}, got paid_tasks={self.paid_tasks}, "
                     f"paid_cells={self.paid_cells}, paid_waves={self.paid_waves}, max_executed_batch={self.max_executed_batch}."
                 )
         elif self.final_action == "cell_poll":
@@ -1012,18 +1017,21 @@ class SealedCohortRecord:
             assert self.p1_wave1_positive_units is not None
             fw_rows = min(self.p1_wave1_positive_units, self.b_cells // self.n_candidates)
             fw_cells = fw_rows * self.n_candidates
+            extra_rows = max(0, self.paid_tasks - fw_rows)
+            min_total_row_cells = fw_cells + (extra_rows if self.used_completion else 2 * extra_rows)
             if (
                 self.paid_tasks < fw_rows
-                or self.paid_cells < fw_cells
+                or self.paid_cells < min_total_row_cells
                 or self.max_executed_batch < fw_cells
                 or (self.paid_waves == 1 and (self.paid_tasks != fw_rows or self.paid_cells != fw_cells or self.max_executed_batch != fw_cells))
             ):
                 raise ValueError(
-                    f"Impossible SealedCohortRecord wave-1 floor for final_action='lazy_row' "
+                    f"Impossible SealedCohortRecord wave-1 floor / row floor for final_action='lazy_row' "
                     f"(N={self.n_tasks}, M={self.n_candidates}, b_cells={self.b_cells}, "
-                    f"p1_pos_rows={self.p1_wave1_positive_units}): Wave 1 buys {fw_rows} rows ({fw_cells} cells), "
-                    f"got paid_tasks={self.paid_tasks}, paid_cells={self.paid_cells}, "
-                    f"paid_waves={self.paid_waves}, max_executed_batch={self.max_executed_batch}."
+                    f"p1_pos_rows={self.p1_wave1_positive_units}, used_completion={self.used_completion}): "
+                    f"Wave 1 buys {fw_rows} rows ({fw_cells} cells) and {extra_rows} additional row(s) require "
+                    f"paid_cells >= {min_total_row_cells}, got paid_tasks={self.paid_tasks}, "
+                    f"paid_cells={self.paid_cells}, paid_waves={self.paid_waves}, max_executed_batch={self.max_executed_batch}."
                 )
         elif self.final_action == "atomic_cell":
             assert self.p1_wave1_positive_units is not None
