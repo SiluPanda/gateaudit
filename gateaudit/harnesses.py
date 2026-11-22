@@ -6,8 +6,8 @@ and P1 proxy separation diagnostics.
 Four explicitly distinct harnesses sharing identical protected system/task prompts & decoding:
   - C0 (full_history):           Appends all turns verbatim; terminates cleanly on context overflow.
   - C1 (sliding_window):         Retains protected prefix + last K_w complete (assistant, tool) turns.
-  - C2 (observation_masking):    Retains full assistant actions/thoughts; compression-preserving masking
-                                 replaces tool outputs older than K_o turns ONLY when strictly shorter in tokens.
+  - C2 (observation_masking):    Retains full assistant actions/thoughts; masks all tool outputs older
+                                 than K_o turns with exact UTF-8 byte-count and line-count placeholders.
   - C3 (working_memory_compact): Triggers pinned LLM summarizer (receiving protected task context +
                                  bounded older turns) when prompt exceeds tau_c tokens, caching the step
                                  prompt & compaction_event_id idempotently and billing strict token/ms usage.
@@ -409,10 +409,11 @@ class RenderedPrompt:
 
 
 def _mask_observation(step_index: int, output: str) -> str:
-    chars = len(output)
+    raw = output.encode("utf-8")
+    n_bytes = len(raw)
     lines = output.count("\n") + (1 if output else 0)
-    sha8 = hashlib.sha256(output.encode("utf-8")).hexdigest()[:8]
-    return f"[OBSERVATION_MASKED step={step_index} chars={chars} lines={lines} sha8={sha8}]"
+    sha8 = hashlib.sha256(raw).hexdigest()[:8]
+    return f"[OBSERVATION_MASKED step={step_index} bytes={n_bytes} lines={lines} sha8={sha8}]"
 
 
 def format_summarizer_messages(
@@ -584,22 +585,14 @@ class HarnessContextBuilder:
             msgs = self._build_raw_messages(self._turns)
             cutoff = len(self._turns) - self.config.mask_keep_recent
             if cutoff > 0:
-                # Compare FULL rendered token counts (accounting for BPE boundary merges!) before
-                # accepting each candidate mask replacement.
-                _, cur_toks = self._render_strict(msgs)
-                cur_len = len(cur_toks)
+                # Frozen C2 spec (docs/paper_spec_decaudit.md §4.2): unconditionally mask all
+                # tool outputs older than K_o recent turns with exact UTF-8 byte/line-count placeholders.
                 prefix_offset = len(self._protected_prefix())
                 for idx in range(cutoff):
                     t = self._turns[idx]
                     tool_msg_pos = prefix_offset + 2 * idx + 1
-                    masked = _mask_observation(t.step_index, t.tool_output)
-                    cand_msgs = list(msgs)
-                    cand_msgs[tool_msg_pos] = ("tool", masked)
-                    _, cand_toks = self._render_strict(cand_msgs)
-                    if len(cand_toks) < cur_len:
-                        msgs = cand_msgs
-                        cur_len = len(cand_toks)
-                        intervention_active = True
+                    msgs[tool_msg_pos] = ("tool", _mask_observation(t.step_index, t.tool_output))
+                intervention_active = True
         elif strat == "working_memory":
             assert self.summarizer is not None
             active_turns = self._turns[self._compacted_count :]

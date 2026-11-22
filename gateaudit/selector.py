@@ -160,16 +160,31 @@ class ServingCostModel:
         paid_tasks: int | float | Fr,
         cache_residency: Any,
         rollout_multiplier: int | float | Fr = 1.0,
+        opened_task_indices: Optional[Sequence[int]] = None,
+        per_task_cold_setup_ms: Optional[Sequence[Any]] = None,
+        per_task_residency: Optional[Sequence[Any]] = None,
     ) -> Fr:
         """
         Exact-Fraction wave-occupancy-aware latency: each non-empty wave of size k >= 1 consumes
         `max(1, k / batch_concurrency_factor)` sequential cell slots.
+        When `opened_task_indices` and per-task cold setup or residency vectors are supplied, prices
+        each opened task `i` individually as `(1 - r_i) * cold_setup_i + private_reset_ms`.
         """
         if isinstance(wave_sizes, (str, bytes)):
             raise ValueError("wave_sizes must be a sequence of positive strict ints.")
         tasks_fr = _validate_exact_nonneg_fr(paid_tasks, "paid_tasks")
         rm_fr = _validate_exact_nonneg_fr(rollout_multiplier, "rollout_multiplier")
-        p_eff = self._effective_task_open_exact(cache_residency)
+        res_default = _validate_exact_unit_fr(cache_residency, "cache_residency")
+        if opened_task_indices is not None and (per_task_cold_setup_ms is not None or per_task_residency is not None):
+            reset_fr = Fr(self.private_reset_ms)
+            cold_default = Fr(self.cold_task_setup_ms)
+            open_cost = Fr(0)
+            for idx in opened_task_indices:
+                r_i = _validate_exact_unit_fr(per_task_residency[idx], f"per_task_residency[{idx}]") if per_task_residency is not None else res_default
+                c_i = _validate_exact_nonneg_fr(per_task_cold_setup_ms[idx], f"per_task_cold_setup_ms[{idx}]") if per_task_cold_setup_ms is not None else cold_default
+                open_cost += (Fr(1) - r_i) * c_i + reset_fr
+        else:
+            open_cost = tasks_fr * self._effective_task_open_exact(res_default)
         conc_fr = Fr(self.batch_concurrency_factor)
         eff_slots = Fr(0)
         n_waves = 0
@@ -180,7 +195,7 @@ class ServingCostModel:
             ratio = Fr(sz) / conc_fr
             eff_slots += ratio if ratio > Fr(1) else Fr(1)
         return (
-            tasks_fr * p_eff
+            open_cost
             + eff_slots * Fr(self.marginal_cell_ms) * rm_fr
             + Fr(n_waves) * Fr(self.wave_barrier_ms)
         )
@@ -215,7 +230,13 @@ class ServingCostModel:
         return _fraction_to_finite_float(total, "predict_audit_wall_ms")
 
     def predict_full_forked_wall_exact(
-        self, N: int, M: int, b_cells: int, cache_residency: float
+        self,
+        N: int,
+        M: int,
+        b_cells: int,
+        cache_residency: Any,
+        per_task_cold_setup_ms: Optional[Sequence[Any]] = None,
+        per_task_residency: Optional[Sequence[Any]] = None,
     ) -> Fr:
         """
         Exact-Fraction full-cohort latency using the EXACT SAME wave-occupancy pricer as
@@ -223,7 +244,17 @@ class ServingCostModel:
         """
         if not _is_strict_int(N) or N < 1 or not _is_strict_int(M) or M < 2 or not _is_strict_int(b_cells) or b_cells < 1:
             raise ValueError(f"Invalid dimensions N={N!r}, M={M!r}, b_cells={b_cells!r}.")
-        p_eff = self._effective_task_open_exact(cache_residency)
+        res_default = _validate_exact_unit_fr(cache_residency, "cache_residency")
+        if per_task_cold_setup_ms is not None or per_task_residency is not None:
+            reset_fr = Fr(self.private_reset_ms)
+            cold_default = Fr(self.cold_task_setup_ms)
+            open_cost = Fr(0)
+            for idx in range(N):
+                r_i = _validate_exact_unit_fr(per_task_residency[idx], f"per_task_residency[{idx}]") if per_task_residency is not None else res_default
+                c_i = _validate_exact_nonneg_fr(per_task_cold_setup_ms[idx], f"per_task_cold_setup_ms[{idx}]") if per_task_cold_setup_ms is not None else cold_default
+                open_cost += (Fr(1) - r_i) * c_i + reset_fr
+        else:
+            open_cost = Fr(N) * self._effective_task_open_exact(res_default)
         conc_fr = Fr(self.batch_concurrency_factor)
         q, rem = divmod(N * M, b_cells)
         full_slot = Fr(b_cells) / conc_fr
@@ -238,7 +269,7 @@ class ServingCostModel:
             eff_slots += rem_slot
             n_waves += 1
         return (
-            Fr(N) * (p_eff + Fr(self.fork_replay_ms_per_task))
+            open_cost + Fr(N) * Fr(self.fork_replay_ms_per_task)
             + eff_slots * Fr(self.marginal_cell_ms) * Fr(self.fork_discount_factor)
             + Fr(n_waves) * Fr(self.wave_barrier_ms)
         )
@@ -642,7 +673,7 @@ class ProspectiveSelectorModel:
             raise ValueError("transition_model must be ConditionalBitTransitionModel.")
         if not isinstance(self.cost_model, ServingCostModel):
             raise ValueError("cost_model must be ServingCostModel.")
-        _validate_unit_interval(self.stage0_full_tie_margin, "stage0_full_tie_margin")
+        _validate_exact_unit_fr(self.stage0_full_tie_margin, "stage0_full_tie_margin")
 
     @property
     def model_fingerprint_sha256(self) -> str:
@@ -708,15 +739,18 @@ def _run_certified_and_track_waves(
     b_cells: int,
     eta: Fr,
     seed: int,
-) -> Tuple[int, int, Tuple[int, ...]]:
-    """Run certified engine on synthetic matrix, recording exact realized wave sizes for occupancy pricing."""
+) -> Tuple[int, int, Tuple[int, ...], Tuple[int, ...]]:
+    """Run certified engine on synthetic matrix, recording exact realized wave sizes AND opened task IDs."""
     N = len(cheap_mat)
     M = len(cheap_mat[0])
     base_ora = make_matrix_oracle(sim_full, N, M)
     wave_sizes: List[int] = []
+    opened_tasks: set[int] = set()
 
     def tracking_ora(req: List[Tuple[int, int]]) -> Dict[Tuple[int, int], int]:
         wave_sizes.append(len(req))
+        for (i, _c) in req:
+            opened_tasks.add(i)
         return base_ora(req)
 
     if arm == "lazy_row":
@@ -725,7 +759,7 @@ def _run_certified_and_track_waves(
         res = run_atomic_cell_cpps(cheap_mat, tracking_ora, tie_ranks, delta=delta, b_cells=b_cells, eta=eta, seed=seed)
     else:
         raise ValueError(f"Unknown audit arm {arm!r}.")
-    return res.paid_cells, res.paid_tasks, tuple(wave_sizes)
+    return res.paid_cells, res.paid_tasks, tuple(wave_sizes), tuple(sorted(opened_tasks))
 
 
 def _simulate_stage1_draws(
@@ -735,19 +769,25 @@ def _simulate_stage1_draws(
     delta: Fr,
     b_cells: int,
     eta: Fr,
-    post_p1_residency: float,
+    post_p1_residency: Any,
     n_mc: int,
     rng: random.Random,
     family_ids: Optional[Sequence[str]] = None,
+    per_task_cold_setup_ms: Optional[Tuple[Fr, ...]] = None,
+    per_task_post_p1_residency: Optional[Tuple[Fr, ...]] = None,
 ) -> Tuple[Dict[str, List[Fr]], Dict[str, int], Dict[str, int], Dict[str, int]]:
     """
     Run `n_mc` paired synthetic realizations for all three Stage-1 arms using EXACT-FRACTION
-    wave-occupancy pricing (eliminating floating-point drift on proportional-cost ties!).
+    wave-occupancy pricing (and optional per-task cold setup / residency vectors!).
     Returns `(exact_arm_samples, total_cells_int, total_tasks_int, total_waves_int)`.
     """
     N = len(cheap_mat)
     M = len(cheap_mat[0])
-    full_cost_exact = model.cost_model.predict_full_forked_wall_exact(N, M, b_cells, post_p1_residency)
+    full_cost_exact = model.cost_model.predict_full_forked_wall_exact(
+        N, M, b_cells, post_p1_residency,
+        per_task_cold_setup_ms=per_task_cold_setup_ms,
+        per_task_residency=per_task_post_p1_residency,
+    )
     arm_samples: Dict[str, List[Fr]] = {"lazy_row": [], "atomic_cell": [], "complete_full": []}
     row_c = row_t = row_w = 0
     atm_c = atm_t = atm_w = 0
@@ -756,13 +796,23 @@ def _simulate_stage1_draws(
         sim_full = model.transition_model.sample_full_matrix(cheap_mat, rng, family_ids=family_ids)
         s_row = rng.randrange(1, 2**31 - 1)
         s_atm = rng.randrange(1, 2**31 - 1)
-        rc, rt, r_waves = _run_certified_and_track_waves("lazy_row", cheap_mat, sim_full, tie_ranks, delta, b_cells, eta, s_row)
-        ac, at, a_waves = _run_certified_and_track_waves("atomic_cell", cheap_mat, sim_full, tie_ranks, delta, b_cells, eta, s_atm)
+        rc, rt, r_waves, r_tasks = _run_certified_and_track_waves("lazy_row", cheap_mat, sim_full, tie_ranks, delta, b_cells, eta, s_row)
+        ac, at, a_waves, a_tasks = _run_certified_and_track_waves("atomic_cell", cheap_mat, sim_full, tie_ranks, delta, b_cells, eta, s_atm)
         arm_samples["lazy_row"].append(
-            model.cost_model.predict_wave_sequence_wall_exact(r_waves, rt, post_p1_residency)
+            model.cost_model.predict_wave_sequence_wall_exact(
+                r_waves, rt, post_p1_residency,
+                opened_task_indices=r_tasks,
+                per_task_cold_setup_ms=per_task_cold_setup_ms,
+                per_task_residency=per_task_post_p1_residency,
+            )
         )
         arm_samples["atomic_cell"].append(
-            model.cost_model.predict_wave_sequence_wall_exact(a_waves, at, post_p1_residency)
+            model.cost_model.predict_wave_sequence_wall_exact(
+                a_waves, at, post_p1_residency,
+                opened_task_indices=a_tasks,
+                per_task_cold_setup_ms=per_task_cold_setup_ms,
+                per_task_residency=per_task_post_p1_residency,
+            )
         )
         arm_samples["complete_full"].append(full_cost_exact)
         row_c += rc
@@ -845,11 +895,11 @@ def select_stage0_pre_proxy(
         raise ValueError("Explicit strict int selector_seed is mandatory.")
     if type(use_family_blocks) is not bool:
         raise ValueError("use_family_blocks must be strict bool.")
-    init_res = _validate_unit_interval(initial_residency, "initial_residency")
+    init_res = _validate_exact_unit_fr(initial_residency, "initial_residency")
     eff_post_res = (
-        model.cost_model.expected_post_p1_residency
+        _validate_exact_unit_fr(model.cost_model.expected_post_p1_residency, "expected_post_p1_residency")
         if expected_post_p1_residency is None
-        else _validate_unit_interval(expected_post_p1_residency, "expected_post_p1_residency")
+        else _validate_exact_unit_fr(expected_post_p1_residency, "expected_post_p1_residency")
     )
 
     eff_fam_mode = use_family_blocks and bool(model.transition_model.dev_family_blocks)
@@ -885,10 +935,12 @@ def select_stage0_pre_proxy(
             else:
                 eval_full = model.transition_model.sample_full_matrix(sim_cheap, rng, family_ids=sim_fids)
                 s_ev = rng.randrange(1, 2**31 - 1)
-                _, ev_t, ev_waves = _run_certified_and_track_waves(
+                _, ev_t, ev_waves, ev_tasks = _run_certified_and_track_waves(
                     chosen_arm, sim_cheap, eval_full, tr, d_fr, b_cells, e_fr, s_ev
                 )
-                eval_cost_exact += model.cost_model.predict_wave_sequence_wall_exact(ev_waves, ev_t, eff_post_res)
+                eval_cost_exact += model.cost_model.predict_wave_sequence_wall_exact(
+                    ev_waves, ev_t, eff_post_res, opened_task_indices=ev_tasks
+                )
         outer_cost = p1_exact + future_s1_exact + (eval_cost_exact / n_inner_eval)
         outer_p1_exact.append(outer_cost)
         outer_p1_floats.append(_fraction_to_finite_float(outer_cost, "outer_p1_cost"))
@@ -924,7 +976,7 @@ def select_stage0_pre_proxy(
         n_inner_eval=n_inner_eval,
         selector_seed=selector_seed,
         sampling_mode="family_block" if eff_fam_mode else "iid_row",
-        expected_post_p1_residency=eff_post_res,
+        expected_post_p1_residency=float(eff_post_res),
         model_fingerprint_sha256=model.model_fingerprint_sha256,
     )
 
@@ -933,19 +985,23 @@ def compare_stage1_selectors_paired(
     cheap: Sequence[Sequence[int]],
     tie_ranks: Sequence[int],
     model: ProspectiveSelectorModel,
-    post_p1_residency: float,
-    sunk_p1_ms: float,
+    post_p1_residency: Any,
+    sunk_p1_ms: Any,
     delta: Any = Fr(1, 20),
     b_cells: int = 16,
     eta: Any = Fr(17, 20),
     n_mc: int = 24,
     selector_seed: int = 9002,
     family_ids: Optional[Sequence[str]] = None,
+    per_task_cold_setup_ms: Optional[Sequence[Any]] = None,
+    per_task_post_p1_residency: Optional[Sequence[Any]] = None,
 ) -> Tuple[Stage1Decision, Stage1Decision]:
     """
     Run ONE paired set of Stage-1 Monte Carlo simulations and return `(time_aware_decision,
     cell_count_only_decision)` evaluated on the EXACT SAME simulated realizations using EXACT
     rational totals (zero floating-point tie drift on proportional objectives!).
+    Supports optional per-task cold-setup and post-P1 residency vectors so heterogeneous task
+    setup costs (e.g., heavy setup concentrated on specific tasks) are priced by exact task ID!
     """
     t0 = time.perf_counter()
     if not isinstance(model, ProspectiveSelectorModel):
@@ -964,13 +1020,32 @@ def compare_stage1_selectors_paired(
         raise ValueError(f"n_mc must be positive strict int, got {n_mc!r}.")
     if not _is_strict_int(selector_seed):
         raise ValueError("Explicit strict int selector_seed is mandatory.")
-    post_res = _validate_unit_interval(post_p1_residency, "post_p1_residency")
-    sunk_ms = _validate_finite_nonneg(sunk_p1_ms, "sunk_p1_ms")
+    post_res = _validate_exact_unit_fr(post_p1_residency, "post_p1_residency")
+    sunk_fr = _validate_exact_nonneg_fr(sunk_p1_ms, "sunk_p1_ms")
+    sunk_ms = _fraction_to_finite_float(sunk_fr, "sunk_p1_ms")
+
+    pt_setup: Optional[Tuple[Fr, ...]] = None
+    if per_task_cold_setup_ms is not None:
+        if isinstance(per_task_cold_setup_ms, (str, bytes)) or len(per_task_cold_setup_ms) != N:
+            raise ValueError(f"per_task_cold_setup_ms must have length N={N}.")
+        pt_setup = tuple(
+            _validate_exact_nonneg_fr(v, f"per_task_cold_setup_ms[{i}]")
+            for i, v in enumerate(per_task_cold_setup_ms)
+        )
+    pt_res: Optional[Tuple[Fr, ...]] = None
+    if per_task_post_p1_residency is not None:
+        if isinstance(per_task_post_p1_residency, (str, bytes)) or len(per_task_post_p1_residency) != N:
+            raise ValueError(f"per_task_post_p1_residency must have length N={N}.")
+        pt_res = tuple(
+            _validate_exact_unit_fr(v, f"per_task_post_p1_residency[{i}]")
+            for i, v in enumerate(per_task_post_p1_residency)
+        )
 
     rng = random.Random(selector_seed)
     eff_fam = (family_ids is not None) and bool(model.transition_model.dev_family_blocks)
     arm_samples_exact, tot_cells, tot_tasks, tot_waves = _simulate_stage1_draws(
-        ch, tr, model, d_fr, b_cells, e_fr, post_res, n_mc=n_mc, rng=rng, family_ids=family_ids
+        ch, tr, model, d_fr, b_cells, e_fr, post_res, n_mc=n_mc, rng=rng, family_ids=family_ids,
+        per_task_cold_setup_ms=pt_setup, per_task_post_p1_residency=pt_res,
     )
     elapsed_ms = (time.perf_counter() - t0) * 1000.0
 
@@ -1044,17 +1119,21 @@ def select_stage1_post_proxy(
     cheap: Sequence[Sequence[int]],
     tie_ranks: Sequence[int],
     model: ProspectiveSelectorModel,
-    post_p1_residency: float,
-    sunk_p1_ms: float,
+    post_p1_residency: Any,
+    sunk_p1_ms: Any,
     delta: Any = Fr(1, 20),
     b_cells: int = 16,
     eta: Any = Fr(17, 20),
     n_mc: int = 24,
     selector_seed: int = 9002,
     family_ids: Optional[Sequence[str]] = None,
+    per_task_cold_setup_ms: Optional[Sequence[Any]] = None,
+    per_task_post_p1_residency: Optional[Sequence[Any]] = None,
 ) -> Stage1Decision:
     d_time, _ = compare_stage1_selectors_paired(
-        cheap, tie_ranks, model, post_p1_residency, sunk_p1_ms, delta, b_cells, eta, n_mc, selector_seed, family_ids
+        cheap, tie_ranks, model, post_p1_residency, sunk_p1_ms, delta, b_cells, eta, n_mc, selector_seed,
+        family_ids, per_task_cold_setup_ms=per_task_cold_setup_ms,
+        per_task_post_p1_residency=per_task_post_p1_residency,
     )
     return d_time
 
@@ -1063,16 +1142,20 @@ def select_stage1_cell_count_only(
     cheap: Sequence[Sequence[int]],
     tie_ranks: Sequence[int],
     model: ProspectiveSelectorModel,
-    post_p1_residency: float,
-    sunk_p1_ms: float,
+    post_p1_residency: Any,
+    sunk_p1_ms: Any,
     delta: Any = Fr(1, 20),
     b_cells: int = 16,
     eta: Any = Fr(17, 20),
     n_mc: int = 24,
     selector_seed: int = 9002,
     family_ids: Optional[Sequence[str]] = None,
+    per_task_cold_setup_ms: Optional[Sequence[Any]] = None,
+    per_task_post_p1_residency: Optional[Sequence[Any]] = None,
 ) -> Stage1Decision:
     _, d_cells = compare_stage1_selectors_paired(
-        cheap, tie_ranks, model, post_p1_residency, sunk_p1_ms, delta, b_cells, eta, n_mc, selector_seed, family_ids
+        cheap, tie_ranks, model, post_p1_residency, sunk_p1_ms, delta, b_cells, eta, n_mc, selector_seed,
+        family_ids, per_task_cold_setup_ms=per_task_cold_setup_ms,
+        per_task_post_p1_residency=per_task_post_p1_residency,
     )
     return d_cells

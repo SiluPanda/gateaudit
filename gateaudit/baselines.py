@@ -55,6 +55,7 @@ class FixedBudgetResult:
     estimated_scores: Tuple[float, ...]
     is_external_adaptation: bool
     zero_denom_fallbacks: int
+    seed: Optional[int] = None
 
     @property
     def budget_cells(self) -> int:
@@ -597,6 +598,7 @@ def run_ucbe_fixed_budget(
         estimated_scores=tuple(final_ests),
         is_external_adaptation=False,
         zero_denom_fallbacks=0,
+        seed=seed,
     )
 
 
@@ -1082,6 +1084,7 @@ def _run_pulse_core(
         estimated_scores=tuple(final_ests),
         is_external_adaptation=is_external_adaptation,
         zero_denom_fallbacks=zero_denom_fallbacks,
+        seed=seed,
     )
 
 
@@ -1262,7 +1265,11 @@ def evaluate_fixed_budget_curve(
                 raise ValueError(
                     f"Budget violation: paid={res.paid_cells}, effective={res.effective_budget_cells}, requested={req_b}."
                 )
-            # Physical counter identities (preventing impossible 0-cell / 8-task / 9-wave receipts!)
+            if not _is_strict_int(res.seed) or res.seed != s:
+                raise ValueError(
+                    f"Executed result seed {res.seed!r} does not match requested curve seed {s!r}."
+                )
+            # Physical counter identities (preventing impossible 0-cell or 4-cell/4-wave/max-batch-4 receipts!)
             if res.paid_cells == 0:
                 if res.paid_tasks != 0 or res.paid_waves != 0 or res.max_executed_batch != 0:
                     raise ValueError(
@@ -1273,10 +1280,12 @@ def evaluate_fixed_budget_curve(
                 if (
                     res.paid_tasks < 1
                     or res.paid_tasks > res.paid_cells
+                    or res.paid_tasks * expected_M < res.paid_cells
                     or res.paid_waves < 1
                     or res.paid_waves > res.paid_cells
                     or res.max_executed_batch < 1
                     or res.max_executed_batch > res.paid_cells
+                    or res.paid_cells < res.max_executed_batch + (res.paid_waves - 1)
                     or res.paid_waves * res.max_executed_batch < res.paid_cells
                 ):
                     raise ValueError(

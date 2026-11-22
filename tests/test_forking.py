@@ -155,6 +155,10 @@ def test_m5_3_and_m5_5_strict_3way_verdict_immutable_plan_and_large_token_hash()
         frk_to = run_forked_full_task(pool, task, h_pair, tok, MockDeterministicLLM(slow_policy), experiment_prefix="to_f", step_timeout_s=0.15)
         rep_to = verify_fork_equivalence(ind_to, frk_to)
         assert rep_to.verdict == "inconclusive" and rep_to.equivalent is False
+        # S1-R10 M5 regression: timed-out issued action MUST be preserved (NEVER actions=() with attempted_steps=1!)
+        assert ind_to.traces["C0"].eval_result.attempted_steps == 1
+        assert ind_to.traces["C0"].actions == ("api_sleep(1.5)",)
+        assert frk_to.traces["C0"].actions == ("api_sleep(1.5)",)
 
         # M5-4 polish: Benign tool output starting with "ERROR: " counts as completed replay via structured status,
         # and an escaping session exception raises ForkExecutionError carrying a partial cost receipt!
@@ -282,7 +286,7 @@ def test_s1_r9_roster_hash_step_status_replay_completion_tokens_and_late_branch_
 
             def run_interactive_session(
                 self, slot_index, task_id, experiment_name, step_callback,
-                max_steps=40, step_timeout_s=10.0, receive_step_status=False,
+                max_steps=40, step_timeout_s=10.0, receive_step_status=False, task_timeout_s=None,
             ):
                 self._session_calls += 1
                 is_first = self._session_calls == 1
@@ -295,7 +299,7 @@ def test_s1_r9_roster_hash_step_status_replay_completion_tokens_and_late_branch_
                 return self._inner.run_interactive_session(
                     slot_index=slot_index, task_id=task_id, experiment_name=experiment_name,
                     step_callback=wrapped_cb, max_steps=max_steps, step_timeout_s=step_timeout_s,
-                    receive_step_status=receive_step_status,
+                    receive_step_status=receive_step_status, task_timeout_s=task_timeout_s,
                 )
 
         def three_step_policy(ids, prompt, seed):
@@ -344,3 +348,17 @@ def test_s1_r9_roster_hash_step_status_replay_completion_tokens_and_late_branch_
         assert exc_frk.value.partial_receipt.total_summarizer_calls_incurred >= 1
         assert any(t.harness_name == "C3_first" for t in exc_frk.value.partial_receipt.completed_branch_traces)
         assert exc_frk.value.partial_receipt.total_replay_wall_ms_incurred >= 0.0
+
+        # 5. S1-R10 M5 regression: behaviorally distinct dict insertion order MUST yield verdict='mismatch'!
+        ind_d1 = run_independent_full_task(
+            pool, task, h_pair, tok,
+            MockDeterministicLLM(lambda ids, p, s: ("Done", "d = {'a': 1, 'b': 2}")),
+            experiment_prefix="r10_d1_i",
+        )
+        frk_d2 = run_forked_full_task(
+            pool, task, h_pair, tok,
+            MockDeterministicLLM(lambda ids, p, s: ("Done", "d = {'b': 2, 'a': 1}")),
+            experiment_prefix="r10_d2_f",
+        )
+        rep_dict = verify_fork_equivalence(ind_d1, frk_d2)
+        assert rep_dict.verdict == "mismatch" and rep_dict.equivalent is False

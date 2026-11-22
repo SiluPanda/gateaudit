@@ -58,16 +58,20 @@ def test_m4_2_m4_3_m4_4_terminal_contract_c2_non_expanding_and_idempotent_c3_bil
     with pytest.raises(RuntimeError):
         b1.record_turn(2, "act2", "out2")
 
-    # M4-3: C2 compression-preserving masking NEVER expands short/empty observations beyond C0!
-    c0_cfg = HarnessConfig("C0", "full_history", max_steps=5, max_context_tokens=600, max_generation_tokens=50)
-    c2_cfg = HarnessConfig("C2", "observation_masking", max_steps=5, max_context_tokens=600, max_generation_tokens=50, mask_keep_recent=1)
-    b_c0 = HarnessContextBuilder(c0_cfg, "t1", "task", tok)
+    # M4-3 / S1-R10: Frozen C2 spec masks ALL tool outputs older than K_o turns using exact UTF-8 byte & line counts!
+    c2_cfg = HarnessConfig("C2", "observation_masking", max_steps=10, max_context_tokens=4000, max_generation_tokens=50, mask_keep_recent=4)
     b_c2 = HarnessContextBuilder(c2_cfg, "t1", "task", tok)
-    for step in (1, 2):
-        b_c0.build_next_prompt(); b_c2.build_next_prompt()
-        b_c0.record_turn(step, "x", "")  # empty observation shorter than mask placeholder!
-        b_c2.record_turn(step, "x", "")
-    assert b_c2.build_next_prompt().token_count <= b_c0.build_next_prompt().token_count
+    b_c2.build_next_prompt(); b_c2.record_turn(1, "a1", "界" * 100)  # 100 chars = 300 UTF-8 bytes!
+    for step in range(2, 6):
+        b_c2.build_next_prompt()
+        b_c2.record_turn(step, f"a{step}", "ok")  # short observations!
+    rp6 = b_c2.build_next_prompt()
+    assert rp6.intervention_active is True
+    assert "bytes=300 lines=1" in rp6.rendered_text
+    # Even short turn-2 observation gets masked at step 7 when older than K_o=4!
+    b_c2.record_turn(6, "a6", "ok")
+    rp7 = b_c2.build_next_prompt()
+    assert "[OBSERVATION_MASKED step=2 bytes=2 lines=1" in rp7.rendered_text
 
     # M4-4: SummarizerOutput rejects NaN / bool / fractional tokens strictly!
     with pytest.raises(ValueError):

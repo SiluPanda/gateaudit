@@ -215,3 +215,38 @@ def test_s1_r9_exact_fraction_validation_and_pricing():
     assert cm.predict_wave_sequence_wall_exact([2], 1, Fr(1, 3)) == Fr(2, 1)
     assert cm.predict_full_forked_wall_exact(1, 2, 2, Fr(1, 3)) == Fr(2, 1)
     assert cm.predict_audit_wall_ms(2, 1, 1, Fr(1, 3)) == 2.0
+
+    # S1-R10 M6 regressions:
+    # 1. Public select_stage0_pre_proxy preserves exact Fraction residency (1 - 1e-20) * 1e20 == 1.0 ms (NOT 0.0!)
+    tm = fit_transition_model_from_dev([(1, 0)] * 4, [(1, 0)] * 4)
+    cm_ext = ServingCostModel(
+        p1_proxy_ms_per_task=Fr(1, 2),
+        cold_task_setup_ms=10**20,
+        private_reset_ms=0,
+        marginal_cell_ms=0,
+        wave_barrier_ms=0,
+        expected_post_p1_residency=Fr(1, 1),
+    )
+    d0_exact = select_stage0_pre_proxy(
+        1, 2, (0, 1), ProspectiveSelectorModel(tm, cm_ext),
+        initial_residency=Fr(1) - Fr(1, 10**20),
+        expected_post_p1_residency=Fr(1),
+        b_cells=2, n_outer_mc=2, n_inner_select=2, n_inner_eval=2, selector_seed=0,
+    )
+    assert d0_exact.predicted_full_continuation_ms == 1.0
+    assert d0_exact.predicted_p1_continuation_ms == 0.5
+    assert d0_exact.action == "acquire_p1_proxy"
+
+    # 2. Task-identity-aware per_task_cold_setup_ms distinguishes heavy setup on task 0 vs task 1!
+    cm_het = ServingCostModel(0.0, 0.0, 0.0, 10.0, 0.0)
+    ch2 = [(1, 0), (1, 0)]
+    d_pt_a = select_stage1_post_proxy(
+        ch2, (0, 1), ProspectiveSelectorModel(tm, cm_het), post_p1_residency=Fr(0), sunk_p1_ms=0,
+        b_cells=2, n_mc=6, selector_seed=11, per_task_cold_setup_ms=[10000, 0],
+    )
+    d_pt_b = select_stage1_post_proxy(
+        ch2, (0, 1), ProspectiveSelectorModel(tm, cm_het), post_p1_residency=Fr(0), sunk_p1_ms=0,
+        b_cells=2, n_mc=6, selector_seed=11, per_task_cold_setup_ms=[0, 0],
+    )
+    assert d_pt_a.predicted_post_proxy_ms["complete_full"] > d_pt_b.predicted_post_proxy_ms["complete_full"]
+    assert d_pt_a.predicted_post_proxy_ms["complete_full"] - d_pt_b.predicted_post_proxy_ms["complete_full"] == 10000.0

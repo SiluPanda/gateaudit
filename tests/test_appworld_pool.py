@@ -119,6 +119,29 @@ def test_m3_5_and_m3_6_failure_safe_init_unified_namespace_and_canonical_digest(
     w_cd.close()
     assert dig_ca != dig_cd
 
+    # S1-R10 M3 regressions: dict insertion order AND function varargs/signature flags MUST change digest!
+    w_d1 = LocalSQLiteWorld("dev_fam_000_1", "exp_d1", tmp_path / "fix", tmp_path / "run")
+    w_d1.execute("d = {'a': 1, 'b': 2}")
+    dig_d1, _ = w_d1.state_digest_with_kind()
+    w_d1.close()
+
+    w_d2 = LocalSQLiteWorld("dev_fam_000_1", "exp_d2", tmp_path / "fix", tmp_path / "run")
+    w_d2.execute("d = {'b': 2, 'a': 1}")
+    dig_d2, _ = w_d2.state_digest_with_kind()
+    w_d2.close()
+    assert dig_d1 != dig_d2
+
+    w_f1 = LocalSQLiteWorld("dev_fam_000_1", "exp_f1", tmp_path / "fix", tmp_path / "run")
+    w_f1.execute("def f(a): return 1")
+    dig_f1, _ = w_f1.state_digest_with_kind()
+    w_f1.close()
+
+    w_f2 = LocalSQLiteWorld("dev_fam_000_1", "exp_f2", tmp_path / "fix", tmp_path / "run")
+    w_f2.execute("def f(*a): return 1")
+    dig_f2, _ = w_f2.state_digest_with_kind()
+    w_f2.close()
+    assert dig_f1 != dig_f2
+
     # Fail-closed check: making a base fixture writable must raise PermissionError
     import os
     base_f = tmp_path / "fix" / "dev_fam_000_1.sqlite3"
@@ -211,14 +234,25 @@ def test_m3_3_m3_4_m3_7_parallel_isolation_timeout_error_accounting_and_transcri
         assert results[2].timing.db_clone_reset_ms is not None and results[2].timing.eval_tgc_ms is None
         assert results[3].status == "ok" and results[3].tgc_pass == 1 and results[3].digest != results[1].digest
 
-    # Real timeout yields status='timeout', tgc_pass=None, and live worker_pids updates after respawn!
+    # Real timeout yields status='timeout', tgc_pass=None, unknown steps=None, and live worker_pids updates after respawn!
     with IsolatedAppWorldPool(num_workers=1, backend="local_sqlite") as pool:
         orig_pid = pool.worker_pids[0]
         res_to, _ = pool.run_episodes_parallel([("dev_fam_000_1", "slow_exp", ["api_sleep(2.0)"])], episode_timeout_s=0.2)
         assert res_to[0].status == "timeout" and res_to[0].timed_out is True and res_to[0].tgc_pass is None
+        assert res_to[0].attempted_steps is None and res_to[0].completed_steps is None
         assert pool.worker_pids[0] != orig_pid
         res_ok, _ = pool.run_episodes_parallel([("dev_fam_000_1", "fast_exp", ["api_set('status', 'done:dev_fam_000_1')"])], episode_timeout_s=5.0)
         assert res_ok[0].status == "ok" and res_ok[0].tgc_pass == 1
+
+        # S1-R10 M3 regression: slow callback (150ms) under 50ms turn timeout MUST return timeout (NEVER ok/TGC=1)!
+        import time
+
+        def slow_cb(step_idx, last_out):
+            time.sleep(0.15)
+            return "api_set('status', 'done:dev_fam_000_1')" if step_idx == 1 else None
+
+        res_cb_to = pool.run_interactive_session(0, "dev_fam_000_1", "cb_slow", slow_cb, max_steps=3, step_timeout_s=0.05)
+        assert res_cb_to.status == "timeout" and res_cb_to.timed_out is True and res_cb_to.tgc_pass is None
 
     # Typed PoolClosedError and PoolUnavailableError (zero string matching!)
     from gateaudit.appworld_pool import PoolClosedError, PoolUnavailableError

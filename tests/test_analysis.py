@@ -152,13 +152,19 @@ def test_m8_5_m8_6_confirmatory_provenance_gate_and_intervention_bound_X():
 
     row_costs = {c: (70 if i < 3 else 250) for i, c in enumerate(c6)}
     atm_costs = {c: (250 if i < 3 else 70) for i, c in enumerate(c6)}
+    full_costs = {c: 180 for c in c6}
     prosp_costs = {c: 75 for c in c6}
     naive_costs = {c: atm_costs[c] for c in c6}
-    menu = {"fixed_lazy_row": row_costs, "fixed_atomic_cell": atm_costs}
+    menu = {"fixed_lazy_row": row_costs, "fixed_atomic_cell": atm_costs, "fixed_full_no_proxy": full_costs}
 
-    def _build_bundle(prov: str, *, use_menu_H: bool = True, commit_X: bool = True, x_kind: str = "native_regime_a"):
+    def _build_bundle(
+        prov: str, *, use_menu_H: bool = True, commit_X: bool = True,
+        x_kind: str = "native_regime_a", include_full: bool = True,
+        committed_margin: object = 0.01,
+    ):
+        cur_menu = menu if include_full else {"fixed_lazy_row": row_costs, "fixed_atomic_cell": atm_costs}
         bf = evaluate_policy_vs_best_fixed(
-            c6, prosp_costs, menu, w6, cohort_family_ids=fams6, cohort_strata=strata6,
+            c6, prosp_costs, cur_menu, w6, cohort_family_ids=fams6, cohort_strata=strata6,
             regime="B_deployment_normal", timing_provenance=prov, n_bootstrap=500, seed=10,
         )
         ut = check_regime_b_utility_noninferiority(
@@ -168,7 +174,7 @@ def test_m8_5_m8_6_confirmatory_provenance_gate_and_intervention_bound_X():
         )
         if use_menu_H:
             hh = evaluate_hypothesis_H_from_menu(
-                c6, prosp_costs, naive_costs, menu, w6, cohort_family_ids=fams6, cohort_strata=strata6,
+                c6, prosp_costs, naive_costs, cur_menu, w6, cohort_family_ids=fams6, cohort_strata=strata6,
                 timing_provenance=prov, n_bootstrap=500, seed=12,
             )
         else:
@@ -186,8 +192,9 @@ def test_m8_5_m8_6_confirmatory_provenance_gate_and_intervention_bound_X():
         )
         return ConfirmatoryStudyBundle(
             regime_b_best_fixed=bf, regime_b_utility=ut, hypothesis_H=hh, hypothesis_X=xx,
-            required_fixed_menu=frozenset(menu.keys()), dev_screen_manifest_sha256=SHA_DUMMY,
+            required_fixed_menu=frozenset(cur_menu.keys()), dev_screen_manifest_sha256=SHA_DUMMY,
             integrity_invariance_passed=True, dev_separation_and_proxy_passed=True,
+            committed_regime_b_margin=committed_margin,  # type: ignore[arg-type]
         )
 
     # 1. SYNTHETIC (simulated_model) evidence MUST BE HELD at Row 1 — NEVER authorizing GPU expansion!
@@ -209,6 +216,16 @@ def test_m8_5_m8_6_confirmatory_provenance_gate_and_intervention_bound_X():
     # 4. Fully verified measured_wall Regime-B bundle reaches Row 2!
     dec_ok = evaluate_confirmatory_preregistered_decision(_build_bundle("measured_wall"))
     assert dec_ok.precedence_row == 2 and dec_ok.authorize_gpu_expansion is True and dec_ok.is_confirmatory_eligible is True
+
+    # 4b. S1-R10 M8 regressions: omitting fixed_full_no_proxy OR missing committed_regime_b_margin -> Row 1 HOLD!
+    dec_no_full = evaluate_confirmatory_preregistered_decision(_build_bundle("measured_wall", include_full=False))
+    assert dec_no_full.precedence_row == 1 and dec_no_full.authorize_gpu_expansion is False
+    dec_no_margin = evaluate_confirmatory_preregistered_decision(_build_bundle("measured_wall", committed_margin=None))
+    assert dec_no_margin.precedence_row == 1 and "missing_committed_regime_b_margin" in dec_no_margin.hold_reasons
+
+    # 4c. Public evaluate_decision_precedence accepts NO internal override kwarg!
+    with pytest.raises(TypeError):
+        evaluate_decision_precedence(_confirmatory_eligible=True)  # type: ignore[call-arg]
 
     # 5. evaluate_decision_precedence handles omitted keywords (Row 1, NO TypeError) and 10**1000 (Row 3, NO OverflowError)!
     dec_empty = evaluate_decision_precedence()
@@ -358,3 +375,30 @@ def test_s1_r9_mixture_binding_cross_arm_intervention_pairing_and_sub_ulp_ni():
     )
     assert ni_sub_ulp.passed is False
     assert ni_sub_ulp.ci_low_exact < Fr(-1, 100)
+
+    # 6. S1-R10 M8 exact boundary witness at -0.01 (3x -0.05, 3x +0.19, B=1000, seed=0) -> exact -1/100 PASS!
+    u_p_ex = {c: (Fr(45, 100) if i < 3 else Fr(69, 100)) for i, c in enumerate(c6)}
+    u_r_ex = {c: Fr(50, 100) for c in c6}
+    ni_exact_boundary = check_regime_b_utility_noninferiority(
+        c6, u_p_ex, u_r_ex, w_even, noninferiority_margin=Fr(1, 100), n_bootstrap=1000, seed=0,
+    )
+    assert ni_exact_boundary.ci_low_exact == Fr(-1, 100) and ni_exact_boundary.passed is True
+
+    # 7. S1-R10 M8 best-fixed scale-invariance witness at 0.80: x1 vs x10 IDENTICAL and BOTH < 4/5!
+    p_near80 = {c: (Fr(4, 5) - Fr(3, 10**25) if i < 3 else Fr(4, 5) - Fr(1, 10**25)) for i, c in enumerate(c6)}
+    f_near80 = {c: Fr(1) for c in c6}
+    bf_u1 = evaluate_policy_vs_best_fixed(c6, p_near80, {"a": f_near80}, w_even, n_bootstrap=500, seed=0)
+    bf_u10 = evaluate_policy_vs_best_fixed(
+        c6, {c: v * 10 for c, v in p_near80.items()}, {"a": {c: Fr(10) for c in c6}}, w_even, n_bootstrap=500, seed=0
+    )
+    assert bf_u1.ci_high_exact < Fr(4, 5)
+    assert bf_u10.ci_high_exact == bf_u1.ci_high_exact < Fr(4, 5)
+
+    # 8. S1-R10 M8 cross-arm backend_revision mismatch in evaluate_hypothesis_X_from_interventions rejected!
+    be12_alt = SimulatedServingBackend(ch12, ch12, cm, backend_revision="different_backend_rev")
+    a_int0_rev = run_same_matrix_residency_intervention("c0", dev_t[:12], 4, [3, 0, 1, 2], "fixed_atomic_cell", be12_alt, harness_roster_sha256=roster_sha)
+    with pytest.raises(ValueError, match="backend_revision"):
+        evaluate_hypothesis_X_from_interventions(
+            [r_int0, r_int1], [a_int0_rev, a_int1], {"c0": Fr(1, 2), "c1": Fr(1, 2)},
+            prespecified_manifest_sha256=SHA_DUMMY, n_bootstrap=100,
+        )

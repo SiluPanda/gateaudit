@@ -77,8 +77,8 @@ VALID_AUDIT_SEED_SOURCES: FrozenSet[str] = frozenset({
     "not_applicable",
 })
 
-_OPAQUE_COHORT_RE = re.compile(r"^[A-Za-z][A-Za-z0-9_-]{0,63}$")
-_SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
+_OPAQUE_COHORT_RE = re.compile(r"\A[A-Za-z][A-Za-z0-9_-]{0,63}\Z")
+_SHA256_RE = re.compile(r"\A[0-9a-f]{64}\Z")
 MAX_PREREGISTERED_REGIME_B_MARGIN = 0.01
 
 
@@ -493,6 +493,15 @@ class CohortExecutionBackend:
         """
         return None
 
+    def execution_trace_digest_sha256(self, tasks: Tuple[TaskDescriptor, ...]) -> Optional[str]:
+        """
+        Optional cryptographic digest committing executed token/action/tool/state trace identity for
+        the most recent cohort run on this backend. Required by `run_same_matrix_residency_intervention`
+        to verify token/action/state invariance beyond binary TGC scores (if None, intervention is
+        explicitly marked `score_only_unverified_trace` and `invariance_verified=False`).
+        """
+        return None
+
 
 class SimulatedServingBackend(CohortExecutionBackend):
     """
@@ -522,6 +531,7 @@ class SimulatedServingBackend(CohortExecutionBackend):
         self._post_p1_res = _validate_unit_float(post_p1_residency, "post_p1_residency")
         self._opened_tasks: set[int] = set()
         self.logged_batches: List[Tuple[Tuple[int, int], ...]] = []
+        self._trace_events: List[Any] = []
         self._global_hits = 0
         self._task_hits = 0
         self._task_misses = 0
@@ -537,9 +547,14 @@ class SimulatedServingBackend(CohortExecutionBackend):
         """Reset per-run private DB open tracking & per-cohort counters while preserving KV residency."""
         self._opened_tasks.clear()
         self.logged_batches.clear()
+        self._trace_events.clear()
         self._global_hits = 0
         self._task_hits = 0
         self._task_misses = 0
+
+    def record_trace_event(self, event: Any) -> None:
+        """Record an observable token/action/tool/retry trace event into the current run's trace commitment."""
+        self._trace_events.append(event)
 
     def apply_residency_treatment(
         self, target_residency: float, lock_post_p1_residency: bool = True
@@ -551,6 +566,7 @@ class SimulatedServingBackend(CohortExecutionBackend):
             self._post_p1_res = target
         self._opened_tasks.clear()
         self.logged_batches.clear()
+        self._trace_events.clear()
         self._global_hits = 0
         self._task_hits = 0
         self._task_misses = 0
@@ -582,6 +598,7 @@ class SimulatedServingBackend(CohortExecutionBackend):
         self._global_hits += self._N * 2800
         self._task_misses += self._N * 500
         self._residency = self._post_p1_res
+        self._trace_events.append(["p1", self._cheap])
         return self._cheap, p1_ms, self.observe_cache("post_p1")
 
     def execute_cell_batch(
@@ -589,10 +606,11 @@ class SimulatedServingBackend(CohortExecutionBackend):
     ) -> Tuple[Dict[Tuple[int, int], int], float]:
         if len(tasks) != self._N:
             raise ValueError(f"Task count {len(tasks)} != backend N={self._N}.")
-        self.logged_batches.append(tuple(batch))
+        snap_b = tuple(batch)
+        self.logged_batches.append(snap_b)
         out: Dict[Tuple[int, int], int] = {}
         new_tasks = 0
-        for (i, c) in batch:
+        for (i, c) in snap_b:
             out[(i, c)] = self._full[i][c]
             self._global_hits += 2800
             if i not in self._opened_tasks:
@@ -602,7 +620,8 @@ class SimulatedServingBackend(CohortExecutionBackend):
                 self._task_misses += int(round(500 * (1.0 - self._residency)))
             else:
                 self._task_hits += 500
-        wave_ms = self._cost.predict_wave_sequence_wall_ms([len(batch)], paid_tasks=new_tasks, cache_residency=self._residency)
+        self._trace_events.append(["batch", [[i, c, out[(i, c)]] for (i, c) in snap_b]])
+        wave_ms = self._cost.predict_wave_sequence_wall_ms([len(snap_b)], paid_tasks=new_tasks, cache_residency=self._residency)
         return out, wave_ms
 
     def run_full_forked_cohort(
@@ -620,6 +639,7 @@ class SimulatedServingBackend(CohortExecutionBackend):
         self._global_hits += self._N * self._M * 2800
         self._task_hits += int(round(self._N * 500 * self._residency))
         self._task_misses += int(round(self._N * 500 * (1.0 - self._residency)))
+        self._trace_events.append(["full", list(wave_sizes), self._full])
         return FullExecutionReceipt(
             winner=w,
             wave_sizes=wave_sizes,
@@ -643,6 +663,16 @@ class SimulatedServingBackend(CohortExecutionBackend):
         if len(tasks) != self._N:
             raise ValueError(f"Task count {len(tasks)} != backend N={self._N}.")
         return _hash_binary_matrix(self._full)
+
+    def execution_trace_digest_sha256(self, tasks: Tuple[TaskDescriptor, ...]) -> Optional[str]:
+        if len(tasks) != self._N:
+            raise ValueError(f"Task count {len(tasks)} != backend N={self._N}.")
+        payload = {
+            "version": "sim_trace_v1",
+            "task_ids": [t.task_id for t in tasks],
+            "events": self._trace_events,
+        }
+        return hashlib.sha256(json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")).hexdigest()
 
 
 def _compute_route_commit_hash(manifest_dict: Mapping[str, Any]) -> str:
@@ -899,16 +929,18 @@ def _run_sealed_cohort_policy_internal(
             f"Refusing export_trajectories=True on protected AppWorld split {split_name!r} "
             f"(AppWorld maintainer rules prohibit releasing/inspecting plaintext test trajectories)."
         )
-    if is_protected and evaluate_reference:
-        if blind_release_mode:
+    if is_protected:
+        # Protected split execution ITSELF (not just reference grading!) is held until Phase-1 dev passes
+        # and an explicit frozen Phase2ReleaseAuthorization is supplied BEFORE spending any backend compute!
+        if type(release_authorization) is not Phase2ReleaseAuthorization or release_authorization.approved_split != split_name:
+            raise ProtectedSplitComplianceError(
+                f"HOLD on protected AppWorld split {split_name!r}: refusing backend execution without a verified "
+                f"Phase2ReleaseAuthorization (approved_split={split_name!r}, phase1_dev_gate_passed=True)."
+            )
+        if evaluate_reference and blind_release_mode:
             raise ProtectedSplitComplianceError(
                 f"Refusing immediate per-cohort reference evaluation on protected split {split_name!r} "
                 f"while blind_release_mode=True (withhold test feedback until final frozen aggregation)."
-            )
-        if type(release_authorization) is not Phase2ReleaseAuthorization or release_authorization.approved_split != split_name:
-            raise ProtectedSplitComplianceError(
-                f"Refusing reference evaluation on protected split {split_name!r} without a verified "
-                f"Phase2ReleaseAuthorization (a bare blind_release_mode=False flag is insufficient)."
             )
 
     if not _is_strict_int(M) or M < 2:
@@ -1351,8 +1383,9 @@ class ResidencyInterventionResult:
     achieved_cold_residency: float
     warm_record: SealedCohortRecord
     cold_record: SealedCohortRecord
-    invariance_scope: str  # "full_oracle_matrix" | "observed_path_only"
+    invariance_scope: str  # "full_oracle_matrix" | "observed_path_only" | "score_only_unverified_trace"
     oracle_matrix_commitment_sha256: Optional[str]  # verified common full-oracle digest when full_matrix_invariance_verified
+    execution_trace_digest_sha256: Optional[str]  # verified common token/action/tool/state digest when matched
     observed_path_invariance_verified: bool
     full_matrix_invariance_verified: bool
     invariance_verified: bool
@@ -1378,6 +1411,7 @@ def run_same_matrix_residency_intervention(
     eta: Any = Fr(17, 20),
     evaluate_reference: bool = False,
     blind_release_mode: bool = True,
+    release_authorization: Optional[Phase2ReleaseAuthorization] = None,
     require_full_matrix_commitment: bool = True,
 ) -> ResidencyInterventionResult:
     """
@@ -1414,10 +1448,24 @@ def run_same_matrix_residency_intervention(
         raise ValueError("tie_ranks must be a sequence of strict ints.")
     tr_snap = tuple(tie_ranks)
 
+    # Enforce protected split hold BEFORE applying any residency treatment or touching the backend!
+    split_name = task_snap[0].split
+    if split_name == "test_challenge":
+        raise ProtectedSplitComplianceError(
+            "Split 'test_challenge' (417 tasks) is explicitly DEFERRED in docs/paper_spec_decaudit.md."
+        )
+    if split_name in PROTECTED_SPLITS and (
+        type(release_authorization) is not Phase2ReleaseAuthorization or release_authorization.approved_split != split_name
+    ):
+        raise ProtectedSplitComplianceError(
+            f"HOLD on protected AppWorld split {split_name!r}: refusing intervention without verified Phase2ReleaseAuthorization."
+        )
+
     order: Tuple[str, str] = ("warm", "cold") if random.Random(order_seed).random() < 0.5 else ("cold", "warm")
     records: Dict[str, SealedCohortRecord] = {}
     batch_outcomes: Dict[str, Tuple[Tuple[Tuple[Tuple[int, int], int], ...], ...]] = {}
     oracle_commits: Dict[str, Optional[str]] = {}
+    trace_digests: Dict[str, Optional[str]] = {}
     achieved: Dict[str, float] = {}
 
     for state_name in order:
@@ -1441,6 +1489,7 @@ def run_same_matrix_residency_intervention(
                 audit_seed_provider=lambda _commit: audit_seed,
                 evaluate_reference=evaluate_reference,
                 blind_release_mode=blind_release_mode,
+                release_authorization=release_authorization,
             )
             records[state_name] = rec
             batch_outcomes[state_name] = b_out
@@ -1448,6 +1497,10 @@ def run_same_matrix_residency_intervention(
             if raw_oc is not None and (type(raw_oc) is not str or not _SHA256_RE.match(raw_oc)):
                 raise ValueError("oracle_matrix_commitment_sha256 must return None or a 64-hex SHA-256 digest.")
             oracle_commits[state_name] = raw_oc
+            raw_td = backend.execution_trace_digest_sha256(task_snap)
+            if raw_td is not None and (type(raw_td) is not str or not _SHA256_RE.match(raw_td)):
+                raise ValueError("execution_trace_digest_sha256 must return None or a 64-hex SHA-256 digest.")
+            trace_digests[state_name] = raw_td
             eff_cache = rec.post_p1_cache if rec.post_p1_cache is not None else rec.pre_p1_cache
             achieved[state_name] = eff_cache.estimated_task_residency
         finally:
@@ -1492,6 +1545,20 @@ def run_same_matrix_residency_intervention(
     ):
         obs_failures.append("audit verdict/survivor/statistical-elimination flags mismatch across residency states")
 
+    has_trace_digests = (trace_digests["warm"] is not None) and (trace_digests["cold"] is not None)
+    common_trace_sha: Optional[str] = None
+    if has_trace_digests:
+        if trace_digests["warm"] != trace_digests["cold"]:
+            obs_failures.append(
+                "execution_trace_digest_sha256 mismatch across residency states (token/action/tool/state trajectory diverged)"
+            )
+        else:
+            common_trace_sha = trace_digests["warm"]
+    else:
+        obs_failures.append(
+            "missing execution_trace_digest_sha256: scores-only comparison cannot verify token/action/state identity"
+        )
+
     obs_ok = len(obs_failures) == 0
     all_failures = list(obs_failures)
 
@@ -1499,7 +1566,10 @@ def run_same_matrix_residency_intervention(
     is_full_census = policy_arm == "fixed_full_no_proxy"
     has_oracle_commits = (oracle_commits["warm"] is not None) and (oracle_commits["cold"] is not None)
     common_oracle_sha: Optional[str] = None
-    if is_full_census or has_oracle_commits:
+    if not has_trace_digests:
+        scope = "score_only_unverified_trace"
+        full_ok = False
+    elif is_full_census or has_oracle_commits:
         scope = "full_oracle_matrix"
         if has_oracle_commits and oracle_commits["warm"] != oracle_commits["cold"]:
             all_failures.append("independent full-oracle matrix commitment mismatch across residency states (unqueried cell changed)")
@@ -1514,7 +1584,7 @@ def run_same_matrix_residency_intervention(
         if require_full_matrix_commitment:
             all_failures.append("observed_path_only: backend provided no independent oracle_matrix_commitment_sha256 for unqueried cells")
 
-    inv_ok = full_ok if require_full_matrix_commitment else obs_ok
+    inv_ok = (full_ok if require_full_matrix_commitment else obs_ok) and has_trace_digests
     delta_ms = (c_rec.total_critical_path_ms - w_rec.total_critical_path_ms) if inv_ok else None
 
     return ResidencyInterventionResult(
@@ -1528,6 +1598,7 @@ def run_same_matrix_residency_intervention(
         cold_record=c_rec,
         invariance_scope=scope,
         oracle_matrix_commitment_sha256=common_oracle_sha,
+        execution_trace_digest_sha256=common_trace_sha if obs_ok else None,
         observed_path_invariance_verified=obs_ok,
         full_matrix_invariance_verified=full_ok,
         invariance_verified=inv_ok,

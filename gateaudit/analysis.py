@@ -43,6 +43,12 @@ MAX_PREREGISTERED_UTILITY_MARGIN = Fr(1, 100)  # 0.01 TGC points (§4.5)
 PREREGISTERED_ALPHA = Fr(1, 20)  # 95% CI (§4.5)
 PREREGISTERED_MIN_EFFECT = Fr(1, 20)  # 5% (§4.5)
 
+CANONICAL_REQUIRED_FIXED_ARMS: FrozenSet[str] = frozenset({
+    "fixed_lazy_row",
+    "fixed_atomic_cell",
+    "fixed_full_no_proxy",
+})
+
 VALID_X_EVIDENCE_KINDS: FrozenSet[str] = frozenset({
     "native_regime_a",
     "same_matrix_intervention",
@@ -51,7 +57,7 @@ VALID_X_EVIDENCE_KINDS: FrozenSet[str] = frozenset({
 VALID_TIMING_PROVENANCE: FrozenSet[str] = frozenset({"simulated_model", "measured_wall"})
 VALID_REGIMES: FrozenSet[str] = frozenset({"A_same_oracle_deterministic", "B_deployment_normal"})
 
-_SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
+_SHA256_RE = re.compile(r"\A[0-9a-f]{64}\Z")
 
 NumericInput = Union[int, float, Fr, Decimal]
 
@@ -290,28 +296,99 @@ def _bootstrap_weighted_mean(
     return acc
 
 
-def _bootstrap_weighted_mean_exact(
+def _exact_bootstrap_weighted_mean_ci(
     vals_fr: Sequence[Fr],
     w_frs: Sequence[Fr],
     strata_spec: Optional[Tuple[Tuple[str, Tuple[int, ...], Tuple[Fr, ...], Fr], ...]],
+    alpha_fr: Fr,
+    n_bootstrap: int,
     rng: random.Random,
-) -> Fr:
-    """Exact-Fraction bootstrap weighted mean for sub-ULP boundary fidelity!"""
+) -> Tuple[Fr, Fr]:
+    """
+    100% exact integer-LCM-scaled paired cohort-cluster bootstrap CI for weighted means.
+    Eliminates ALL binary64 weight/summation/quantile rounding drift (e.g., at -0.01 or 0)!
+    """
+    G = len(vals_fr)
+    w_lcm = math.lcm(*(w.denominator for w in w_frs))
+    w_int = [int(w * w_lcm) for w in w_frs]
+    v_lcm = math.lcm(*(v.denominator for v in vals_fr))
+    v_int = [int(v * v_lcm) for v in vals_fr]
+    wv_int = [w_int[i] * v_int[i] for i in range(G)]
+
+    q_lo = alpha_fr / 2
+    q_hi = Fr(1) - alpha_fr / 2
+
     if strata_spec is None:
-        G = len(vals_fr)
-        idxs = [rng.randrange(G) for _ in range(G)]
-        w_tot = sum((w_frs[j] for j in idxs), Fr(0))
-        return sum((w_frs[j] * vals_fr[j] for j in idxs), Fr(0)) / w_tot
+        if len(set(w_int)) == 1:
+            # Fast exact integer path for equal cohort weights (constant denominator!)
+            denom = G * w_int[0] * v_lcm
+            nums = [sum(wv_int[rng.randrange(G)] for _ in range(G)) for _ in range(n_bootstrap)]
+            nums.sort()
+            pos_lo = q_lo * (n_bootstrap - 1)
+            lo_i = pos_lo.numerator // pos_lo.denominator
+            hi_i = (pos_lo.numerator + pos_lo.denominator - 1) // pos_lo.denominator
+            if lo_i == hi_i:
+                ci_lo = Fr(nums[lo_i], denom)
+            else:
+                ci_lo = Fr(nums[lo_i], denom) + (pos_lo - lo_i) * Fr(nums[hi_i] - nums[lo_i], denom)
+
+            pos_hi = q_hi * (n_bootstrap - 1)
+            lo_j = pos_hi.numerator // pos_hi.denominator
+            hi_j = (pos_hi.numerator + pos_hi.denominator - 1) // pos_hi.denominator
+            if lo_j == hi_j:
+                ci_hi = Fr(nums[lo_j], denom)
+            else:
+                ci_hi = Fr(nums[lo_j], denom) + (pos_hi - lo_j) * Fr(nums[hi_j] - nums[lo_j], denom)
+            return ci_lo, ci_hi
+
+        reps: List[Fr] = []
+        for _ in range(n_bootstrap):
+            idxs = [rng.randrange(G) for _ in range(G)]
+            num = sum(wv_int[j] for j in idxs)
+            den = sum(w_int[j] for j in idxs)
+            reps.append(Fr(num, den * v_lcm))
+        reps.sort()
+        return _quantile_sorted_exact(reps, q_lo), _quantile_sorted_exact(reps, q_hi)
 
     total_mass = sum((s_mass for _, _, _, s_mass in strata_spec), Fr(0))
-    acc = Fr(0)
-    for _, s_idxs, _, s_mass in strata_spec:
-        n_s = len(s_idxs)
-        draws = [s_idxs[rng.randrange(n_s)] for _ in range(n_s)]
-        sw_tot = sum((w_frs[j] for j in draws), Fr(0))
-        s_mean = sum((w_frs[j] * vals_fr[j] for j in draws), Fr(0)) / sw_tot
-        acc += (s_mass / total_mass) * s_mean
-    return acc
+    m_fracs = [s_mass / total_mass for _, _, _, s_mass in strata_spec]
+    # Check if every stratum has equal internal weights -> exact integer fast path!
+    all_strata_equal_w = all(len({w_int[i] for i in s_idxs}) == 1 for _, s_idxs, _, _ in strata_spec)
+    if all_strata_equal_w:
+        # Each stratum mean = sum(v_int[j]) / (n_s * v_lcm), weighted by m_fracs[k]
+        m_lcm = math.lcm(*(m.denominator for m in m_fracs))
+        n_lcm = math.lcm(*(len(s_idxs) for _, s_idxs, _, _ in strata_spec))
+        s_mults = [int(m_fracs[k] * m_lcm) * (n_lcm // len(s_idxs)) for k, (_, s_idxs, _, _) in enumerate(strata_spec)]
+        denom = m_lcm * n_lcm * v_lcm
+        nums_s: List[int] = []
+        for _ in range(n_bootstrap):
+            acc_int = 0
+            for k, (_, s_idxs, _, _) in enumerate(strata_spec):
+                n_s = len(s_idxs)
+                mult = s_mults[k]
+                acc_int += mult * sum(v_int[s_idxs[rng.randrange(n_s)]] for _ in range(n_s))
+            nums_s.append(acc_int)
+        nums_s.sort()
+        pos_lo = q_lo * (n_bootstrap - 1)
+        lo_i = pos_lo.numerator // pos_lo.denominator
+        hi_i = (pos_lo.numerator + pos_lo.denominator - 1) // pos_lo.denominator
+        ci_lo = Fr(nums_s[lo_i], denom) if lo_i == hi_i else Fr(nums_s[lo_i], denom) + (pos_lo - lo_i) * Fr(nums_s[hi_i] - nums_s[lo_i], denom)
+        pos_hi = q_hi * (n_bootstrap - 1)
+        lo_j = pos_hi.numerator // pos_hi.denominator
+        hi_j = (pos_hi.numerator + pos_hi.denominator - 1) // pos_hi.denominator
+        ci_hi = Fr(nums_s[lo_j], denom) if lo_j == hi_j else Fr(nums_s[lo_j], denom) + (pos_hi - lo_j) * Fr(nums_s[hi_j] - nums_s[lo_j], denom)
+        return ci_lo, ci_hi
+
+    reps_s: List[Fr] = []
+    for _ in range(n_bootstrap):
+        acc = Fr(0)
+        for k, (_, s_idxs, _, _) in enumerate(strata_spec):
+            n_s = len(s_idxs)
+            draws = [s_idxs[rng.randrange(n_s)] for _ in range(n_s)]
+            acc += m_fracs[k] * Fr(sum(wv_int[j] for j in draws), sum(w_int[j] for j in draws))
+        reps_s.append(acc / v_lcm)
+    reps_s.sort()
+    return _quantile_sorted_exact(reps_s, q_lo), _quantile_sorted_exact(reps_s, q_hi)
 
 
 @dataclass(frozen=True)
@@ -419,33 +496,43 @@ def evaluate_policy_vs_best_fixed(
     point_max_ratio_fr = prosp_mix_fr / best_mix_fr
     point_log = {arm: _exact_pos_fr_log(point_ratios_fr[arm]) for arm in arm_names}
 
-    # Exact scale invariance + sub-ULP collision detection
+    # Exact scale invariance: normalize ALL exact costs by cost_scale_fr ONCE so multiplying every
+    # cost by ANY positive scalar k > 0 (10, 1e308, 5e-324, etc.) yields BIT-FOR-BIT identical math!
     all_costs_fr = list(prosp_frs) + [v for vec in arm_frs.values() for v in vec]
     cost_scale_fr = max(all_costs_fr)
     min_cost_fr = min(all_costs_fr)
-    scaled_prosp_f = [float(p / cost_scale_fr) for p in prosp_frs]
-    scaled_arms_f = {arm: [float(v / cost_scale_fr) for v in arm_frs[arm]] for arm in arm_names}
+    norm_prosp_frs = tuple(p / cost_scale_fr for p in prosp_frs)
+    norm_arm_frs = {arm: tuple(v / cost_scale_fr for v in arm_frs[arm]) for arm in arm_names}
+    scaled_prosp_f = [float(p) for p in norm_prosp_frs]
+    scaled_arms_f = {arm: [float(v) for v in norm_arm_frs[arm]] for arm in arm_names}
     w_f = [float(w / w_tot_fr) for w in w_frs]
 
     def _is_arm_exact_constant(arm: str) -> bool:
-        av = arm_frs[arm]
-        r0 = prosp_frs[0] / av[0]
-        if all((prosp_frs[i] / av[i]) == r0 for i in range(1, G)):
+        av = norm_arm_frs[arm]
+        r0 = norm_prosp_frs[0] / av[0]
+        if all((norm_prosp_frs[i] / av[i]) == r0 for i in range(1, G)):
             return True
         if strata_spec is not None:
             return all(
-                all(prosp_frs[i] == prosp_frs[s_idxs[0]] and av[i] == av[s_idxs[0]] for i in s_idxs[1:])
+                all(norm_prosp_frs[i] == norm_prosp_frs[s_idxs[0]] and av[i] == av[s_idxs[0]] for i in s_idxs[1:])
                 for _, s_idxs, _, _ in strata_spec
             )
         return False
 
     is_const_arm = {arm: _is_arm_exact_constant(arm) for arm in arm_names}
-    sub_ulp_ratio_collision = any(
-        (not is_const_arm[arm])
-        and len({float(prosp_frs[i] / arm_frs[arm][i]) for i in range(G)}) < len({prosp_frs[i] / arm_frs[arm][i] for i in range(G)})
-        for arm in arm_names
-    )
-    use_exact_boot = (min_cost_fr * Fr(10**200) < cost_scale_fr) or sub_ulp_ratio_collision
+
+    def _is_arm_sub_ulp(arm: str) -> bool:
+        if is_const_arm[arm]:
+            return False
+        ratios = [norm_prosp_frs[i] / norm_arm_frs[arm][i] for i in range(G)]
+        if len({float(r) for r in ratios}) < len(set(ratios)):
+            return True
+        r_max = max(ratios)
+        r_min = min(ratios)
+        return (r_max - r_min) * Fr(10**12) < r_max
+
+    sub_ulp_arm = {arm: _is_arm_sub_ulp(arm) for arm in arm_names}
+    use_exact_boot = (min_cost_fr * Fr(10**200) < cost_scale_fr) or any(sub_ulp_arm.values())
 
     rng = random.Random(seed)
     boot_logs: Dict[str, List[float]] = {arm: [] for arm in arm_names}
@@ -455,17 +542,16 @@ def evaluate_policy_vs_best_fixed(
         if strata_spec is None:
             idxs = [rng.randrange(G) for _ in range(G)]
             if use_exact_boot:
-                p_num = sum((w_frs[j] * prosp_frs[j] for j in idxs), Fr(0))
-                log_p = _exact_pos_fr_log(p_num)
+                p_num = sum((w_frs[j] * norm_prosp_frs[j] for j in idxs), Fr(0))
                 for arm in arm_names:
                     if is_const_arm[arm]:
                         boot_logs[arm].append(point_log[arm])
                         boot_ratios_exact[arm].append(point_ratios_fr[arm])
                     else:
-                        a_num = sum((w_frs[j] * arm_frs[arm][j] for j in idxs), Fr(0))
+                        a_num = sum((w_frs[j] * norm_arm_frs[arm][j] for j in idxs), Fr(0))
                         r_ex = p_num / a_num
                         boot_ratios_exact[arm].append(r_ex)
-                        boot_logs[arm].append(log_p - _exact_pos_fr_log(a_num))
+                        boot_logs[arm].append(_exact_pos_fr_log(r_ex))
             else:
                 wt = sum(w_f[j] for j in idxs)
                 p_b = sum((w_f[j] / wt) * scaled_prosp_f[j] for j in idxs)
@@ -490,8 +576,7 @@ def evaluate_policy_vs_best_fixed(
                 p_mix_b = Fr(0)
                 for s_mass, draws in per_s_draws:
                     sw = sum((w_frs[j] for j in draws), Fr(0))
-                    p_mix_b += s_mass * (sum((w_frs[j] * prosp_frs[j] for j in draws), Fr(0)) / sw)
-                log_p = _exact_pos_fr_log(p_mix_b)
+                    p_mix_b += s_mass * (sum((w_frs[j] * norm_prosp_frs[j] for j in draws), Fr(0)) / sw)
                 for arm in arm_names:
                     if is_const_arm[arm]:
                         boot_logs[arm].append(point_log[arm])
@@ -500,10 +585,10 @@ def evaluate_policy_vs_best_fixed(
                         a_mix_b = Fr(0)
                         for s_mass, draws in per_s_draws:
                             sw = sum((w_frs[j] for j in draws), Fr(0))
-                            a_mix_b += s_mass * (sum((w_frs[j] * arm_frs[arm][j] for j in draws), Fr(0)) / sw)
+                            a_mix_b += s_mass * (sum((w_frs[j] * norm_arm_frs[arm][j] for j in draws), Fr(0)) / sw)
                         r_ex = p_mix_b / a_mix_b
                         boot_ratios_exact[arm].append(r_ex)
-                        boot_logs[arm].append(log_p - _exact_pos_fr_log(a_mix_b))
+                        boot_logs[arm].append(_exact_pos_fr_log(r_ex))
             else:
                 p_mix_f = 0.0
                 for s_mass, draws in per_s_draws:
@@ -529,7 +614,7 @@ def evaluate_policy_vs_best_fixed(
 
     arm_sd: Dict[str, float] = {}
     for arm in arm_names:
-        if is_const_arm[arm]:
+        if is_const_arm[arm] or sub_ulp_arm[arm]:
             arm_sd[arm] = 0.0
             continue
         vals = boot_logs[arm]
@@ -568,8 +653,8 @@ def evaluate_policy_vs_best_fixed(
             rf = _fr_to_float_checked(exact_r, f"ratio[{arm}]")
             per_arm_ci_fr[arm] = (exact_r, exact_r)
             per_arm_ci_f[arm] = (rf, rf)
-        elif arm_sd[arm] == 0.0 or crit == 0.0:
-            # Sub-ULP non-constant arm whose float logs collided -> use exact rational bootstrap quantiles!
+        elif sub_ulp_arm[arm] or arm_sd[arm] == 0.0 or crit == 0.0:
+            # Sub-ULP non-constant arm -> exact rational quantiles (immune to binary64 log jitter!)
             if use_exact_boot and arm in boot_ratios_exact:
                 sr = sorted(boot_ratios_exact[arm])
                 lo_ex = min(point_ratios_fr[arm], _quantile_sorted_exact(sr, alpha_fr / Fr(2 * len(arm_names))))
@@ -731,25 +816,10 @@ def check_regime_b_utility_noninferiority(
         ci_low_fr = point_delta_fr
         ci_high_fr = point_delta_fr
     else:
-        # Use exact-Fraction bootstrap if float conversion loses precision or spread is sub-1e-10!
-        diffs_f = [float(d) for d in diff_frs]
-        needs_exact = (
-            len(set(diffs_f)) < len(set(diff_frs))
-            or any(Fr(str(df)) != d for df, d in zip(diffs_f, diff_frs))
-            or (max(diff_frs) - min(diff_frs)) < Fr(1, 10**10)
-        )
         rng = random.Random(seed)
-        if needs_exact:
-            boot_ex = [_bootstrap_weighted_mean_exact(diff_frs, w_frs, strata_spec, rng) for _ in range(n_bootstrap)]
-            boot_ex.sort()
-            ci_low_fr = _quantile_sorted_exact(boot_ex, alpha_fr / 2)
-            ci_high_fr = _quantile_sorted_exact(boot_ex, Fr(1) - alpha_fr / 2)
-        else:
-            w_f = [float(w / w_tot_fr) for w in w_frs]
-            boot_deltas = [_bootstrap_weighted_mean(diffs_f, w_f, strata_spec, rng) for _ in range(n_bootstrap)]
-            boot_deltas.sort()
-            ci_low_fr = _to_exact_fr(_quantile_sorted(boot_deltas, alpha_f / 2.0), "ci_low")
-            ci_high_fr = _to_exact_fr(_quantile_sorted(boot_deltas, 1.0 - alpha_f / 2.0), "ci_high")
+        ci_low_fr, ci_high_fr = _exact_bootstrap_weighted_mean_ci(
+            diff_frs, w_frs, strata_spec, alpha_fr, n_bootstrap, rng
+        )
 
     return UtilityNoninferiorityResult(
         cohort_ids=cids,
@@ -888,20 +958,10 @@ def evaluate_hypothesis_H(
         ci_lo_fr = point_diff_fr
         ci_hi_fr = point_diff_fr
     else:
-        scale_d = max(abs(d) for d in diff_frs)
-        diffs_scaled = [float(d / scale_d) for d in diff_frs]
         rng = random.Random(seed)
-        if len(set(diffs_scaled)) < len(set(diff_frs)):
-            boot_ex = [_bootstrap_weighted_mean_exact(diff_frs, w_frs, strata_spec, rng) for _ in range(n_bootstrap)]
-            boot_ex.sort()
-            ci_lo_fr = _quantile_sorted_exact(boot_ex, alpha_fr / 2)
-            ci_hi_fr = _quantile_sorted_exact(boot_ex, Fr(1) - alpha_fr / 2)
-        else:
-            w_f = [float(w / w_tot_fr) for w in w_frs]
-            boot_scaled = [_bootstrap_weighted_mean(diffs_scaled, w_f, strata_spec, rng) for _ in range(n_bootstrap)]
-            boot_scaled.sort()
-            ci_lo_fr = _to_exact_fr(_quantile_sorted(boot_scaled, alpha_f / 2.0), "ci_lo") * scale_d
-            ci_hi_fr = _to_exact_fr(_quantile_sorted(boot_scaled, 1.0 - alpha_f / 2.0), "ci_hi") * scale_d
+        ci_lo_fr, ci_hi_fr = _exact_bootstrap_weighted_mean_ci(
+            diff_frs, w_frs, strata_spec, alpha_fr, n_bootstrap, rng
+        )
 
     holds = (rel_red_fr is not None and rel_red_fr >= min_rel_fr and ci_hi_fr < 0)
 
@@ -1020,7 +1080,7 @@ def _eval_one_crossover_side(
     worse_costs: Mapping[str, NumericInput],
     weights: Mapping[str, NumericInput],
     cohort_family_ids: Optional[Mapping[str, Sequence[str]]],
-    alpha_f: float,
+    alpha_fr: Fr,
     n_bootstrap: int,
     rng: random.Random,
 ) -> Tuple[int, bool, Fr, Fr, Fr]:
@@ -1044,23 +1104,21 @@ def _eval_one_crossover_side(
     if all((b_frs[i] / w_frs_cost[i]) == r0 for i in range(1, G)):
         return G, fam_ok, point_rel_fr, point_rel_fr, point_rel_fr
 
-    cost_scale = max(max(b_frs), max(w_frs_cost))
-    b_sc = [float(x / cost_scale) for x in b_frs]
-    w_sc = [float(x / cost_scale) for x in w_frs_cost]
-    wf = [float(w / w_tot_fr) for w in w_frs]
+    # Exact integer-LCM rational bootstrap (100% scale-invariant, zero binary64 boundary drift!)
+    w_lcm = math.lcm(*(w.denominator for w in w_frs))
+    c_lcm = math.lcm(*(x.denominator for x in b_frs), *(x.denominator for x in w_frs_cost))
+    wb = [int(w_frs[i] * w_lcm) * int(b_frs[i] * c_lcm) for i in range(G)]
+    ww = [int(w_frs[i] * w_lcm) * int(w_frs_cost[i] * c_lcm) for i in range(G)]
 
-    boot_rels: List[float] = []
+    boot_rels: List[Fr] = []
     for _ in range(n_bootstrap):
         idxs = [rng.randrange(G) for _ in range(G)]
-        wt = sum(wf[j] for j in idxs)
-        bm = sum((wf[j] / wt) * b_sc[j] for j in idxs)
-        wm = sum((wf[j] / wt) * w_sc[j] for j in idxs)
-        if not (math.isfinite(bm) and math.isfinite(wm) and wm > 0.0):
-            raise ValueError("Non-finite crossover bootstrap replicate.")
-        boot_rels.append((wm - bm) / wm)
+        bm = sum(wb[j] for j in idxs)
+        wm = sum(ww[j] for j in idxs)
+        boot_rels.append(Fr(wm - bm, wm))
     boot_rels.sort()
-    ci_lo_fr = _to_exact_fr(_quantile_sorted(boot_rels, alpha_f / 2.0), "x_ci_low")
-    ci_hi_fr = _to_exact_fr(_quantile_sorted(boot_rels, 1.0 - alpha_f / 2.0), "x_ci_high")
+    ci_lo_fr = _quantile_sorted_exact(boot_rels, alpha_fr / 2)
+    ci_hi_fr = _quantile_sorted_exact(boot_rels, Fr(1) - alpha_fr / 2)
     return G, fam_ok, point_rel_fr, ci_lo_fr, ci_hi_fr
 
 
@@ -1121,11 +1179,11 @@ def evaluate_hypothesis_X(
     rng = random.Random(seed)
     n_r, fam_r, r_rel_fr, r_lo_fr, r_hi_fr = _eval_one_crossover_side(
         row_wins_cohort_ids, row_wins_lazy_row_costs, row_wins_atomic_cell_costs,
-        row_wins_weights, row_wins_family_ids, alpha_f, n_bootstrap, rng,
+        row_wins_weights, row_wins_family_ids, alpha_fr, n_bootstrap, rng,
     )
     n_a, fam_a, a_rel_fr, a_lo_fr, a_hi_fr = _eval_one_crossover_side(
         atom_wins_cohort_ids, atom_wins_atomic_cell_costs, atom_wins_lazy_row_costs,
-        atom_wins_weights, atom_wins_family_ids, alpha_f, n_bootstrap, rng,
+        atom_wins_weights, atom_wins_family_ids, alpha_fr, n_bootstrap, rng,
     )
 
     row_ok = (r_rel_fr >= min_eff_fr) and (r_lo_fr > 0)
@@ -1210,6 +1268,7 @@ def evaluate_hypothesis_X_from_interventions(
 
     cids = tuple(sorted(by_cid_r.keys()))
     all_provs = set()
+    all_revs = set()
     for c in cids:
         rr = by_cid_r[c]
         aa = by_cid_a[c]
@@ -1219,6 +1278,23 @@ def evaluate_hypothesis_X_from_interventions(
             aa.warm_record.timing_provenance,
             aa.cold_record.timing_provenance,
         })
+        all_revs.update({
+            rr.warm_record.backend_revision,
+            rr.cold_record.backend_revision,
+            aa.warm_record.backend_revision,
+            aa.cold_record.backend_revision,
+        })
+        if (
+            rr.warm_record.regime != "A_same_oracle_deterministic"
+            or rr.cold_record.regime != "A_same_oracle_deterministic"
+            or aa.warm_record.regime != "A_same_oracle_deterministic"
+            or aa.cold_record.regime != "A_same_oracle_deterministic"
+        ):
+            raise ValueError(f"Cohort {c!r}: same-matrix intervention records must all use Regime A.")
+        if len({rr.warm_record.split, rr.cold_record.split, aa.warm_record.split, aa.cold_record.split}) != 1:
+            raise ValueError(f"Cohort {c!r}: row vs. atomic intervention splits differ.")
+        if rr.execution_trace_digest_sha256 is None or aa.execution_trace_digest_sha256 is None:
+            raise ValueError(f"Cohort {c!r}: row or atomic intervention lacks verified execution_trace_digest_sha256.")
         if rr.oracle_matrix_commitment_sha256 != aa.oracle_matrix_commitment_sha256:
             raise ValueError(f"Cohort {c!r}: row vs. atomic full-oracle matrix commitments differ (not same matrix!).")
         if rr.warm_record.ordered_task_manifest_sha256 != aa.warm_record.ordered_task_manifest_sha256:
@@ -1238,6 +1314,8 @@ def evaluate_hypothesis_X_from_interventions(
 
     if len(all_provs) != 1:
         raise ValueError(f"Mixed timing_provenance across intervention receipts: {sorted(all_provs)}.")
+    if len(all_revs) != 1:
+        raise ValueError(f"Mixed backend_revision across row vs. atomic intervention receipts: {sorted(all_revs)}.")
     prov = next(iter(all_provs))
 
     return evaluate_hypothesis_X(
@@ -1275,7 +1353,7 @@ class PreregisteredDecisionOutcome:
     summary: str
 
 
-def evaluate_decision_precedence(
+def _evaluate_decision_precedence_internal(
     *,
     L_B: Optional[NumericInput] = None,
     U_B: Optional[NumericInput] = None,
@@ -1287,16 +1365,10 @@ def evaluate_decision_precedence(
     dev_separation_and_proxy_passed: Optional[bool] = None,
     n_independent_cohorts: Optional[int] = None,
     constructed_only_X: bool = False,
-    _confirmatory_eligible: bool = False,
-    _extra_hold_reasons: Sequence[str] = (),
+    confirmatory_eligible: bool = False,
+    extra_hold_reasons: Sequence[str] = (),
 ) -> PreregisteredDecisionOutcome:
-    """
-    Exact 5-row disjoint & exhaustive executable decision precedence (`docs/paper_spec_decaudit.md` §4.5).
-    NOTE: Direct calls to this bare arithmetic helper are purely descriptive (`is_confirmatory_eligible=False`,
-    `authorize_gpu_expansion=False`). Only `evaluate_confirmatory_preregistered_decision` (after verifying
-    full provenance & cross-consistency) can set `authorize_gpu_expansion=True`!
-    """
-    hold_reasons: List[str] = list(_extra_hold_reasons)
+    hold_reasons: List[str] = list(extra_hold_reasons)
 
     if integrity_invariance_passed is not True:
         hold_reasons.append("integrity_invariance_failed_or_missing")
@@ -1335,7 +1407,7 @@ def evaluate_decision_precedence(
             authorize_gpu_expansion=False,
             retain_regime_a_characterization=False,
             constructed_crossover_explicitly_labeled=bool(constructed_only_X),
-            is_confirmatory_eligible=bool(_confirmatory_eligible),
+            is_confirmatory_eligible=bool(confirmatory_eligible),
             hold_reasons=tuple(hold_reasons),
             summary="Engineering hold / stop before expansion: " + "; ".join(hold_reasons),
         )
@@ -1360,10 +1432,10 @@ def evaluate_decision_precedence(
             precedence_row=2,
             outcome="proceed_deployment_win",
             # NEVER authorize GPU expansion without full confirmatory provenance verification!
-            authorize_gpu_expansion=bool(_confirmatory_eligible),
+            authorize_gpu_expansion=bool(confirmatory_eligible),
             retain_regime_a_characterization=True,
             constructed_crossover_explicitly_labeled=False,
-            is_confirmatory_eligible=bool(_confirmatory_eligible),
+            is_confirmatory_eligible=bool(confirmatory_eligible),
             hold_reasons=(),
             summary=f"Proceed with full deployment-win claim (U_B={_fmt(ub_fr)} <= 0.80, H=True, native_X=True).",
         )
@@ -1377,7 +1449,7 @@ def evaluate_decision_precedence(
                 authorize_gpu_expansion=False,
                 retain_regime_a_characterization=True,
                 constructed_crossover_explicitly_labeled=is_constr,
-                is_confirmatory_eligible=bool(_confirmatory_eligible),
+                is_confirmatory_eligible=bool(confirmatory_eligible),
                 hold_reasons=(),
                 summary=(
                     f"Stop deployment expansion (L_B={_fmt(lb_fr)} > 0.90); retain Regime-A characterization "
@@ -1390,7 +1462,7 @@ def evaluate_decision_precedence(
             authorize_gpu_expansion=False,
             retain_regime_a_characterization=False,
             constructed_crossover_explicitly_labeled=is_constr,
-            is_confirmatory_eligible=bool(_confirmatory_eligible),
+            is_confirmatory_eligible=bool(confirmatory_eligible),
             hold_reasons=(),
             summary=(
                 f"Stop deployment expansion (L_B={_fmt(lb_fr)} > 0.90); publish honest rollout-dominated / "
@@ -1406,7 +1478,7 @@ def evaluate_decision_precedence(
             authorize_gpu_expansion=False,
             retain_regime_a_characterization=same_oracle_X_holds,
             constructed_crossover_explicitly_labeled=is_constr,
-            is_confirmatory_eligible=bool(_confirmatory_eligible),
+            is_confirmatory_eligible=bool(confirmatory_eligible),
             hold_reasons=(),
             summary=(
                 f"Scoped systems characterization paper (U_B={_fmt(ub_fr)}, H=True, "
@@ -1421,12 +1493,47 @@ def evaluate_decision_precedence(
         authorize_gpu_expansion=False,
         retain_regime_a_characterization=False,
         constructed_crossover_explicitly_labeled=is_constr,
-        is_confirmatory_eligible=bool(_confirmatory_eligible),
+        is_confirmatory_eligible=bool(confirmatory_eligible),
         hold_reasons=(),
         summary=(
             f"Inconclusive; no GPU expansion ([L_B={_fmt(lb_fr)}, U_B={_fmt(ub_fr)}], "
             f"H={H_holds}, same_oracle_X={same_oracle_X_holds})."
         ),
+    )
+
+
+def evaluate_decision_precedence(
+    *,
+    L_B: Optional[NumericInput] = None,
+    U_B: Optional[NumericInput] = None,
+    H_holds: Optional[bool] = None,
+    native_X_holds: Optional[bool] = None,
+    same_oracle_X_holds: Optional[bool] = None,
+    integrity_invariance_passed: Optional[bool] = None,
+    regime_b_utility_matched: Optional[bool] = None,
+    dev_separation_and_proxy_passed: Optional[bool] = None,
+    n_independent_cohorts: Optional[int] = None,
+    constructed_only_X: bool = False,
+) -> PreregisteredDecisionOutcome:
+    """
+    Public descriptive evaluator for the 5-row disjoint & exhaustive decision precedence (§4.5).
+    ALWAYS returns `is_confirmatory_eligible=False` and `authorize_gpu_expansion=False` (accepts NO
+    internal override parameter!). Only `evaluate_confirmatory_preregistered_decision` can authorize
+    GPU expansion after verifying full provenance, canonical menu completeness, and cross-consistency.
+    """
+    return _evaluate_decision_precedence_internal(
+        L_B=L_B,
+        U_B=U_B,
+        H_holds=H_holds,
+        native_X_holds=native_X_holds,
+        same_oracle_X_holds=same_oracle_X_holds,
+        integrity_invariance_passed=integrity_invariance_passed,
+        regime_b_utility_matched=regime_b_utility_matched,
+        dev_separation_and_proxy_passed=dev_separation_and_proxy_passed,
+        n_independent_cohorts=n_independent_cohorts,
+        constructed_only_X=constructed_only_X,
+        confirmatory_eligible=False,
+        extra_hold_reasons=(),
     )
 
 
@@ -1471,7 +1578,7 @@ def evaluate_confirmatory_preregistered_decision(bundle: ConfirmatoryStudyBundle
     if type(xx) is not HypothesisXResult:
         reasons.append("invalid_hypothesis_X_result")
     if reasons:
-        return evaluate_decision_precedence(_extra_hold_reasons=reasons, _confirmatory_eligible=False)
+        return _evaluate_decision_precedence_internal(extra_hold_reasons=reasons, confirmatory_eligible=False)
 
     # 1. Measured wall-clock provenance mandatory across ALL confirmatory evidence
     for lbl, prov in (
@@ -1511,21 +1618,26 @@ def evaluate_confirmatory_preregistered_decision(bundle: ConfirmatoryStudyBundle
     if xx.evidence_kind == "native_regime_a" and not xx.family_disjointness_verified:
         reasons.append("unverified_family_disjointness_on_native_X")
 
-    # 4. Complete locked fixed comparator menu
-    if not isinstance(bundle.required_fixed_menu, frozenset) or len(bundle.required_fixed_menu) < 2:
-        reasons.append("invalid_required_fixed_menu(<2_arms)")
+    # 4. Complete CANONICAL locked fixed comparator menu (MUST include fixed_full_no_proxy + row + atomic!)
+    if not isinstance(bundle.required_fixed_menu, frozenset) or len(bundle.required_fixed_menu) < len(CANONICAL_REQUIRED_FIXED_ARMS):
+        reasons.append(f"invalid_required_fixed_menu(must_include={sorted(CANONICAL_REQUIRED_FIXED_ARMS)})")
     else:
-        missing_arms = bundle.required_fixed_menu - set(bf.fixed_arm_mixture_costs.keys())
+        missing_canonical_req = CANONICAL_REQUIRED_FIXED_ARMS - bundle.required_fixed_menu
+        if missing_canonical_req:
+            reasons.append(f"required_menu_omits_canonical_arms(missing={sorted(missing_canonical_req)})")
+        missing_arms = (bundle.required_fixed_menu | CANONICAL_REQUIRED_FIXED_ARMS) - set(bf.fixed_arm_mixture_costs.keys())
         if missing_arms:
             reasons.append(f"incomplete_fixed_comparator_menu(missing={sorted(missing_arms)})")
 
-    # 5. Locked preregistered thresholds & committed Regime-B margin match
+    # 5. Locked preregistered thresholds & mandatory committed Regime-B margin match
     for lbl, a_ex in (("best_fixed", bf.alpha_exact), ("utility", ut.alpha_exact), ("H", hh.alpha_exact), ("X", xx.alpha_exact)):
         if a_ex != PREREGISTERED_ALPHA:
             reasons.append(f"non_preregistered_alpha({lbl}={float(a_ex)})")
     if ut.noninferiority_margin_exact > MAX_PREREGISTERED_UTILITY_MARGIN:
         reasons.append(f"relaxed_utility_margin({float(ut.noninferiority_margin_exact)}>0.01)")
-    if bundle.committed_regime_b_margin is not None:
+    if bundle.committed_regime_b_margin is None:
+        reasons.append("missing_committed_regime_b_margin")
+    else:
         comm_m = _try_exact_pos_fr(bundle.committed_regime_b_margin)
         if comm_m is None or comm_m > MAX_PREREGISTERED_UTILITY_MARGIN:
             reasons.append("invalid_committed_regime_b_margin")
@@ -1550,7 +1662,7 @@ def evaluate_confirmatory_preregistered_decision(bundle: ConfirmatoryStudyBundle
 
     conf_eligible = len(reasons) == 0
 
-    return evaluate_decision_precedence(
+    return _evaluate_decision_precedence_internal(
         L_B=bf.ci_low_exact,
         U_B=bf.ci_high_exact,
         H_holds=hh.holds,
@@ -1561,6 +1673,6 @@ def evaluate_confirmatory_preregistered_decision(bundle: ConfirmatoryStudyBundle
         dev_separation_and_proxy_passed=bundle.dev_separation_and_proxy_passed,
         n_independent_cohorts=bf.n_cohorts,
         constructed_only_X=xx.is_constructed_only,
-        _confirmatory_eligible=conf_eligible,
-        _extra_hold_reasons=reasons,
+        confirmatory_eligible=conf_eligible,
+        extra_hold_reasons=reasons,
     )

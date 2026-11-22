@@ -75,14 +75,29 @@ def test_m7_1_sealed_export_boundary_opaque_alias_blind_release_and_subclass_rej
             backend, harness_roster_sha256="unspecified_roster",
         )
 
-    # 4. Refuse immediate reference eval on protected split when blind_release_mode=True!
+    # 4. Refuse protected test_normal EXECUTION ITSELF without Phase2ReleaseAuthorization (0 backend compute spent!),
+    # AND refuse immediate reference eval on protected split when blind_release_mode=True even with auth!
+    from gateaudit.runner import Phase2ReleaseAuthorization
+
+    with pytest.raises(ProtectedSplitComplianceError, match="HOLD on protected AppWorld split"):
+        run_sealed_cohort_policy(
+            "tn_c0", c0, 4, [3, 0, 1, 2], "A_same_oracle_deterministic", "fixed_full_no_proxy",
+            backend, harness_roster_sha256=ROSTER_SHA, blind_release_mode=True, evaluate_reference=False,
+        )
+    assert len(backend.logged_batches) == 0
+
+    synth_auth = Phase2ReleaseAuthorization(
+        approved_split="test_normal", phase1_dev_gate_passed=True,
+        export_trajectories=False, manifest_sha256="d" * 64,
+    )
     with pytest.raises(ProtectedSplitComplianceError):
         run_sealed_cohort_policy(
             "tn_c0", c0, 4, [3, 0, 1, 2], "A_same_oracle_deterministic", "fixed_full_no_proxy",
             backend, harness_roster_sha256=ROSTER_SHA, blind_release_mode=True, evaluate_reference=True,
+            release_authorization=synth_auth,
         )
 
-    # 5. Blinded run succeeds, withholds reference feedback, and verifies BOTH in-memory AND after JSON round-trip!
+    # 5. Authorized blinded run succeeds, withholds reference feedback, and verifies BOTH in-memory AND after JSON round-trip!
     seen_commits = []
 
     def seed_provider(committed):
@@ -93,6 +108,7 @@ def test_m7_1_sealed_export_boundary_opaque_alias_blind_release_and_subclass_rej
     rec = run_sealed_cohort_policy(
         "tn_c0", c0, 4, [3, 0, 1, 2], "A_same_oracle_deterministic", "prospective",
         backend, model=model, harness_roster_sha256=ROSTER_SHA, audit_seed_provider=seed_provider,
+        release_authorization=synth_auth,
         n_stage0_outer=6, n_stage0_inner_select=6, n_stage0_inner_eval=2, n_stage1_mc=6,
     )
     assert rec.is_protected_test is True
@@ -480,3 +496,40 @@ def test_s1_r9_runner_entropy_protected_challenge_phase2_auth_hex_and_full_censu
     )
     assert rec_mut_rev.backend_revision == "rev_initial"
     assert verify_record_route_commit(rec_mut_rev) is True
+
+    # 7. S1-R10 M7 regressions: trailing-newline hex rejected, AND cold-side extra retry FAILS invariance!
+    with pytest.raises(ProtectedSplitComplianceError, match="64-hex"):
+        Phase2ReleaseAuthorization(
+            approved_split="test_normal", phase1_dev_gate_passed=True,
+            export_trajectories=False, manifest_sha256=("a" * 64) + "\n",
+        )
+    with pytest.raises(ValueError, match="64-hex"):
+        RegimeBConfig(utility_noninferiority_margin=0.01, serving_engine_manifest_sha256=("b" * 64) + "\n")
+
+    class ExtraColdRetryBackend(SimulatedServingBackend):
+        def execute_cell_batch(self, tasks, batch):
+            out, ms = super().execute_cell_batch(tasks, batch)
+            if self._residency < 0.5:
+                self.record_trace_event("cold_extra_tool_retry")
+                ms += 5000.0
+            return out, ms
+
+    retry_be = ExtraColdRetryBackend([(1, 0)] * 3, [(1, 0)] * 3, cm)
+    res_retry = run_same_matrix_residency_intervention(
+        "dev_retry", dev_c[:3], 2, [0, 1], "fixed_lazy_row", retry_be,
+        harness_roster_sha256=ROSTER_SHA, warm_residency=0.95, cold_residency=0.0, b_cells=2,
+    )
+    assert res_retry.invariance_verified is False
+    assert res_retry.warm_to_cold_delta_ms is None
+    assert any("execution_trace_digest_sha256 mismatch" in f for f in res_retry.invariance_failures)
+
+    class ScoreOnlyBackend(SimulatedServingBackend):
+        def execution_trace_digest_sha256(self, tasks):
+            return None
+
+    res_sc = run_same_matrix_residency_intervention(
+        "dev_sc", dev_c[:3], 2, [0, 1], "fixed_lazy_row", ScoreOnlyBackend([(1, 0)] * 3, [(1, 0)] * 3, cm),
+        harness_roster_sha256=ROSTER_SHA, warm_residency=0.95, cold_residency=0.0, b_cells=2,
+    )
+    assert res_sc.invariance_scope == "score_only_unverified_trace"
+    assert res_sc.invariance_verified is False and res_sc.warm_to_cold_delta_ms is None

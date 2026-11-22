@@ -251,7 +251,7 @@ def test_m2_4_evaluate_fixed_budget_curve_immutable_and_validates():
             runner_factory=lambda b, s: FixedBudgetResult(
                 method="bogus", winner=0, requested_budget_cells=b, effective_budget_cells=b,
                 paid_cells=0, paid_tasks=8, paid_waves=9, max_executed_batch=7,
-                estimated_scores=(1.0, 0.0), zero_denom_fallbacks=0, is_external_adaptation=True,
+                estimated_scores=(1.0, 0.0), zero_denom_fallbacks=0, is_external_adaptation=True, seed=s,
             ),
         )
     with pytest.raises(ValueError, match="Impossible physical counters"):
@@ -260,8 +260,23 @@ def test_m2_4_evaluate_fixed_budget_curve_immutable_and_validates():
             runner_factory=lambda b, s: FixedBudgetResult(
                 method="bogus", winner=0, requested_budget_cells=b, effective_budget_cells=b,
                 paid_cells=4, paid_tasks=2, paid_waves=1, max_executed_batch=2,
-                estimated_scores=(1.0, 0.0), zero_denom_fallbacks=0, is_external_adaptation=True,
+                estimated_scores=(1.0, 0.0), zero_denom_fallbacks=0, is_external_adaptation=True, seed=s,
             ),
+        )
+    # S1-R10 M2 regressions: 4 cells / 4 waves / max_batch 4 requires >= 7 cells, AND seed provenance!
+    with pytest.raises(ValueError, match="Impossible physical counters"):
+        evaluate_fixed_budget_curve(
+            [4], [0], true_winner=0,
+            runner_factory=lambda b, s: FixedBudgetResult(
+                method="bogus", winner=0, requested_budget_cells=b, effective_budget_cells=b,
+                paid_cells=4, paid_tasks=2, paid_waves=4, max_executed_batch=4,
+                estimated_scores=(1.0, 0.0), zero_denom_fallbacks=0, is_external_adaptation=True, seed=s,
+            ),
+        )
+    with pytest.raises(ValueError, match="does not match requested curve seed"):
+        evaluate_fixed_budget_curve(
+            [4], [11, 22, 33, 44], true_winner=0,
+            runner_factory=lambda b, s: run_ucbe_fixed_budget(N, M, ora, [0, 1], budget_cells=b, b_cells=2, seed=0),
         )
 
 

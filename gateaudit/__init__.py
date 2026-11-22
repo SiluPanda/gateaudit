@@ -2,6 +2,7 @@
 
 from gateaudit.analysis import (
     BestFixedComparisonResult,
+    CANONICAL_REQUIRED_FIXED_ARMS,
     ConfirmatoryStudyBundle,
     HypothesisHResult,
     HypothesisXResult,
@@ -113,6 +114,7 @@ __all__ = [
     "BackendCapabilityError",
     "BestFixedComparisonResult",
     "BranchExecutionTrace",
+    "CANONICAL_REQUIRED_FIXED_ARMS",
     "CacheResidencySnapshot",
     "CohortExecutionBackend",
     "CommittedRouteRecord",

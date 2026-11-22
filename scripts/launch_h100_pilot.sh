@@ -89,22 +89,29 @@ if [[ -x "$(dirname "$0")/../.venv/bin/python" ]]; then
 fi
 
 "$PY_BIN" -c '
-import math, re, sys
+from decimal import Decimal, InvalidOperation
+import re, sys
 wall_s, port_s, workers_s, ctx_s, mem_s = sys.argv[1:6]
 def strict_int(s, lo, hi, name):
-    if not re.fullmatch(r"[0-9]+", s):
+    if not re.fullmatch(r"\A[0-9]+\Z", s):
         sys.exit(f"ERROR: {name} must be an unsigned decimal integer, got {s!r}.")
-    v = int(s)
+    stripped = s.lstrip("0") or "0"
+    if len(stripped) > 12:
+        sys.exit(f"ERROR: {name} exceeds allowed range [{lo}, {hi}].")
+    v = int(stripped)
     if not (lo <= v <= hi):
         sys.exit(f"ERROR: {name} must lie in [{lo}, {hi}], got {v}.")
 strict_int(wall_s, 1, 1440, "MAX_WALL_MINUTES")
 strict_int(port_s, 1024, 65535, "GATEAUDIT_SGLANG_PORT")
 strict_int(workers_s, 1, 64, "GATEAUDIT_WORLD_WORKERS")
 strict_int(ctx_s, 1024, 131072, "GATEAUDIT_CONTEXT_LENGTH")
-if not re.fullmatch(r"0\.[0-9]+", mem_s):
+if not re.fullmatch(r"\A0\.[0-9]+\Z", mem_s):
     sys.exit(f"ERROR: GATEAUDIT_MEM_FRACTION must be a decimal strictly in (0, 1), got {mem_s!r}.")
-mf = float(mem_s)
-if not (math.isfinite(mf) and 0.0 < mf < 1.0):
+try:
+    mf = Decimal(mem_s)
+except InvalidOperation:
+    sys.exit(f"ERROR: Invalid decimal GATEAUDIT_MEM_FRACTION {mem_s!r}.")
+if not (mf.is_finite() and Decimal(0) < mf < Decimal(1)):
     sys.exit(f"ERROR: GATEAUDIT_MEM_FRACTION must lie strictly in (0, 1), got {mem_s!r}.")
 ' "$MAX_WALL_MINUTES" "$SGLANG_PORT" "$NUM_WORLD_WORKERS" "$CONTEXT_LENGTH" "$MEM_FRACTION" || exit 2
 
@@ -122,7 +129,23 @@ if [[ "$SPLIT" == "test_normal" ]]; then
   "$PY_BIN" -c '
 import hashlib, json, re, sys
 path = sys.argv[1]
-data = json.loads(open(path, "r", encoding="utf-8").read())
+def reject_const(c):
+    raise ValueError(f"Non-standard JSON constant {c!r} is forbidden in Phase-2 manifest.")
+def reject_dups(pairs):
+    obj = {}
+    for k, v in pairs:
+        if k in obj:
+            raise ValueError(f"Duplicate JSON key {k!r} in Phase-2 manifest.")
+        obj[k] = v
+    return obj
+try:
+    data = json.loads(
+        open(path, "r", encoding="utf-8").read(),
+        parse_constant=reject_const,
+        object_pairs_hook=reject_dups,
+    )
+except Exception as exc:
+    sys.exit(f"ERROR: Invalid strict JSON Phase-2 manifest: {exc}")
 if not isinstance(data, dict):
     sys.exit("ERROR: Phase-2 manifest must be a JSON object.")
 if data.get("phase1_dev_gate_passed") is not True:
@@ -133,12 +156,12 @@ if data.get("export_trajectories") is not False:
     sys.exit("ERROR: Phase-2 manifest must explicitly set export_trajectories=false.")
 for req_sha in ("dev_screen_manifest_sha256", "harness_roster_sha256", "selector_model_sha256", "manifest_sha256"):
     val = data.get(req_sha, "")
-    if not isinstance(val, str) or not re.fullmatch(r"[0-9a-f]{64}", val):
+    if not isinstance(val, str) or not re.fullmatch(r"\A[0-9a-f]{64}\Z", val):
         sys.exit(f"ERROR: Phase-2 manifest missing required 64-hex {req_sha}.")
 body = {k: v for k, v in data.items() if k != "manifest_sha256"}
-expected = hashlib.sha256(json.dumps(body, sort_keys=True, separators=(",", ":")).encode("utf-8")).hexdigest()
+expected = hashlib.sha256(json.dumps(body, sort_keys=True, separators=(",", ":"), allow_nan=False).encode("utf-8")).hexdigest()
 if data["manifest_sha256"] != expected:
-    sys.exit(f"ERROR: Phase-2 manifest SHA-256 mismatch.")
+    sys.exit("ERROR: Phase-2 manifest SHA-256 mismatch.")
 print("Verified Phase-2 manifest SHA-256:", data["manifest_sha256"])
 ' "$PHASE2_MANIFEST_PATH" || exit 3
   printf "COMPLIANCE NOTICE: Frozen Phase-2 manifest structure verified for test_normal; trajectory export disabled.\n"
@@ -188,13 +211,13 @@ if ! command -v nvidia-smi >/dev/null 2>&1; then
 fi
 GPU_INFO="$(nvidia-smi --query-gpu=name,memory.total --format=csv,noheader,nounits)"
 "$PY_BIN" -c '
-import sys
+import re, sys
 lines = [ln.strip() for ln in sys.argv[1].splitlines() if ln.strip()]
 if len(lines) != 1:
     sys.exit(f"ERROR: Preregistered hardware target is EXACTLY 1 GPU, detected {len(lines)}.")
 name, mem_str = [p.strip() for p in lines[0].split(",", 1)]
 mem_mib = int(mem_str)
-if "H100" not in name or not (75000 <= mem_mib <= 86000):
+if not re.fullmatch(r"\ANVIDIA H100(?: 80GB HBM3| PCIe| SXM5 80GB)?\Z", name) or not (75000 <= mem_mib <= 86000):
     sys.exit(f"ERROR: Expected 1x NVIDIA H100 80GB (75000..86000 MiB), detected {name!r} ({mem_mib} MiB).")
 print(f"Verified single GPU 0: {name} ({mem_mib} MiB)")
 ' "$GPU_INFO" || exit 4

@@ -323,6 +323,7 @@ def _run_subgroup_tree(
     counters: Dict[str, int],
     slot_cursor: List[int],
     all_builders: Optional[Dict[str, HarnessContextBuilder]] = None,
+    task_timeout_s: Optional[float] = None,
 ) -> None:
     """
     Execute a subgroup of harnesses sharing an identical prefix history & pre-advanced builders:
@@ -380,11 +381,12 @@ def _run_subgroup_tree(
 
     last_asst = [""]
     last_action = [""]
+    pending_live_action: Optional[str] = None
 
     def step_cb(step_idx: int, last_out: str, last_step_ok: bool = True) -> Optional[str]:
         nonlocal active_group, run_llm_calls, run_prompt_toks, run_comp_toks, run_kv_toks, run_llm_ms
         nonlocal replay_issued, replay_completed, replay_verified, replay_t_start, replay_t_end
-        nonlocal replay_mismatch_msg, term_reason
+        nonlocal replay_mismatch_msg, term_reason, pending_live_action
 
         # 1. Process outcome of previous step (verify BOTH structured step_ok AND tool output!)
         if step_idx > 1 and (step_idx - 1) <= n_prefix:
@@ -407,6 +409,7 @@ def _run_subgroup_tree(
                 replay_t_end = time.perf_counter()
         elif step_idx > 1:
             # Record completed live turn (with structured step_ok!) into ALL harnesses sharing this worker!
+            pending_live_action = None
             group_turns.append((last_asst[0], last_action[0], last_out, bool(last_step_ok)))
             if len(active_group) > 1:
                 counters["shared_tool_turns"] += 1
@@ -484,6 +487,7 @@ def _run_subgroup_tree(
             term_reason = "agent_done"
             return None
         last_action[0] = resp.action_code
+        pending_live_action = resp.action_code
         return resp.action_code
 
     replay_ms = 0.0
@@ -496,6 +500,7 @@ def _run_subgroup_tree(
             max_steps=max(h.max_steps for h in subgroup) + 1,
             step_timeout_s=step_timeout_s,
             receive_step_status=True,
+            task_timeout_s=task_timeout_s,
         )
     except Exception as exc:
         if replay_t_start is not None:
@@ -560,7 +565,13 @@ def _run_subgroup_tree(
     else:
         if eval_res.status != "ok":
             term_reason = "world_error"
-        actions_t = tuple(a for (_, a, _, _) in group_turns)
+        # Preserve an issued live action even if the worker timed out or errored before next callback!
+        if pending_live_action is not None:
+            actions_t = tuple(a for (_, a, _, _) in group_turns) + (pending_live_action,)
+        elif replay_issued > len(actual_replay_outputs):
+            actions_t = tuple(a for (_, a, _, _) in prefix_turns[:replay_issued])
+        else:
+            actions_t = tuple(a for (_, a, _, _) in group_turns)
         tool_outs_t = tuple(o for (_, _, o, _) in group_turns)
         statuses_t = tuple(st for (_, _, _, st) in group_turns)
     hashes_t = tuple(group_prompt_hashes)
@@ -653,6 +664,7 @@ def _run_subgroup_tree(
             counters=counters,
             slot_cursor=slot_cursor,
             all_builders=run_builders,
+            task_timeout_s=task_timeout_s,
         )
 
 
@@ -665,6 +677,7 @@ def run_independent_full_task(
     summarizers: Optional[Mapping[str, SummarizerFn]] = None,
     experiment_prefix: str = "indep",
     step_timeout_s: float = 10.0,
+    task_timeout_s: Optional[float] = None,
 ) -> TaskExecutionSummary:
     """Run all committed harnesses completely independently from step 1 (immutable run plan)."""
     harnesses_snap = _snapshot_and_validate_harnesses(harnesses)
@@ -698,6 +711,7 @@ def run_independent_full_task(
             counters=counters,
             slot_cursor=slot_cursor,
             all_builders=all_builders,
+            task_timeout_s=task_timeout_s,
         )
 
     wall_ms = (time.perf_counter() - t0) * 1000.0
@@ -726,6 +740,7 @@ def run_forked_full_task(
     summarizers: Optional[Mapping[str, SummarizerFn]] = None,
     experiment_prefix: str = "forked",
     step_timeout_s: float = 10.0,
+    task_timeout_s: Optional[float] = None,
 ) -> TaskExecutionSummary:
     """
     Optimized Full Execution via recursive subgroup common-prefix tree forking (immutable plan):
@@ -764,6 +779,7 @@ def run_forked_full_task(
         counters=counters,
         slot_cursor=slot_cursor,
         all_builders=builders,
+        task_timeout_s=task_timeout_s,
     )
 
     wall_ms = (time.perf_counter() - t0) * 1000.0

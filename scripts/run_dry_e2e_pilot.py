@@ -41,12 +41,14 @@ from gateaudit.forking import (
     verify_fork_equivalence,
 )
 from gateaudit.harnesses import (
+    HarnessConfig,
     MockTestTokenizer,
     compute_harness_roster_sha256,
     make_default_full_harnesses,
     make_mock_test_summarizer,
 )
 from gateaudit.runner import (
+    Phase2ReleaseAuthorization,
     SimulatedServingBackend,
     run_same_matrix_residency_intervention,
     run_sealed_cohort_policy,
@@ -93,16 +95,25 @@ def main() -> int:
         f"alpha_cells={r_alp.paid_cells}, pulse_winner={r_pls.winner}, ucbe_winner={r_ucb.winner}"
     )
 
-    # 2. M3 + M4 + M5 fork equivalence across ALL FOUR frozen harnesses (C0, C1, C2, C3!)
-    roster = make_default_full_harnesses(max_steps=6)
-    roster_sha = compute_harness_roster_sha256(roster)
+    # 2. M3 + M4 + M5 fork equivalence across ALL FOUR strategies (C0, C1, C2, C3!) WITH genuine
+    # post-divergence forking, verified action replay, AND active C3 working-memory compaction!
+    roster = (
+        HarnessConfig("C0_full_history", "full_history", max_steps=6, max_context_tokens=8000, max_generation_tokens=200),
+        HarnessConfig("C1_sliding_window", "sliding_window", max_steps=6, max_context_tokens=8000, max_generation_tokens=200, window_turns=2),
+        HarnessConfig("C2_observation_masking", "observation_masking", max_steps=6, max_context_tokens=8000, max_generation_tokens=200, mask_keep_recent=2),
+        HarnessConfig(
+            "C3_working_memory", "working_memory", max_steps=6, max_context_tokens=8000, max_generation_tokens=200,
+            compaction_trigger_tokens=700, compaction_keep_recent=1, max_summarizer_input_tokens=2000,
+        ),
+    )
+    roster_sha = compute_harness_roster_sha256(make_default_full_harnesses())
     tok = MockTestTokenizer()
     summ_map = {h.name: make_mock_test_summarizer(tok) for h in roster if h.strategy == "working_memory"}
 
     def det_policy(ids, prompt, seed):
-        n_tools = prompt.count("<tool_response>")
-        if n_tools < 4:
-            return f"Step {n_tools + 1}", f"api_set('k{n_tools}', '{'v' * 40}')"
+        step_markers = prompt.count("STEP_DONE_")
+        if step_markers < 4 and "[OBSERVATION_MASKED" not in prompt and "[WORKING_MEMORY_SUMMARY]" not in prompt:
+            return f"Step {step_markers + 1}", f"print('STEP_DONE_{step_markers + 1}:' + 'v' * 120)"
         return "Done", f"api_set('status', 'done:{dev_tasks[0].task_id}')"
 
     with IsolatedAppWorldPool(num_workers=2, backend="local_sqlite") as pool:
@@ -117,7 +128,14 @@ def main() -> int:
         eq = verify_fork_equivalence(ind, frk)
         assert eq.verdict == "equivalent" and eq.equivalent is True
         assert set(ind.traces.keys()) == {h.name for h in roster}
-        print(f"[M3/M4/M5] All 4 harnesses (C0..C3) fork equivalence: verdict={eq.verdict}, llm_calls_saved={eq.llm_calls_saved}")
+        total_replays = sum(t.fork_replay_verified for t in frk.traces.values())
+        assert any(t.fork_step is not None for t in frk.traces.values())
+        assert total_replays >= 1 and frk.total_summarizer_calls >= 1
+        print(
+            f"[M3/M4/M5] All 4 strategies (C0..C3) diverging fork equivalence: verdict={eq.verdict}, "
+            f"llm_calls_saved={eq.llm_calls_saved}, verified_replays={total_replays}, "
+            f"c3_summarizer_calls={frk.total_summarizer_calls}"
+        )
 
     # 3. M6 fit strictly on dev (57 tasks, 19 intact families)
     dev_fids = [t.family_id for t in dev_tasks]
@@ -150,6 +168,14 @@ def main() -> int:
     full_costs: dict[str, float] = {}
     sealed_records = []
 
+    # Explicit synthetic-only authorization object required by runner's protected-split hold guard!
+    synth_auth = Phase2ReleaseAuthorization(
+        approved_split="test_normal",
+        phase1_dev_gate_passed=True,
+        export_trajectories=False,
+        manifest_sha256=hashlib.sha256(b"synthetic_dry_run_only_not_real_phase2").hexdigest(),
+    )
+
     for idx, coh_tasks in enumerate(cohorts):
         cid = f"tn_cohort_{idx:02d}"
         cohort_ids.append(cid)
@@ -165,7 +191,7 @@ def main() -> int:
         rec_p = run_sealed_cohort_policy(
             cid, coh_tasks, 4, tr, "A_same_oracle_deterministic", "prospective",
             be, model=model_cur, harness_roster_sha256=roster_sha,
-            blind_release_mode=True, evaluate_reference=False,
+            blind_release_mode=True, evaluate_reference=False, release_authorization=synth_auth,
             n_stage0_outer=6, n_stage0_inner_eval=2, n_stage1_mc=6,
             audit_seed_provider=lambda _c, k=idx: 1000 + k,
         )
@@ -177,16 +203,17 @@ def main() -> int:
         rec_r = run_sealed_cohort_policy(
             cid, coh_tasks, 4, tr, "A_same_oracle_deterministic", "fixed_lazy_row",
             be, harness_roster_sha256=roster_sha, blind_release_mode=True, evaluate_reference=False,
-            audit_seed_provider=lambda _c, k=idx: 1000 + k,
+            release_authorization=synth_auth, audit_seed_provider=lambda _c, k=idx: 1000 + k,
         )
         rec_a = run_sealed_cohort_policy(
             cid, coh_tasks, 4, tr, "A_same_oracle_deterministic", "fixed_atomic_cell",
             be, harness_roster_sha256=roster_sha, blind_release_mode=True, evaluate_reference=False,
-            audit_seed_provider=lambda _c, k=idx: 1000 + k,
+            release_authorization=synth_auth, audit_seed_provider=lambda _c, k=idx: 1000 + k,
         )
         rec_f = run_sealed_cohort_policy(
             cid, coh_tasks, 4, tr, "A_same_oracle_deterministic", "fixed_full_no_proxy",
             be, harness_roster_sha256=roster_sha, blind_release_mode=True, evaluate_reference=False,
+            release_authorization=synth_auth,
         )
         _, d_naive = compare_stage1_selectors_paired(
             c_ch, tr, model_cur, post_p1_residency=res, sunk_p1_ms=rec_r.p1_reported_ms,
@@ -289,6 +316,7 @@ def main() -> int:
             dev_screen_manifest_sha256=hashlib.sha256(b"synthetic_not_real_dev_screen").hexdigest(),
             integrity_invariance_passed=(eq.equivalent and res_int.full_matrix_invariance_verified),
             dev_separation_and_proxy_passed=False,  # Real H100 dev screen has NOT run yet!
+            committed_regime_b_margin=0.01,
         )
     )
     assert conf_decision.precedence_row == 1

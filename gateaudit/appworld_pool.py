@@ -89,8 +89,8 @@ class WorldEvalResult:
     collateral_intact: Optional[bool]  # bool when directly asserted (local_sqlite); None if unavailable (real AppWorld)
     digest: str
     digest_kind: str  # LOCAL_STATE_DIGEST_VERSION or APPWORLD_TRANSCRIPT_DIGEST_VERSION or "none"
-    attempted_steps: int
-    completed_steps: int
+    attempted_steps: Optional[int]  # None when killed mid-batch and exact count is unknown!
+    completed_steps: Optional[int]  # None when killed mid-batch and exact count is unknown!
     recoverable_step_errors: Tuple[str, ...]
     timed_out: bool
     error: Optional[str]
@@ -102,7 +102,7 @@ class WorldEvalResult:
         return self.digest
 
     @property
-    def step_count(self) -> int:
+    def step_count(self) -> Optional[int]:
         return self.completed_steps
 
 
@@ -338,6 +338,10 @@ def _canonicalize_code(
     return [
         "code",
         code.co_name,
+        code.co_argcount,
+        code.co_posonlyargcount,
+        code.co_kwonlyargcount,
+        code.co_flags,
         list(code.co_varnames),
         list(code.co_names),
         list(code.co_freevars),
@@ -394,12 +398,11 @@ def _canonicalize_value(
         rid = len(ref_ids)
         ref_ids[oid] = rid
         active.add(oid)
-        keyed = []
-        for k, v in val.items():
-            k_ser = json.dumps(_canonicalize_value(k, {}, set()), sort_keys=True)
-            keyed.append((k_ser, v))
-        keyed.sort(key=lambda kv: kv[0])
-        items = [[k_ser, _canonicalize_value(v, ref_ids, active)] for k_ser, v in keyed]
+        # Preserve exact Python 3.7+ dict insertion order (observable via list(d)/iter(d))!
+        items = [
+            [_canonicalize_value(k, ref_ids, active), _canonicalize_value(v, ref_ids, active)]
+            for k, v in val.items()
+        ]
         active.remove(oid)
         return ["dict", rid, items]
     if isinstance(val, types.FunctionType):
@@ -427,6 +430,7 @@ def _canonicalize_value(
             val.__qualname__,
             _canonicalize_value(val.__defaults__, ref_ids, active),
             _canonicalize_value(val.__kwdefaults__, ref_ids, active),
+            _canonicalize_value(val.__annotations__, ref_ids, active),
             closure_vals,
             _canonicalize_code(val.__code__, ref_ids, active),
         ]
@@ -1474,7 +1478,7 @@ class IsolatedAppWorldPool:
                     results[ep_idx] = WorldEvalResult(
                         task_id=tid, experiment_name=exp, status=st_err,
                         tgc_pass=None, collateral_intact=None, digest="", digest_kind="none",
-                        attempted_steps=0, completed_steps=0, recoverable_step_errors=(),
+                        attempted_steps=None, completed_steps=None, recoverable_step_errors=(),
                         timed_out=is_to,
                         error=err_msg,
                         timing=WorldTimingBreakdown(None, None, None, None, None, elapsed_ms),
@@ -1503,11 +1507,14 @@ class IsolatedAppWorldPool:
         max_steps: int = 40,
         step_timeout_s: float = 10.0,
         receive_step_status: bool = False,
+        task_timeout_s: Optional[float] = None,
     ) -> WorldEvalResult:
         """
         Run a multi-turn interactive episode on a leased isolated worker slot with unified
         cross-call (experiment_name, task_id) reservation, verified reply envelopes, recoverable
         step-error recording, and exception-safe session abort in `finally`.
+        - `step_timeout_s` bounds EACH full turn (callback generation/summarization + tool RPC).
+        - `task_timeout_s` (optional) bounds total end-to-end wall time across open, all turns, and eval.
         When `receive_step_status=True`, calls `step_callback(step_idx, last_output, last_step_ok)`
         with a structured boolean indicating whether the prior step completed without worker error.
         """
@@ -1520,18 +1527,23 @@ class IsolatedAppWorldPool:
         if type(receive_step_status) is not bool:
             raise ValueError("receive_step_status must be strict bool.")
         timeout_s = _validate_positive_finite(step_timeout_s, "step_timeout_s")
+        task_budget_s = _validate_positive_finite(task_timeout_s, "task_timeout_s") if task_timeout_s is not None else None
 
         key = (experiment_name, task_id)
         self._reserve_slot_and_key(slot_index, key)
         slot = self._slots[slot_index]
         session_open = False
         t_wall_start = self._clock()
+        task_deadline = (t_wall_start + task_budget_s) if task_budget_s is not None else None
         fixture_ms: Optional[float] = None
         reset_ms: Optional[float] = None
         tool_ms: float = 0.0
         attempted = 0
         completed = 0
         rec_errors: List[str] = []
+
+        def _cap_deadline(local_deadline: float) -> float:
+            return min(local_deadline, task_deadline) if task_deadline is not None else local_deadline
 
         try:
             gen = slot.generation
@@ -1540,7 +1552,7 @@ class IsolatedAppWorldPool:
                 "cmd": "open_session", "req_id": rid_open,
                 "task_id": task_id, "experiment_name": experiment_name,
             })
-            st_open, open_msg = self._recv_before_deadline(slot, self._clock() + timeout_s)
+            st_open, open_msg = self._recv_before_deadline(slot, _cap_deadline(self._clock() + timeout_s))
             if st_open != "ok":
                 bad_pid = slot.pid
                 self._safe_respawn_slot(slot)
@@ -1566,10 +1578,34 @@ class IsolatedAppWorldPool:
             last_output = ""
             last_step_ok = True
             for step_idx in range(1, max_steps + 1):
+                turn_deadline = _cap_deadline(self._clock() + timeout_s)
+                if self._clock() >= turn_deadline:
+                    return WorldEvalResult(
+                        task_id, experiment_name, "timeout", None, None, "", "none",
+                        attempted, completed, tuple(rec_errors), True,
+                        f"step {step_idx} task/turn deadline exceeded before callback.",
+                        WorldTimingBreakdown(
+                            fixture_ms, reset_ms, tool_ms if attempted > 0 else None, None, None,
+                            (self._clock() - t_wall_start) * 1000.0,
+                        ),
+                        slot.pid,
+                    )
                 if receive_step_status:
                     code = step_callback(step_idx, last_output, last_step_ok)
                 else:
                     code = step_callback(step_idx, last_output)
+                # Enforce per-turn AND overall task deadline INCLUDING callback (LLM/summarizer) latency!
+                if self._clock() >= turn_deadline:
+                    return WorldEvalResult(
+                        task_id, experiment_name, "timeout", None, None, "", "none",
+                        attempted, completed, tuple(rec_errors), True,
+                        f"step {step_idx} turn/task timeout exceeded during callback.",
+                        WorldTimingBreakdown(
+                            fixture_ms, reset_ms, tool_ms if attempted > 0 else None, None, None,
+                            (self._clock() - t_wall_start) * 1000.0,
+                        ),
+                        slot.pid,
+                    )
                 if code is None:
                     break
                 if type(code) is not str:
@@ -1580,7 +1616,7 @@ class IsolatedAppWorldPool:
                     "cmd": "step_session", "req_id": rid_step,
                     "task_id": task_id, "experiment_name": experiment_name, "code": code,
                 })
-                st_step, s_msg = self._recv_before_deadline(slot, self._clock() + timeout_s)
+                st_step, s_msg = self._recv_before_deadline(slot, turn_deadline)
                 if st_step != "ok":
                     bad_pid = slot.pid
                     session_open = False
@@ -1612,12 +1648,24 @@ class IsolatedAppWorldPool:
                     last_step_ok = True
                     completed += 1
 
+            eval_deadline = _cap_deadline(self._clock() + timeout_s)
+            if self._clock() >= eval_deadline:
+                return WorldEvalResult(
+                    task_id, experiment_name, "timeout", None, None, "", "none",
+                    attempted, completed, tuple(rec_errors), True,
+                    "eval_and_close_session task deadline exceeded before grading.",
+                    WorldTimingBreakdown(
+                        fixture_ms, reset_ms, tool_ms if attempted > 0 else None, None, None,
+                        (self._clock() - t_wall_start) * 1000.0,
+                    ),
+                    slot.pid,
+                )
             rid_eval = self._alloc_req_id()
             slot.req_q.put({
                 "cmd": "eval_and_close_session", "req_id": rid_eval,
                 "task_id": task_id, "experiment_name": experiment_name,
             })
-            st_eval, e_msg = self._recv_before_deadline(slot, self._clock() + timeout_s)
+            st_eval, e_msg = self._recv_before_deadline(slot, eval_deadline)
             session_open = False
             if st_eval != "ok":
                 bad_pid = slot.pid
