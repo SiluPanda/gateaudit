@@ -14,6 +14,7 @@ Two-stage blind prospective unit selector for GateAudit:
 from __future__ import annotations
 
 from dataclasses import dataclass
+from decimal import Decimal, localcontext
 from fractions import Fraction as Fr
 import hashlib
 import json
@@ -599,6 +600,10 @@ def fit_transition_model_from_dev(
             prior_vec.append((v, pv))
             prior_sum += pv
         norm_prior = [(v, pv / prior_sum) for v, pv in prior_vec]
+        if any(prob <= 0.0 for _, prob in norm_prior):
+            raise ValueError(
+                f"prior_diag={prior_diag!r} underflows positive transition prior support in float64 for M={M}."
+            )
 
         n_u = cheap_counts[u]
         if n_u == 0:
@@ -624,6 +629,11 @@ def fit_transition_model_from_dev(
     per_pat_prior = c_mass / len(all_pats)
     c_denom = N + c_mass
     cheap_probs = tuple((u, (cheap_counts[u] + per_pat_prior) / c_denom) for u in all_pats)
+    if c_mass > 0.0 and any(prob <= 0.0 for _, prob in cheap_probs):
+        raise ValueError(
+            f"cheap_prior_total_mass={cheap_prior_total_mass!r} underflows positive cheap-pattern "
+            f"support in float64 (N={N}, patterns={len(all_pats)}); use a larger positive mass."
+        )
 
     fam_blocks: List[Tuple[Tuple[Tuple[int, ...], Tuple[int, ...]], ...]] = []
     if dev_family_ids is not None:
@@ -858,6 +868,27 @@ def _sample_se(vals: Sequence[float]) -> Optional[float]:
     return se
 
 
+def _sample_se_exact(vals: Sequence[Fr]) -> Optional[float]:
+    """
+    Exact-rational sample standard error (zero catastrophic cancellation at 10^20+ scales!).
+    Returns `None` when `len(vals) < 2`.
+    """
+    n = len(vals)
+    if n < 2:
+        return None
+    mu = sum(vals, Fr(0)) / n
+    var_se_fr = sum(((x - mu) * (x - mu) for x in vals), Fr(0)) / (n * (n - 1))
+    if var_se_fr == 0:
+        return 0.0
+    with localcontext() as ctx:
+        ctx.prec = 80
+        se_d = (Decimal(var_se_fr.numerator) / Decimal(var_se_fr.denominator)).sqrt()
+        se_f = float(se_d)
+    if not math.isfinite(se_f):
+        raise ValueError(f"Non-finite standard error: {se_f!r}.")
+    return se_f
+
+
 _STAGE1_TIE_PREF = {"complete_full": 0, "lazy_row": 1, "atomic_cell": 2}
 
 
@@ -953,7 +984,7 @@ def select_stage0_pre_proxy(
 
     p1_cont_exact = sum(outer_p1_exact, Fr(0)) / len(outer_p1_exact)
     p1_cont_ms = _fraction_to_finite_float(p1_cont_exact, "predicted_p1_continuation_ms")
-    diff_se = _sample_se([full_cont_ms - c for c in outer_p1_floats])
+    diff_se = _sample_se_exact([full_cont_exact - c for c in outer_p1_exact])
     elapsed_ms = (time.perf_counter() - t0) * 1000.0
 
     if full_cont_exact > Fr(0):
@@ -1069,11 +1100,9 @@ def compare_stage1_selectors_paired(
     ranked_time = sorted(pred_post_exact.keys(), key=lambda arm: (pred_post_exact[arm], _STAGE1_TIE_PREF[arm]))
     chosen_time = ranked_time[0]
     runner_up = ranked_time[1]
-    diffs_float = [
-        _fraction_to_finite_float(b - a, "diff_signed") if b >= a else -_fraction_to_finite_float(a - b, "diff_signed")
-        for a, b in zip(arm_samples_exact[chosen_time], arm_samples_exact[runner_up])
-    ]
-    diff_se = _sample_se(diffs_float)
+    diff_se = _sample_se_exact(
+        [b - a for a, b in zip(arm_samples_exact[chosen_time], arm_samples_exact[runner_up])]
+    )
 
     # Exact integer cell totals for cell_count_only ranking!
     chosen_cells = min(tot_cells.keys(), key=lambda arm: (tot_cells[arm], _STAGE1_TIE_PREF[arm]))

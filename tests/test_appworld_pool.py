@@ -267,10 +267,75 @@ def test_m3_3_m3_4_m3_7_parallel_isolation_timeout_error_accounting_and_transcri
         res_cb_to = pool.run_interactive_session(0, "dev_fam_000_1", "cb_slow", slow_cb, max_steps=3, step_timeout_s=0.08)
         elapsed_cb = time.perf_counter() - t0
         assert res_cb_to.status == "timeout" and res_cb_to.timed_out is True and res_cb_to.tgc_pass is None
+        assert res_cb_to.callback_still_running is True
         assert elapsed_cb < 0.28  # Prompt return at deadline, NOT waiting full 0.35s!
 
-    # Typed PoolClosedError and PoolUnavailableError (zero string matching!)
+        # S1-R12 M3 regression: next run MUST drain the timed-out callback BEFORE starting (no overlap!)
+        cb_finished = [False]
+        next_started_after_finish = [False]
+
+        def tracked_slow_cb(step_idx, last_out):
+            time.sleep(0.22)
+            cb_finished[0] = True
+            return None
+
+        res_to2 = pool.run_interactive_session(0, "dev_fam_000_1", "cb_slow2", tracked_slow_cb, max_steps=2, step_timeout_s=0.05)
+        assert res_to2.status == "timeout" and res_to2.callback_still_running is True
+        assert pool.outstanding_callback_count >= 1
+
+        def next_cb(step_idx, last_out):
+            next_started_after_finish[0] = cb_finished[0]
+            return "api_set('status', 'done:dev_fam_000_1')" if step_idx == 1 else None
+
+        res_next = pool.run_interactive_session(0, "dev_fam_000_1", "cb_after_drain", next_cb, max_steps=2, step_timeout_s=5.0)
+        assert res_next.status == "ok" and res_next.tgc_pass == 1
+        assert next_started_after_finish[0] is True
+        assert pool.outstanding_callback_count == 0
+
+    # S1-R12 M3 regression: hung callback exceeding callback_drain_timeout_s fails closed with PoolUnavailableError!
+    import threading
     from gateaudit.appworld_pool import PoolClosedError, PoolUnavailableError
+
+    blocker = threading.Event()
+    with IsolatedAppWorldPool(num_workers=1, backend="local_sqlite", callback_drain_timeout_s=0.08) as p_hung:
+        res_hung = p_hung.run_interactive_session(
+            0, "dev_fam_000_1", "cb_hung", lambda s, o: (blocker.wait(5.0), None)[1],
+            max_steps=2, step_timeout_s=0.04,
+        )
+        assert res_hung.status == "timeout" and res_hung.callback_still_running is True
+        with pytest.raises(PoolUnavailableError, match="timed-out callback"):
+            p_hung.run_interactive_session(0, "dev_fam_000_1", "cb_blocked", lambda s, o: None, max_steps=2, step_timeout_s=1.0)
+        blocker.set()
+        p_hung.drain_outstanding_callbacks(2.0)
+
+    # S1-R12 M3 digest regressions: user __memo dunder variable AND deterministic {f, g} set across 30 fresh worlds!
+    import pathlib
+    import tempfile
+    from gateaudit.appworld_pool import LocalSQLiteWorld
+
+    with tempfile.TemporaryDirectory() as td:
+        tp = pathlib.Path(td)
+        w1 = LocalSQLiteWorld("dev_fam_000_1", "dunder_a", tp / "f", tp / "w")
+        w1.execute("__memo = 1")
+        d1, k1 = w1.state_digest_with_kind()
+        w1.close()
+        w2 = LocalSQLiteWorld("dev_fam_000_1", "dunder_b", tp / "f", tp / "w")
+        w2.execute("__memo = 2")
+        d2, k2 = w2.state_digest_with_kind()
+        w2.close()
+        assert k1 == k2 == LOCAL_STATE_DIGEST_VERSION and d1 != d2
+
+        set_digests = set()
+        for idx in range(30):
+            ws = LocalSQLiteWorld("dev_fam_000_1", f"setfn_{idx}", tp / "f", tp / "w")
+            ws.execute("def f(): return 1\ndef g(): return 2\ns = {f, g}")
+            ds, ks = ws.state_digest_with_kind()
+            ws.close()
+            assert ks == LOCAL_STATE_DIGEST_VERSION
+            set_digests.add(ds)
+        assert len(set_digests) == 1
+
+    # Typed PoolClosedError and PoolUnavailableError (zero string matching!)
     p2 = IsolatedAppWorldPool(num_workers=1, backend="local_sqlite")
     p2._slots[0].quarantined = True
     with pytest.raises(PoolUnavailableError):

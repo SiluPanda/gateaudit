@@ -159,6 +159,19 @@ except Exception as exc:
     sys.exit(f"ERROR: Invalid strict JSON Phase-2 manifest: {exc}")
 if not isinstance(data, dict):
     sys.exit("ERROR: Phase-2 manifest must be a JSON object.")
+allowed_keys = {
+    "split",
+    "phase1_dev_gate_passed",
+    "export_trajectories",
+    "dev_screen_manifest_sha256",
+    "harness_roster_sha256",
+    "selector_model_sha256",
+    "manifest_sha256",
+}
+extra = set(data.keys()) - allowed_keys
+missing = allowed_keys - set(data.keys())
+if extra or missing:
+    sys.exit(f"ERROR: Phase-2 manifest schema mismatch (extra={sorted(extra)}, missing={sorted(missing)}).")
 if data.get("phase1_dev_gate_passed") is not True:
     sys.exit("ERROR: Phase-2 manifest does not certify phase1_dev_gate_passed=true.")
 if data.get("split") != "test_normal":
@@ -167,7 +180,7 @@ if data.get("export_trajectories") is not False:
     sys.exit("ERROR: Phase-2 manifest must explicitly set export_trajectories=false.")
 for req_sha in ("dev_screen_manifest_sha256", "harness_roster_sha256", "selector_model_sha256", "manifest_sha256"):
     val = data.get(req_sha, "")
-    if not isinstance(val, str) or not re.fullmatch(r"\A[0-9a-f]{64}\Z", val):
+    if type(val) is not str or not re.fullmatch(r"\A[0-9a-f]{64}\Z", val):
         sys.exit(f"ERROR: Phase-2 manifest missing required 64-hex {req_sha}.")
 body = {k: v for k, v in data.items() if k != "manifest_sha256"}
 expected = hashlib.sha256(json.dumps(body, sort_keys=True, separators=(",", ":"), allow_nan=False).encode("utf-8")).hexdigest()

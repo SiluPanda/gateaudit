@@ -185,6 +185,36 @@ def test_s1_r9_c3_rendered_summarizer_cap_and_pinned_hf_revision():
     assert b_rogue.total_summarizer_prompt_tokens == cap + 50
     assert b_rogue.total_summarizer_wall_ms == 123.0
 
+    # 3b. S1-R12 M4 regressions: underbilling prompt_tokens=0 on known rendered request MUST fail loudly
+    #     with unknown usage flagged (NEVER silently recording 0), AND raising TimeoutError MUST still
+    #     record total_summarizer_calls==1 and unknown prompt/completion usage (None, NOT 0)!
+    def underbilling_summarizer(system, task_inst, turns):
+        return SummarizerOutput("compact", 0, 7, 1.0, is_mock=True)
+
+    b_under = HarnessContextBuilder(c3_tight, "t1", "Short task.", tok, summarizer=underbilling_summarizer)
+    b_under.build_next_prompt(); b_under.record_turn(1, "act_1", "x" * 100)
+    b_under.build_next_prompt(); b_under.record_turn(2, "act_2", "x" * 100)
+    with pytest.raises(ValueError, match="underbilled"):
+        b_under.build_next_prompt()
+    assert b_under.total_summarizer_calls == 1 and b_under.total_summarizer_calls_failed == 1
+    assert b_under.has_unknown_summarizer_usage is True
+    assert b_under.total_summarizer_prompt_tokens is None
+    assert b_under.total_summarizer_min_sent_prompt_tokens > 0
+
+    def timeout_summarizer(system, task_inst, turns):
+        raise TimeoutError("summarizer backend timed out")
+
+    b_to = HarnessContextBuilder(c3_tight, "t1", "Short task.", tok, summarizer=timeout_summarizer)
+    b_to.build_next_prompt(); b_to.record_turn(1, "act_1", "x" * 100)
+    b_to.build_next_prompt(); b_to.record_turn(2, "act_2", "x" * 100)
+    with pytest.raises(TimeoutError):
+        b_to.build_next_prompt()
+    assert b_to.total_summarizer_calls == 1 and b_to.total_summarizer_calls_issued == 1
+    assert b_to.total_summarizer_calls_completed == 0 and b_to.total_summarizer_calls_failed == 1
+    assert b_to.has_unknown_summarizer_usage is True
+    assert b_to.total_summarizer_prompt_tokens is None and b_to.total_summarizer_completion_tokens is None
+    assert b_to.total_summarizer_min_sent_prompt_tokens > 0
+
     # 4. HuggingFaceChatTokenizerAdapter rejects unpinned "main", empty chat_template, AND post-init template mutation!
     class _DummyHF:
         chat_template = "{% for m in messages %}{{ m.content }}{% endfor %}"

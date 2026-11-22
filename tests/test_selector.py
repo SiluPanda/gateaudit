@@ -269,3 +269,15 @@ def test_s1_r9_exact_fraction_validation_and_pricing():
         b_cells=2, n_outer_mc=2, n_inner_select=2, n_inner_eval=2, selector_seed=0,
     )
     assert d_m2.action == "acquire_p1_proxy"
+
+    # 4. S1-R12 M6 regressions:
+    #    a) Exact Stage-0 SE survives 2e20 scale without float catastrophic cancellation to 0.0!
+    from gateaudit.selector import _sample_se_exact
+    huge_base = Fr(2 * 10**20)
+    vals_2e20 = [huge_base + Fr(k, 10) for k in range(5)]
+    se_exact = _sample_se_exact([huge_base - v for v in vals_2e20])
+    assert se_exact is not None and abs(se_exact - 0.07071067811865475) < 1e-12
+
+    #    b) cheap_prior_total_mass=5e-324 underflowing unseen cheap pattern support MUST raise ValueError!
+    with pytest.raises(ValueError, match="cheap_prior_total_mass"):
+        fit_transition_model_from_dev([(1, 0)] * 4, [(1, 0)] * 4, cheap_prior_total_mass=5e-324)

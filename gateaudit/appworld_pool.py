@@ -96,6 +96,7 @@ class WorldEvalResult:
     error: Optional[str]
     timing: WorldTimingBreakdown
     worker_pid: int
+    callback_still_running: bool = False
 
     @property
     def state_digest(self) -> str:
@@ -387,11 +388,27 @@ def _canonicalize_value(
         out = ["list", rid, [_canonicalize_value(x, ref_ids, active) for x in val]]
         active.remove(oid)
         return out
+    if type(val) is frozenset:
+        # Sort elements by an address- and iteration-order-independent canonical probe key BEFORE
+        # traversing with the live (ref_ids, active) maps so ref IDs never depend on hash order!
+        pairs = [
+            (json.dumps(_canonicalize_value(x, dict(ref_ids), set(active)), sort_keys=True), x)
+            for x in val
+        ]
+        pairs.sort(key=lambda p: p[0])
+        return ["frozenset", [_canonicalize_value(x, ref_ids, active) for _, x in pairs]]
     if type(val) is set:
         rid = len(ref_ids)
         ref_ids[oid] = rid
         active.add(oid)
-        items = sorted(json.dumps(_canonicalize_value(x, ref_ids, active), sort_keys=True) for x in val)
+        # Compute deterministic standalone probe keys using copies of (ref_ids, active) BEFORE
+        # assigning live ref_ids to set elements (fixes unordered {f, g} hash-order nondeterminism!).
+        pairs = [
+            (json.dumps(_canonicalize_value(x, dict(ref_ids), set(active)), sort_keys=True), x)
+            for x in val
+        ]
+        pairs.sort(key=lambda p: p[0])
+        items = [_canonicalize_value(x, ref_ids, active) for _, x in pairs]
         active.remove(oid)
         return ["set", rid, items]
     if type(val) is dict:
@@ -538,6 +555,12 @@ class LocalSQLiteWorld:
                 "api_touch_protected": self._api_touch_protected,
                 "api_sleep": time.sleep,
             }
+            self._initial_builtins_dict: Dict[str, Any] = self.namespace["__builtins__"]
+            self._initial_builtins_snapshot: Dict[str, Any] = dict(self._initial_builtins_dict)
+            self._initial_reserved: Dict[str, Any] = {
+                k: self.namespace[k]
+                for k in ("TASK_ID", "CLOCK", "api_set", "api_get", "api_touch_protected", "api_sleep")
+            }
             t2 = time.perf_counter()
             self.db_clone_reset_ms = (t2 - t1) * 1000.0
         except Exception:
@@ -595,6 +618,8 @@ class LocalSQLiteWorld:
             # Unified globals/locals namespace so `a=2; def f(): return 2*a; print(f())` works natively!
             exec(compile(code, f"<step_{self.step_count + 1}>", "exec"), self.namespace, self.namespace)
         finally:
+            if self.namespace.get("print") is _capture_print:
+                del self.namespace["print"]
             self.step_count += 1
         elapsed_ms = (time.perf_counter() - t0) * 1000.0
         return "\n".join(out_lines), elapsed_ms
@@ -609,9 +634,31 @@ class LocalSQLiteWorld:
             ref_ids: Dict[int, int] = {}
             active: Set[int] = set()
             user_vars: List[Tuple[str, Any]] = []
+            deleted_reserved = sorted(
+                k for k in self._initial_reserved if k not in self.namespace
+            )
+            builtins_delta: Any = None
+            if "__builtins__" not in self.namespace:
+                builtins_delta = ["deleted"]
+            elif self.namespace["__builtins__"] is self._initial_builtins_dict:
+                cur_b = self.namespace["__builtins__"]
+                if cur_b != self._initial_builtins_snapshot:
+                    del_b = sorted(k for k in self._initial_builtins_snapshot if k not in cur_b)
+                    mod_b = [
+                        [k, _canonicalize_value(cur_b[k], ref_ids, active)]
+                        for k in sorted(cur_b.keys())
+                        if k not in self._initial_builtins_snapshot or cur_b[k] is not self._initial_builtins_snapshot[k]
+                    ]
+                    builtins_delta = ["mutated", del_b, mod_b]
+            else:
+                builtins_delta = ["replaced", _canonicalize_value(self.namespace["__builtins__"], ref_ids, active)]
+
             for k in sorted(self.namespace.keys()):
-                if k in self._RESERVED_KEYS or k.startswith("__"):
+                if k == "__builtins__":
                     continue
+                if k in self._initial_reserved and self.namespace[k] is self._initial_reserved[k]:
+                    continue
+                # Include ALL user variables (including dunder names like `__memo`) AND any modified reserved keys!
                 user_vars.append((k, _canonicalize_value(self.namespace[k], ref_ids, active)))
             payload = json.dumps(
                 {
@@ -622,6 +669,8 @@ class LocalSQLiteWorld:
                     "kv": kv_rows,
                     "protected": prot_rows,
                     "vars": user_vars,
+                    "deleted_reserved": deleted_reserved,
+                    "builtins_delta": builtins_delta,
                 },
                 sort_keys=True,
             )
@@ -1152,11 +1201,15 @@ class IsolatedAppWorldPool:
         fixture_root: Optional[pathlib.Path] = None,
         appworld_data_root: Optional[pathlib.Path] = None,
         clock: Callable[[], float] = time.perf_counter,
+        callback_drain_timeout_s: float = 5.0,
     ) -> None:
         if type(num_workers) is not int or num_workers < 1:
             raise ValueError(f"num_workers must be positive strict int, got {num_workers!r}.")
         if backend not in ("local_sqlite", "appworld"):
             raise ValueError(f"Unknown backend {backend!r}; expected 'local_sqlite' or 'appworld'.")
+        self._callback_drain_timeout_s = _validate_positive_finite(
+            callback_drain_timeout_s, "callback_drain_timeout_s"
+        )
         self.num_workers = num_workers
         self.backend = backend
         self._clock = clock
@@ -1182,6 +1235,7 @@ class IsolatedAppWorldPool:
         self._lock = threading.Lock()
         self._active_keys: Set[Tuple[str, str]] = set()
         self._leased_slots: Set[int] = set()
+        self._outstanding_callbacks: List[Tuple[threading.Thread, str, str, float]] = []
         self._next_req_id = 1
         self._closed = False
         self.total_respawn_ms = 0.0
@@ -1208,6 +1262,57 @@ class IsolatedAppWorldPool:
     def worker_pids(self) -> Tuple[int, ...]:
         return tuple(s.pid for s in self._slots)
 
+    @property
+    def outstanding_callback_count(self) -> int:
+        with self._lock:
+            self._outstanding_callbacks = [
+                entry for entry in self._outstanding_callbacks if entry[0].is_alive()
+            ]
+            return len(self._outstanding_callbacks)
+
+    def drain_outstanding_callbacks(self, timeout_s: Optional[float] = None) -> int:
+        """
+        Wait up to `timeout_s` (defaults to `callback_drain_timeout_s`) for any timed-out
+        interactive callback threads to finish before returning the count still alive.
+        """
+        wait_budget = (
+            _validate_positive_finite(timeout_s, "timeout_s")
+            if timeout_s is not None
+            else self._callback_drain_timeout_s
+        )
+        deadline = time.perf_counter() + wait_budget
+        while True:
+            with self._lock:
+                self._outstanding_callbacks = [
+                    entry for entry in self._outstanding_callbacks if entry[0].is_alive()
+                ]
+                pending = list(self._outstanding_callbacks)
+            if not pending:
+                return 0
+            rem = deadline - time.perf_counter()
+            if rem <= 0.0:
+                with self._lock:
+                    self._outstanding_callbacks = [
+                        entry for entry in self._outstanding_callbacks if entry[0].is_alive()
+                    ]
+                    return len(self._outstanding_callbacks)
+            for thr, _, _, _ in pending:
+                rem_t = deadline - time.perf_counter()
+                if rem_t <= 0.0:
+                    break
+                thr.join(timeout=rem_t)
+
+    def _ensure_no_outstanding_callbacks(self) -> None:
+        """Drain any timed-out callback threads before starting a new measured run, or fail closed."""
+        if self.outstanding_callback_count == 0:
+            return
+        still_alive = self.drain_outstanding_callbacks(self._callback_drain_timeout_s)
+        if still_alive > 0:
+            raise PoolUnavailableError(
+                f"Refusing to start a new run while {still_alive} timed-out callback thread(s) "
+                f"remain running after draining for {self._callback_drain_timeout_s:.2f}s."
+            )
+
     def __enter__(self) -> "IsolatedAppWorldPool":
         return self
 
@@ -1219,6 +1324,7 @@ class IsolatedAppWorldPool:
             if self._closed:
                 return
             self._closed = True
+        self.drain_outstanding_callbacks(min(0.2, self._callback_drain_timeout_s))
         for slot in self._slots:
             slot.shutdown()
         if self._tmp_dir is not None:
@@ -1343,6 +1449,7 @@ class IsolatedAppWorldPool:
             if overlap:
                 raise ValueError(f"Active cross-call (experiment_name, task_id) collision: {sorted(overlap)}.")
 
+        self._ensure_no_outstanding_callbacks()
         t_batch_start = self._clock()
         results: List[Optional[WorldEvalResult]] = [None] * len(ep_list)
         next_ep = 0
@@ -1510,6 +1617,7 @@ class IsolatedAppWorldPool:
         step_timeout_s: float = 10.0,
         receive_step_status: bool = False,
         task_timeout_s: Optional[float] = None,
+        on_callback_timeout: Optional[Callable[[], None]] = None,
     ) -> WorldEvalResult:
         """
         Run a multi-turn interactive episode on a leased isolated worker slot with unified
@@ -1517,6 +1625,9 @@ class IsolatedAppWorldPool:
         step-error recording, and exception-safe session abort in `finally`.
         - `step_timeout_s` bounds EACH full turn (callback generation/summarization + tool RPC).
         - `task_timeout_s` (optional) bounds total end-to-end wall time across open, all turns, and eval.
+        - `on_callback_timeout` (optional) is invoked immediately when a callback exceeds its deadline
+          so live serving clients can cooperatively cancel in-flight requests; any still-running callback
+          thread is tracked and drained (or fails closed via PoolUnavailableError) before the next run!
         When `receive_step_status=True`, calls `step_callback(step_idx, last_output, last_step_ok)`
         with a structured boolean indicating whether the prior step completed without worker error.
         """
@@ -1531,6 +1642,7 @@ class IsolatedAppWorldPool:
         timeout_s = _validate_positive_finite(step_timeout_s, "step_timeout_s")
         task_budget_s = _validate_positive_finite(task_timeout_s, "task_timeout_s") if task_timeout_s is not None else None
 
+        self._ensure_no_outstanding_callbacks()
         key = (experiment_name, task_id)
         self._reserve_slot_and_key(slot_index, key)
         slot = self._slots[slot_index]
@@ -1611,6 +1723,19 @@ class IsolatedAppWorldPool:
                 cb_thread.start()
                 cb_thread.join(timeout=rem_cb_s)
                 if cb_thread.is_alive() or self._clock() >= turn_deadline:
+                    still_running = cb_thread.is_alive()
+                    if still_running and on_callback_timeout is not None:
+                        try:
+                            on_callback_timeout()
+                        except Exception:
+                            pass
+                        cb_thread.join(timeout=0.005)
+                        still_running = cb_thread.is_alive()
+                    if still_running:
+                        with self._lock:
+                            self._outstanding_callbacks.append(
+                                (cb_thread, experiment_name, task_id, self._clock())
+                            )
                     return WorldEvalResult(
                         task_id, experiment_name, "timeout", None, None, "", "none",
                         attempted, completed, tuple(rec_errors), True,
@@ -1620,6 +1745,7 @@ class IsolatedAppWorldPool:
                             (self._clock() - t_wall_start) * 1000.0,
                         ),
                         slot.pid,
+                        callback_still_running=still_running,
                     )
                 if cb_exc:
                     raise cb_exc[0]

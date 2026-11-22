@@ -25,6 +25,8 @@ from dataclasses import asdict, dataclass
 import hashlib
 import json
 import math
+import re
+import threading
 import time
 from typing import Any, Callable, Dict, List, Mapping, Optional, Protocol, Sequence, Tuple
 
@@ -190,13 +192,13 @@ class BranchExecutionTrace:
     step_statuses: Tuple[bool, ...]
     terminal_reason: str  # "agent_done" | "step_limit_reached" | "context_overflow" | "compaction_overflow" | "replay_mismatch" | "world_error"
     llm_calls_attributed: int
-    prompt_tokens_total: int
-    completion_tokens_total: int
-    kv_cached_tokens_total: int
+    prompt_tokens_total: Optional[int]
+    completion_tokens_total: Optional[int]
+    kv_cached_tokens_total: Optional[int]
     llm_simulated_or_wall_ms: float
     summarizer_calls: int
-    summarizer_prompt_tokens: int
-    summarizer_completion_tokens: int
+    summarizer_prompt_tokens: Optional[int]
+    summarizer_completion_tokens: Optional[int]
     summarizer_wall_ms: float
     compaction_events: Tuple[CompactionEvent, ...]
     fork_step: Optional[int]
@@ -205,6 +207,17 @@ class BranchExecutionTrace:
     fork_replay_verified: int
     fork_replay_ms: float
     shared_failure_from: Optional[str] = None
+    llm_calls_issued: int = 0
+    llm_calls_completed: int = 0
+    llm_calls_failed: int = 0
+    llm_calls_outstanding: int = 0
+    has_unknown_llm_usage: bool = False
+    summarizer_calls_issued: int = 0
+    summarizer_calls_completed: int = 0
+    summarizer_calls_failed: int = 0
+    summarizer_calls_outstanding: int = 0
+    has_unknown_summarizer_usage: bool = False
+    summarizer_min_sent_prompt_tokens: int = 0
 
     @property
     def fork_replay_steps(self) -> int:
@@ -225,6 +238,11 @@ class TaskExecutionSummary:
     total_summarizer_calls: int
     total_fork_replay_ms: float
     total_wall_ms: float
+    total_llm_calls_issued: int = 0
+    total_llm_calls_completed: int = 0
+    total_llm_calls_failed: int = 0
+    total_llm_calls_outstanding: int = 0
+    has_unknown_usage: bool = False
 
     @property
     def shared_prefix_steps(self) -> int:
@@ -296,6 +314,11 @@ class ForkExecutionPartialReceipt:
     total_summarizer_wall_ms_incurred: float = 0.0
     total_replay_wall_ms_incurred: float = 0.0
     completed_branch_traces: Tuple["BranchExecutionTrace", ...] = ()
+    llm_calls_issued: int = 0
+    llm_calls_completed: int = 0
+    llm_calls_failed: int = 0
+    llm_calls_outstanding: int = 0
+    has_unknown_usage: bool = False
 
 
 class ForkExecutionError(RuntimeError):
@@ -361,12 +384,41 @@ def _run_subgroup_tree(
         ]
     ] = []
 
-    # Physical LLM accounting attributed to the leader of this worker run
-    run_llm_calls = 0
+    # Physical LLM accounting attributed to the leader of this worker run (thread-safe across callback timeout!)
+    llm_lock = threading.Lock()
+    run_llm_calls_issued = 0
+    run_llm_calls_completed = 0
+    run_llm_calls_failed = 0
+    active_llm_started_ts: Optional[float] = None
     run_prompt_toks = 0
     run_comp_toks = 0
     run_kv_toks = 0
     run_llm_ms = 0.0
+
+    def _snapshot_llm_accounting() -> Tuple[int, int, int, int, float, bool, Optional[int], Optional[int], Optional[int]]:
+        with llm_lock:
+            issued = run_llm_calls_issued
+            completed = run_llm_calls_completed
+            failed = run_llm_calls_failed
+            outstanding = max(0, issued - completed - failed)
+            in_flight_ms = (
+                (time.perf_counter() - active_llm_started_ts) * 1000.0
+                if active_llm_started_ts is not None
+                else 0.0
+            )
+            wall_ms_tot = run_llm_ms + in_flight_ms
+            unknown = (outstanding > 0) or (failed > 0)
+            return (
+                issued,
+                completed,
+                failed,
+                outstanding,
+                wall_ms_tot,
+                unknown,
+                None if unknown else run_prompt_toks,
+                None if unknown else run_comp_toks,
+                None if unknown else run_kv_toks,
+            )
 
     # Exact replay counters & mismatch provenance
     replay_issued = 0
@@ -384,7 +436,8 @@ def _run_subgroup_tree(
     pending_live_action: Optional[str] = None
 
     def step_cb(step_idx: int, last_out: str, last_step_ok: bool = True) -> Optional[str]:
-        nonlocal active_group, run_llm_calls, run_prompt_toks, run_comp_toks, run_kv_toks, run_llm_ms
+        nonlocal active_group, run_llm_calls_issued, run_llm_calls_completed, run_llm_calls_failed
+        nonlocal active_llm_started_ts, run_prompt_toks, run_comp_toks, run_kv_toks, run_llm_ms
         nonlocal replay_issued, replay_completed, replay_verified, replay_t_start, replay_t_end
         nonlocal replay_mismatch_msg, term_reason, pending_live_action
 
@@ -458,19 +511,33 @@ def _run_subgroup_tree(
             return None
 
         group_prompt_hashes.append(_hash_tokens(ref_rp.token_ids))
-        resp = llm.generate_from_token_ids(
-            token_ids=ref_rp.token_ids,
-            rendered_text=ref_rp.rendered_text,
-            max_generation_tokens=active_group[0].max_generation_tokens,
-            temperature=active_group[0].temperature,
-            top_p=active_group[0].top_p,
-            decode_seed=active_group[0].decode_seed,
-        )
-        run_llm_calls += 1
-        run_prompt_toks += resp.prompt_tokens
-        run_comp_toks += resp.completion_tokens
-        run_kv_toks += resp.kv_cached_tokens
-        run_llm_ms += resp.simulated_or_wall_ms
+        t_gen_start = time.perf_counter()
+        with llm_lock:
+            run_llm_calls_issued += 1
+            active_llm_started_ts = t_gen_start
+        try:
+            resp = llm.generate_from_token_ids(
+                token_ids=ref_rp.token_ids,
+                rendered_text=ref_rp.rendered_text,
+                max_generation_tokens=active_group[0].max_generation_tokens,
+                temperature=active_group[0].temperature,
+                top_p=active_group[0].top_p,
+                decode_seed=active_group[0].decode_seed,
+            )
+        except BaseException:
+            elapsed_fail_ms = (time.perf_counter() - t_gen_start) * 1000.0
+            with llm_lock:
+                run_llm_calls_failed += 1
+                run_llm_ms += elapsed_fail_ms
+                active_llm_started_ts = None
+            raise
+        with llm_lock:
+            run_llm_calls_completed += 1
+            active_llm_started_ts = None
+            run_prompt_toks += resp.prompt_tokens
+            run_comp_toks += resp.completion_tokens
+            run_kv_toks += resp.kv_cached_tokens
+            run_llm_ms += resp.simulated_or_wall_ms
         if len(active_group) > 1:
             counters["shared_llm_generations"] += 1
 
@@ -491,28 +558,43 @@ def _run_subgroup_tree(
         return resp.action_code
 
     replay_ms = 0.0
+    cancel_fn = getattr(llm, "cancel_active", None)
+    session_kwargs: Dict[str, Any] = {
+        "slot_index": slot_idx,
+        "task_id": task.task_id,
+        "experiment_name": f"{experiment_prefix}_{leader_h.name}",
+        "step_callback": step_cb,
+        "max_steps": max(h.max_steps for h in subgroup) + 1,
+        "step_timeout_s": step_timeout_s,
+        "receive_step_status": True,
+        "task_timeout_s": task_timeout_s,
+    }
+    if callable(cancel_fn):
+        session_kwargs["on_callback_timeout"] = cancel_fn
     try:
-        eval_res = pool.run_interactive_session(
-            slot_index=slot_idx,
-            task_id=task.task_id,
-            experiment_name=f"{experiment_prefix}_{leader_h.name}",
-            step_callback=step_cb,
-            max_steps=max(h.max_steps for h in subgroup) + 1,
-            step_timeout_s=step_timeout_s,
-            receive_step_status=True,
-            task_timeout_s=task_timeout_s,
-        )
+        eval_res = pool.run_interactive_session(**session_kwargs)
     except Exception as exc:
         if replay_t_start is not None:
             end_t = replay_t_end if replay_t_end is not None else time.perf_counter()
             replay_ms = (end_t - replay_t_start) * 1000.0
+        (
+            issued_snap, completed_snap, failed_snap, outstanding_snap,
+            llm_ms_snap, unknown_llm, _, _, _,
+        ) = _snapshot_llm_accounting()
         b_part = builders[active_group[0].name]
+        b_part_sum = b_part.summarizer_usage_snapshot()
+        all_sum_snaps = [b.summarizer_usage_snapshot() for b in run_builders.values()]
         completed_traces = tuple(traces_out.values())
-        tot_summ_calls = sum(b.total_summarizer_calls for b in run_builders.values())
-        tot_summ_ms = sum(b.total_summarizer_wall_ms for b in run_builders.values())
-        tot_llm_calls = run_llm_calls + sum(t.llm_calls_attributed for t in completed_traces)
-        tot_llm_ms = run_llm_ms + sum(t.llm_simulated_or_wall_ms for t in completed_traces)
+        tot_summ_calls = sum(s["calls"] for s in all_sum_snaps)
+        tot_summ_ms = sum(s["wall_ms"] for s in all_sum_snaps)
+        tot_llm_calls = issued_snap + sum(t.llm_calls_attributed for t in completed_traces)
+        tot_llm_ms = llm_ms_snap + sum(t.llm_simulated_or_wall_ms for t in completed_traces)
         tot_rep_ms = replay_ms + sum(t.fork_replay_ms for t in completed_traces)
+        any_unknown = (
+            unknown_llm
+            or any(s["has_unknown_usage"] for s in all_sum_snaps)
+            or any(t.has_unknown_llm_usage or t.has_unknown_summarizer_usage for t in completed_traces)
+        )
         partial = ForkExecutionPartialReceipt(
             harness_name=leader_h.name,
             task_id=task.task_id,
@@ -521,16 +603,21 @@ def _run_subgroup_tree(
             replay_completed=replay_completed,
             replay_verified=replay_verified,
             replay_wall_ms=replay_ms,
-            llm_calls_attributed=run_llm_calls,
-            llm_simulated_or_wall_ms=run_llm_ms,
-            summarizer_calls=b_part.total_summarizer_calls,
-            summarizer_wall_ms=b_part.total_summarizer_wall_ms,
+            llm_calls_attributed=issued_snap,
+            llm_simulated_or_wall_ms=llm_ms_snap,
+            summarizer_calls=b_part_sum["calls"],
+            summarizer_wall_ms=b_part_sum["wall_ms"],
             total_llm_calls_incurred=tot_llm_calls,
             total_llm_ms_incurred=tot_llm_ms,
             total_summarizer_calls_incurred=tot_summ_calls,
             total_summarizer_wall_ms_incurred=tot_summ_ms,
             total_replay_wall_ms_incurred=tot_rep_ms,
             completed_branch_traces=completed_traces,
+            llm_calls_issued=issued_snap,
+            llm_calls_completed=completed_snap,
+            llm_calls_failed=failed_snap,
+            llm_calls_outstanding=outstanding_snap,
+            has_unknown_usage=any_unknown,
         )
         raise ForkExecutionError(
             f"Forked branch {leader_h.name} on {task.task_id} aborted: {exc}",
@@ -591,8 +678,15 @@ def _run_subgroup_tree(
     comp_counts_t = tuple(group_comp_counts)
     asst_t = tuple(group_asst_outputs)
 
+    # Snapshot physical LLM & summarizer accounting cleanly (captures timed-out in-flight calls!)
+    (
+        issued_snap, completed_snap, failed_snap, outstanding_snap,
+        llm_ms_snap, unknown_llm, p_toks_snap, c_toks_snap, kv_toks_snap,
+    ) = _snapshot_llm_accounting()
+
     # Record leader's trace
     b_lead = builders[active_group[0].name]
+    lead_sum = b_lead.summarizer_usage_snapshot()
     traces_out[active_group[0].name] = BranchExecutionTrace(
         harness_name=active_group[0].name,
         task_id=task.task_id,
@@ -605,15 +699,15 @@ def _run_subgroup_tree(
         tool_outputs=tool_outs_t,
         step_statuses=statuses_t,
         terminal_reason=term_reason,
-        llm_calls_attributed=run_llm_calls,
-        prompt_tokens_total=run_prompt_toks,
-        completion_tokens_total=run_comp_toks,
-        kv_cached_tokens_total=run_kv_toks,
-        llm_simulated_or_wall_ms=run_llm_ms,
-        summarizer_calls=b_lead.total_summarizer_calls,
-        summarizer_prompt_tokens=b_lead.total_summarizer_prompt_tokens,
-        summarizer_completion_tokens=b_lead.total_summarizer_completion_tokens,
-        summarizer_wall_ms=b_lead.total_summarizer_wall_ms,
+        llm_calls_attributed=issued_snap,
+        prompt_tokens_total=p_toks_snap,
+        completion_tokens_total=c_toks_snap,
+        kv_cached_tokens_total=kv_toks_snap,
+        llm_simulated_or_wall_ms=llm_ms_snap,
+        summarizer_calls=lead_sum["calls"],
+        summarizer_prompt_tokens=lead_sum["prompt_tokens"],
+        summarizer_completion_tokens=lead_sum["completion_tokens"],
+        summarizer_wall_ms=lead_sum["wall_ms"],
         compaction_events=tuple(b_lead.compaction_events),
         fork_step=fork_step_in,
         fork_replay_issued=replay_issued,
@@ -621,11 +715,23 @@ def _run_subgroup_tree(
         fork_replay_verified=replay_verified,
         fork_replay_ms=replay_ms,
         shared_failure_from=None,
+        llm_calls_issued=issued_snap,
+        llm_calls_completed=completed_snap,
+        llm_calls_failed=failed_snap,
+        llm_calls_outstanding=outstanding_snap,
+        has_unknown_llm_usage=unknown_llm,
+        summarizer_calls_issued=lead_sum["issued"],
+        summarizer_calls_completed=lead_sum["completed"],
+        summarizer_calls_failed=lead_sum["failed"],
+        summarizer_calls_outstanding=lead_sum["outstanding"],
+        has_unknown_summarizer_usage=lead_sum["has_unknown_usage"],
+        summarizer_min_sent_prompt_tokens=lead_sum["min_sent_prompt_tokens"],
     )
 
     # Any followers that remained 100% identical to active_group[0] through termination reuse the logical trace
     for follower in active_group[1:]:
         b_f = builders[follower.name]
+        f_sum = b_f.summarizer_usage_snapshot()
         traces_out[follower.name] = BranchExecutionTrace(
             harness_name=follower.name,
             task_id=task.task_id,
@@ -639,14 +745,14 @@ def _run_subgroup_tree(
             step_statuses=statuses_t,
             terminal_reason=term_reason,
             llm_calls_attributed=0,
-            prompt_tokens_total=0,
-            completion_tokens_total=0,
-            kv_cached_tokens_total=0,
+            prompt_tokens_total=None if unknown_llm else 0,
+            completion_tokens_total=None if unknown_llm else 0,
+            kv_cached_tokens_total=None if unknown_llm else 0,
             llm_simulated_or_wall_ms=0.0,
-            summarizer_calls=b_f.total_summarizer_calls,
-            summarizer_prompt_tokens=b_f.total_summarizer_prompt_tokens,
-            summarizer_completion_tokens=b_f.total_summarizer_completion_tokens,
-            summarizer_wall_ms=b_f.total_summarizer_wall_ms,
+            summarizer_calls=f_sum["calls"],
+            summarizer_prompt_tokens=f_sum["prompt_tokens"],
+            summarizer_completion_tokens=f_sum["completion_tokens"],
+            summarizer_wall_ms=f_sum["wall_ms"],
             compaction_events=tuple(b_f.compaction_events),
             fork_step=fork_step_in,
             fork_replay_issued=0,
@@ -654,6 +760,17 @@ def _run_subgroup_tree(
             fork_replay_verified=0,
             fork_replay_ms=0.0,
             shared_failure_from=(active_group[0].name if eval_res.status != "ok" or replay_mismatch_msg else None),
+            llm_calls_issued=0,
+            llm_calls_completed=0,
+            llm_calls_failed=0,
+            llm_calls_outstanding=0,
+            has_unknown_llm_usage=unknown_llm,
+            summarizer_calls_issued=f_sum["issued"],
+            summarizer_calls_completed=f_sum["completed"],
+            summarizer_calls_failed=f_sum["failed"],
+            summarizer_calls_outstanding=f_sum["outstanding"],
+            has_unknown_summarizer_usage=f_sum["has_unknown_usage"],
+            summarizer_min_sent_prompt_tokens=f_sum["min_sent_prompt_tokens"],
         )
 
     # Recurse sequentially onto every forked sibling subgroup with their LIVE preserved builders!
@@ -697,14 +814,17 @@ def run_independent_full_task(
     roster_sha = _roster_fingerprint(harnesses_snap)
 
     t0 = time.perf_counter()
+    # Validate & instantiate ALL harness builders upfront BEFORE spending any LLM call!
+    all_builders: Dict[str, HarnessContextBuilder] = {
+        h.name: HarnessContextBuilder(h, task.task_id, task.instruction, tokenizer, summarizer=sum_snap.get(h.name))
+        for h in harnesses_snap
+    }
     traces: Dict[str, BranchExecutionTrace] = {}
-    all_builders: Dict[str, HarnessContextBuilder] = {}
     counters = {"shared_llm_generations": 0, "shared_tool_turns": 0}
     slot_cursor = [0]
 
     for h in harnesses_snap:
-        b = HarnessContextBuilder(h, task.task_id, task.instruction, tokenizer, summarizer=sum_snap.get(h.name))
-        all_builders[h.name] = b
+        b = all_builders[h.name]
         _run_subgroup_tree(
             pool=pool,
             task=task,
@@ -740,6 +860,11 @@ def run_independent_full_task(
         total_summarizer_calls=sum(t.summarizer_calls for t in traces.values()),
         total_fork_replay_ms=0.0,
         total_wall_ms=wall_ms,
+        total_llm_calls_issued=sum(t.llm_calls_issued for t in traces.values()),
+        total_llm_calls_completed=sum(t.llm_calls_completed for t in traces.values()),
+        total_llm_calls_failed=sum(t.llm_calls_failed for t in traces.values()),
+        total_llm_calls_outstanding=sum(t.llm_calls_outstanding for t in traces.values()),
+        has_unknown_usage=any(t.has_unknown_llm_usage or t.has_unknown_summarizer_usage for t in traces.values()),
     )
 
 
@@ -808,6 +933,11 @@ def run_forked_full_task(
         total_summarizer_calls=sum(t.summarizer_calls for t in traces.values()),
         total_fork_replay_ms=sum(t.fork_replay_ms for t in traces.values()),
         total_wall_ms=wall_ms,
+        total_llm_calls_issued=sum(t.llm_calls_issued for t in traces.values()),
+        total_llm_calls_completed=sum(t.llm_calls_completed for t in traces.values()),
+        total_llm_calls_failed=sum(t.llm_calls_failed for t in traces.values()),
+        total_llm_calls_outstanding=sum(t.llm_calls_outstanding for t in traces.values()),
+        has_unknown_usage=any(t.has_unknown_llm_usage or t.has_unknown_summarizer_usage for t in traces.values()),
     )
 
 
@@ -898,6 +1028,28 @@ def verify_fork_equivalence(
                     f"{name}: digest scope ({ti.eval_result.digest_kind} vs {tf.eval_result.digest_kind}) "
                     f"does not establish full Python+DB state equivalence"
                 )
+
+            _sha256_pat = re.compile(r"\A[0-9a-f]{64}\Z")
+            i_dig_ok = type(ti.eval_result.digest) is str and bool(_sha256_pat.match(ti.eval_result.digest))
+            f_dig_ok = type(tf.eval_result.digest) is str and bool(_sha256_pat.match(tf.eval_result.digest))
+            i_kind_ok = type(ti.eval_result.digest_kind) is str and bool(ti.eval_result.digest_kind) and ti.eval_result.digest_kind != "none"
+            f_kind_ok = type(tf.eval_result.digest_kind) is str and bool(tf.eval_result.digest_kind) and tf.eval_result.digest_kind != "none"
+            if not (i_dig_ok and f_dig_ok and i_kind_ok and f_kind_ok):
+                inconclusive.append(
+                    f"{name}: missing or malformed state digest evidence "
+                    f"(indep=({ti.eval_result.digest_kind!r}, {ti.eval_result.digest!r}), "
+                    f"forked=({tf.eval_result.digest_kind!r}, {tf.eval_result.digest!r}))"
+                )
+
+            if (
+                ti.llm_calls_outstanding > 0
+                or tf.llm_calls_outstanding > 0
+                or ti.has_unknown_llm_usage
+                or tf.has_unknown_llm_usage
+                or ti.has_unknown_summarizer_usage
+                or tf.has_unknown_summarizer_usage
+            ):
+                inconclusive.append(f"{name}: incomplete/unknown LLM or summarizer usage prevents certifying equivalence")
 
             if ti.eval_result.tgc_pass != tf.eval_result.tgc_pass:
                 mismatches.append(f"{name}: tgc_pass {ti.eval_result.tgc_pass} != {tf.eval_result.tgc_pass}")

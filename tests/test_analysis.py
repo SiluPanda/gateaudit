@@ -5,6 +5,7 @@ import pytest
 from gateaudit.analysis import (
     ConfirmatoryStudyBundle,
     check_regime_b_utility_noninferiority,
+    compute_x_sign_plan_sha256,
     evaluate_confirmatory_preregistered_decision,
     evaluate_decision_precedence,
     evaluate_hypothesis_H,
@@ -187,7 +188,7 @@ def test_m8_5_m8_6_confirmatory_provenance_gate_and_intervention_bound_X():
             row_wins_cohort_ids=r_c, row_wins_lazy_row_costs={c: row_costs[c] for c in r_c}, row_wins_atomic_cell_costs={c: atm_costs[c] for c in r_c}, row_wins_weights=w3_r, row_wins_family_ids={c: fams6[c] for c in r_c},
             atom_wins_cohort_ids=a_c, atom_wins_lazy_row_costs={c: row_costs[c] for c in a_c}, atom_wins_atomic_cell_costs={c: atm_costs[c] for c in a_c}, atom_wins_weights=w3_a, atom_wins_family_ids={c: fams6[c] for c in a_c},
             timing_provenance=prov,
-            prespecified_manifest_sha256=(SHA_DUMMY if commit_X else None),
+            prespecified_manifest_sha256=(compute_x_sign_plan_sha256(x_kind, r_c, a_c) if commit_X else None),
             n_bootstrap=500, seed=13,
         )
         return ConfirmatoryStudyBundle(
@@ -249,7 +250,9 @@ def test_m8_5_m8_6_confirmatory_provenance_gate_and_intervention_bound_X():
         row_ints.append(run_same_matrix_residency_intervention(f"c{k}", sub, 4, [3, 0, 1, 2], "fixed_lazy_row", be, harness_roster_sha256=roster_sha))
         atm_ints.append(run_same_matrix_residency_intervention(f"c{k}", sub, 4, [3, 0, 1, 2], "fixed_atomic_cell", be, harness_roster_sha256=roster_sha))
     x_int = evaluate_hypothesis_X_from_interventions(
-        row_ints, atm_ints, {"c0": Fr(1, 2), "c1": Fr(1, 2)}, prespecified_manifest_sha256=SHA_DUMMY, n_bootstrap=200, seed=5
+        row_ints, atm_ints, {"c0": Fr(1, 2), "c1": Fr(1, 2)},
+        prespecified_manifest_sha256=compute_x_sign_plan_sha256("same_matrix_intervention", ["c0", "c1"], ["c0", "c1"]),
+        n_bootstrap=200, seed=5,
     )
     assert x_int.evidence_kind == "same_matrix_intervention"
     assert x_int.intervention_receipts_verified is True and x_int.native_X_holds is False
@@ -319,7 +322,9 @@ def test_s1_r9_mixture_binding_cross_arm_intervention_pairing_and_sub_ulp_ni():
         evidence_kind="native_regime_a",
         row_wins_cohort_ids=c6[:3], row_wins_lazy_row_costs={c: row_c[c] for c in c6[:3]}, row_wins_atomic_cell_costs={c: atm_c[c] for c in c6[:3]}, row_wins_weights={c: Fr(1, 3) for c in c6[:3]}, row_wins_family_ids={c: fams6[c] for c in c6[:3]},
         atom_wins_cohort_ids=c6[3:], atom_wins_lazy_row_costs={c: row_c[c] for c in c6[3:]}, atom_wins_atomic_cell_costs={c: atm_c[c] for c in c6[3:]}, atom_wins_weights={c: Fr(1, 3) for c in c6[3:]}, atom_wins_family_ids={c: fams6[c] for c in c6[3:]},
-        timing_provenance="measured_wall", prespecified_manifest_sha256=SHA_DUMMY, n_bootstrap=200, seed=13,
+        timing_provenance="measured_wall",
+        prespecified_manifest_sha256=compute_x_sign_plan_sha256("native_regime_a", c6[:3], c6[3:]),
+        n_bootstrap=200, seed=13,
     )
 
     # 1. Utility weights mismatch -> Row 1 HOLD!
@@ -357,10 +362,11 @@ def test_s1_r9_mixture_binding_cross_arm_intervention_pairing_and_sub_ulp_ni():
     r_int1 = run_same_matrix_residency_intervention("c1", dev_t[24:36], 4, [3, 0, 1, 2], "fixed_lazy_row", be12, harness_roster_sha256=roster_sha)
     a_int0_diff = run_same_matrix_residency_intervention("c0", dev_t[12:24], 4, [3, 0, 1, 2], "fixed_atomic_cell", be12, harness_roster_sha256=roster_sha)
     a_int1 = run_same_matrix_residency_intervention("c1", dev_t[24:36], 4, [3, 0, 1, 2], "fixed_atomic_cell", be12, harness_roster_sha256=roster_sha)
+    x_int_plan_sha = compute_x_sign_plan_sha256("same_matrix_intervention", ["c0", "c1"], ["c0", "c1"])
     with pytest.raises(ValueError, match="task_manifest"):
         evaluate_hypothesis_X_from_interventions(
             [r_int0, r_int1], [a_int0_diff, a_int1], {"c0": Fr(1, 2), "c1": Fr(1, 2)},
-            prespecified_manifest_sha256=SHA_DUMMY, n_bootstrap=100,
+            prespecified_manifest_sha256=x_int_plan_sha, n_bootstrap=100,
         )
 
     # 5. Sub-ULP non-inferiority witness strictly FAILS NI (never falsely rounds to -0.01 and passes!)
@@ -401,7 +407,7 @@ def test_s1_r9_mixture_binding_cross_arm_intervention_pairing_and_sub_ulp_ni():
     with pytest.raises(ValueError, match="backend_revision"):
         evaluate_hypothesis_X_from_interventions(
             [r_int0, r_int1], [a_int0_rev, a_int1], {"c0": Fr(1, 2), "c1": Fr(1, 2)},
-            prespecified_manifest_sha256=SHA_DUMMY, n_bootstrap=100,
+            prespecified_manifest_sha256=x_int_plan_sha, n_bootstrap=100,
         )
 
     # Swapped cold record from another cohort (r_int1.cold_record put into r_int0) MUST be rejected!
@@ -410,7 +416,7 @@ def test_s1_r9_mixture_binding_cross_arm_intervention_pairing_and_sub_ulp_ni():
     with pytest.raises(ValueError, match="mismatched record cohort_id"):
         evaluate_hypothesis_X_from_interventions(
             [r_swapped, r_int1], [a_int0_diff, a_int1], {"c0": Fr(1, 2), "c1": Fr(1, 2)},
-            prespecified_manifest_sha256=SHA_DUMMY, n_bootstrap=100,
+            prespecified_manifest_sha256=x_int_plan_sha, n_bootstrap=100,
         )
 
     # Shared cell trace mismatch between Row and Atomic arms on the SAME cohort MUST be rejected!
@@ -428,7 +434,7 @@ def test_s1_r9_mixture_binding_cross_arm_intervention_pairing_and_sub_ulp_ni():
     with pytest.raises(ValueError, match="shared cell"):
         evaluate_hypothesis_X_from_interventions(
             [r_int0, r_int1], [a_int0_difftok, a_int1], {"c0": Fr(1, 2), "c1": Fr(1, 2)},
-            prespecified_manifest_sha256=SHA_DUMMY, n_bootstrap=100,
+            prespecified_manifest_sha256=x_int_plan_sha, n_bootstrap=100,
         )
 
     # Native-X built from cohorts OUTSIDE the locked study MUST be HELD at Row 1!
@@ -438,7 +444,9 @@ def test_s1_r9_mixture_binding_cross_arm_intervention_pairing_and_sub_ulp_ni():
         evidence_kind="native_regime_a",
         row_wins_cohort_ids=foreign_c[:3], row_wins_lazy_row_costs={c: 70 for c in foreign_c[:3]}, row_wins_atomic_cell_costs={c: 250 for c in foreign_c[:3]}, row_wins_weights={c: Fr(1, 3) for c in foreign_c[:3]}, row_wins_family_ids={c: foreign_fams[c] for c in foreign_c[:3]},
         atom_wins_cohort_ids=foreign_c[3:], atom_wins_lazy_row_costs={c: 250 for c in foreign_c[3:]}, atom_wins_atomic_cell_costs={c: 70 for c in foreign_c[3:]}, atom_wins_weights={c: Fr(1, 3) for c in foreign_c[3:]}, atom_wins_family_ids={c: foreign_fams[c] for c in foreign_c[3:]},
-        timing_provenance="measured_wall", prespecified_manifest_sha256=SHA_DUMMY, n_bootstrap=200, seed=13,
+        timing_provenance="measured_wall",
+        prespecified_manifest_sha256=compute_x_sign_plan_sha256("native_regime_a", foreign_c[:3], foreign_c[3:]),
+        n_bootstrap=200, seed=13,
     )
     full_menu = {"fixed_lazy_row": row_c, "fixed_atomic_cell": atm_c, "fixed_full_no_proxy": {c: 180 for c in c6}}
     bf_full = evaluate_policy_vs_best_fixed(
@@ -466,3 +474,52 @@ def test_s1_r9_mixture_binding_cross_arm_intervention_pairing_and_sub_ulp_ni():
         c6, {c: v * target_scale for c, v in p_hi80.items()}, {"a": {c: Fr(1) for c in c6}}, w_even, n_bootstrap=200, seed=0
     )
     assert bf_scaled_80.ci_high_exact > Fr(4, 5)
+
+    # 9. S1-R12 M8 regressions:
+    #    a) Swapping row_wins and atom_wins with the SAME prespecified_manifest_sha256 MUST be rejected!
+    plan_fwd = compute_x_sign_plan_sha256("native_regime_a", c6[:3], c6[3:])
+    with pytest.raises(ValueError, match="does not match"):
+        evaluate_hypothesis_X(
+            evidence_kind="native_regime_a",
+            row_wins_cohort_ids=c6[3:], row_wins_lazy_row_costs={c: atm_c[c] for c in c6[3:]}, row_wins_atomic_cell_costs={c: row_c[c] for c in c6[3:]}, row_wins_weights={c: Fr(1, 3) for c in c6[3:]}, row_wins_family_ids={c: fams6[c] for c in c6[3:]},
+            atom_wins_cohort_ids=c6[:3], atom_wins_lazy_row_costs={c: atm_c[c] for c in c6[:3]}, atom_wins_atomic_cell_costs={c: row_c[c] for c in c6[:3]}, atom_wins_weights={c: Fr(1, 3) for c in c6[:3]}, atom_wins_family_ids={c: fams6[c] for c in c6[:3]},
+            timing_provenance="measured_wall", prespecified_manifest_sha256=plan_fwd, n_bootstrap=100, seed=13,
+        )
+
+    #    b) Tampered HypothesisXResult with mismatched sign-plan hash MUST be HELD at Row 1!
+    xx_tampered = dataclasses.replace(xx, prespecified_manifest_sha256=SHA_DUMMY)
+    d_tamp = evaluate_confirmatory_preregistered_decision(ConfirmatoryStudyBundle(
+        regime_b_best_fixed=bf_full, regime_b_utility=ut_ok, hypothesis_H=hh_full, hypothesis_X=xx_tampered,
+        required_fixed_menu=frozenset(full_menu.keys()), dev_screen_manifest_sha256=SHA_DUMMY,
+        integrity_invariance_passed=True, dev_separation_and_proxy_passed=True,
+        committed_regime_b_margin=0.01,
+    ))
+    assert d_tamp.precedence_row == 1 and "X_sign_plan_hash_mismatch" in d_tamp.hold_reasons
+
+    #    c) Incomplete cell_trace_digests_sha256 on hand-tampered intervention receipt MUST be rejected by M8!
+    r_partial_only = dataclasses.replace(
+        r_int0, cell_trace_digests_sha256={(0, 0): next(iter(r_int0.cell_trace_digests_sha256.values()))}
+    )
+    with pytest.raises(ValueError, match="incomplete per-cell trace coverage"):
+        evaluate_hypothesis_X_from_interventions(
+            [r_partial_only, r_int1], [a_int0_difftok, a_int1], {"c0": Fr(1, 2), "c1": Fr(1, 2)},
+            prespecified_manifest_sha256=x_int_plan_sha, n_bootstrap=100,
+        )
+
+    #    d) Extreme stratum weights (1 - 10^-100 vs 10^-100) MUST NOT collapse variation to degenerate L=U!
+    w_ext = {
+        "c0": (Fr(1) - Fr(1, 10**100)) / 3, "c1": (Fr(1) - Fr(1, 10**100)) / 3, "c2": (Fr(1) - Fr(1, 10**100)) / 3,
+        "c3": Fr(1, 3 * 10**100), "c4": Fr(1, 3 * 10**100), "c5": Fr(1, 3 * 10**100),
+    }
+    p_ext = {
+        "c0": Fr(4, 5), "c1": Fr(4, 5), "c2": Fr(4, 5),
+        "c3": Fr(5, 10), "c4": Fr(8, 10), "c5": Fr(107, 100),
+    }
+    # Point ratio = 4/5 - 10^-101 < 4/5, while stratum 2 varies across [0.50, 0.80, 1.07] ->
+    # true bootstrap upper bound U_B MUST exceed Fr(4, 5) with positive critical value!
+    bf_ext = evaluate_policy_vs_best_fixed(
+        c6, p_ext, {"a": {c: Fr(1) for c in c6}}, w_ext, cohort_strata=strata6, n_bootstrap=500, seed=7,
+    )
+    assert bf_ext.point_ratio_exact < Fr(4, 5)
+    assert bf_ext.simultaneous_critical_value > 0.0
+    assert bf_ext.ci_low_exact < bf_ext.point_ratio_exact < Fr(4, 5) < bf_ext.ci_high_exact

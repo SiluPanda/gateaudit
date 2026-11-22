@@ -12,6 +12,7 @@ from gateaudit.harnesses import (
     HarnessConfig,
     MockTestTokenizer,
     SummarizerOutput,
+    format_summarizer_messages,
     make_mock_test_summarizer,
 )
 
@@ -44,7 +45,10 @@ def test_m5_1_and_m5_2_chained_compaction_preserved_and_zero_duplicate_summarize
         def _sum(system, task_inst, turns):
             calls[0] += 1
             text = "(" + "|".join(t.tool_output for t in turns) + ")"
-            return SummarizerOutput(text, 8, 2, 1.0, is_mock=True)
+            _, req_ids = tok.render_and_tokenize(
+                format_summarizer_messages(system, task_inst, turns), enable_thinking=False
+            )
+            return SummarizerOutput(text, len(req_ids), 2, 1.0, is_mock=True)
 
         return _sum, calls
 
@@ -187,8 +191,10 @@ def test_m5_3_and_m5_5_strict_3way_verdict_immutable_plan_and_large_token_hash()
 
         with pytest.raises(ForkExecutionError) as exc_info:
             run_forked_full_task(pool, task, h_div, tok, MockDeterministicLLM(crashing_policy), experiment_prefix="crash_f")
-        assert exc_info.value.partial_receipt.llm_calls_attributed == 1
-        assert exc_info.value.partial_receipt.task_id == task.task_id
+        pr = exc_info.value.partial_receipt
+        assert pr.llm_calls_issued == 2 and pr.llm_calls_completed == 1 and pr.llm_calls_failed == 1
+        assert pr.llm_calls_outstanding == 0 and pr.llm_calls_attributed == 2
+        assert pr.task_id == task.task_id
 
         # S1-R8 M5 regression: TWO C3 working-memory arms both summarize before next LLM call raises ->
         # partial_receipt MUST preserve total_summarizer_calls_incurred == 2 (not just leader's 1)!
@@ -385,6 +391,47 @@ def test_s1_r9_roster_hash_step_status_replay_completion_tokens_and_late_branch_
         assert ind_late_cb.traces["C0"].eval_result.status == "timeout"
         assert ind_late_cb.traces["C0"].eval_result.attempted_steps == 0
         assert ind_late_cb.traces["C0"].actions == ()
+        # S1-R12 M5 regression: timed-out in-flight LLM call MUST report issued=1, completed=0, outstanding=1
+        # (NEVER 0 LLM calls / 0 ms!), AND unknown token usage = None!
+        assert ind_late_cb.traces["C0"].llm_calls_issued == 1
+        assert ind_late_cb.traces["C0"].llm_calls_completed == 0
+        assert ind_late_cb.traces["C0"].llm_calls_outstanding == 1
+        assert ind_late_cb.traces["C0"].llm_calls_attributed == 1
+        assert ind_late_cb.traces["C0"].llm_simulated_or_wall_ms > 0.0
+        assert ind_late_cb.traces["C0"].prompt_tokens_total is None
+        assert ind_late_cb.total_llm_calls == 2 and ind_late_cb.total_llm_calls_outstanding == 2
+        assert ind_late_cb.has_unknown_usage is True
+
+        # S1-R12 M5 regressions:
+        #   d) Empty state digest on BOTH sides MUST NEVER certify "equivalent" (returns "inconclusive"!)
+        ind_empty_c0 = dataclasses.replace(
+            ind_d1.traces["C0"],
+            eval_result=dataclasses.replace(ind_d1.traces["C0"].eval_result, digest=""),
+        )
+        frk_empty_c0 = dataclasses.replace(
+            ind_d1.traces["C0"],
+            eval_result=dataclasses.replace(ind_d1.traces["C0"].eval_result, digest=""),
+        )
+        ind_e = dataclasses.replace(ind_d1, traces={"C0": ind_empty_c0, "C1": ind_d1.traces["C1"]})
+        frk_e = dataclasses.replace(
+            ind_d1, mode="forked", traces={"C0": frk_empty_c0, "C1": ind_d1.traces["C1"]}
+        )
+        rep_empty = verify_fork_equivalence(ind_e, frk_e)
+        assert rep_empty.verdict == "inconclusive" and rep_empty.equivalent is False
+        assert any("missing or malformed state digest" in r for r in rep_empty.inconclusive_reasons)
+
+        #   e) run_independent_full_task with C3 missing summarizer MUST fail upfront with 0 LLM calls spent!
+        h_ind_bad = (
+            HarnessConfig("C0", "full_history", max_steps=3, max_context_tokens=4000, max_generation_tokens=50),
+            HarnessConfig(
+                "C3", "working_memory", max_steps=3, max_context_tokens=4000, max_generation_tokens=50,
+                compaction_trigger_tokens=500, compaction_keep_recent=1, max_summarizer_input_tokens=1000,
+            ),
+        )
+        llm_zero = MockDeterministicLLM(lambda ids, p, s: ("Done", None))
+        with pytest.raises(ValueError, match="requires an explicit summarizer"):
+            run_independent_full_task(pool, task, h_ind_bad, tok, llm_zero, experiment_prefix="r12_upfront")
+        assert llm_zero.total_calls == 0
 
         #    c) Timed-out prefix replay MUST NOT copy unexecuted expected prefix outputs/statuses!
         class TimeoutFirstReplayWrapper:

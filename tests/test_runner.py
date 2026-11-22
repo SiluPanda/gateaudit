@@ -451,6 +451,7 @@ def test_s1_r9_runner_entropy_protected_challenge_phase2_auth_hex_and_full_censu
     auth = Phase2ReleaseAuthorization.create_verified(
         dev_screen_manifest_sha256="c" * 64,
         harness_roster_sha256=ROSTER_SHA,
+        selector_model_sha256="e" * 64,
     )
     rec_tn_auth = run_sealed_cohort_policy(
         "tn_auth_ok", tn, 2, [0, 1], "A_same_oracle_deterministic", "fixed_full_no_proxy",
@@ -459,7 +460,8 @@ def test_s1_r9_runner_entropy_protected_challenge_phase2_auth_hex_and_full_censu
     )
     assert rec_tn_auth.winner_cohort_tgc == 1.0 and rec_tn_auth.oracle_correct_vs_cohort_winner is True
 
-    # S1-R11 M7 regression: authorization bound to wrong roster OR tampered manifest_sha256 MUST fail!
+    # S1-R11/R12 M7 regressions: authorization bound to wrong roster, tampered manifest_sha256,
+    # OR unknown extra manifest keys (e.g. run_label) MUST fail closed!
     with pytest.raises(ProtectedSplitComplianceError, match="harness_roster_sha256"):
         run_sealed_cohort_policy(
             "tn_wrong_r", tn, 2, [0, 1], "A_same_oracle_deterministic", "fixed_full_no_proxy",
@@ -468,8 +470,31 @@ def test_s1_r9_runner_entropy_protected_challenge_phase2_auth_hex_and_full_censu
     with pytest.raises(ProtectedSplitComplianceError, match="manifest_sha256 mismatch"):
         Phase2ReleaseAuthorization(
             approved_split="test_normal", phase1_dev_gate_passed=True, export_trajectories=False,
-            dev_screen_manifest_sha256="c" * 64, harness_roster_sha256=ROSTER_SHA, manifest_sha256="f" * 64,
+            dev_screen_manifest_sha256="c" * 64, harness_roster_sha256=ROSTER_SHA,
+            selector_model_sha256="e" * 64, manifest_sha256="f" * 64,
         )
+    import hashlib
+    import pathlib
+    import tempfile
+    with tempfile.TemporaryDirectory() as td_m:
+        mp = pathlib.Path(td_m) / "manifest_extra.json"
+        m_dict = auth.to_manifest_dict()
+        mp.write_text(json.dumps(m_dict), encoding="utf-8")
+        assert Phase2ReleaseAuthorization.from_manifest_json(mp) == auth
+        m_extra = dict(m_dict, run_label="extra_unhashed")
+        mp.write_text(json.dumps(m_extra), encoding="utf-8")
+        with pytest.raises(ProtectedSplitComplianceError, match="schema mismatch"):
+            Phase2ReleaseAuthorization.from_manifest_json(mp)
+        body_extra = {k: v for k, v in m_extra.items() if k != "manifest_sha256"}
+        m_extra_rehash = dict(
+            body_extra,
+            manifest_sha256=hashlib.sha256(
+                json.dumps(body_extra, sort_keys=True, separators=(",", ":"), allow_nan=False).encode("utf-8")
+            ).hexdigest(),
+        )
+        mp.write_text(json.dumps(m_extra_rehash), encoding="utf-8")
+        with pytest.raises(ProtectedSplitComplianceError, match="schema mismatch"):
+            Phase2ReleaseAuthorization.from_manifest_json(mp)
 
     # 4. Non-hex 64-char outcome_digest_sha256 rejected in FullExecutionReceipt and SealedCohortRecord!
     with pytest.raises(ValueError, match="64-hex"):
@@ -517,7 +542,7 @@ def test_s1_r9_runner_entropy_protected_challenge_phase2_auth_hex_and_full_censu
         Phase2ReleaseAuthorization(
             approved_split="test_normal", phase1_dev_gate_passed=True, export_trajectories=False,
             dev_screen_manifest_sha256="a" * 64, harness_roster_sha256=ROSTER_SHA,
-            manifest_sha256=("a" * 64) + "\n",
+            selector_model_sha256="e" * 64, manifest_sha256=("a" * 64) + "\n",
         )
     with pytest.raises(ValueError, match="64-hex"):
         RegimeBConfig(utility_noninferiority_margin=0.01, serving_engine_manifest_sha256=("b" * 64) + "\n")
@@ -607,3 +632,42 @@ def test_s1_r9_runner_entropy_protected_challenge_phase2_auth_hex_and_full_censu
     )
     assert res_sc.invariance_scope == "score_only_unverified_trace"
     assert res_sc.invariance_verified is False and res_sc.warm_to_cold_delta_ms is None
+
+    # S1-R12 M7 regressions:
+    #   a) Serialized route-commit verifier rejects JSON bools for selector seeds and tie_ranks!
+    for bad_field, bad_val in (
+        ("selector_seed_stage0", True),
+        ("selector_seed_stage1", False),
+        ("tie_ranks", [False, 1]),
+    ):
+        raw_b = _serialize_sealed_record_allowlist(rec_fr)
+        raw_b[bad_field] = bad_val
+        assert verify_serialized_record_route_commit(raw_b) is False
+
+    #   b) Contradictory globally_determined=True + oracle_correct_vs_cohort_winner=False rejected by
+    #      SealedCohortRecord AND write_sealed_ledger_jsonl!
+    with pytest.raises(ValueError, match="Contradictory SealedCohortRecord"):
+        replace(rec_tn_auth, globally_determined=True, oracle_correct_vs_cohort_winner=False)
+
+    #   c) RegimeBConfig rejects Fr(1, 100) + Fr(1, 10**20) exceeding exact 1/100!
+    with pytest.raises(ValueError, match="utility_noninferiority_margin"):
+        RegimeBConfig(
+            utility_noninferiority_margin=Fr(1, 100) + Fr(1, 10**20),  # type: ignore[arg-type]
+            serving_engine_manifest_sha256="a" * 64,
+        )
+
+    #   d) Incomplete cell_trace_digests_sha256 covering only 1 of 6 purchased cells MUST fail invariance!
+    class PartialCellTraceBackend(SimulatedServingBackend):
+        def cell_trace_digests_sha256(self, tasks):
+            full_ct = super().cell_trace_digests_sha256(tasks)
+            assert full_ct is not None
+            return {(0, 0): full_ct[(0, 0)]}
+
+    res_partial_ct = run_same_matrix_residency_intervention(
+        "dev_partct", dev_c[:3], 2, [0, 1], "fixed_full_no_proxy",
+        PartialCellTraceBackend([(1, 0)] * 3, [(1, 0)] * 3, cm),
+        harness_roster_sha256=ROSTER_SHA, warm_residency=0.95, cold_residency=0.0, b_cells=2,
+    )
+    assert res_partial_ct.invariance_verified is False
+    assert res_partial_ct.full_matrix_invariance_verified is False
+    assert any("incomplete cell_trace_digests_sha256 coverage" in f for f in res_partial_ct.invariance_failures)

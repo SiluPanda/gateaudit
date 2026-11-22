@@ -1261,7 +1261,7 @@ def evaluate_fixed_budget_curve(
                 raise ValueError(
                     f"Result requested_budget_cells={res.requested_budget_cells} != curve budget {req_b}."
                 )
-            if res.effective_budget_cells > req_b or res.paid_cells > res.effective_budget_cells:
+            if res.effective_budget_cells < 1 or res.effective_budget_cells > req_b or res.paid_cells > res.effective_budget_cells:
                 raise ValueError(
                     f"Budget violation: paid={res.paid_cells}, effective={res.effective_budget_cells}, requested={req_b}."
                 )

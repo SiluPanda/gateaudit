@@ -18,6 +18,7 @@ import tempfile
 from gateaudit.analysis import (
     ConfirmatoryStudyBundle,
     check_regime_b_utility_noninferiority,
+    compute_x_sign_plan_sha256,
     evaluate_confirmatory_preregistered_decision,
     evaluate_hypothesis_H_from_menu,
     evaluate_hypothesis_X,
@@ -137,6 +138,25 @@ def main() -> int:
         total_replays = sum(t.fork_replay_verified for t in frk.traces.values())
         _require(any(t.fork_step is not None for t in frk.traces.values()), "Expected genuine post-divergence fork")
         _require(total_replays >= 1 and frk.total_summarizer_calls >= 1, "Expected verified replay & C3 compaction")
+        # Explicitly verify EVERY named strategy (C1, C2, AND C3) activated and diverged from C0!
+        c0_h = frk.traces["C0_full_history"].prompt_token_hashes
+        c1_h = frk.traces["C1_sliding_window"].prompt_token_hashes
+        c2_h = frk.traces["C2_observation_masking"].prompt_token_hashes
+        c3_h = frk.traces["C3_working_memory"].prompt_token_hashes
+        _require(c1_h != c0_h, "C1_sliding_window did not diverge from C0_full_history")
+        _require(c2_h != c0_h, "C2_observation_masking did not activate/diverge from C0_full_history")
+        _require(c2_h != c1_h, "C2_observation_masking matched C1_sliding_window instead of masking observations")
+        _require(
+            c3_h != c0_h and frk.traces["C3_working_memory"].summarizer_calls >= 1,
+            "C3_working_memory did not activate compaction/diverge from C0_full_history",
+        )
+        _require(
+            all(
+                frk.traces[nm].fork_step is not None and frk.traces[nm].fork_replay_verified >= 1
+                for nm in ("C1_sliding_window", "C2_observation_masking", "C3_working_memory")
+            ),
+            "Expected C1, C2, and C3 to each fork and verify prefix replay",
+        )
         print(
             f"[M3/M4/M5] All 4 strategies (C0..C3) diverging fork equivalence: verdict={eq.verdict}, "
             f"llm_calls_saved={eq.llm_calls_saved}, verified_replays={total_replays}, "
@@ -304,7 +324,7 @@ def main() -> int:
         atom_wins_weights={c: 0.25 for c in warm_cids},
         atom_wins_family_ids={c: cohort_fams[c] for c in warm_cids},
         timing_provenance="simulated_model",
-        prespecified_manifest_sha256=hashlib.sha256(b"dry_run_constructed_demo").hexdigest(),
+        prespecified_manifest_sha256=compute_x_sign_plan_sha256("constructed_stress", cold_cids, warm_cids),
         n_bootstrap=1000,
         seed=202704,
     )

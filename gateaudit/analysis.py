@@ -541,13 +541,47 @@ def evaluate_policy_vs_best_fixed(
     wp_int = [w_int[i] * int(norm_prosp_frs[i] * c_lcm) for i in range(G)]
     wa_int = {arm: [w_int[i] * int(norm_arm_frs[arm][i] * c_lcm) for i in range(G)] for arm in arm_names}
 
+    # Compute dynamic Decimal precision directly from weight span, cost span, ratio gaps, and
+    # decision-threshold proximity so extreme-weight strata (e.g. 1 - 10^-100 vs 10^-100) NEVER
+    # truncate genuine bootstrap variation into a false degenerate L=U point interval!
+    def _mag10_pos_fr(q: Fr) -> int:
+        return int((q.numerator.bit_length() - q.denominator.bit_length()) * 0.30103)
+
+    w_mags: List[int] = [_mag10_pos_fr(w) for w in w_frs]
+    if strata_spec is not None:
+        for _, _, _, s_mass in strata_spec:
+            w_mags.append(_mag10_pos_fr(s_mass))
+            if s_mass < Fr(1):
+                w_mags.append(_mag10_pos_fr(Fr(1) - s_mass))
+    weight_span_digits = (max(w_mags) - min(w_mags)) + 4
+
+    all_c_mags = [_mag10_pos_fr(v) for v in norm_prosp_frs]
+    for arm in arm_names:
+        all_c_mags.extend(_mag10_pos_fr(v) for v in norm_arm_frs[arm])
+    cost_span_digits = (max(all_c_mags) - min(all_c_mags)) + 4
+
+    max_gap_digits = 0
+    max_thresh_digits = 0
+    for arm in arm_names:
+        if not is_const_arm[arm]:
+            uniq_r = sorted({norm_prosp_frs[i] / norm_arm_frs[arm][i] for i in range(G)})
+            if len(uniq_r) >= 2:
+                min_gap = min(uniq_r[k + 1] - uniq_r[k] for k in range(len(uniq_r) - 1))
+                max_gap_digits = max(max_gap_digits, max(0, _mag10_pos_fr(uniq_r[-1]) - _mag10_pos_fr(min_gap)) + 4)
+        pr = point_ratios_fr[arm]
+        for thresh in (Fr(4, 5), Fr(9, 10), Fr(19, 20)):
+            if pr != thresh:
+                max_thresh_digits = max(max_thresh_digits, max(0, -_mag10_pos_fr(abs(pr - thresh))) + 4)
+
+    dynamic_prec = max(80, 2 * (weight_span_digits + cost_span_digits + max_gap_digits + max_thresh_digits) + 80)
+
     rng = random.Random(seed)
     boot_ratios_exact: Dict[str, List[Fr]] = {arm: [] for arm in arm_names if sub_ulp_arm[arm]}
 
-    # 80-digit high-precision Decimal simultaneous sup-t log-scale bootstrap with outward rounding:
-    # resolves 0.800000000000000001 vs 4/5 cleanly (never truncates a boundary failure into Row 2!)
+    # High-precision dynamic Decimal simultaneous sup-t log-scale bootstrap with outward rounding:
+    # resolves 0.800000000000000001 vs 4/5 AND extreme 10^-100 stratum weights cleanly!
     with localcontext() as ctx:
-        ctx.prec = 80
+        ctx.prec = dynamic_prec
         point_log_dec: Dict[str, Decimal] = {
             arm: (Decimal(point_ratios_fr[arm].numerator) / Decimal(point_ratios_fr[arm].denominator)).ln()
             for arm in arm_names
@@ -615,6 +649,42 @@ def evaluate_policy_vs_best_fixed(
             var_d = sum(((x - mu_d) ** 2 for x in vals_d), Decimal(0)) / d_nm1
             arm_sd_dec[arm] = var_d.sqrt() if var_d > 0 else Decimal(0)
 
+        # Safety net: if a non-constant arm somehow still produced arm_sd_dec == 0, replay its exact
+        # rational bootstrap distribution from `seed` so real variation can NEVER silently collapse!
+        zero_sd_nonconst = [
+            arm for arm in arm_names
+            if (not is_const_arm[arm]) and (not sub_ulp_arm[arm]) and arm_sd_dec[arm] == 0
+        ]
+        if zero_sd_nonconst:
+            rng_check = random.Random(seed)
+            for arm in zero_sd_nonconst:
+                boot_ratios_exact[arm] = []
+            if strata_spec is None:
+                for _ in range(n_bootstrap):
+                    idxs = [rng_check.randrange(G) for _ in range(G)]
+                    p_num = sum(wp_int[j] for j in idxs)
+                    for arm in zero_sd_nonconst:
+                        a_num = sum(wa_int[arm][j] for j in idxs)
+                        boot_ratios_exact[arm].append(Fr(p_num, a_num))
+            else:
+                for _ in range(n_bootstrap):
+                    per_s_draws = [
+                        [s_idxs[rng_check.randrange(len(s_idxs))] for _ in range(len(s_idxs))]
+                        for _, s_idxs, _, _ in strata_spec
+                    ]
+                    sw_list = [sum(w_int[j] for j in draws) for draws in per_s_draws]
+                    p_mix_fr = sum(
+                        (strata_spec[k][3] * Fr(sum(wp_int[j] for j in draws), sw_list[k]) for k, draws in enumerate(per_s_draws)),
+                        Fr(0),
+                    )
+                    for arm in zero_sd_nonconst:
+                        wa_cur = wa_int[arm]
+                        a_mix_fr = sum(
+                            (strata_spec[k][3] * Fr(sum(wa_cur[j] for j in draws), sw_list[k]) for k, draws in enumerate(per_s_draws)),
+                            Fr(0),
+                        )
+                        boot_ratios_exact[arm].append(p_mix_fr / a_mix_fr)
+
         variable_arms = [arm for arm in arm_names if arm_sd_dec[arm] > 0]
         if not variable_arms:
             crit_dec = Decimal(0)
@@ -629,7 +699,7 @@ def evaluate_policy_vs_best_fixed(
         crit = float(crit_dec)
         per_arm_ci_fr: Dict[str, Tuple[Fr, Fr]] = {}
         per_arm_ci_f: Dict[str, Tuple[float, float]] = {}
-        outward_eps = Decimal("1e-60")
+        outward_eps = Decimal(10) ** (-(dynamic_prec - 20))
         for arm in arm_names:
             if is_const_arm[arm]:
                 exact_r = point_ratios_fr[arm]
@@ -1112,6 +1182,37 @@ def _eval_one_crossover_side(
     return G, fam_ok, point_rel_fr, ci_lo_fr, ci_hi_fr
 
 
+def compute_x_sign_plan_sha256(
+    evidence_kind: str,
+    row_wins_cohort_ids: Sequence[str],
+    atom_wins_cohort_ids: Sequence[str],
+) -> str:
+    """
+    Canonical cryptographic commitment to the prespecified Hypothesis X directional sign plan.
+    Binds exact `evidence_kind` and the ordered cohort ID sets assigned to `row_wins` vs. `atom_wins`
+    so swapping or post-hoc re-assigning cohort signs can NEVER reuse the same digest!
+    """
+    if evidence_kind not in VALID_X_EVIDENCE_KINDS:
+        raise ValueError(f"Unknown evidence_kind {evidence_kind!r}; expected one of {sorted(VALID_X_EVIDENCE_KINDS)}.")
+    if isinstance(row_wins_cohort_ids, (str, bytes)) or isinstance(atom_wins_cohort_ids, (str, bytes)):
+        raise ValueError("row_wins_cohort_ids and atom_wins_cohort_ids must be sequences of strings.")
+    r_cids = tuple(row_wins_cohort_ids)
+    a_cids = tuple(atom_wins_cohort_ids)
+    if not r_cids or not a_cids:
+        raise ValueError("Both row_wins_cohort_ids and atom_wins_cohort_ids must be non-empty.")
+    if any(type(c) is not str or not c for c in r_cids) or any(type(c) is not str or not c for c in a_cids):
+        raise ValueError("All cohort IDs in X sign plan must be non-empty strict strings.")
+    if len(set(r_cids)) != len(r_cids) or len(set(a_cids)) != len(a_cids):
+        raise ValueError("Duplicate cohort IDs are not permitted in X sign plan.")
+    payload = {
+        "plan_version": "gateaudit_x_sign_plan_v1",
+        "evidence_kind": evidence_kind,
+        "row_wins_cohort_ids": sorted(r_cids),
+        "atom_wins_cohort_ids": sorted(a_cids),
+    }
+    return _sha256_json(payload)
+
+
 def evaluate_hypothesis_X(
     *,
     evidence_kind: str,
@@ -1137,10 +1238,16 @@ def evaluate_hypothesis_X(
         raise ValueError(f"Unknown evidence_kind {evidence_kind!r}; expected one of {sorted(VALID_X_EVIDENCE_KINDS)}.")
     if timing_provenance not in VALID_TIMING_PROVENANCE:
         raise ValueError(f"Unknown timing_provenance {timing_provenance!r}.")
-    if prespecified_manifest_sha256 is not None and (
-        type(prespecified_manifest_sha256) is not str or not _SHA256_RE.match(prespecified_manifest_sha256)
-    ):
-        raise ValueError("prespecified_manifest_sha256 must be None or a 64-hex SHA-256 digest.")
+    if prespecified_manifest_sha256 is not None:
+        if type(prespecified_manifest_sha256) is not str or not _SHA256_RE.match(prespecified_manifest_sha256):
+            raise ValueError("prespecified_manifest_sha256 must be None or a 64-hex SHA-256 digest.")
+        expected_plan_sha = compute_x_sign_plan_sha256(evidence_kind, row_wins_cohort_ids, atom_wins_cohort_ids)
+        if prespecified_manifest_sha256 != expected_plan_sha:
+            raise ValueError(
+                f"prespecified_manifest_sha256 ({prespecified_manifest_sha256}) does not match the supplied "
+                f"({evidence_kind!r}, row_wins_cohort_ids, atom_wins_cohort_ids) sign plan "
+                f"(expected {expected_plan_sha}); compute it with compute_x_sign_plan_sha256(...)."
+            )
     min_eff_fr = _validate_unit_fr(min_relative_effect, "min_relative_effect")
     alpha_fr = _validate_alpha_fr(alpha)
     alpha_f = float(alpha_fr)
@@ -1255,11 +1362,46 @@ def evaluate_hypothesis_X_from_interventions(
             raise ValueError(f"Expected {expected_arm} ResidencyInterventionResult instance.")
         if not iv.full_matrix_invariance_verified or not iv.invariance_verified or iv.oracle_matrix_commitment_sha256 is None:
             raise ValueError(f"{expected_arm} intervention on {iv.cohort_id!r} failed full-matrix invariance or lacks oracle commitment.")
-        if iv.execution_trace_digest_sha256 is None or not iv.cell_trace_digests_sha256:
+        if iv.execution_trace_digest_sha256 is None or not isinstance(iv.cell_trace_digests_sha256, Mapping) or not iv.cell_trace_digests_sha256:
             raise ValueError(f"{expected_arm} intervention on {iv.cohort_id!r} lacks verified per-cell trace digests.")
         w_r, c_r = iv.warm_record, iv.cold_record
         if not verify_record_route_commit(w_r) or not verify_record_route_commit(c_r):
             raise ValueError(f"{expected_arm} intervention on {iv.cohort_id!r} failed route-commit verification.")
+        # Validate every per-cell trace key/digest and enforce complete purchased-cell coverage!
+        for ck, cv in iv.cell_trace_digests_sha256.items():
+            if not (
+                isinstance(ck, tuple)
+                and len(ck) == 2
+                and _is_strict_int(ck[0])
+                and _is_strict_int(ck[1])
+                and 0 <= ck[0] < w_r.n_tasks
+                and 0 <= ck[1] < w_r.n_candidates
+            ):
+                raise ValueError(f"{expected_arm} intervention on {iv.cohort_id!r} has invalid cell trace key {ck!r}.")
+            if type(cv) is not str or not _SHA256_RE.match(cv):
+                raise ValueError(f"{expected_arm} intervention on {iv.cohort_id!r} has invalid 64-hex trace digest for {ck!r}.")
+        p_cells = tuple(getattr(iv, "purchased_cells", ()))
+        if (
+            len(p_cells) != w_r.paid_cells
+            or len(set(p_cells)) != w_r.paid_cells
+            or any(
+                not (
+                    isinstance(ck, tuple)
+                    and len(ck) == 2
+                    and _is_strict_int(ck[0])
+                    and _is_strict_int(ck[1])
+                    and 0 <= ck[0] < w_r.n_tasks
+                    and 0 <= ck[1] < w_r.n_candidates
+                )
+                for ck in p_cells
+            )
+            or not set(p_cells).issubset(iv.cell_trace_digests_sha256.keys())
+            or len(iv.cell_trace_digests_sha256) < w_r.paid_cells
+        ):
+            raise ValueError(
+                f"{expected_arm} intervention on {iv.cohort_id!r} has incomplete per-cell trace coverage "
+                f"(reported={len(iv.cell_trace_digests_sha256)}, purchased_cells={len(set(p_cells))}, paid_cells={w_r.paid_cells})."
+            )
         # Prevent swapped warm/cold records from another cohort, arm, or audit seed!
         if w_r.cohort_id != f"{iv.cohort_id}_warm" or c_r.cohort_id != f"{iv.cohort_id}_cold":
             raise ValueError(
@@ -1695,8 +1837,17 @@ def evaluate_confirmatory_preregistered_decision(bundle: ConfirmatoryStudyBundle
     # 6. Provenance of H, X, and dev screen manifest
     if not hh.oracle_derived_from_menu:
         reasons.append("H_oracle_not_derived_from_locked_menu")
-    if not xx.prespecified_signs_committed:
+    if not xx.prespecified_signs_committed or xx.prespecified_manifest_sha256 is None:
         reasons.append("X_signs_not_precommitted")
+    else:
+        try:
+            exp_x_plan = compute_x_sign_plan_sha256(
+                xx.evidence_kind, xx.row_wins_cohort_ids, xx.atom_wins_cohort_ids
+            )
+            if xx.prespecified_manifest_sha256 != exp_x_plan:
+                reasons.append("X_sign_plan_hash_mismatch")
+        except Exception:
+            reasons.append("X_sign_plan_invalid")
     if xx.evidence_kind == "same_matrix_intervention" and not xx.intervention_receipts_verified:
         reasons.append("same_matrix_X_missing_verified_intervention_receipts")
     if type(bundle.dev_screen_manifest_sha256) is not str or not _SHA256_RE.match(bundle.dev_screen_manifest_sha256):

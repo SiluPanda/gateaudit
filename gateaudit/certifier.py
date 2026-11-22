@@ -1245,6 +1245,26 @@ def summarize_records_direct(records: Iterable[Dict[str, Any]]) -> Dict[Tuple[in
                 raise ValueError(
                     f"Impossible record counters: N={N}, cells={paid_cells}, tasks={paid_tasks}, waves={paid_waves}."
                 )
+        if "max_executed_batch" in rec:
+            max_batch = rec["max_executed_batch"]
+            if not _is_strict_int(max_batch) or max_batch < 0:
+                raise ValueError(f"Invalid record max_executed_batch={max_batch!r}.")
+            if paid_cells == 0:
+                if max_batch != 0:
+                    raise ValueError(
+                        f"Impossible zero-cell max_executed_batch={max_batch} with paid_cells=0."
+                    )
+            else:
+                if (
+                    max_batch < 1
+                    or max_batch > paid_cells
+                    or paid_cells < max_batch + (paid_waves - 1)
+                    or paid_waves * max_batch < paid_cells
+                ):
+                    raise ValueError(
+                        f"Impossible wave-shape counters: cells={paid_cells}, waves={paid_waves}, "
+                        f"max_executed_batch={max_batch}."
+                    )
 
         key = (N, regime, arm)
         bucket = acc.get(key)

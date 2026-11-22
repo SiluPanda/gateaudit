@@ -371,3 +371,20 @@ def test_s1_r11_within_wave_filtration_non_peeking():
     # Under strict F_t measurability, rival 1 is latched at logical step 1 in BOTH full_a and full_b,
     # so wave 2 (row 3) only queries surviving candidates (NOT rival 1) in both runs!
     assert ra.paid_cells == rb.paid_cells and ra.paid_waves == rb.paid_waves
+
+
+def test_s1_r12_summarize_records_rejects_impossible_max_executed_batch():
+    """S1-R12 M1 regression: 4 cells / 4 waves / max_executed_batch=4 needs >= 7 cells -> rejected!"""
+    bad_rec = {
+        "N": 4, "regime": "r1", "arm": "row", "winner": 0, "true_winner": 0,
+        "paid_cells": 4, "paid_tasks": 2, "paid_waves": 4, "max_executed_batch": 4,
+        "early_certificate": True, "used_completion": False,
+    }
+    with pytest.raises(ValueError, match="Impossible wave-shape"):
+        summarize_records_direct([bad_rec])
+    bad_zero = dict(bad_rec, paid_cells=0, paid_tasks=0, paid_waves=0, max_executed_batch=1)
+    with pytest.raises(ValueError, match="Impossible zero-cell max_executed_batch"):
+        summarize_records_direct([bad_zero])
+    ok_rec = dict(bad_rec, paid_cells=7, paid_tasks=2, paid_waves=4, max_executed_batch=4)
+    summary = summarize_records_direct([ok_rec])
+    assert summary[(4, "r1", "row")]["mean_cells"] == Fr(7, 1)

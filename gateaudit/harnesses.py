@@ -18,6 +18,7 @@ from dataclasses import asdict, dataclass, replace
 import hashlib
 import json
 import math
+import threading
 import time
 from typing import Any, Callable, Dict, List, Mapping, Optional, Protocol, Sequence, Tuple
 
@@ -496,10 +497,43 @@ class HarnessContextBuilder:
 
         self.first_intervention_step: Optional[int] = None
         self.compaction_events: List[CompactionEvent] = []
+        self._summ_lock = threading.Lock()
         self.total_summarizer_calls: int = 0
-        self.total_summarizer_prompt_tokens: int = 0
-        self.total_summarizer_completion_tokens: int = 0
+        self.total_summarizer_calls_issued: int = 0
+        self.total_summarizer_calls_completed: int = 0
+        self.total_summarizer_calls_failed: int = 0
+        self.has_unknown_summarizer_usage: bool = False
+        self.total_summarizer_min_sent_prompt_tokens: int = 0
+        self.total_summarizer_prompt_tokens: Optional[int] = 0
+        self.total_summarizer_completion_tokens: Optional[int] = 0
         self.total_summarizer_wall_ms: float = 0.0
+        self._active_summarizer_started_ts: Optional[float] = None
+
+    def summarizer_usage_snapshot(self) -> Dict[str, Any]:
+        """Thread-safe snapshot of summarizer call accounting (including any in-flight call)."""
+        with self._summ_lock:
+            issued = self.total_summarizer_calls_issued
+            completed = self.total_summarizer_calls_completed
+            failed = self.total_summarizer_calls_failed
+            outstanding = max(0, issued - completed - failed)
+            in_flight_ms = (
+                (time.perf_counter() - self._active_summarizer_started_ts) * 1000.0
+                if self._active_summarizer_started_ts is not None
+                else 0.0
+            )
+            unknown = self.has_unknown_summarizer_usage or (outstanding > 0)
+            return {
+                "calls": issued,
+                "issued": issued,
+                "completed": completed,
+                "failed": failed,
+                "outstanding": outstanding,
+                "has_unknown_usage": unknown,
+                "min_sent_prompt_tokens": self.total_summarizer_min_sent_prompt_tokens,
+                "prompt_tokens": None if unknown else self.total_summarizer_prompt_tokens,
+                "completion_tokens": None if unknown else self.total_summarizer_completion_tokens,
+                "wall_ms": self.total_summarizer_wall_ms + in_flight_ms,
+            }
 
     def record_turn(self, step_index: int, assistant_text: str, tool_output: str) -> None:
         if self._terminated:
@@ -616,6 +650,7 @@ class HarnessContextBuilder:
                 )
                 # Enforce max_summarizer_input_tokens on the ACTUAL rendered chat-templated request!
                 bounded_turns: List[TurnRecord] = []
+                rendered_req_tokens = 0
                 for tr in base_sum_turns:
                     cand_turns = bounded_turns + [tr]
                     cand_msgs = format_summarizer_messages(PINNED_SUMMARIZER_PROMPT, self.task_instruction, cand_turns)
@@ -623,6 +658,7 @@ class HarnessContextBuilder:
                     if len(cand_req_ids) > self.config.max_summarizer_input_tokens:
                         break
                     bounded_turns = cand_turns
+                    rendered_req_tokens = len(cand_req_ids)
 
                 actual_compacted = tuple(t for t in bounded_turns if t.step_index > 0)
                 if not actual_compacted:
@@ -647,20 +683,73 @@ class HarnessContextBuilder:
                     self._cached_step_prompt = rp
                     return rp
 
-                s_out = self.summarizer(PINNED_SUMMARIZER_PROMPT, self.task_instruction, tuple(bounded_turns))
+                # Account for the summarizer call BEFORE dispatch so exceptions/timeouts NEVER hide
+                # an issued request or silently record zero usage!
+                t_sum0 = time.perf_counter()
+                with self._summ_lock:
+                    self.total_summarizer_calls += 1
+                    self.total_summarizer_calls_issued += 1
+                    self.total_summarizer_min_sent_prompt_tokens += rendered_req_tokens
+                    self._active_summarizer_started_ts = t_sum0
+                try:
+                    s_out = self.summarizer(PINNED_SUMMARIZER_PROMPT, self.task_instruction, tuple(bounded_turns))
+                except BaseException:
+                    elapsed_sum_ms = (time.perf_counter() - t_sum0) * 1000.0
+                    with self._summ_lock:
+                        self.total_summarizer_calls_failed += 1
+                        self.total_summarizer_wall_ms += elapsed_sum_ms
+                        self._active_summarizer_started_ts = None
+                        self.has_unknown_summarizer_usage = True
+                        self.total_summarizer_prompt_tokens = None
+                        self.total_summarizer_completion_tokens = None
+                    raise
+
+                elapsed_sum_ms = (time.perf_counter() - t_sum0) * 1000.0
                 if not isinstance(s_out, SummarizerOutput):
+                    with self._summ_lock:
+                        self.total_summarizer_calls_failed += 1
+                        self.total_summarizer_wall_ms += elapsed_sum_ms
+                        self._active_summarizer_started_ts = None
+                        self.has_unknown_summarizer_usage = True
+                        self.total_summarizer_prompt_tokens = None
+                        self.total_summarizer_completion_tokens = None
                     raise ValueError(f"Summarizer must return SummarizerOutput, got {type(s_out).__name__}.")
-                # Bill the physically incurred summarizer call BEFORE validating prompt-token cap
-                # so rejected over-cap calls NEVER disappear from cost accounting!
-                self.total_summarizer_calls += 1
-                self.total_summarizer_prompt_tokens += s_out.prompt_tokens
-                self.total_summarizer_completion_tokens += s_out.completion_tokens
-                self.total_summarizer_wall_ms += float(s_out.wall_ms)
+
+                if s_out.prompt_tokens < rendered_req_tokens or (s_out.summary_text and s_out.completion_tokens < 1):
+                    with self._summ_lock:
+                        self.total_summarizer_calls_failed += 1
+                        self.total_summarizer_wall_ms += max(float(s_out.wall_ms), elapsed_sum_ms)
+                        self._active_summarizer_started_ts = None
+                        self.has_unknown_summarizer_usage = True
+                        self.total_summarizer_prompt_tokens = None
+                        self.total_summarizer_completion_tokens = None
+                    raise ValueError(
+                        f"Summarizer underbilled usage: reported prompt_tokens={s_out.prompt_tokens} "
+                        f"(rendered request length={rendered_req_tokens}), completion_tokens={s_out.completion_tokens}."
+                    )
+
                 if s_out.prompt_tokens > self.config.max_summarizer_input_tokens:
+                    with self._summ_lock:
+                        self.total_summarizer_calls_failed += 1
+                        if self.total_summarizer_prompt_tokens is not None:
+                            self.total_summarizer_prompt_tokens += s_out.prompt_tokens
+                        if self.total_summarizer_completion_tokens is not None:
+                            self.total_summarizer_completion_tokens += s_out.completion_tokens
+                        self.total_summarizer_wall_ms += float(s_out.wall_ms)
+                        self._active_summarizer_started_ts = None
                     raise ValueError(
                         f"Summarizer billed {s_out.prompt_tokens} prompt tokens exceeding cap "
                         f"{self.config.max_summarizer_input_tokens}."
                     )
+
+                with self._summ_lock:
+                    self.total_summarizer_calls_completed += 1
+                    if self.total_summarizer_prompt_tokens is not None:
+                        self.total_summarizer_prompt_tokens += s_out.prompt_tokens
+                    if self.total_summarizer_completion_tokens is not None:
+                        self.total_summarizer_completion_tokens += s_out.completion_tokens
+                    self.total_summarizer_wall_ms += float(s_out.wall_ms)
+                    self._active_summarizer_started_ts = None
                 ev_id = f"{self.task_id}:{self.config.name}:step_{step_index}:compact_{len(self.compaction_events) + 1}"
                 comp_event = CompactionEvent(
                     event_id=ev_id,
