@@ -1483,6 +1483,14 @@ class HypothesisHResult:
         p_f = float(self.prospective_regret_ms)
         n_f = float(self.naive_cell_only_regret_ms)
         d_f = float(self.regret_diff_ms)
+        if self.alpha_exact <= Fr(1, 5):
+            ci_lo_f = float(self.regret_diff_ci_low_ms)
+            ci_hi_f = float(self.regret_diff_ci_high_ms)
+            ci_tol = max(1e-9 * max(abs(d_f), abs(ci_lo_f), abs(ci_hi_f)), 4.0 * math.ulp(max(abs(d_f), abs(ci_lo_f), abs(ci_hi_f), 1e-300)))
+            if d_f < ci_lo_f - ci_tol or d_f > ci_hi_f + ci_tol:
+                raise ValueError(
+                    f"Contradictory HypothesisHResult: regret_diff_ms={d_f} lies outside float CI [{ci_lo_f}, {ci_hi_f}]."
+                )
         # Scale-invariant regret difference check (ZERO fixed floor -> catches tiny 1e-301 sign flips!)
         reg_scale = max(abs(p_f), abs(n_f))
         if reg_scale == 0.0:
@@ -1932,6 +1940,8 @@ class HypothesisXResult:
             or float(self.atom_side_ci_high) > 1.0
         ):
             raise ValueError("Contradictory HypothesisXResult float CI ordering or domain (> 1.0).")
+        if type(self.crossover_verified) is not bool:
+            raise ValueError(f"HypothesisXResult.crossover_verified must be strict bool, got {self.crossover_verified!r}.")
         exact_ci_fields = (
             self.row_side_ci_low_exact,
             self.row_side_ci_high_exact,
@@ -1970,8 +1980,34 @@ class HypothesisXResult:
                 and self.atom_side_rel_saving_exact >= self.min_relative_effect_exact
                 and self.atom_side_ci_low_exact > 0
             )
-            if type(self.crossover_verified) is not bool or self.crossover_verified != exp_cross:
+            if self.crossover_verified != exp_cross:
                 raise ValueError("Contradictory HypothesisXResult.crossover_verified vs exact statistics.")
+        else:
+            r_pt_f = float(self.row_side_rel_saving)
+            a_pt_f = float(self.atom_side_rel_saving)
+            r_lo_f = float(self.row_side_ci_low)
+            r_hi_f = float(self.row_side_ci_high)
+            a_lo_f = float(self.atom_side_ci_low)
+            a_hi_f = float(self.atom_side_ci_high)
+            if self.alpha_exact <= Fr(1, 5):
+                r_tol = max(1e-9 * max(abs(r_pt_f), abs(r_lo_f), abs(r_hi_f)), 4.0 * math.ulp(max(abs(r_pt_f), 1e-300)))
+                a_tol = max(1e-9 * max(abs(a_pt_f), abs(a_lo_f), abs(a_hi_f)), 4.0 * math.ulp(max(abs(a_pt_f), 1e-300)))
+                if r_pt_f < r_lo_f - r_tol or r_pt_f > r_hi_f + r_tol or a_pt_f < a_lo_f - a_tol or a_pt_f > a_hi_f + a_tol:
+                    raise ValueError("Contradictory HypothesisXResult: point saving outside float CI bounds.")
+            if (
+                self.row_side_rel_saving_exact < self.min_relative_effect_exact
+                or self.atom_side_rel_saving_exact < self.min_relative_effect_exact
+                or r_lo_f < 0.0
+                or a_lo_f < 0.0
+            ) and self.crossover_verified:
+                raise ValueError("Contradictory HypothesisXResult.crossover_verified=True despite failing point saving or non-positive CI.")
+            if (
+                self.row_side_rel_saving_exact >= self.min_relative_effect_exact
+                and self.atom_side_rel_saving_exact >= self.min_relative_effect_exact
+                and r_lo_f > 0.0
+                and a_lo_f > 0.0
+            ) and not self.crossover_verified:
+                raise ValueError("Contradictory HypothesisXResult.crossover_verified=False despite positive float CIs and savings >= min_effect.")
         side_cost_fields = (
             self.row_side_lazy_row_cost_exact,
             self.row_side_atomic_cell_cost_exact,

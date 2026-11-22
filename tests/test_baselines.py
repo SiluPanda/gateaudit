@@ -393,7 +393,7 @@ def test_m2_4_evaluate_fixed_budget_curve_immutable_and_validates():
             estimated_scores=(1.0, 0.5, 0.0), zero_denom_fallbacks=4, is_external_adaptation=True, seed=0, n_tasks=5,
         )
     #   b) Native-PULSE-adapted with B=4, M=3 (not divisible by M) leaves >= 1 post-warmup pull -> >= 1 fallback!
-    with pytest.raises(ValueError, match="minimum unavoidable post-warmup n<2 fallbacks 1"):
+    with pytest.raises(ValueError, match="mathematically infeasible"):
         FixedBudgetResult(
             method="Native-PULSE-adapted", winner=0, requested_budget_cells=4, effective_budget_cells=4,
             paid_cells=4, paid_tasks=3, paid_waves=2, max_executed_batch=3,
@@ -406,6 +406,21 @@ def test_m2_4_evaluate_fixed_budget_curve_immutable_and_validates():
         estimated_scores=(1.0, 0.5, 0.0), zero_denom_fallbacks=0, is_external_adaptation=False, seed=0, n_tasks=5,
     )
     assert ok_native.zero_denom_fallbacks == 0
+    # S1-R22 M2 regressions: wave-shape fallback feasibility!
+    #   a) 1-wave PULSE-ext of 4 cells on 2 arms forces 2 pulls/arm => 4 fallbacks (3 rejected)!
+    with pytest.raises(ValueError, match="minimum unavoidable n<2 fallbacks 4"):
+        FixedBudgetResult(
+            method="PULSE-ext", winner=0, requested_budget_cells=4, effective_budget_cells=4,
+            paid_cells=4, paid_tasks=4, paid_waves=1, max_executed_batch=4,
+            estimated_scores=(1.0, 0.0), zero_denom_fallbacks=3, is_external_adaptation=True, seed=22, n_tasks=8,
+        )
+    #   b) Native-PULSE-adapted cannot complete both mandatory warmup AND a post-warmup draw in 1 wave!
+    with pytest.raises(ValueError, match="mathematically infeasible"):
+        FixedBudgetResult(
+            method="Native-PULSE-adapted", winner=0, requested_budget_cells=3, effective_budget_cells=3,
+            paid_cells=3, paid_tasks=3, paid_waves=1, max_executed_batch=3,
+            estimated_scores=(1.0, 0.0), zero_denom_fallbacks=1, is_external_adaptation=False, seed=22, n_tasks=8,
+        )
 
 
 def test_tie_broken_argmax_max_first_and_production_pulse_prefix_unbiasedness():

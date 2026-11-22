@@ -418,6 +418,7 @@ def test_s1_r12_summarize_records_rejects_impossible_max_executed_batch():
          "paid_cells": 0, "paid_tasks": 0, "paid_waves": 0},  # zero purchases cannot rely on statistical elimination!
         {"globally_determined": False, "determined_among_survivors": False},  # S1-R20: positive purchase with NO stopping reason!
         {"globally_determined": False, "determined_among_survivors": True, "relies_on_statistical_elimination": False},  # S1-R20: survivor det without stat elim!
+        {"globally_determined": False, "determined_among_survivors": False, "relies_on_statistical_elimination": False, "used_completion": True},  # S1-R22: pure deterministic completion without determination!
     ):
         with pytest.raises(ValueError):
             summarize_records_direct([{**base_gd, **bad_upd}])

@@ -424,6 +424,24 @@ def test_m3_3_m3_4_m3_7_parallel_isolation_timeout_error_accounting_and_transcri
             wf.close()
             assert kf == exp_kind
 
+        # S1-R22 M3 regressions:
+        #   a) Astral Unicode '\U0001f680' (len 1) vs lone surrogate pair '\ud83d\ude80' (len 2) MUST produce distinct digests!
+        wu1 = LocalSQLiteWorld("dev_fam_000_1", "uni_astral", tp / "f", tp / "w")
+        wu1.execute(r"x = '\U0001f680'")
+        du1, ku1 = wu1.state_digest_with_kind()
+        wu1.close()
+        wu2 = LocalSQLiteWorld("dev_fam_000_1", "uni_surr", tp / "f", tp / "w")
+        wu2.execute(r"x = '\ud83d\ude80'")
+        du2, ku2 = wu2.state_digest_with_kind()
+        wu2.close()
+        assert ku1 == ku2 == LOCAL_STATE_DIGEST_VERSION and du1 != du2
+        #   b) Referencing mutable process-global builtins.__dict__ MUST cleanly downgrade to DB-only!
+        wb_std = LocalSQLiteWorld("dev_fam_000_1", "std_b", tp / "f", tp / "w")
+        wb_std.execute("__builtins__ = api_set.__func__.__globals__['builtins'].__dict__")
+        _, kb_std = wb_std.state_digest_with_kind()
+        wb_std.close()
+        assert kb_std == LOCAL_DB_ONLY_DIGEST_VERSION
+
         #   2) Equal-valued immutable aliases (`a is b` vs distinct objects for int/str/bytes) -> distinct digests!
         ia_w = LocalSQLiteWorld("dev_fam_000_1", "ia", tp / "f", tp / "w")
         ia_w.execute("a = int('1000000000000000001'); b = a")

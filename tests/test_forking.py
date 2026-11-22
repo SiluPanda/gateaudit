@@ -907,3 +907,36 @@ def test_s1_r9_roster_hash_step_status_replay_completion_tokens_and_late_branch_
             pool, task, h_pair, tok, SlowZeroReportLLM(), experiment_prefix="r21_slow0",
         )
         assert all(t.llm_simulated_or_wall_ms >= 20.0 for t in ind_slow.traces.values())
+
+        # S1-R22 M5 regressions:
+        #   a) tgc_pass=1 alongside collateral_intact=False -> inconclusive even when both sides agree!
+        def _bad_collat(summ):
+            return dataclasses.replace(
+                summ,
+                traces={
+                    nm: dataclasses.replace(
+                        t, eval_result=dataclasses.replace(t.eval_result, tgc_pass=1, collateral_intact=False)
+                    )
+                    for nm, t in summ.traces.items()
+                },
+            )
+
+        rep_col = verify_fork_equivalence(_bad_collat(ind_frz), _bad_collat(frk_frz), expected_roster=frozen_r)
+        assert rep_col.verdict == "inconclusive" and any("collateral_intact=False" in r for r in rep_col.inconclusive_reasons)
+
+        #   b) compaction_overflow on non-working_memory harness OR at actions==max_steps -> inconclusive!
+        ind_lim = run_independent_full_task(
+            pool, task, h_pair, tok, MockDeterministicLLM(lambda *_: ("work", "print(1)")), experiment_prefix="r22_limi",
+        )
+        frk_lim = run_forked_full_task(
+            pool, task, h_pair, tok, MockDeterministicLLM(lambda *_: ("work", "print(1)")), experiment_prefix="r22_limf",
+        )
+        assert verify_fork_equivalence(ind_lim, frk_lim, expected_roster=h_pair).equivalent
+        ind_co = dataclasses.replace(
+            ind_lim, traces={nm: dataclasses.replace(t, terminal_reason="compaction_overflow") for nm, t in ind_lim.traces.items()}
+        )
+        frk_co = dataclasses.replace(
+            frk_lim, traces={nm: dataclasses.replace(t, terminal_reason="compaction_overflow") for nm, t in frk_lim.traces.items()}
+        )
+        rep_co = verify_fork_equivalence(ind_co, frk_co, expected_roster=h_pair)
+        assert rep_co.verdict == "inconclusive" and any("compaction_overflow" in r for r in rep_co.inconclusive_reasons)

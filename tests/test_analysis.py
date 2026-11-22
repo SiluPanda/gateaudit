@@ -950,3 +950,19 @@ def test_s1_r9_mixture_binding_cross_arm_intervention_pairing_and_sub_ulp_ni():
     ))
     assert d_bad_rd.precedence_row == 1 and d_bad_rd.authorize_gpu_expansion is False
     assert "mismatched_or_invalid_resampling_design_across_best_fixed_utility_H" in d_bad_rd.hold_reasons
+
+    # 18. S1-R22 M8 regressions: omitting optional exact CI fields MUST still enforce H point-in-CI
+    #     and strict bool + float-CI consistency on HypothesisXResult.crossover_verified!
+    with pytest.raises(ValueError, match="lies outside float CI"):
+        dataclasses.replace(
+            hh_full, regret_diff_ci_low_exact=None, regret_diff_ci_low_ms=-300.0,
+            regret_diff_ci_high_exact=Fr(-200), regret_diff_ci_high_ms=-200.0,
+        )
+    x_no_ex = dict(
+        row_side_ci_low_exact=None, row_side_ci_high_exact=None,
+        atom_side_ci_low_exact=None, atom_side_ci_high_exact=None,
+    )
+    with pytest.raises(ValueError, match="strict bool"):
+        dataclasses.replace(xx, **x_no_ex, crossover_verified=1, row_side_ci_low=-0.1, atom_side_ci_low=-0.1)
+    with pytest.raises(ValueError, match="crossover_verified=True"):
+        dataclasses.replace(xx, **x_no_ex, crossover_verified=True, row_side_ci_low=-0.1, atom_side_ci_low=-0.1)

@@ -1589,6 +1589,10 @@ def verify_fork_equivalence(
                         f"{name} ({side_lbl}): completion_token_counts {tr_s.completion_token_counts} "
                         f"violates committed roster max_generation_tokens={cfg_h.max_generation_tokens}"
                     )
+                if tr_s.eval_result.collateral_intact is False and tr_s.eval_result.tgc_pass == 1:
+                    inconclusive.append(
+                        f"{name} ({side_lbl}): contradictory eval_result (tgc_pass=1 cannot coexist with collateral_intact=False)"
+                    )
                 if n_act > cfg_h.max_steps:
                     inconclusive.append(
                         f"{name} ({side_lbl}): actions count {n_act} exceeds committed roster max_steps={cfg_h.max_steps}"
@@ -1597,6 +1601,16 @@ def verify_fork_equivalence(
                     inconclusive.append(
                         f"{name} ({side_lbl}): terminal_reason='step_limit_reached' requires actions==max_steps "
                         f"({cfg_h.max_steps}), got {n_act}"
+                    )
+                if tr_s.terminal_reason == "compaction_overflow" and cfg_h.strategy != "working_memory":
+                    inconclusive.append(
+                        f"{name} ({side_lbl}): terminal_reason='compaction_overflow' is impossible for "
+                        f"non-working_memory harness strategy={cfg_h.strategy!r}"
+                    )
+                if tr_s.terminal_reason in ("context_overflow", "compaction_overflow") and n_act >= cfg_h.max_steps:
+                    inconclusive.append(
+                        f"{name} ({side_lbl}): terminal_reason={tr_s.terminal_reason!r} cannot occur at "
+                        f"actions={n_act} >= max_steps={cfg_h.max_steps} (step_limit_reached takes precedence)"
                     )
                 ev_t = tr_s.eval_result.timing
                 eval_timing_ok = (

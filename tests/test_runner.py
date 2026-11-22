@@ -959,3 +959,25 @@ def test_s1_r9_runner_entropy_protected_challenge_phase2_auth_hex_and_full_censu
     ) is False
     assert verify_serialized_record_route_commit({**raw_ok, "paid_cells": 0, "paid_waves": -100}) is False
     assert verify_serialized_record_route_commit({**raw_ok, "extra_smuggled": 1}) is False
+
+    # S1-R22 M7 regressions:
+    #   a) Zero-purchase record (with or without globally_determined=True) rejected by constructor & serializer!
+    with pytest.raises(ValueError, match="Impossible zero-cell"):
+        replace(
+            clean_iv.warm_record, paid_cells=0, paid_tasks=0, paid_waves=0, max_executed_batch=0,
+            globally_determined=True, determined_among_survivors=True, early_certificate=False,
+            used_completion=False, used_statistical_elimination=False,
+        )
+    #   b) Pure deterministic completion without determination rejected (non-full-grid sub-census record)!
+    with pytest.raises(ValueError, match="pure deterministic stopping"):
+        replace(
+            clean_iv.warm_record,
+            paid_cells=4, paid_tasks=2, paid_waves=1, max_executed_batch=4,
+            globally_determined=False, determined_among_survivors=False,
+            early_certificate=False, used_completion=True, used_statistical_elimination=False,
+        )
+    #   c) paired_provider without audit_seed AND not_applicable on sampled lazy audit rejected!
+    with pytest.raises(ValueError, match="paired_provider"):
+        replace(clean_iv.warm_record, audit_seed_source="paired_provider", audit_seed=None)
+    with pytest.raises(ValueError, match="not_applicable"):
+        replace(clean_iv.warm_record, audit_seed_source="not_applicable", audit_seed=None)

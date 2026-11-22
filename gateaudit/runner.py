@@ -711,44 +711,67 @@ class SealedCohortRecord:
                 "Contradictory SealedCohortRecord: deterministic stopping under Regime A "
                 "(used_statistical_elimination=False) cannot coexist with oracle_correct_vs_cohort_winner=False."
             )
-        if self.paid_cells > 0:
-            if (
-                not self.globally_determined
-                and not self.determined_among_survivors
-                and not self.early_certificate
-                and not self.used_completion
-            ):
+        if is_full_action:
+            if self.audit_seed_source != "not_applicable" or self.audit_seed is not None:
                 raise ValueError(
-                    "Contradictory positive-purchase SealedCohortRecord: no valid stopping reason flag set."
+                    f"Contradictory SealedCohortRecord seed provenance for full-census action {self.final_action!r}: "
+                    f"expected audit_seed_source='not_applicable' and audit_seed=None, "
+                    f"got ({self.audit_seed_source!r}, {self.audit_seed!r})."
                 )
-            if self.determined_among_survivors and not self.globally_determined and not self.used_statistical_elimination:
+        else:
+            if self.audit_seed_source == "not_applicable":
                 raise ValueError(
-                    "Contradictory SealedCohortRecord: determined_among_survivors=True with globally_determined=False "
-                    "requires used_statistical_elimination=True."
+                    f"Contradictory SealedCohortRecord seed provenance: sampled audit action {self.final_action!r} "
+                    f"cannot use audit_seed_source='not_applicable'."
+                )
+            if self.audit_seed_source == "paired_provider" and self.audit_seed is None:
+                raise ValueError(
+                    "Contradictory SealedCohortRecord seed provenance: audit_seed_source='paired_provider' requires non-None audit_seed."
+                )
+            if self.audit_seed_source == "os_system_random_per_draw" and self.audit_seed is not None:
+                raise ValueError(
+                    "Contradictory SealedCohortRecord seed provenance: audit_seed_source='os_system_random_per_draw' requires audit_seed=None."
                 )
         if self.paid_cells == 0:
-            if self.paid_tasks != 0 or self.paid_waves != 0 or self.max_executed_batch != 0 or self.early_certificate or self.used_completion:
-                raise ValueError("Impossible zero-cell SealedCohortRecord counters/flags.")
-        else:
-            if (
-                self.paid_tasks < 1
-                or self.paid_tasks > self.n_tasks
-                or self.paid_tasks > self.paid_cells
-                or self.paid_tasks * self.n_candidates < self.paid_cells
-                or self.paid_cells > self.n_tasks * self.n_candidates
-                or self.paid_waves < 1
-                or self.paid_waves > self.paid_cells
-                or self.max_executed_batch < 1
-                or self.max_executed_batch > self.paid_cells
-                or self.max_executed_batch > self.b_cells
-                or self.paid_cells < self.max_executed_batch + (self.paid_waves - 1)
-                or self.paid_waves * self.max_executed_batch < self.paid_cells
-            ):
-                raise ValueError(
-                    f"Impossible SealedCohortRecord physical counters: cells={self.paid_cells}, "
-                    f"tasks={self.paid_tasks}, waves={self.paid_waves}, max_batch={self.max_executed_batch}, "
-                    f"b_cells={self.b_cells}."
-                )
+            raise ValueError(
+                f"Impossible zero-cell SealedCohortRecord: a completed cohort audit (n_tasks={self.n_tasks}, "
+                f"n_candidates={self.n_candidates}) cannot terminate with paid_cells=0."
+            )
+        if (
+            not self.globally_determined
+            and not self.determined_among_survivors
+            and not self.early_certificate
+            and not self.used_completion
+        ):
+            raise ValueError(
+                "Contradictory positive-purchase SealedCohortRecord: no valid stopping reason flag set."
+            )
+        if not self.used_statistical_elimination and (
+            not self.globally_determined or not self.determined_among_survivors
+        ):
+            raise ValueError(
+                "Contradictory SealedCohortRecord: pure deterministic stopping (used_statistical_elimination=False) "
+                "requires globally_determined=True and determined_among_survivors=True."
+            )
+        if (
+            self.paid_tasks < 1
+            or self.paid_tasks > self.n_tasks
+            or self.paid_tasks > self.paid_cells
+            or self.paid_tasks * self.n_candidates < self.paid_cells
+            or self.paid_cells > self.n_tasks * self.n_candidates
+            or self.paid_waves < 1
+            or self.paid_waves > self.paid_cells
+            or self.max_executed_batch < 1
+            or self.max_executed_batch > self.paid_cells
+            or self.max_executed_batch > self.b_cells
+            or self.paid_cells < self.max_executed_batch + (self.paid_waves - 1)
+            or self.paid_waves * self.max_executed_batch < self.paid_cells
+        ):
+            raise ValueError(
+                f"Impossible SealedCohortRecord physical counters: cells={self.paid_cells}, "
+                f"tasks={self.paid_tasks}, waves={self.paid_waves}, max_batch={self.max_executed_batch}, "
+                f"b_cells={self.b_cells}."
+            )
         if self.predicted_post_p1_residency is not None:
             f_pred = _validate_unit_float(self.predicted_post_p1_residency, "predicted_post_p1_residency")
             object.__setattr__(self, "predicted_post_p1_residency", float(f_pred))

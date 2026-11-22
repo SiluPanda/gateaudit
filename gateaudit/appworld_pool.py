@@ -342,6 +342,16 @@ def _ensure_local_fixture_db(fixture_dir: pathlib.Path, task_id: str) -> pathlib
     return db_path
 
 
+def _encode_str_exact(s: str) -> str:
+    """
+    Injective ASCII SHA-256 digest of exact Unicode codepoints (`ord(ch)`).
+    Avoids JSON UTF-16 surrogate-pair collisions where astral `'\\U0001f680'` (len 1) and
+    lone surrogate pair `'\\ud83d\\ude80'` (len 2) serialize identically under `json.dumps`!
+    """
+    codepoints = ",".join(f"{ord(ch):x}" for ch in s).encode("ascii")
+    return hashlib.sha256(codepoints).hexdigest()
+
+
 def _has_deterministic_hash(val: Any) -> bool:
     """Return True iff CPython hash(val) is strictly independent of memory address and PYTHONHASHSEED."""
     if val is None or type(val) in (bool, int):
@@ -418,10 +428,8 @@ def _canonicalize_builtins_mapping(
     root_b = root_namespace.get("__builtins__") if root_namespace is not None else None
     if allow_root_shortcut and root_b is not None and b_map is root_b:
         return ["root_builtins"]
-    if b_map is builtins.__dict__:
-        return ["std_builtins_dict"]
-    if b_map is builtins:
-        return ["std_builtins_module"]
+    if b_map is builtins.__dict__ or b_map is builtins:
+        raise TypeError("Mutable process-global builtins mapping/module cannot be canonically snapshotted.")
     if type(b_map) is dict:
         bid = id(b_map)
         if bid in active:
@@ -433,19 +441,13 @@ def _canonicalize_builtins_mapping(
         if keepalive is not None:
             keepalive.append(b_map)
         active.add(bid)
-        b_items: List[Any] = []
-        for bk, bv in b_map.items():
-            # NEVER conflate a mutated root_b[bk] with builtins.__dict__[bk]!
-            if type(bk) is str and bk in builtins.__dict__ and bv is builtins.__dict__[bk]:
-                b_items.append([
-                    _canonicalize_value(bk, ref_ids, active, root_namespace, keepalive, reserved_val_ids, detached_initial_builtins),
-                    ["std_builtin_ref", bk],
-                ])
-            else:
-                b_items.append([
-                    _canonicalize_value(bk, ref_ids, active, root_namespace, keepalive, reserved_val_ids, detached_initial_builtins),
-                    _canonicalize_value(bv, ref_ids, active, root_namespace, keepalive, reserved_val_ids, detached_initial_builtins),
-                ])
+        b_items: List[Any] = [
+            [
+                _canonicalize_value(bk, ref_ids, active, root_namespace, keepalive, reserved_val_ids, detached_initial_builtins),
+                _canonicalize_value(bv, ref_ids, active, root_namespace, keepalive, reserved_val_ids, detached_initial_builtins),
+            ]
+            for bk, bv in b_map.items()
+        ]
         active.remove(bid)
         tag = (
             "detached_initial_builtins_dict"
@@ -482,6 +484,8 @@ def _canonicalize_value(
     # Only true Python singletons (None, True, False) bypass object-identity tracking.
     if val is None or type(val) is bool:
         return [type(val).__name__, val]
+    if val is builtins.__dict__ or val is builtins:
+        raise TypeError("Mutable process-global builtins mapping/module cannot be canonically snapshotted.")
     oid = id(val)
     if reserved_val_ids is not None and oid in reserved_val_ids:
         return ["reserved_alias", reserved_val_ids[oid]]
@@ -517,7 +521,8 @@ def _canonicalize_value(
         ref_ids[oid] = rid
         if keepalive is not None:
             keepalive.append(val)
-        return ["str", rid, val]
+        # Injective exact Unicode codepoints (never conflate astral '\U0001f680' with lone surrogates '\ud83d\ude80'!)
+        return ["str", rid, len(val), _encode_str_exact(val)]
     if type(val) is bytes:
         rid = len(ref_ids)
         ref_ids[oid] = rid
@@ -884,10 +889,8 @@ class LocalSQLiteWorld:
             detached_init_b: Optional[Dict[Any, Any]] = None if builtins_attached else self._initial_builtins_dict
             reserved_val_ids: Dict[int, str] = {
                 id(self.namespace): "__root_namespace__",
-                id(builtins.__dict__): "__std_builtins_dict__",
-                id(builtins): "__std_builtins_module__",
             }
-            keepalive.extend([self.namespace, self._initial_builtins_dict, builtins.__dict__, builtins])
+            keepalive.extend([self.namespace, self._initial_builtins_dict])
             if builtins_attached:
                 reserved_val_ids[id(self._initial_builtins_dict)] = "__initial_builtins_dict__"
             for nk in self._initial_ns_keys:
