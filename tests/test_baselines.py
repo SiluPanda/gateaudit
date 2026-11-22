@@ -278,6 +278,16 @@ def test_m2_4_evaluate_fixed_budget_curve_immutable_and_validates():
             [4], [11, 22, 33, 44], true_winner=0,
             runner_factory=lambda b, s: run_ucbe_fixed_budget(N, M, ora, [0, 1], budget_cells=b, b_cells=2, seed=0),
         )
+    # S1-R11 M2 regression: positive effective_budget_cells with 0 paid_cells rejected!
+    with pytest.raises(ValueError, match="Impossible zero-cell"):
+        evaluate_fixed_budget_curve(
+            [20], [0], true_winner=0,
+            runner_factory=lambda b, s: FixedBudgetResult(
+                method="UCB-E", winner=0, requested_budget_cells=b, effective_budget_cells=b,
+                paid_cells=0, paid_tasks=0, paid_waves=0, max_executed_batch=0,
+                estimated_scores=(1.0, 0.0), zero_denom_fallbacks=0, is_external_adaptation=False, seed=s,
+            ),
+        )
 
 
 def test_tie_broken_argmax_max_first_and_production_pulse_prefix_unbiasedness():

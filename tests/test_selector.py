@@ -106,8 +106,12 @@ def test_m6_3_m6_4_m6_6_immutability_numerical_stability_and_wave_occupancy():
             dev_family_blocks=(), dev_fingerprint_sha256="a" * 64,
         )
 
-    # M6-4: 5e-324 prior, 1e308 full cost, 1e200 Stage-1 SE (ZERO OverflowError!), and single draw -> None SE!
-    tm_tiny = fit_transition_model_from_dev([[0, 0]], [[1, 1]], prior_strength=5e-324)
+    # M6-4 / S1-R11: subnormal 5e-324 prior underflows float64 support on seen strata -> rejected;
+    # positive 1e-12 prior preserves strictly positive support cleanly!
+    with pytest.raises(ValueError, match="underflows positive transition support"):
+        fit_transition_model_from_dev([[0, 0]], [[1, 1]], prior_strength=5e-324)
+    tm_tiny = fit_transition_model_from_dev([[0, 0]], [[1, 1]], prior_strength=1e-12)
+    assert all(p > 0.0 for _, p in tm_tiny.transitions[(0, 0)])
     assert abs(sum(p for _, p in tm_tiny.transitions[(1, 1)]) - 1.0) < 1e-12
     cm_huge = ServingCostModel(0.0, 0.0, 0.0, 1e308, 0.0, 0.5, 0.0, 2.0)
     full_ms = cm_huge.predict_full_forked_wall_ms(1, 2, 2, 0.0)
@@ -250,3 +254,18 @@ def test_s1_r9_exact_fraction_validation_and_pricing():
     )
     assert d_pt_a.predicted_post_proxy_ms["complete_full"] > d_pt_b.predicted_post_proxy_ms["complete_full"]
     assert d_pt_a.predicted_post_proxy_ms["complete_full"] - d_pt_b.predicted_post_proxy_ms["complete_full"] == 10000.0
+
+    # 3. S1-R11 M6 regression: default 2% tie margin is exact Fr(1, 50) (NOT binary64 0.02 > 1/50)!
+    # Full = 1, P1 = 49/50 - 1e-20 -> exact saving = 1/50 + 1e-20 > 1/50 -> MUST pick acquire_p1_proxy!
+    cm_margin = ServingCostModel(
+        p1_proxy_ms_per_task=Fr(49, 50) - Fr(1, 10**20),
+        cold_task_setup_ms=Fr(1), private_reset_ms=0, marginal_cell_ms=0, wave_barrier_ms=0,
+        expected_post_p1_residency=Fr(1),
+    )
+    m_def = ProspectiveSelectorModel(tm, cm_margin)
+    assert m_def.stage0_full_tie_margin == Fr(1, 50)
+    d_m2 = select_stage0_pre_proxy(
+        1, 2, (0, 1), m_def, initial_residency=Fr(0), expected_post_p1_residency=Fr(1),
+        b_cells=2, n_outer_mc=2, n_inner_select=2, n_inner_eval=2, selector_seed=0,
+    )
+    assert d_m2.action == "acquire_p1_proxy"

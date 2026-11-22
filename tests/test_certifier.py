@@ -155,13 +155,17 @@ def test_b4_summarize_records_rejects_malformed_and_handles_mutated_yield():
 
     def mutating_rows():
         r = dict(base)
-        r["paid_cells"] = 1
+        r["paid_cells"] = 6
         yield r
-        r["paid_cells"] = 5
+        r["paid_cells"] = 10
         yield r
 
     summ = summarize_records_direct(mutating_rows())
-    assert summ[(32, "clean", "ActUncl")]["mean_cells"] == Fr(3, 1)
+    assert summ[(32, "clean", "ActUncl")]["mean_cells"] == Fr(8, 1)
+
+    # S1-R11 M1 regression: reject physically impossible zero-cell / huge-task records!
+    with pytest.raises(ValueError, match="Impossible"):
+        summarize_records_direct([dict(base, N=1, paid_cells=0, paid_tasks=99, paid_waves=17)])
 
 
 def test_b5_round_ratio_independent_of_decimal_context():
@@ -353,3 +357,17 @@ def test_s1_r9_os_system_random_seed_none_arbitrary_delta():
     for bad_seed in (True, "0", 1.5):
         with pytest.raises(ValueError):
             run_row_cpps(ch, o, [0, 1], b_cells=4, seed=bad_seed)  # type: ignore[arg-type]
+
+
+def test_s1_r11_within_wave_filtration_non_peeking():
+    """S1-R11 M1 regression: later score in wave CANNOT alter an earlier logical draw's latch decision!"""
+    cheap = [[1, 0, 0]] * 4
+    # In wave 1 = rows [0, 1, 2], row 0 is drawn first; changing ONLY later row 1's score (1, 1)
+    # must NEVER suppress row 0's F_1-measurable latch of rival 1!
+    full_a = [[1, 0, 0], [0, 0, 1], [0, 0, 1], [0, 1, 0]]
+    full_b = [[1, 0, 0], [0, 1, 1], [0, 0, 1], [0, 1, 0]]
+    ra = run_row_cpps(cheap, make_matrix_oracle(full_a, 4, 3), [1, 0, 2], delta=Fr(9, 10), eta=Fr(17, 20), b_cells=9, seed=2)
+    rb = run_row_cpps(cheap, make_matrix_oracle(full_b, 4, 3), [1, 0, 2], delta=Fr(9, 10), eta=Fr(17, 20), b_cells=9, seed=2)
+    # Under strict F_t measurability, rival 1 is latched at logical step 1 in BOTH full_a and full_b,
+    # so wave 2 (row 3) only queries surviving candidates (NOT rival 1) in both runs!
+    assert ra.paid_cells == rb.paid_cells and ra.paid_waves == rb.paid_waves

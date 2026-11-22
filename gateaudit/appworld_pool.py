@@ -428,9 +428,11 @@ def _canonicalize_value(
             rid,
             val.__name__,
             val.__qualname__,
+            val.__module__,
             _canonicalize_value(val.__defaults__, ref_ids, active),
             _canonicalize_value(val.__kwdefaults__, ref_ids, active),
             _canonicalize_value(val.__annotations__, ref_ids, active),
+            _canonicalize_value(val.__dict__, ref_ids, active),
             closure_vals,
             _canonicalize_code(val.__code__, ref_ids, active),
         ]
@@ -1579,7 +1581,8 @@ class IsolatedAppWorldPool:
             last_step_ok = True
             for step_idx in range(1, max_steps + 1):
                 turn_deadline = _cap_deadline(self._clock() + timeout_s)
-                if self._clock() >= turn_deadline:
+                rem_cb_s = turn_deadline - self._clock()
+                if rem_cb_s <= 0.0:
                     return WorldEvalResult(
                         task_id, experiment_name, "timeout", None, None, "", "none",
                         attempted, completed, tuple(rec_errors), True,
@@ -1590,12 +1593,24 @@ class IsolatedAppWorldPool:
                         ),
                         slot.pid,
                     )
-                if receive_step_status:
-                    code = step_callback(step_idx, last_output, last_step_ok)
-                else:
-                    code = step_callback(step_idx, last_output)
-                # Enforce per-turn AND overall task deadline INCLUDING callback (LLM/summarizer) latency!
-                if self._clock() >= turn_deadline:
+                # Execute callback with real wall-clock deadline enforcement via daemon thread join
+                # so the session returns promptly AT turn_deadline rather than waiting for a hung callback!
+                cb_result: List[Any] = []
+                cb_exc: List[BaseException] = []
+
+                def _run_cb() -> None:
+                    try:
+                        if receive_step_status:
+                            cb_result.append(step_callback(step_idx, last_output, last_step_ok))
+                        else:
+                            cb_result.append(step_callback(step_idx, last_output))
+                    except BaseException as exc:  # noqa: BLE001
+                        cb_exc.append(exc)
+
+                cb_thread = threading.Thread(target=_run_cb, daemon=True)
+                cb_thread.start()
+                cb_thread.join(timeout=rem_cb_s)
+                if cb_thread.is_alive() or self._clock() >= turn_deadline:
                     return WorldEvalResult(
                         task_id, experiment_name, "timeout", None, None, "", "none",
                         attempted, completed, tuple(rec_errors), True,
@@ -1606,6 +1621,9 @@ class IsolatedAppWorldPool:
                         ),
                         slot.pid,
                     )
+                if cb_exc:
+                    raise cb_exc[0]
+                code = cb_result[0]
                 if code is None:
                     break
                 if type(code) is not str:

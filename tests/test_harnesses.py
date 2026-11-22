@@ -171,19 +171,26 @@ def test_s1_r9_c3_rendered_summarizer_cap_and_pinned_hf_revision():
     assert len(observed_rendered_tokens) >= 1
     assert all(n <= cap for n in observed_rendered_tokens)
 
-    # 3. Rogue summarizer reporting prompt_tokens > max_summarizer_input_tokens MUST fail loudly!
+    # 3. Rogue summarizer reporting prompt_tokens > max_summarizer_input_tokens MUST fail loudly
+    #    AND S1-R11 M4 regression: STILL bill the physically incurred call & latency!
     def rogue_summarizer(system, task_inst, turns):
-        return SummarizerOutput("compact", cap + 50, 7, 1.0, is_mock=True)
+        return SummarizerOutput("compact", cap + 50, 7, 123.0, is_mock=True)
 
     b_rogue = HarnessContextBuilder(c3_tight, "t1", "Short task.", tok, summarizer=rogue_summarizer)
     b_rogue.build_next_prompt(); b_rogue.record_turn(1, "act_1", "x" * 100)
     b_rogue.build_next_prompt(); b_rogue.record_turn(2, "act_2", "x" * 100)
     with pytest.raises(ValueError, match="exceeding cap"):
         b_rogue.build_next_prompt()
+    assert b_rogue.total_summarizer_calls == 1
+    assert b_rogue.total_summarizer_prompt_tokens == cap + 50
+    assert b_rogue.total_summarizer_wall_ms == 123.0
 
-    # 4. HuggingFaceChatTokenizerAdapter rejects unpinned "main" revision and empty chat_template!
+    # 4. HuggingFaceChatTokenizerAdapter rejects unpinned "main", empty chat_template, AND post-init template mutation!
     class _DummyHF:
         chat_template = "{% for m in messages %}{{ m.content }}{% endfor %}"
+
+        def apply_chat_template(self, msgs, tokenize=False, **kw):
+            return [1, 2] if tokenize else "ok"
 
     class _NoTplHF:
         chat_template = ""
@@ -192,8 +199,12 @@ def test_s1_r9_c3_rendered_summarizer_cap_and_pinned_hf_revision():
         HuggingFaceChatTokenizerAdapter(_DummyHF(), "Qwen/Qwen3-8B", "main")
     with pytest.raises(ValueError, match="chat_template"):
         HuggingFaceChatTokenizerAdapter(_NoTplHF(), "Qwen/Qwen3-8B", PINNED_QWEN3_REVISION)
-    ok_adapter = HuggingFaceChatTokenizerAdapter(_DummyHF(), "Qwen/Qwen3-8B", PINNED_QWEN3_REVISION)
+    dummy = _DummyHF()
+    ok_adapter = HuggingFaceChatTokenizerAdapter(dummy, "Qwen/Qwen3-8B", PINNED_QWEN3_REVISION)
     assert ok_adapter.is_mock is False and len(ok_adapter.template_sha256) == 64
+    dummy.chat_template = "MUTATED_TEMPLATE"
+    with pytest.raises(RuntimeError, match="mutated"):
+        ok_adapter.render_and_tokenize([("user", "hi")], enable_thinking=False)
 
 
 def test_m4_7_divergence_step_alignment_and_censoring_distinction():

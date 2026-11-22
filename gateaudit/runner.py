@@ -35,6 +35,7 @@ import random
 import re
 import tempfile
 import time
+from types import MappingProxyType
 from typing import Any, Callable, Dict, FrozenSet, List, Mapping, Optional, Sequence, Tuple
 
 from gateaudit.appworld_pool import PROTECTED_SPLITS, TaskDescriptor, _validate_task_descriptors
@@ -91,12 +92,29 @@ class BackendCapabilityError(RuntimeError):
 
 
 def _validate_finite_nonneg(val: Any, name: str) -> float:
-    if type(val) is bool or not isinstance(val, (int, float)) or not math.isfinite(float(val)) or float(val) < 0.0:
-        raise ValueError(f"{name} must be finite nonnegative float, got {val!r}.")
-    return float(val)
+    if type(val) is bool or not isinstance(val, (int, float, Fr)):
+        raise ValueError(f"{name} must be finite nonnegative number, got {val!r}.")
+    if isinstance(val, Fr):
+        if val < 0:
+            raise ValueError(f"{name} must be finite nonnegative number, got {val!r}.")
+        try:
+            f = float(val)
+        except OverflowError as exc:
+            raise ValueError(f"{name} overflows float range, got {val!r}.") from exc
+        if not math.isfinite(f):
+            raise ValueError(f"{name} must be finite nonnegative number, got {val!r}.")
+        return f
+    f = float(val)
+    if not math.isfinite(f) or f < 0.0:
+        raise ValueError(f"{name} must be finite nonnegative number, got {val!r}.")
+    return f
 
 
 def _validate_unit_float(val: Any, name: str) -> float:
+    if isinstance(val, Fr):
+        if val < 0 or val > Fr(1):
+            raise ValueError(f"{name} must lie in [0, 1], got {val!r}.")
+        return float(val)
     f = _validate_finite_nonneg(val, name)
     if f > 1.0:
         raise ValueError(f"{name} must lie in [0, 1], got {val!r}.")
@@ -133,13 +151,99 @@ def _hash_revealed_outcomes(ordered_batches: Sequence[Tuple[Tuple[Tuple[int, int
 @dataclass(frozen=True)
 class Phase2ReleaseAuthorization:
     """
-    Explicit frozen Phase-2 release authorization required before enabling reference evaluation
-    on protected `test_normal`. A bare caller boolean (`blind_release_mode=False`) is NOT sufficient!
+    Cryptographically self-verifying Phase-2 release authorization required before executing on
+    protected `test_normal`. Binds the frozen manifest digest directly to `dev_screen_manifest_sha256`,
+    `harness_roster_sha256`, and optional `selector_model_sha256` (exact match verified at preflight!).
     """
     approved_split: str
     phase1_dev_gate_passed: bool
     export_trajectories: bool
+    dev_screen_manifest_sha256: str
+    harness_roster_sha256: str
     manifest_sha256: str
+    selector_model_sha256: Optional[str] = None
+
+    @staticmethod
+    def compute_manifest_sha256(
+        *,
+        approved_split: str,
+        phase1_dev_gate_passed: bool,
+        export_trajectories: bool,
+        dev_screen_manifest_sha256: str,
+        harness_roster_sha256: str,
+        selector_model_sha256: Optional[str] = None,
+    ) -> str:
+        body: Dict[str, Any] = {
+            "split": approved_split,
+            "phase1_dev_gate_passed": phase1_dev_gate_passed,
+            "export_trajectories": export_trajectories,
+            "dev_screen_manifest_sha256": dev_screen_manifest_sha256,
+            "harness_roster_sha256": harness_roster_sha256,
+        }
+        if selector_model_sha256 is not None:
+            body["selector_model_sha256"] = selector_model_sha256
+        return hashlib.sha256(
+            json.dumps(body, sort_keys=True, separators=(",", ":"), allow_nan=False).encode("utf-8")
+        ).hexdigest()
+
+    @classmethod
+    def create_verified(
+        cls,
+        *,
+        dev_screen_manifest_sha256: str,
+        harness_roster_sha256: str,
+        selector_model_sha256: Optional[str] = None,
+        approved_split: str = "test_normal",
+        phase1_dev_gate_passed: bool = True,
+        export_trajectories: bool = False,
+    ) -> "Phase2ReleaseAuthorization":
+        digest = cls.compute_manifest_sha256(
+            approved_split=approved_split,
+            phase1_dev_gate_passed=phase1_dev_gate_passed,
+            export_trajectories=export_trajectories,
+            dev_screen_manifest_sha256=dev_screen_manifest_sha256,
+            harness_roster_sha256=harness_roster_sha256,
+            selector_model_sha256=selector_model_sha256,
+        )
+        return cls(
+            approved_split=approved_split,
+            phase1_dev_gate_passed=phase1_dev_gate_passed,
+            export_trajectories=export_trajectories,
+            dev_screen_manifest_sha256=dev_screen_manifest_sha256,
+            harness_roster_sha256=harness_roster_sha256,
+            selector_model_sha256=selector_model_sha256,
+            manifest_sha256=digest,
+        )
+
+    @classmethod
+    def from_manifest_json(cls, path: pathlib.Path | str) -> "Phase2ReleaseAuthorization":
+        def _reject_const(c: str) -> None:
+            raise ProtectedSplitComplianceError(f"Non-standard JSON constant {c!r} forbidden in Phase-2 manifest.")
+
+        def _reject_dups(pairs: List[Tuple[str, Any]]) -> Dict[str, Any]:
+            out: Dict[str, Any] = {}
+            for k, v in pairs:
+                if k in out:
+                    raise ProtectedSplitComplianceError(f"Duplicate key {k!r} in Phase-2 manifest.")
+                out[k] = v
+            return out
+
+        raw = json.loads(
+            pathlib.Path(path).read_text(encoding="utf-8"),
+            parse_constant=_reject_const,
+            object_pairs_hook=_reject_dups,
+        )
+        if not isinstance(raw, dict):
+            raise ProtectedSplitComplianceError("Phase-2 manifest must be a JSON object.")
+        return cls(
+            approved_split=raw.get("split", ""),
+            phase1_dev_gate_passed=raw.get("phase1_dev_gate_passed", False),
+            export_trajectories=raw.get("export_trajectories", True),
+            dev_screen_manifest_sha256=raw.get("dev_screen_manifest_sha256", ""),
+            harness_roster_sha256=raw.get("harness_roster_sha256", ""),
+            selector_model_sha256=raw.get("selector_model_sha256"),
+            manifest_sha256=raw.get("manifest_sha256", ""),
+        )
 
     def __post_init__(self) -> None:
         if type(self) is not Phase2ReleaseAuthorization:
@@ -152,8 +256,26 @@ class Phase2ReleaseAuthorization:
             raise ProtectedSplitComplianceError("Phase2ReleaseAuthorization requires phase1_dev_gate_passed=True.")
         if self.export_trajectories is not False:
             raise ProtectedSplitComplianceError("Phase2ReleaseAuthorization requires export_trajectories=False.")
-        if type(self.manifest_sha256) is not str or not _SHA256_RE.match(self.manifest_sha256):
-            raise ProtectedSplitComplianceError("Phase2ReleaseAuthorization requires a valid 64-hex manifest_sha256.")
+        for fname in ("dev_screen_manifest_sha256", "harness_roster_sha256", "manifest_sha256"):
+            val = getattr(self, fname)
+            if type(val) is not str or not _SHA256_RE.match(val):
+                raise ProtectedSplitComplianceError(f"Phase2ReleaseAuthorization requires a valid 64-hex {fname}.")
+        if self.selector_model_sha256 is not None and (
+            type(self.selector_model_sha256) is not str or not _SHA256_RE.match(self.selector_model_sha256)
+        ):
+            raise ProtectedSplitComplianceError("selector_model_sha256 must be None or a valid 64-hex SHA-256.")
+        expected = self.compute_manifest_sha256(
+            approved_split=self.approved_split,
+            phase1_dev_gate_passed=self.phase1_dev_gate_passed,
+            export_trajectories=self.export_trajectories,
+            dev_screen_manifest_sha256=self.dev_screen_manifest_sha256,
+            harness_roster_sha256=self.harness_roster_sha256,
+            selector_model_sha256=self.selector_model_sha256,
+        )
+        if self.manifest_sha256 != expected:
+            raise ProtectedSplitComplianceError(
+                f"Phase2ReleaseAuthorization manifest_sha256 mismatch: got {self.manifest_sha256}, expected {expected}."
+            )
 
 
 @dataclass(frozen=True)
@@ -502,6 +624,14 @@ class CohortExecutionBackend:
         """
         return None
 
+    def cell_trace_digests_sha256(self, tasks: Tuple[TaskDescriptor, ...]) -> Optional[Mapping[Tuple[int, int], str]]:
+        """
+        Optional per-cell cryptographic trace digests `(i, c) -> 64-hex SHA-256` committing the
+        token/action/tool/state execution trace for each executed `(task_idx, candidate_idx)` cell.
+        Enables cross-arm verification (e.g., Lazy-Row vs. Atomic-Cell) on all shared purchased cells!
+        """
+        return None
+
 
 class SimulatedServingBackend(CohortExecutionBackend):
     """
@@ -532,6 +662,7 @@ class SimulatedServingBackend(CohortExecutionBackend):
         self._opened_tasks: set[int] = set()
         self.logged_batches: List[Tuple[Tuple[int, int], ...]] = []
         self._trace_events: List[Any] = []
+        self._cell_traces: Dict[Tuple[int, int], List[Any]] = {}
         self._global_hits = 0
         self._task_hits = 0
         self._task_misses = 0
@@ -548,13 +679,16 @@ class SimulatedServingBackend(CohortExecutionBackend):
         self._opened_tasks.clear()
         self.logged_batches.clear()
         self._trace_events.clear()
+        self._cell_traces.clear()
         self._global_hits = 0
         self._task_hits = 0
         self._task_misses = 0
 
-    def record_trace_event(self, event: Any) -> None:
+    def record_trace_event(self, event: Any, cell: Optional[Tuple[int, int]] = None) -> None:
         """Record an observable token/action/tool/retry trace event into the current run's trace commitment."""
         self._trace_events.append(event)
+        if cell is not None:
+            self._cell_traces.setdefault(cell, []).append(event)
 
     def apply_residency_treatment(
         self, target_residency: float, lock_post_p1_residency: bool = True
@@ -567,6 +701,7 @@ class SimulatedServingBackend(CohortExecutionBackend):
         self._opened_tasks.clear()
         self.logged_batches.clear()
         self._trace_events.clear()
+        self._cell_traces.clear()
         self._global_hits = 0
         self._task_hits = 0
         self._task_misses = 0
@@ -612,6 +747,7 @@ class SimulatedServingBackend(CohortExecutionBackend):
         new_tasks = 0
         for (i, c) in snap_b:
             out[(i, c)] = self._full[i][c]
+            self._cell_traces.setdefault((i, c), []).append(["eval", self._full[i][c]])
             self._global_hits += 2800
             if i not in self._opened_tasks:
                 self._opened_tasks.add(i)
@@ -640,6 +776,9 @@ class SimulatedServingBackend(CohortExecutionBackend):
         self._task_hits += int(round(self._N * 500 * self._residency))
         self._task_misses += int(round(self._N * 500 * (1.0 - self._residency)))
         self._trace_events.append(["full", list(wave_sizes), self._full])
+        for i in range(self._N):
+            for c in range(self._M):
+                self._cell_traces.setdefault((i, c), []).append(["eval", self._full[i][c]])
         return FullExecutionReceipt(
             winner=w,
             wave_sizes=wave_sizes,
@@ -673,6 +812,17 @@ class SimulatedServingBackend(CohortExecutionBackend):
             "events": self._trace_events,
         }
         return hashlib.sha256(json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")).hexdigest()
+
+    def cell_trace_digests_sha256(self, tasks: Tuple[TaskDescriptor, ...]) -> Optional[Mapping[Tuple[int, int], str]]:
+        if len(tasks) != self._N:
+            raise ValueError(f"Task count {len(tasks)} != backend N={self._N}.")
+        out: Dict[Tuple[int, int], str] = {}
+        for (i, c), evs in sorted(self._cell_traces.items()):
+            payload = {"version": "sim_cell_trace_v1", "task_id": tasks[i].task_id, "candidate": c, "events": evs}
+            out[(i, c)] = hashlib.sha256(
+                json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
+            ).hexdigest()
+        return MappingProxyType(out)
 
 
 def _compute_route_commit_hash(manifest_dict: Mapping[str, Any]) -> str:
@@ -786,48 +936,91 @@ def _build_committed_route(
     )
 
 
+def _strict_json_unit_float(val: Any) -> Optional[float]:
+    if type(val) is bool or not isinstance(val, (int, float)):
+        return None
+    f = float(val)
+    if not math.isfinite(f) or f < 0.0 or f > 1.0:
+        return None
+    return f
+
+
 def verify_serialized_record_route_commit(raw: Mapping[str, Any]) -> bool:
-    """Verify `route_commit_sha256` directly on a JSON-deserialized sealed ledger dict."""
+    """Verify `route_commit_sha256` directly on a JSON-deserialized sealed ledger dict (rejecting JSON bools as numbers!)."""
+    if not isinstance(raw, Mapping):
+        return False
     pre_snap = raw.get("pre_p1_cache")
     if not isinstance(pre_snap, Mapping):
         return False
     post_snap = raw.get("post_p1_cache")
     if post_snap is not None and not isinstance(post_snap, Mapping):
         return False
+    pre_res = _strict_json_unit_float(pre_snap.get("estimated_task_residency"))
+    if pre_res is None:
+        return False
+    post_res: Optional[float] = None
+    if post_snap is not None:
+        post_res = _strict_json_unit_float(post_snap.get("estimated_task_residency"))
+        if post_res is None:
+            return False
     pred_raw = raw.get("predicted_post_p1_residency")
-    manifest = {
-        "manifest_version": "gateaudit_route_manifest_v2",
-        "cohort_id": raw["cohort_id"],
-        "split": raw["split"],
-        "ordered_task_manifest_sha256": raw["ordered_task_manifest_sha256"],
-        "harness_roster_sha256": raw["harness_roster_sha256"],
-        "n_tasks": raw["n_tasks"],
-        "n_candidates": raw["n_candidates"],
-        "tie_ranks": list(raw["tie_ranks"]),
-        "regime": raw["regime"],
-        "regime_b_manifest_sha256": raw["regime_b_manifest_sha256"],
-        "policy_arm": raw["policy_arm"],
-        "delta_rational": raw["delta_rational"],
-        "eta_rational": raw["eta_rational"],
-        "b_cells": raw["b_cells"],
-        "use_family_blocks": raw["use_family_blocks"],
-        "n_stage0_outer": raw["n_stage0_outer"],
-        "n_stage0_inner_select": raw["n_stage0_inner_select"],
-        "n_stage0_inner_eval": raw["n_stage0_inner_eval"],
-        "n_stage1_mc": raw["n_stage1_mc"],
-        "predicted_post_p1_residency": float(pred_raw) if pred_raw is not None else None,
-        "pre_p1_residency": float(pre_snap["estimated_task_residency"]),
-        "post_p1_residency": float(post_snap["estimated_task_residency"]) if post_snap is not None else None,
-        "p1_matrix_sha256": raw["p1_matrix_sha256"],
-        "stage0_action": raw["stage0_action"],
-        "final_action": raw["final_action"],
-        "selector_seed_stage0": raw["selector_seed_stage0"],
-        "selector_seed_stage1": raw["selector_seed_stage1"],
-        "model_fingerprint_sha256": raw["model_fingerprint_sha256"],
-        "backend_revision": raw["backend_revision"],
-        "timing_provenance": raw["timing_provenance"],
-    }
-    return _compute_route_commit_hash(manifest) == raw["route_commit_sha256"]
+    pred_res: Optional[float] = None
+    if pred_raw is not None:
+        pred_res = _strict_json_unit_float(pred_raw)
+        if pred_res is None:
+            return False
+    req_keys = (
+        "cohort_id", "split", "ordered_task_manifest_sha256", "harness_roster_sha256",
+        "n_tasks", "n_candidates", "tie_ranks", "regime", "regime_b_manifest_sha256",
+        "policy_arm", "delta_rational", "eta_rational", "b_cells", "use_family_blocks",
+        "n_stage0_outer", "n_stage0_inner_select", "n_stage0_inner_eval", "n_stage1_mc",
+        "p1_matrix_sha256", "stage0_action", "final_action", "selector_seed_stage0",
+        "selector_seed_stage1", "model_fingerprint_sha256", "backend_revision",
+        "timing_provenance", "route_commit_sha256",
+    )
+    if any(k not in raw for k in req_keys):
+        return False
+    if type(raw["use_family_blocks"]) is not bool:
+        return False
+    for ik in ("n_tasks", "n_candidates", "b_cells", "n_stage0_outer", "n_stage0_inner_select", "n_stage0_inner_eval", "n_stage1_mc"):
+        if not _is_strict_int(raw[ik]):
+            return False
+    try:
+        manifest = {
+            "manifest_version": "gateaudit_route_manifest_v2",
+            "cohort_id": raw["cohort_id"],
+            "split": raw["split"],
+            "ordered_task_manifest_sha256": raw["ordered_task_manifest_sha256"],
+            "harness_roster_sha256": raw["harness_roster_sha256"],
+            "n_tasks": raw["n_tasks"],
+            "n_candidates": raw["n_candidates"],
+            "tie_ranks": list(raw["tie_ranks"]),
+            "regime": raw["regime"],
+            "regime_b_manifest_sha256": raw["regime_b_manifest_sha256"],
+            "policy_arm": raw["policy_arm"],
+            "delta_rational": raw["delta_rational"],
+            "eta_rational": raw["eta_rational"],
+            "b_cells": raw["b_cells"],
+            "use_family_blocks": raw["use_family_blocks"],
+            "n_stage0_outer": raw["n_stage0_outer"],
+            "n_stage0_inner_select": raw["n_stage0_inner_select"],
+            "n_stage0_inner_eval": raw["n_stage0_inner_eval"],
+            "n_stage1_mc": raw["n_stage1_mc"],
+            "predicted_post_p1_residency": pred_res,
+            "pre_p1_residency": pre_res,
+            "post_p1_residency": post_res,
+            "p1_matrix_sha256": raw["p1_matrix_sha256"],
+            "stage0_action": raw["stage0_action"],
+            "final_action": raw["final_action"],
+            "selector_seed_stage0": raw["selector_seed_stage0"],
+            "selector_seed_stage1": raw["selector_seed_stage1"],
+            "model_fingerprint_sha256": raw["model_fingerprint_sha256"],
+            "backend_revision": raw["backend_revision"],
+            "timing_provenance": raw["timing_provenance"],
+        }
+        return _compute_route_commit_hash(manifest) == raw["route_commit_sha256"]
+    except (TypeError, ValueError):
+        return False
 
 
 def verify_record_route_commit(rec: SealedCohortRecord) -> bool:
@@ -931,12 +1124,24 @@ def _run_sealed_cohort_policy_internal(
         )
     if is_protected:
         # Protected split execution ITSELF (not just reference grading!) is held until Phase-1 dev passes
-        # and an explicit frozen Phase2ReleaseAuthorization is supplied BEFORE spending any backend compute!
+        # and a cryptographically verified Phase2ReleaseAuthorization bound to THIS roster & selector model
+        # is supplied BEFORE spending any backend compute!
         if type(release_authorization) is not Phase2ReleaseAuthorization or release_authorization.approved_split != split_name:
             raise ProtectedSplitComplianceError(
                 f"HOLD on protected AppWorld split {split_name!r}: refusing backend execution without a verified "
                 f"Phase2ReleaseAuthorization (approved_split={split_name!r}, phase1_dev_gate_passed=True)."
             )
+        if release_authorization.harness_roster_sha256 != harness_roster_sha256:
+            raise ProtectedSplitComplianceError(
+                "Phase2ReleaseAuthorization harness_roster_sha256 does not match the harness roster being run."
+            )
+        if model is not None:
+            if not isinstance(model, ProspectiveSelectorModel):
+                raise ValueError("model must be ProspectiveSelectorModel.")
+            if release_authorization.selector_model_sha256 != model.model_fingerprint_sha256:
+                raise ProtectedSplitComplianceError(
+                    "Phase2ReleaseAuthorization selector_model_sha256 does not match the selector model being run."
+                )
         if evaluate_reference and blind_release_mode:
             raise ProtectedSplitComplianceError(
                 f"Refusing immediate per-cohort reference evaluation on protected split {split_name!r} "
@@ -1021,14 +1226,15 @@ def _run_sealed_cohort_policy_internal(
 
     if policy_arm == "prospective":
         assert model is not None
-        predicted_post_p1_res = model.cost_model.expected_post_p1_residency
+        raw_pred_post_p1_res = model.cost_model.expected_post_p1_residency
+        predicted_post_p1_res = _validate_unit_float(raw_pred_post_p1_res, "expected_post_p1_residency")
         d0: Stage0Decision = select_stage0_pre_proxy(
             N=N,
             M=M,
             tie_ranks=tr_snap,
             model=model,
             initial_residency=pre_cache.estimated_task_residency,
-            expected_post_p1_residency=predicted_post_p1_res,
+            expected_post_p1_residency=raw_pred_post_p1_res,
             delta=d_fr,
             b_cells=b_cells,
             eta=e_fr,
@@ -1230,10 +1436,10 @@ def _run_sealed_cohort_policy_internal(
         if type(raw_exact) is not bool:
             raise ValueError(f"oracle_correct_vs_cohort_winner must be strict bool, got {raw_exact!r}.")
         exact_match = raw_exact
-        if final_action in ("full_forked_no_proxy", "complete_full") and exact_match is False:
+        if glob_det and exact_match is False:
             raise ValueError(
-                "Full-census execution receipt reported a winner contradicting the reference oracle; "
-                "refusing to emit globally_determined=True."
+                "Globally determined winner (exact deterministic census) contradicts the reference oracle; "
+                "refusing to emit globally_determined=True alongside oracle_correct_vs_cohort_winner=False."
             )
 
     # Single-domain primary endpoint: never mix host CPU ms into simulated model ms!
@@ -1386,6 +1592,7 @@ class ResidencyInterventionResult:
     invariance_scope: str  # "full_oracle_matrix" | "observed_path_only" | "score_only_unverified_trace"
     oracle_matrix_commitment_sha256: Optional[str]  # verified common full-oracle digest when full_matrix_invariance_verified
     execution_trace_digest_sha256: Optional[str]  # verified common token/action/tool/state digest when matched
+    cell_trace_digests_sha256: Mapping[Tuple[int, int], str]  # verified per-cell trace digests for cross-arm checks
     observed_path_invariance_verified: bool
     full_matrix_invariance_verified: bool
     invariance_verified: bool
@@ -1454,18 +1661,23 @@ def run_same_matrix_residency_intervention(
         raise ProtectedSplitComplianceError(
             "Split 'test_challenge' (417 tasks) is explicitly DEFERRED in docs/paper_spec_decaudit.md."
         )
-    if split_name in PROTECTED_SPLITS and (
-        type(release_authorization) is not Phase2ReleaseAuthorization or release_authorization.approved_split != split_name
-    ):
-        raise ProtectedSplitComplianceError(
-            f"HOLD on protected AppWorld split {split_name!r}: refusing intervention without verified Phase2ReleaseAuthorization."
-        )
+    if split_name in PROTECTED_SPLITS:
+        if (
+            type(release_authorization) is not Phase2ReleaseAuthorization
+            or release_authorization.approved_split != split_name
+            or release_authorization.harness_roster_sha256 != harness_roster_sha256
+        ):
+            raise ProtectedSplitComplianceError(
+                f"HOLD on protected AppWorld split {split_name!r}: refusing intervention without verified "
+                f"Phase2ReleaseAuthorization bound to this harness_roster_sha256."
+            )
 
     order: Tuple[str, str] = ("warm", "cold") if random.Random(order_seed).random() < 0.5 else ("cold", "warm")
     records: Dict[str, SealedCohortRecord] = {}
     batch_outcomes: Dict[str, Tuple[Tuple[Tuple[Tuple[int, int], int], ...], ...]] = {}
     oracle_commits: Dict[str, Optional[str]] = {}
     trace_digests: Dict[str, Optional[str]] = {}
+    cell_traces: Dict[str, Optional[Dict[Tuple[int, int], str]]] = {}
     achieved: Dict[str, float] = {}
 
     for state_name in order:
@@ -1501,6 +1713,20 @@ def run_same_matrix_residency_intervention(
             if raw_td is not None and (type(raw_td) is not str or not _SHA256_RE.match(raw_td)):
                 raise ValueError("execution_trace_digest_sha256 must return None or a 64-hex SHA-256 digest.")
             trace_digests[state_name] = raw_td
+            raw_ct = backend.cell_trace_digests_sha256(task_snap)
+            if raw_ct is not None:
+                if not isinstance(raw_ct, Mapping):
+                    raise ValueError("cell_trace_digests_sha256 must return None or Mapping[(int, int), 64-hex str].")
+                clean_ct: Dict[Tuple[int, int], str] = {}
+                for ck, cv in raw_ct.items():
+                    if not (isinstance(ck, tuple) and len(ck) == 2 and _is_strict_int(ck[0]) and _is_strict_int(ck[1])):
+                        raise ValueError(f"Invalid cell key {ck!r} in cell_trace_digests_sha256.")
+                    if type(cv) is not str or not _SHA256_RE.match(cv):
+                        raise ValueError(f"Invalid 64-hex digest for cell {ck!r} in cell_trace_digests_sha256.")
+                    clean_ct[ck] = cv
+                cell_traces[state_name] = clean_ct
+            else:
+                cell_traces[state_name] = None
             eff_cache = rec.post_p1_cache if rec.post_p1_cache is not None else rec.pre_p1_cache
             achieved[state_name] = eff_cache.estimated_task_residency
         finally:
@@ -1510,6 +1736,14 @@ def run_same_matrix_residency_intervention(
     c_rec = records["cold"]
     obs_failures: List[str] = []
 
+    if w_rec.timing_provenance != c_rec.timing_provenance:
+        obs_failures.append(
+            f"incompatible timing_provenance across residency states: warm={w_rec.timing_provenance!r} != cold={c_rec.timing_provenance!r}"
+        )
+    if w_rec.backend_revision != c_rec.backend_revision:
+        obs_failures.append(
+            f"incompatible backend_revision across residency states: warm={w_rec.backend_revision!r} != cold={c_rec.backend_revision!r}"
+        )
     if achieved["warm"] <= achieved["cold"]:
         obs_failures.append(
             f"no achieved residency contrast: warm={achieved['warm']:.4f} <= cold={achieved['cold']:.4f}"
@@ -1559,32 +1793,47 @@ def run_same_matrix_residency_intervention(
             "missing execution_trace_digest_sha256: scores-only comparison cannot verify token/action/state identity"
         )
 
+    common_cell_traces: Dict[Tuple[int, int], str] = {}
+    if cell_traces["warm"] is not None or cell_traces["cold"] is not None:
+        if cell_traces["warm"] != cell_traces["cold"]:
+            obs_failures.append(
+                "per-cell execution trace digest mismatch across residency states (shared cell token/action/state diverged)"
+            )
+        elif cell_traces["warm"] is not None:
+            common_cell_traces = dict(cell_traces["warm"])
+
+    # Contradictory full-oracle commitments ALWAYS fail invariance (even when require_full_matrix_commitment=False!)
+    has_oracle_commits = (oracle_commits["warm"] is not None) and (oracle_commits["cold"] is not None)
+    oracle_contradiction = has_oracle_commits and (oracle_commits["warm"] != oracle_commits["cold"])
+    if oracle_contradiction:
+        obs_failures.append(
+            "independent full-oracle matrix commitment mismatch across residency states (contradictory underlying matrix)"
+        )
+
     obs_ok = len(obs_failures) == 0
     all_failures = list(obs_failures)
 
     # Full-matrix commitment check (full census covers all cells; lazy audits require independent oracle digest!)
     is_full_census = policy_arm == "fixed_full_no_proxy"
-    has_oracle_commits = (oracle_commits["warm"] is not None) and (oracle_commits["cold"] is not None)
     common_oracle_sha: Optional[str] = None
     if not has_trace_digests:
         scope = "score_only_unverified_trace"
         full_ok = False
+    elif oracle_contradiction:
+        scope = "full_oracle_matrix"
+        full_ok = False
     elif is_full_census or has_oracle_commits:
         scope = "full_oracle_matrix"
-        if has_oracle_commits and oracle_commits["warm"] != oracle_commits["cold"]:
-            all_failures.append("independent full-oracle matrix commitment mismatch across residency states (unqueried cell changed)")
-            full_ok = False
-        else:
-            full_ok = obs_ok
-            if full_ok:
-                common_oracle_sha = oracle_commits["warm"] if has_oracle_commits else w_rec.outcome_digest_sha256
+        full_ok = obs_ok
+        if full_ok:
+            common_oracle_sha = oracle_commits["warm"] if has_oracle_commits else w_rec.outcome_digest_sha256
     else:
         scope = "observed_path_only"
         full_ok = False
         if require_full_matrix_commitment:
             all_failures.append("observed_path_only: backend provided no independent oracle_matrix_commitment_sha256 for unqueried cells")
 
-    inv_ok = (full_ok if require_full_matrix_commitment else obs_ok) and has_trace_digests
+    inv_ok = (full_ok if require_full_matrix_commitment else obs_ok) and has_trace_digests and (not oracle_contradiction)
     delta_ms = (c_rec.total_critical_path_ms - w_rec.total_critical_path_ms) if inv_ok else None
 
     return ResidencyInterventionResult(
@@ -1599,6 +1848,7 @@ def run_same_matrix_residency_intervention(
         invariance_scope=scope,
         oracle_matrix_commitment_sha256=common_oracle_sha,
         execution_trace_digest_sha256=common_trace_sha if obs_ok else None,
+        cell_trace_digests_sha256=MappingProxyType(common_cell_traces if obs_ok else {}),
         observed_path_invariance_verified=obs_ok,
         full_matrix_invariance_verified=full_ok,
         invariance_verified=inv_ok,

@@ -565,15 +565,27 @@ def _run_subgroup_tree(
     else:
         if eval_res.status != "ok":
             term_reason = "world_error"
-        # Preserve an issued live action even if the worker timed out or errored before next callback!
-        if pending_live_action is not None:
-            actions_t = tuple(a for (_, a, _, _) in group_turns) + (pending_live_action,)
-        elif replay_issued > len(actual_replay_outputs):
+        # If prefix replay aborted/timed out before completing all n_prefix steps, report ONLY
+        # actually issued replay actions and actually observed replay outputs/statuses (NEVER
+        # copy unexecuted expected prefix turns as observed execution!).
+        if n_prefix > 0 and (replay_verified < n_prefix or replay_issued > len(actual_replay_outputs)):
             actions_t = tuple(a for (_, a, _, _) in prefix_turns[:replay_issued])
+            tool_outs_t = tuple(actual_replay_outputs)
+            statuses_t = tuple(actual_replay_statuses)
         else:
-            actions_t = tuple(a for (_, a, _, _) in group_turns)
-        tool_outs_t = tuple(o for (_, _, o, _) in group_turns)
-        statuses_t = tuple(st for (_, _, _, st) in group_turns)
+            # Preserve an issued live action ONLY if the pool actually attempted submitting it
+            # (never record an unsubmitted action when a callback timed out with attempted_steps == len(group_turns)!).
+            submitted_extra = (
+                pending_live_action is not None
+                and (eval_res.attempted_steps is None or eval_res.attempted_steps > len(group_turns))
+            )
+            if submitted_extra:
+                assert pending_live_action is not None
+                actions_t = tuple(a for (_, a, _, _) in group_turns) + (pending_live_action,)
+            else:
+                actions_t = tuple(a for (_, a, _, _) in group_turns)
+            tool_outs_t = tuple(o for (_, _, o, _) in group_turns)
+            statuses_t = tuple(st for (_, _, _, st) in group_turns)
     hashes_t = tuple(group_prompt_hashes)
     comp_hashes_t = tuple(group_comp_hashes)
     comp_counts_t = tuple(group_comp_counts)
@@ -854,6 +866,20 @@ def verify_fork_equivalence(
         for name in indep.roster_names:
             ti = indep.traces[name]
             tf = forked.traces[name]
+
+            if (
+                ti.harness_name != name
+                or tf.harness_name != name
+                or ti.task_id != indep.task_id
+                or tf.task_id != indep.task_id
+                or ti.eval_result.task_id != indep.task_id
+                or tf.eval_result.task_id != indep.task_id
+            ):
+                mismatches.append(
+                    f"{name}: foreign trace identity (indep=({ti.harness_name},{ti.task_id},{ti.eval_result.task_id}), "
+                    f"forked=({tf.harness_name},{tf.task_id},{tf.eval_result.task_id}))"
+                )
+                continue
 
             if ti.eval_result.status != "ok" or tf.eval_result.status != "ok":
                 if tf.terminal_reason == "replay_mismatch":

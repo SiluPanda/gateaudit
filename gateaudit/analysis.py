@@ -25,7 +25,7 @@ Statistical & engineering guarantees:
 from __future__ import annotations
 
 from dataclasses import dataclass
-from decimal import Decimal
+from decimal import Decimal, localcontext
 from fractions import Fraction as Fr
 import hashlib
 import json
@@ -258,9 +258,12 @@ def _quantile_sorted_exact(sorted_vals: Sequence[Fr], q_fr: Fr) -> Fr:
     return sorted_vals[lo] + frac * (sorted_vals[hi] - sorted_vals[lo])
 
 
-def _upper_order_stat(sorted_vals: Sequence[float], level: float) -> float:
+def _upper_order_stat_exact(sorted_vals: Sequence[Any], level_fr: Fr) -> Any:
+    """Exact rational upper order statistic index ceil(level * (n + 1)) - 1 (no float rounding!)."""
     n = len(sorted_vals)
-    idx = min(n, max(1, math.ceil(level * (n + 1)))) - 1
+    prod = level_fr * (n + 1)
+    ceil_val = (prod.numerator + prod.denominator - 1) // prod.denominator
+    idx = min(n, max(1, ceil_val)) - 1
     return sorted_vals[idx]
 
 
@@ -407,6 +410,7 @@ class BestFixedComparisonResult:
     weights_sha256: str
     strata_sha256: str
     family_partition_sha256: Optional[str]
+    cohort_family_digests: Mapping[str, str]
     prospective_costs_sha256: str
     locked_menu_sha256: str
     best_fixed_arm: str
@@ -500,12 +504,8 @@ def evaluate_policy_vs_best_fixed(
     # cost by ANY positive scalar k > 0 (10, 1e308, 5e-324, etc.) yields BIT-FOR-BIT identical math!
     all_costs_fr = list(prosp_frs) + [v for vec in arm_frs.values() for v in vec]
     cost_scale_fr = max(all_costs_fr)
-    min_cost_fr = min(all_costs_fr)
     norm_prosp_frs = tuple(p / cost_scale_fr for p in prosp_frs)
     norm_arm_frs = {arm: tuple(v / cost_scale_fr for v in arm_frs[arm]) for arm in arm_names}
-    scaled_prosp_f = [float(p) for p in norm_prosp_frs]
-    scaled_arms_f = {arm: [float(v) for v in norm_arm_frs[arm]] for arm in arm_names}
-    w_f = [float(w / w_tot_fr) for w in w_frs]
 
     def _is_arm_exact_constant(arm: str) -> bool:
         av = norm_arm_frs[arm]
@@ -525,159 +525,145 @@ def evaluate_policy_vs_best_fixed(
         if is_const_arm[arm]:
             return False
         ratios = [norm_prosp_frs[i] / norm_arm_frs[arm][i] for i in range(G)]
-        if len({float(r) for r in ratios}) < len(set(ratios)):
-            return True
         r_max = max(ratios)
         r_min = min(ratios)
         return (r_max - r_min) * Fr(10**12) < r_max
 
     sub_ulp_arm = {arm: _is_arm_sub_ulp(arm) for arm in arm_names}
-    use_exact_boot = (min_cost_fr * Fr(10**200) < cost_scale_fr) or any(sub_ulp_arm.values())
+
+    # Precompute exact integer-LCM scaled weights & costs for fast, 100% exact rational ratios!
+    w_lcm = math.lcm(*(w.denominator for w in w_frs))
+    w_int = [int(w * w_lcm) for w in w_frs]
+    c_lcm = math.lcm(
+        *(p.denominator for p in norm_prosp_frs),
+        *(v.denominator for arm in arm_names for v in norm_arm_frs[arm]),
+    )
+    wp_int = [w_int[i] * int(norm_prosp_frs[i] * c_lcm) for i in range(G)]
+    wa_int = {arm: [w_int[i] * int(norm_arm_frs[arm][i] * c_lcm) for i in range(G)] for arm in arm_names}
 
     rng = random.Random(seed)
-    boot_logs: Dict[str, List[float]] = {arm: [] for arm in arm_names}
-    boot_ratios_exact: Dict[str, List[Fr]] = {arm: [] for arm in arm_names} if use_exact_boot else {}
+    boot_ratios_exact: Dict[str, List[Fr]] = {arm: [] for arm in arm_names if sub_ulp_arm[arm]}
 
-    for _ in range(n_bootstrap):
+    # 80-digit high-precision Decimal simultaneous sup-t log-scale bootstrap with outward rounding:
+    # resolves 0.800000000000000001 vs 4/5 cleanly (never truncates a boundary failure into Row 2!)
+    with localcontext() as ctx:
+        ctx.prec = 80
+        point_log_dec: Dict[str, Decimal] = {
+            arm: (Decimal(point_ratios_fr[arm].numerator) / Decimal(point_ratios_fr[arm].denominator)).ln()
+            for arm in arm_names
+        }
+        boot_logs_dec: Dict[str, List[Decimal]] = {arm: [] for arm in arm_names}
+
         if strata_spec is None:
-            idxs = [rng.randrange(G) for _ in range(G)]
-            if use_exact_boot:
-                p_num = sum((w_frs[j] * norm_prosp_frs[j] for j in idxs), Fr(0))
+            for _ in range(n_bootstrap):
+                idxs = [rng.randrange(G) for _ in range(G)]
+                p_num = sum(wp_int[j] for j in idxs)
+                p_dec = Decimal(p_num)
                 for arm in arm_names:
                     if is_const_arm[arm]:
-                        boot_logs[arm].append(point_log[arm])
-                        boot_ratios_exact[arm].append(point_ratios_fr[arm])
+                        boot_logs_dec[arm].append(point_log_dec[arm])
                     else:
-                        a_num = sum((w_frs[j] * norm_arm_frs[arm][j] for j in idxs), Fr(0))
-                        r_ex = p_num / a_num
-                        boot_ratios_exact[arm].append(r_ex)
-                        boot_logs[arm].append(_exact_pos_fr_log(r_ex))
-            else:
-                wt = sum(w_f[j] for j in idxs)
-                p_b = sum((w_f[j] / wt) * scaled_prosp_f[j] for j in idxs)
-                if not math.isfinite(p_b) or p_b <= 0.0:
-                    raise ValueError("Non-finite scaled prospective bootstrap mean.")
-                log_p = math.log(p_b)
-                for arm in arm_names:
-                    if is_const_arm[arm]:
-                        boot_logs[arm].append(point_log[arm])
-                    else:
-                        av_f = scaled_arms_f[arm]
-                        a_b = sum((w_f[j] / wt) * av_f[j] for j in idxs)
-                        if not math.isfinite(a_b) or a_b <= 0.0:
-                            raise ValueError(f"Non-finite scaled bootstrap mean for arm {arm!r}.")
-                        boot_logs[arm].append(log_p - math.log(a_b))
+                        a_num = sum(wa_int[arm][j] for j in idxs)
+                        if sub_ulp_arm[arm]:
+                            boot_ratios_exact[arm].append(Fr(p_num, a_num))
+                            boot_logs_dec[arm].append(point_log_dec[arm])
+                        else:
+                            boot_logs_dec[arm].append((p_dec / Decimal(a_num)).ln())
         else:
-            per_s_draws = [
-                (s_mass, [s_idxs[rng.randrange(len(s_idxs))] for _ in range(len(s_idxs))])
-                for _, s_idxs, _, s_mass in strata_spec
-            ]
-            if use_exact_boot:
-                p_mix_b = Fr(0)
-                for s_mass, draws in per_s_draws:
-                    sw = sum((w_frs[j] for j in draws), Fr(0))
-                    p_mix_b += s_mass * (sum((w_frs[j] * norm_prosp_frs[j] for j in draws), Fr(0)) / sw)
+            s_mass_dec = [Decimal(s_mass.numerator) / Decimal(s_mass.denominator) for _, _, _, s_mass in strata_spec]
+            for _ in range(n_bootstrap):
+                per_s_draws = [
+                    [s_idxs[rng.randrange(len(s_idxs))] for _ in range(len(s_idxs))]
+                    for _, s_idxs, _, _ in strata_spec
+                ]
+                sw_list = [sum(w_int[j] for j in draws) for draws in per_s_draws]
+                need_exact_p = any(sub_ulp_arm.values())
+                p_mix_fr = Fr(0)
+                p_mix_dec = Decimal(0)
+                for k, draws in enumerate(per_s_draws):
+                    sp = sum(wp_int[j] for j in draws)
+                    sw = sw_list[k]
+                    p_mix_dec += s_mass_dec[k] * (Decimal(sp) / Decimal(sw))
+                    if need_exact_p:
+                        p_mix_fr += strata_spec[k][3] * Fr(sp, sw)
                 for arm in arm_names:
                     if is_const_arm[arm]:
-                        boot_logs[arm].append(point_log[arm])
-                        boot_ratios_exact[arm].append(point_ratios_fr[arm])
+                        boot_logs_dec[arm].append(point_log_dec[arm])
+                    elif sub_ulp_arm[arm]:
+                        a_mix_fr = Fr(0)
+                        wa_cur = wa_int[arm]
+                        for k, draws in enumerate(per_s_draws):
+                            a_mix_fr += strata_spec[k][3] * Fr(sum(wa_cur[j] for j in draws), sw_list[k])
+                        boot_ratios_exact[arm].append(p_mix_fr / a_mix_fr)
+                        boot_logs_dec[arm].append(point_log_dec[arm])
                     else:
-                        a_mix_b = Fr(0)
-                        for s_mass, draws in per_s_draws:
-                            sw = sum((w_frs[j] for j in draws), Fr(0))
-                            a_mix_b += s_mass * (sum((w_frs[j] * norm_arm_frs[arm][j] for j in draws), Fr(0)) / sw)
-                        r_ex = p_mix_b / a_mix_b
-                        boot_ratios_exact[arm].append(r_ex)
-                        boot_logs[arm].append(_exact_pos_fr_log(r_ex))
-            else:
-                p_mix_f = 0.0
-                for s_mass, draws in per_s_draws:
-                    sw = sum(w_f[j] for j in draws)
-                    s_m = sum((w_f[j] / sw) * scaled_prosp_f[j] for j in draws)
-                    p_mix_f += float(s_mass / w_tot_fr) * s_m
-                if not math.isfinite(p_mix_f) or p_mix_f <= 0.0:
-                    raise ValueError("Non-finite stratified prospective bootstrap mean.")
-                log_p = math.log(p_mix_f)
-                for arm in arm_names:
-                    if is_const_arm[arm]:
-                        boot_logs[arm].append(point_log[arm])
-                    else:
-                        av_f = scaled_arms_f[arm]
-                        a_mix_f = 0.0
-                        for s_mass, draws in per_s_draws:
-                            sw = sum(w_f[j] for j in draws)
-                            s_m = sum((w_f[j] / sw) * av_f[j] for j in draws)
-                            a_mix_f += float(s_mass / w_tot_fr) * s_m
-                        if not math.isfinite(a_mix_f) or a_mix_f <= 0.0:
-                            raise ValueError(f"Non-finite stratified bootstrap mean for arm {arm!r}.")
-                        boot_logs[arm].append(log_p - math.log(a_mix_f))
+                        a_mix_dec = Decimal(0)
+                        wa_cur = wa_int[arm]
+                        for k, draws in enumerate(per_s_draws):
+                            a_mix_dec += s_mass_dec[k] * (Decimal(sum(wa_cur[j] for j in draws)) / Decimal(sw_list[k]))
+                        boot_logs_dec[arm].append((p_mix_dec / a_mix_dec).ln())
 
-    arm_sd: Dict[str, float] = {}
-    for arm in arm_names:
-        if is_const_arm[arm] or sub_ulp_arm[arm]:
-            arm_sd[arm] = 0.0
-            continue
-        vals = boot_logs[arm]
-        if any(not math.isfinite(x) for x in vals):
-            raise ValueError(f"Non-finite log-ratio bootstrap replicate for arm {arm!r}.")
-        mu = sum(vals) / n_bootstrap
-        devs = [x - mu for x in vals]
-        scale_d = max(abs(d) for d in devs)
-        if scale_d == 0.0:
-            arm_sd[arm] = 0.0
+        arm_sd_dec: Dict[str, Decimal] = {}
+        d_n = Decimal(n_bootstrap)
+        d_nm1 = Decimal(n_bootstrap - 1)
+        for arm in arm_names:
+            if is_const_arm[arm] or sub_ulp_arm[arm]:
+                arm_sd_dec[arm] = Decimal(0)
+                continue
+            vals_d = boot_logs_dec[arm]
+            mu_d = sum(vals_d, Decimal(0)) / d_n
+            var_d = sum(((x - mu_d) ** 2 for x in vals_d), Decimal(0)) / d_nm1
+            arm_sd_dec[arm] = var_d.sqrt() if var_d > 0 else Decimal(0)
+
+        variable_arms = [arm for arm in arm_names if arm_sd_dec[arm] > 0]
+        if not variable_arms:
+            crit_dec = Decimal(0)
         else:
-            var_s = sum((d / scale_d) ** 2 for d in devs) / (n_bootstrap - 1)
-            sd = scale_d * math.sqrt(var_s)
-            if not math.isfinite(sd):
-                raise ValueError(f"Non-finite bootstrap SD for arm {arm!r}.")
-            arm_sd[arm] = sd
+            sup_stats_dec: List[Decimal] = []
+            for b in range(n_bootstrap):
+                m_b = max(abs(boot_logs_dec[arm][b] - point_log_dec[arm]) / arm_sd_dec[arm] for arm in variable_arms)
+                sup_stats_dec.append(m_b)
+            sup_stats_dec.sort()
+            crit_dec = _upper_order_stat_exact(sup_stats_dec, Fr(1) - alpha_fr)
 
-    variable_arms = [arm for arm in arm_names if arm_sd[arm] > 0.0]
-    if not variable_arms:
-        crit = 0.0
-    else:
-        sup_stats = []
-        for b in range(n_bootstrap):
-            m_b = max(abs(boot_logs[arm][b] - point_log[arm]) / arm_sd[arm] for arm in variable_arms)
-            if not math.isfinite(m_b):
-                raise ValueError("Non-finite simultaneous sup-t statistic.")
-            sup_stats.append(m_b)
-        sup_stats.sort()
-        crit = _upper_order_stat(sup_stats, 1.0 - alpha_f)
-
-    per_arm_ci_fr: Dict[str, Tuple[Fr, Fr]] = {}
-    per_arm_ci_f: Dict[str, Tuple[float, float]] = {}
-    for arm in arm_names:
-        if is_const_arm[arm]:
-            exact_r = point_ratios_fr[arm]
-            rf = _fr_to_float_checked(exact_r, f"ratio[{arm}]")
-            per_arm_ci_fr[arm] = (exact_r, exact_r)
-            per_arm_ci_f[arm] = (rf, rf)
-        elif sub_ulp_arm[arm] or arm_sd[arm] == 0.0 or crit == 0.0:
-            # Sub-ULP non-constant arm -> exact rational quantiles (immune to binary64 log jitter!)
-            if use_exact_boot and arm in boot_ratios_exact:
-                sr = sorted(boot_ratios_exact[arm])
-                lo_ex = min(point_ratios_fr[arm], _quantile_sorted_exact(sr, alpha_fr / Fr(2 * len(arm_names))))
-                hi_ex = max(point_ratios_fr[arm], _quantile_sorted_exact(sr, Fr(1) - alpha_fr / Fr(2 * len(arm_names))))
+        crit = float(crit_dec)
+        per_arm_ci_fr: Dict[str, Tuple[Fr, Fr]] = {}
+        per_arm_ci_f: Dict[str, Tuple[float, float]] = {}
+        outward_eps = Decimal("1e-60")
+        for arm in arm_names:
+            if is_const_arm[arm]:
+                exact_r = point_ratios_fr[arm]
+                rf = _fr_to_float_checked(exact_r, f"ratio[{arm}]")
+                per_arm_ci_fr[arm] = (exact_r, exact_r)
+                per_arm_ci_f[arm] = (rf, rf)
+            elif sub_ulp_arm[arm] or arm_sd_dec[arm] == 0 or crit_dec == 0:
+                if arm in boot_ratios_exact:
+                    sr = sorted(boot_ratios_exact[arm])
+                    lo_ex = min(point_ratios_fr[arm], _quantile_sorted_exact(sr, alpha_fr / Fr(2 * len(arm_names))))
+                    hi_ex = max(point_ratios_fr[arm], _quantile_sorted_exact(sr, Fr(1) - alpha_fr / Fr(2 * len(arm_names))))
+                else:
+                    lo_ex = point_ratios_fr[arm]
+                    hi_ex = point_ratios_fr[arm]
+                per_arm_ci_fr[arm] = (lo_ex, hi_ex)
+                per_arm_ci_f[arm] = (_fr_to_float_checked(lo_ex, f"lo[{arm}]"), _fr_to_float_checked(hi_ex, f"hi[{arm}]"))
             else:
-                lo_ex = point_ratios_fr[arm]
-                hi_ex = point_ratios_fr[arm]
-            per_arm_ci_fr[arm] = (lo_ex, hi_ex)
-            per_arm_ci_f[arm] = (_fr_to_float_checked(lo_ex, f"lo[{arm}]"), _fr_to_float_checked(hi_ex, f"hi[{arm}]"))
-        else:
-            half = crit * arm_sd[arm]
-            lo_f = math.exp(point_log[arm] - half)
-            hi_f = math.exp(point_log[arm] + half)
-            if not (math.isfinite(lo_f) and math.isfinite(hi_f) and lo_f > 0.0):
-                raise ValueError(f"Non-finite CI endpoint for arm {arm!r}.")
-            rf = _fr_to_float_checked(point_ratios_fr[arm], f"ratio[{arm}]")
-            lo_f = min(lo_f, rf)
-            hi_f = max(hi_f, rf)
-            per_arm_ci_fr[arm] = (Fr(str(lo_f)), Fr(str(hi_f)))
-            per_arm_ci_f[arm] = (lo_f, hi_f)
+                half_d = crit_dec * arm_sd_dec[arm]
+                lo_d = (point_log_dec[arm] - half_d).exp() * (Decimal(1) - outward_eps)
+                hi_d = (point_log_dec[arm] + half_d).exp() * (Decimal(1) + outward_eps)
+                if not (lo_d.is_finite() and hi_d.is_finite() and lo_d > 0):
+                    raise ValueError(f"Non-finite CI endpoint for arm {arm!r}.")
+                lo_ex = min(point_ratios_fr[arm], Fr(lo_d))
+                hi_ex = max(point_ratios_fr[arm], Fr(hi_d))
+                per_arm_ci_fr[arm] = (lo_ex, hi_ex)
+                per_arm_ci_f[arm] = (_fr_to_float_checked(lo_ex, f"lo[{arm}]"), _fr_to_float_checked(hi_ex, f"hi[{arm}]"))
 
     ci_low_fr = max(per_arm_ci_fr[arm][0] for arm in arm_names)
     ci_high_fr = max(per_arm_ci_fr[arm][1] for arm in arm_names)
+
+    cohort_fam_digests: Dict[str, str] = {}
+    if cohort_family_ids is not None:
+        for c in cids:
+            cohort_fam_digests[c] = _sha256_json(sorted(set(cohort_family_ids[c])))
 
     return BestFixedComparisonResult(
         cohort_ids=cids,
@@ -689,6 +675,7 @@ def evaluate_policy_vs_best_fixed(
         weights_sha256=w_sha,
         strata_sha256=s_sha,
         family_partition_sha256=fam_sha,
+        cohort_family_digests=MappingProxyType(cohort_fam_digests),
         prospective_costs_sha256=prosp_sha,
         locked_menu_sha256=menu_sha,
         best_fixed_arm=best_arm,
@@ -1053,6 +1040,9 @@ class HypothesisXResult:
     prespecified_manifest_sha256: Optional[str]
     intervention_receipts_verified: bool
     family_disjointness_verified: bool
+    row_wins_cohort_ids: Tuple[str, ...]
+    atom_wins_cohort_ids: Tuple[str, ...]
+    cohort_family_digests: Mapping[str, str]
     n_row_wins_cohorts: int
     n_atom_wins_cohorts: int
     row_side_rel_saving: float
@@ -1190,6 +1180,17 @@ def evaluate_hypothesis_X(
     atom_ok = (a_rel_fr >= min_eff_fr) and (a_lo_fr > 0)
     crossover_ok = row_ok and atom_ok
 
+    x_fam_digests: Dict[str, str] = {}
+    if row_wins_family_ids is not None:
+        for c in row_wins_cohort_ids:
+            x_fam_digests[c] = _sha256_json(sorted(set(row_wins_family_ids[c])))
+    if atom_wins_family_ids is not None:
+        for c in atom_wins_cohort_ids:
+            d_c = _sha256_json(sorted(set(atom_wins_family_ids[c])))
+            if c in x_fam_digests and x_fam_digests[c] != d_c:
+                raise ValueError(f"Conflicting family_ids for cohort {c!r} across row-wins and atom-wins sides.")
+            x_fam_digests[c] = d_c
+
     return HypothesisXResult(
         evidence_kind=evidence_kind,
         timing_provenance=timing_provenance,
@@ -1198,6 +1199,9 @@ def evaluate_hypothesis_X(
         prespecified_manifest_sha256=prespecified_manifest_sha256,
         intervention_receipts_verified=bool(_intervention_receipts_verified),
         family_disjointness_verified=(fam_r and fam_a),
+        row_wins_cohort_ids=tuple(row_wins_cohort_ids),
+        atom_wins_cohort_ids=tuple(atom_wins_cohort_ids),
+        cohort_family_digests=MappingProxyType(x_fam_digests),
         n_row_wins_cohorts=n_r,
         n_atom_wins_cohorts=n_a,
         row_side_rel_saving=float(r_rel_fr),
@@ -1246,20 +1250,43 @@ def evaluate_hypothesis_X_from_interventions(
     a_list = tuple(atom_interventions)
     if len(r_list) < 2 or len(r_list) != len(a_list):
         raise ValueError("Need >= 2 paired row and atomic ResidencyInterventionResult entries.")
+    def _verify_one_intervention(iv: Any, expected_arm: str) -> None:
+        if type(iv) is not ResidencyInterventionResult or iv.policy_arm != expected_arm:
+            raise ValueError(f"Expected {expected_arm} ResidencyInterventionResult instance.")
+        if not iv.full_matrix_invariance_verified or not iv.invariance_verified or iv.oracle_matrix_commitment_sha256 is None:
+            raise ValueError(f"{expected_arm} intervention on {iv.cohort_id!r} failed full-matrix invariance or lacks oracle commitment.")
+        if iv.execution_trace_digest_sha256 is None or not iv.cell_trace_digests_sha256:
+            raise ValueError(f"{expected_arm} intervention on {iv.cohort_id!r} lacks verified per-cell trace digests.")
+        w_r, c_r = iv.warm_record, iv.cold_record
+        if not verify_record_route_commit(w_r) or not verify_record_route_commit(c_r):
+            raise ValueError(f"{expected_arm} intervention on {iv.cohort_id!r} failed route-commit verification.")
+        # Prevent swapped warm/cold records from another cohort, arm, or audit seed!
+        if w_r.cohort_id != f"{iv.cohort_id}_warm" or c_r.cohort_id != f"{iv.cohort_id}_cold":
+            raise ValueError(
+                f"{expected_arm} intervention on {iv.cohort_id!r} contains mismatched record cohort_id(s): "
+                f"warm={w_r.cohort_id!r}, cold={c_r.cohort_id!r}."
+            )
+        if w_r.policy_arm != expected_arm or c_r.policy_arm != expected_arm:
+            raise ValueError(f"{expected_arm} intervention on {iv.cohort_id!r} contains wrong-arm record(s).")
+        if w_r.audit_seed != iv.audit_seed or c_r.audit_seed != iv.audit_seed:
+            raise ValueError(f"{expected_arm} intervention on {iv.cohort_id!r} contains mismatched audit_seed record(s).")
+        if (
+            w_r.ordered_task_manifest_sha256 != c_r.ordered_task_manifest_sha256
+            or w_r.harness_roster_sha256 != c_r.harness_roster_sha256
+            or w_r.p1_matrix_sha256 != c_r.p1_matrix_sha256
+            or w_r.outcome_digest_sha256 != c_r.outcome_digest_sha256
+            or w_r.winner != c_r.winner
+            or (w_r.paid_cells, w_r.paid_tasks, w_r.paid_waves, w_r.max_executed_batch)
+            != (c_r.paid_cells, c_r.paid_tasks, c_r.paid_waves, c_r.max_executed_batch)
+        ):
+            raise ValueError(f"{expected_arm} intervention on {iv.cohort_id!r} warm/cold records do not match.")
+        if iv.achieved_warm_residency <= iv.achieved_cold_residency:
+            raise ValueError(f"{expected_arm} intervention on {iv.cohort_id!r} lacks positive warm > cold residency contrast.")
+
     for r in r_list:
-        if type(r) is not ResidencyInterventionResult or r.policy_arm != "fixed_lazy_row":
-            raise ValueError("row_interventions must contain fixed_lazy_row ResidencyInterventionResult instances.")
-        if not r.full_matrix_invariance_verified or not r.invariance_verified or r.oracle_matrix_commitment_sha256 is None:
-            raise ValueError(f"Row intervention on {r.cohort_id!r} failed full-matrix invariance or lacks oracle commitment.")
-        if not verify_record_route_commit(r.warm_record) or not verify_record_route_commit(r.cold_record):
-            raise ValueError(f"Row intervention on {r.cohort_id!r} failed route-commit verification.")
+        _verify_one_intervention(r, "fixed_lazy_row")
     for a in a_list:
-        if type(a) is not ResidencyInterventionResult or a.policy_arm != "fixed_atomic_cell":
-            raise ValueError("atom_interventions must contain fixed_atomic_cell ResidencyInterventionResult instances.")
-        if not a.full_matrix_invariance_verified or not a.invariance_verified or a.oracle_matrix_commitment_sha256 is None:
-            raise ValueError(f"Atomic intervention on {a.cohort_id!r} failed full-matrix invariance or lacks oracle commitment.")
-        if not verify_record_route_commit(a.warm_record) or not verify_record_route_commit(a.cold_record):
-            raise ValueError(f"Atomic intervention on {a.cohort_id!r} failed route-commit verification.")
+        _verify_one_intervention(a, "fixed_atomic_cell")
 
     by_cid_r = {r.cohort_id: r for r in r_list}
     by_cid_a = {a.cohort_id: a for a in a_list}
@@ -1293,8 +1320,6 @@ def evaluate_hypothesis_X_from_interventions(
             raise ValueError(f"Cohort {c!r}: same-matrix intervention records must all use Regime A.")
         if len({rr.warm_record.split, rr.cold_record.split, aa.warm_record.split, aa.cold_record.split}) != 1:
             raise ValueError(f"Cohort {c!r}: row vs. atomic intervention splits differ.")
-        if rr.execution_trace_digest_sha256 is None or aa.execution_trace_digest_sha256 is None:
-            raise ValueError(f"Cohort {c!r}: row or atomic intervention lacks verified execution_trace_digest_sha256.")
         if rr.oracle_matrix_commitment_sha256 != aa.oracle_matrix_commitment_sha256:
             raise ValueError(f"Cohort {c!r}: row vs. atomic full-oracle matrix commitments differ (not same matrix!).")
         if rr.warm_record.ordered_task_manifest_sha256 != aa.warm_record.ordered_task_manifest_sha256:
@@ -1303,6 +1328,13 @@ def evaluate_hypothesis_X_from_interventions(
             raise ValueError(f"Cohort {c!r}: row vs. atomic harness_roster_sha256 differ.")
         if rr.warm_record.p1_matrix_sha256 != aa.warm_record.p1_matrix_sha256:
             raise ValueError(f"Cohort {c!r}: row vs. atomic p1_matrix_sha256 differ.")
+        # Verify shared purchased cells executed identically across Row and Atomic arms!
+        shared_cells = set(rr.cell_trace_digests_sha256.keys()).intersection(aa.cell_trace_digests_sha256.keys())
+        for cell_key in sorted(shared_cells):
+            if rr.cell_trace_digests_sha256[cell_key] != aa.cell_trace_digests_sha256[cell_key]:
+                raise ValueError(
+                    f"Cohort {c!r}: shared cell {cell_key} execution trace differs between Row and Atomic arms!"
+                )
         if (
             rr.warm_record.delta_rational, rr.warm_record.eta_rational, rr.warm_record.b_cells, rr.warm_record.tie_ranks
         ) != (
@@ -1615,8 +1647,18 @@ def evaluate_confirmatory_preregistered_decision(bundle: ConfirmatoryStudyBundle
         reasons.append("mismatched_prospective_costs_between_best_fixed_and_H")
     if hh.locked_menu_sha256 is None or bf.locked_menu_sha256 != hh.locked_menu_sha256:
         reasons.append("mismatched_locked_menu_between_best_fixed_and_H")
-    if xx.evidence_kind == "native_regime_a" and not xx.family_disjointness_verified:
-        reasons.append("unverified_family_disjointness_on_native_X")
+    if xx.evidence_kind == "native_regime_a":
+        if not xx.family_disjointness_verified:
+            reasons.append("unverified_family_disjointness_on_native_X")
+        x_cids = set(xx.row_wins_cohort_ids) | set(xx.atom_wins_cohort_ids)
+        study_cids = set(bf.cohort_ids)
+        if not x_cids.issubset(study_cids):
+            reasons.append(f"native_X_cohorts_outside_locked_study(extra={sorted(x_cids - study_cids)})")
+        else:
+            for xc in sorted(x_cids):
+                if xc not in bf.cohort_family_digests or xx.cohort_family_digests.get(xc) != bf.cohort_family_digests[xc]:
+                    reasons.append(f"native_X_family_partition_mismatch_on_cohort({xc})")
+                    break
 
     # 4. Complete CANONICAL locked fixed comparator menu (MUST include fixed_full_no_proxy + row + atomic!)
     if not isinstance(bundle.required_fixed_menu, frozenset) or len(bundle.required_fixed_menu) < len(CANONICAL_REQUIRED_FIXED_ARMS):

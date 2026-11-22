@@ -883,34 +883,29 @@ def run_row_cpps(
             break
 
         req = [(idx, c) for idx in batch for c in wave_survivors if (idx, c) not in revealed]
+        wave_res: Dict[Tuple[int, int], int] = {}
         if req:
-            res = _call_oracle_strict(oracle, req, N, M, b_cells)
+            wave_res = _call_oracle_strict(oracle, req, N, M, b_cells)
             paid_waves += 1
             max_batch = max(max_batch, len(req))
-            for cell, v in res.items():
-                revealed[cell] = v
-                bounds.record(cell[1], rw[cell[0]], v)
-                paid_cells += 1
 
-        # STRICT DETERMINISTIC PRECEDENCE BEFORE ANY NEW STATISTICAL LATCHES:
-        g_win = bounds.global_exact_winner()
-        if g_win is not None:
-            return AuditResult(
-                g_win, True, True, False, False, False,
-                paid_cells, _count_tasks(revealed), paid_waves, max_batch,
-            )
-        s_win_pre = bounds.exact_winner_among(wave_survivors)
-        if s_win_pre is not None:
-            return AuditResult(
-                s_win_pre, False, True, len(latched_stat) > 0, False, False,
-                paid_cells, _count_tasks(revealed), paid_waves, max_batch,
-            )
+        latched_stat_before_wave = set(latched_stat)
 
         # Incremental active-weight totals for O(1) lookup per rival per draw in wave:
         w_all_rem = sum(W_t[j] for j in rem)
         w_act_rem = {rv: sum(W_t[j] for j in rem if U_mat[rv][j] > 0) for rv in live}
 
+        # Strict F_t-adapted logical reveal loop: reveal ONE row at a time into `revealed` & `bounds`
+        # so within-wave latch decisions NEVER peek at later rows in the same wave!
         for idx in batch:
+            for c in wave_survivors:
+                cell = (idx, c)
+                if cell in wave_res:
+                    v = wave_res[cell]
+                    revealed[cell] = v
+                    bounds.record(c, rw[idx], v)
+                    paid_cells += 1
+
             Wi = W_t[idx]
             for rv in list(live):
                 if rv in latched_exact or rv in latched_stat:
@@ -943,6 +938,20 @@ def run_row_cpps(
             for rv in live:
                 if U_mat[rv][idx] > 0:
                     w_act_rem[rv] -= Wi
+
+        # STRICT DETERMINISTIC PRECEDENCE AT WAVE END BEFORE RELYING ON ANY NEW STATISTICAL LATCHES:
+        g_win = bounds.global_exact_winner()
+        if g_win is not None:
+            return AuditResult(
+                g_win, True, True, False, False, False,
+                paid_cells, _count_tasks(revealed), paid_waves, max_batch,
+            )
+        s_win_pre = bounds.exact_winner_among(wave_survivors)
+        if s_win_pre is not None:
+            return AuditResult(
+                s_win_pre, False, True, len(latched_stat_before_wave) > 0, False, False,
+                paid_cells, _count_tasks(revealed), paid_waves, max_batch,
+            )
 
         # Also deterministically eliminate rivals already globally impossible:
         for rv in list(live):
@@ -1049,32 +1058,21 @@ def run_atomic_cell_cpps(
         if not batch:
             break
 
-        res = _call_oracle_strict(oracle, batch, N, M, b_cells)
+        wave_res = _call_oracle_strict(oracle, batch, N, M, b_cells)
         paid_waves += 1
         max_batch = max(max_batch, len(batch))
-        for cell, v in res.items():
-            revealed[cell] = v
-            bounds.record(cell[1], rw[cell[0]], v)
-            paid_cells += 1
-
-        # STRICT DETERMINISTIC PRECEDENCE BEFORE ANY NEW STATISTICAL LATCHES:
-        g_win = bounds.global_exact_winner()
-        if g_win is not None:
-            return AuditResult(
-                g_win, True, True, False, False, False,
-                paid_cells, _count_tasks(revealed), paid_waves, max_batch,
-            )
-        s_win_pre = bounds.exact_winner_among(wave_survivors)
-        if s_win_pre is not None:
-            return AuditResult(
-                s_win_pre, False, True, len(latched_stat) > 0, False, False,
-                paid_cells, _count_tasks(revealed), paid_waves, max_batch,
-            )
+        latched_stat_before_wave = set(latched_stat)
 
         w_act_rem = {rv: sum(W_t[c] for c in rem if U_cell[rv][c] > 0) for rv in live}
 
+        # Strict F_t-adapted logical reveal loop: reveal ONE cell at a time into `revealed` & `bounds`
+        # so within-wave latch decisions NEVER peek at later cells in the same wave!
         for (i, c_draw) in batch:
-            val = revealed[(i, c_draw)]
+            val = wave_res[(i, c_draw)]
+            revealed[(i, c_draw)] = val
+            bounds.record(c_draw, rw[i], val)
+            paid_cells += 1
+
             Wi = W_t[(i, c_draw)]
             for rv in list(live):
                 if rv in latched_exact or rv in latched_stat:
@@ -1103,6 +1101,20 @@ def run_atomic_cell_cpps(
             for rv in live:
                 if U_cell[rv][(i, c_draw)] > 0:
                     w_act_rem[rv] -= Wi
+
+        # STRICT DETERMINISTIC PRECEDENCE AT WAVE END BEFORE RELYING ON ANY NEW STATISTICAL LATCHES:
+        g_win = bounds.global_exact_winner()
+        if g_win is not None:
+            return AuditResult(
+                g_win, True, True, False, False, False,
+                paid_cells, _count_tasks(revealed), paid_waves, max_batch,
+            )
+        s_win_pre = bounds.exact_winner_among(wave_survivors)
+        if s_win_pre is not None:
+            return AuditResult(
+                s_win_pre, False, True, len(latched_stat_before_wave) > 0, False, False,
+                paid_cells, _count_tasks(revealed), paid_waves, max_batch,
+            )
 
         for rv in list(live):
             if not bounds.is_globally_possible(rv):
@@ -1223,6 +1235,16 @@ def summarize_records_direct(records: Iterable[Dict[str, Any]]) -> Dict[Tuple[in
                 raise ValueError(f"Invalid record paid_tasks={paid_tasks!r}.")
         if paid_tasks < 0:
             raise ValueError(f"Invalid negative paid_tasks={paid_tasks}.")
+        if paid_cells == 0:
+            if paid_tasks != 0 or paid_waves != 0:
+                raise ValueError(
+                    f"Impossible zero-cell record counters: N={N}, cells=0, tasks={paid_tasks}, waves={paid_waves}."
+                )
+        else:
+            if paid_tasks < 1 or paid_tasks > paid_cells or paid_tasks > N or paid_waves < 1 or paid_waves > paid_cells:
+                raise ValueError(
+                    f"Impossible record counters: N={N}, cells={paid_cells}, tasks={paid_tasks}, waves={paid_waves}."
+                )
 
         key = (N, regime, arm)
         bucket = acc.get(key)

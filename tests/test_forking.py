@@ -362,3 +362,62 @@ def test_s1_r9_roster_hash_step_status_replay_completion_tokens_and_late_branch_
         )
         rep_dict = verify_fork_equivalence(ind_d1, frk_d2)
         assert rep_dict.verdict == "mismatch" and rep_dict.equivalent is False
+
+        # 6. S1-R11 M5 regressions:
+        #    a) Foreign task_id / harness_name inside trace -> verdict='mismatch'!
+        import dataclasses
+        bad_tr = dataclasses.replace(frk_d2.traces["C0"], task_id="foreign_task_999")
+        frk_foreign = dataclasses.replace(frk_d2, traces={"C0": bad_tr, "C1": frk_d2.traces["C1"]})
+        rep_for = verify_fork_equivalence(ind_d1, frk_foreign)
+        assert rep_for.verdict == "mismatch" and any("foreign trace identity" in m for m in rep_for.mismatches)
+
+        #    b) Timed-out callback BEFORE submission (attempted_steps==0) MUST record actions==()!
+        import time
+
+        def slow_gen_policy(ids, prompt, seed):
+            time.sleep(0.25)
+            return "Late", "print('never_sent')"
+
+        ind_late_cb = run_independent_full_task(
+            pool, task, h_pair, tok, MockDeterministicLLM(slow_gen_policy),
+            experiment_prefix="r11_latecb", step_timeout_s=0.06,
+        )
+        assert ind_late_cb.traces["C0"].eval_result.status == "timeout"
+        assert ind_late_cb.traces["C0"].eval_result.attempted_steps == 0
+        assert ind_late_cb.traces["C0"].actions == ()
+
+        #    c) Timed-out prefix replay MUST NOT copy unexecuted expected prefix outputs/statuses!
+        class TimeoutFirstReplayWrapper:
+            def __init__(self, inner):
+                self._inner = inner
+                self.num_workers = inner.num_workers
+                self._calls = 0
+
+            def run_interactive_session(
+                self, slot_index, task_id, experiment_name, step_callback,
+                max_steps=40, step_timeout_s=10.0, receive_step_status=False, task_timeout_s=None,
+            ):
+                self._calls += 1
+                if self._calls == 2:
+                    # On follower replay, let step 1 be issued, then simulate timeout immediately!
+                    step_callback(1, "", True)
+                    from gateaudit.appworld_pool import WorldEvalResult, WorldTimingBreakdown
+                    return WorldEvalResult(
+                        task_id, experiment_name, "timeout", None, None, "", "none",
+                        1, 0, (), True, "injected replay timeout",
+                        WorldTimingBreakdown(None, None, None, None, None, 10.0), 0,
+                    )
+                return self._inner.run_interactive_session(
+                    slot_index=slot_index, task_id=task_id, experiment_name=experiment_name,
+                    step_callback=step_callback, max_steps=max_steps, step_timeout_s=step_timeout_s,
+                    receive_step_status=receive_step_status, task_timeout_s=task_timeout_s,
+                )
+
+        frk_rep_to = run_forked_full_task(
+            TimeoutFirstReplayWrapper(pool), task, h_pair, tok,  # type: ignore[arg-type]
+            MockDeterministicLLM(three_step_policy), experiment_prefix="r11_repto",
+        )
+        t_c1 = frk_rep_to.traces["C1"]
+        assert t_c1.eval_result.status == "timeout"
+        assert t_c1.fork_replay_issued == 1 and t_c1.fork_replay_completed == 0 and t_c1.fork_replay_verified == 0
+        assert len(t_c1.actions) == 1 and t_c1.tool_outputs == () and t_c1.step_statuses == ()

@@ -1271,10 +1271,10 @@ def evaluate_fixed_budget_curve(
                 )
             # Physical counter identities (preventing impossible 0-cell or 4-cell/4-wave/max-batch-4 receipts!)
             if res.paid_cells == 0:
-                if res.paid_tasks != 0 or res.paid_waves != 0 or res.max_executed_batch != 0:
+                if res.effective_budget_cells > 0 or res.paid_tasks != 0 or res.paid_waves != 0 or res.max_executed_batch != 0:
                     raise ValueError(
-                        f"Impossible zero-cell counters: cells=0, tasks={res.paid_tasks}, "
-                        f"waves={res.paid_waves}, max_batch={res.max_executed_batch}."
+                        f"Impossible zero-cell counters: eff_budget={res.effective_budget_cells}, "
+                        f"cells=0, tasks={res.paid_tasks}, waves={res.paid_waves}, max_batch={res.max_executed_batch}."
                     )
             else:
                 if (

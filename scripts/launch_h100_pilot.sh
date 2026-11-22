@@ -88,9 +88,11 @@ if [[ -x "$(dirname "$0")/../.venv/bin/python" ]]; then
   PY_BIN="$(dirname "$0")/../.venv/bin/python"
 fi
 
-"$PY_BIN" -c '
+# Strict validated numeric parsing + canonical integer normalization (no 5000-zero strings emitted;
+# MEM_FRACTION strictly in (0, 1) in BOTH exact Decimal AND binary64 float consumed by SGLang!)
+NORM_VALS="$("$PY_BIN" -c '
 from decimal import Decimal, InvalidOperation
-import re, sys
+import math, re, sys
 wall_s, port_s, workers_s, ctx_s, mem_s = sys.argv[1:6]
 def strict_int(s, lo, hi, name):
     if not re.fullmatch(r"\A[0-9]+\Z", s):
@@ -101,10 +103,11 @@ def strict_int(s, lo, hi, name):
     v = int(stripped)
     if not (lo <= v <= hi):
         sys.exit(f"ERROR: {name} must lie in [{lo}, {hi}], got {v}.")
-strict_int(wall_s, 1, 1440, "MAX_WALL_MINUTES")
-strict_int(port_s, 1024, 65535, "GATEAUDIT_SGLANG_PORT")
-strict_int(workers_s, 1, 64, "GATEAUDIT_WORLD_WORKERS")
-strict_int(ctx_s, 1024, 131072, "GATEAUDIT_CONTEXT_LENGTH")
+    return v
+w_v = strict_int(wall_s, 1, 1440, "MAX_WALL_MINUTES")
+p_v = strict_int(port_s, 1024, 65535, "GATEAUDIT_SGLANG_PORT")
+wk_v = strict_int(workers_s, 1, 64, "GATEAUDIT_WORLD_WORKERS")
+ctx_v = strict_int(ctx_s, 1024, 131072, "GATEAUDIT_CONTEXT_LENGTH")
 if not re.fullmatch(r"\A0\.[0-9]+\Z", mem_s):
     sys.exit(f"ERROR: GATEAUDIT_MEM_FRACTION must be a decimal strictly in (0, 1), got {mem_s!r}.")
 try:
@@ -113,7 +116,15 @@ except InvalidOperation:
     sys.exit(f"ERROR: Invalid decimal GATEAUDIT_MEM_FRACTION {mem_s!r}.")
 if not (mf.is_finite() and Decimal(0) < mf < Decimal(1)):
     sys.exit(f"ERROR: GATEAUDIT_MEM_FRACTION must lie strictly in (0, 1), got {mem_s!r}.")
-' "$MAX_WALL_MINUTES" "$SGLANG_PORT" "$NUM_WORLD_WORKERS" "$CONTEXT_LENGTH" "$MEM_FRACTION" || exit 2
+mf_f64 = float(mf)
+if not (math.isfinite(mf_f64) and 0.0 < mf_f64 < 1.0):
+    sys.exit(
+        f"ERROR: GATEAUDIT_MEM_FRACTION={mem_s!r} rounds to {mf_f64!r} in binary64 "
+        f"(SGLang requires strictly 0 < float(mem_fraction) < 1)."
+    )
+print(f"{w_v} {p_v} {wk_v} {ctx_v} {mem_s}")
+' "$MAX_WALL_MINUTES" "$SGLANG_PORT" "$NUM_WORLD_WORKERS" "$CONTEXT_LENGTH" "$MEM_FRACTION")" || exit 2
+read -r MAX_WALL_MINUTES SGLANG_PORT NUM_WORLD_WORKERS CONTEXT_LENGTH MEM_FRACTION <<< "$NORM_VALS"
 
 if [[ "$SPLIT" == "test_challenge" ]]; then
   printf "ERROR: test_challenge (417 tasks) is explicitly DEFERRED in docs/paper_spec_decaudit.md.\n" >&2

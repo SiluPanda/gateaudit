@@ -142,6 +142,18 @@ def test_m3_5_and_m3_6_failure_safe_init_unified_namespace_and_canonical_digest(
     w_f2.close()
     assert dig_f1 != dig_f2
 
+    # S1-R11 M3 regression: observable function __dict__ attributes (f.multiplier=1 vs 2) MUST differ!
+    w_fa1 = LocalSQLiteWorld("dev_fam_000_1", "exp_fa1", tmp_path / "fix", tmp_path / "run")
+    w_fa1.execute("def f(): return f.multiplier\nf.multiplier = 1")
+    dig_fa1, _ = w_fa1.state_digest_with_kind()
+    w_fa1.close()
+
+    w_fa2 = LocalSQLiteWorld("dev_fam_000_1", "exp_fa2", tmp_path / "fix", tmp_path / "run")
+    w_fa2.execute("def f(): return f.multiplier\nf.multiplier = 2")
+    dig_fa2, _ = w_fa2.state_digest_with_kind()
+    w_fa2.close()
+    assert dig_fa1 != dig_fa2
+
     # Fail-closed check: making a base fixture writable must raise PermissionError
     import os
     base_f = tmp_path / "fix" / "dev_fam_000_1.sqlite3"
@@ -244,15 +256,18 @@ def test_m3_3_m3_4_m3_7_parallel_isolation_timeout_error_accounting_and_transcri
         res_ok, _ = pool.run_episodes_parallel([("dev_fam_000_1", "fast_exp", ["api_set('status', 'done:dev_fam_000_1')"])], episode_timeout_s=5.0)
         assert res_ok[0].status == "ok" and res_ok[0].tgc_pass == 1
 
-        # S1-R10 M3 regression: slow callback (150ms) under 50ms turn timeout MUST return timeout (NEVER ok/TGC=1)!
+        # S1-R10/R11 M3 regression: slow callback (0.35s) under 0.08s turn timeout returns timeout PROMPTLY!
         import time
 
         def slow_cb(step_idx, last_out):
-            time.sleep(0.15)
+            time.sleep(0.35)
             return "api_set('status', 'done:dev_fam_000_1')" if step_idx == 1 else None
 
-        res_cb_to = pool.run_interactive_session(0, "dev_fam_000_1", "cb_slow", slow_cb, max_steps=3, step_timeout_s=0.05)
+        t0 = time.perf_counter()
+        res_cb_to = pool.run_interactive_session(0, "dev_fam_000_1", "cb_slow", slow_cb, max_steps=3, step_timeout_s=0.08)
+        elapsed_cb = time.perf_counter() - t0
         assert res_cb_to.status == "timeout" and res_cb_to.timed_out is True and res_cb_to.tgc_pass is None
+        assert elapsed_cb < 0.28  # Prompt return at deadline, NOT waiting full 0.35s!
 
     # Typed PoolClosedError and PoolUnavailableError (zero string matching!)
     from gateaudit.appworld_pool import PoolClosedError, PoolUnavailableError

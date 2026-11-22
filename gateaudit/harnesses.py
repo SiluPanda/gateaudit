@@ -186,6 +186,11 @@ class HuggingFaceChatTokenizerAdapter:
     ) -> Tuple[str, Tuple[int, ...]]:
         if type(enable_thinking) is not bool:
             raise ValueError("enable_thinking must be strict bool.")
+        cur_tpl = getattr(self._tok, "chat_template", None)
+        if not isinstance(cur_tpl, str) or hashlib.sha256(cur_tpl.encode("utf-8")).hexdigest() != self.template_sha256:
+            raise RuntimeError(
+                "hf_tokenizer.chat_template was mutated after HuggingFaceChatTokenizerAdapter initialization."
+            )
         hf_msgs = [{"role": r, "content": c} for r, c in messages]
         rendered = self._tok.apply_chat_template(
             hf_msgs, tokenize=False, add_generation_prompt=True, enable_thinking=enable_thinking
@@ -645,6 +650,12 @@ class HarnessContextBuilder:
                 s_out = self.summarizer(PINNED_SUMMARIZER_PROMPT, self.task_instruction, tuple(bounded_turns))
                 if not isinstance(s_out, SummarizerOutput):
                     raise ValueError(f"Summarizer must return SummarizerOutput, got {type(s_out).__name__}.")
+                # Bill the physically incurred summarizer call BEFORE validating prompt-token cap
+                # so rejected over-cap calls NEVER disappear from cost accounting!
+                self.total_summarizer_calls += 1
+                self.total_summarizer_prompt_tokens += s_out.prompt_tokens
+                self.total_summarizer_completion_tokens += s_out.completion_tokens
+                self.total_summarizer_wall_ms += float(s_out.wall_ms)
                 if s_out.prompt_tokens > self.config.max_summarizer_input_tokens:
                     raise ValueError(
                         f"Summarizer billed {s_out.prompt_tokens} prompt tokens exceeding cap "
@@ -665,10 +676,6 @@ class HarnessContextBuilder:
                 self._compacted_count += len(actual_compacted)
                 intervention_active = True
                 self.compaction_events.append(comp_event)
-                self.total_summarizer_calls += 1
-                self.total_summarizer_prompt_tokens += s_out.prompt_tokens
-                self.total_summarizer_completion_tokens += s_out.completion_tokens
-                self.total_summarizer_wall_ms += float(s_out.wall_ms)
                 remaining_after_compact = self._turns[self._compacted_count :]
                 msgs = self._build_raw_messages(remaining_after_compact, summary_text=self._summary_text)
         else:  # pragma: no cover

@@ -613,7 +613,13 @@ def fit_transition_model_from_dev(
                 pm = w_emp * p_emp + w_pri * p_pri
                 mixed.append((v, pm))
                 tot_m += pm
-            transitions[u] = tuple((v, pm / tot_m) for v, pm in mixed)
+            norm_dist = tuple((v, pm / tot_m) for v, pm in mixed)
+            if alpha > 0.0 and any(prob <= 0.0 for _, prob in norm_dist):
+                raise ValueError(
+                    f"prior_strength={prior_strength!r} underflows positive transition support in float64 "
+                    f"for seen cheap pattern {u} (n_u={n_u}); use a larger positive prior_strength."
+                )
+            transitions[u] = norm_dist
 
     per_pat_prior = c_mass / len(all_pats)
     c_denom = N + c_mass
@@ -666,7 +672,7 @@ class ProspectiveSelectorModel:
     """Frozen dev-calibrated bundle consumed by Stage 0 and Stage 1 (zero held-out leakage)."""
     transition_model: ConditionalBitTransitionModel
     cost_model: ServingCostModel
-    stage0_full_tie_margin: float = 0.02  # Route to Optimized Full unless P1 continuation saves > 2%
+    stage0_full_tie_margin: Any = Fr(1, 50)  # Exact 2% (1/50): route to Full unless P1 continuation saves > 2%
 
     def __post_init__(self) -> None:
         if not isinstance(self.transition_model, ConditionalBitTransitionModel):

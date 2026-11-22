@@ -394,7 +394,8 @@ def test_s1_r9_mixture_binding_cross_arm_intervention_pairing_and_sub_ulp_ni():
     assert bf_u1.ci_high_exact < Fr(4, 5)
     assert bf_u10.ci_high_exact == bf_u1.ci_high_exact < Fr(4, 5)
 
-    # 8. S1-R10 M8 cross-arm backend_revision mismatch in evaluate_hypothesis_X_from_interventions rejected!
+    # 8. S1-R10/R11 M8 regressions: cross-arm backend_revision mismatch, swapped cold record,
+    #    differing shared-cell trace digest, foreign native-X cohort, and 80-digit boundary fidelity!
     be12_alt = SimulatedServingBackend(ch12, ch12, cm, backend_revision="different_backend_rev")
     a_int0_rev = run_same_matrix_residency_intervention("c0", dev_t[:12], 4, [3, 0, 1, 2], "fixed_atomic_cell", be12_alt, harness_roster_sha256=roster_sha)
     with pytest.raises(ValueError, match="backend_revision"):
@@ -402,3 +403,66 @@ def test_s1_r9_mixture_binding_cross_arm_intervention_pairing_and_sub_ulp_ni():
             [r_int0, r_int1], [a_int0_rev, a_int1], {"c0": Fr(1, 2), "c1": Fr(1, 2)},
             prespecified_manifest_sha256=SHA_DUMMY, n_bootstrap=100,
         )
+
+    # Swapped cold record from another cohort (r_int1.cold_record put into r_int0) MUST be rejected!
+    import dataclasses
+    r_swapped = dataclasses.replace(r_int0, cold_record=r_int1.cold_record)
+    with pytest.raises(ValueError, match="mismatched record cohort_id"):
+        evaluate_hypothesis_X_from_interventions(
+            [r_swapped, r_int1], [a_int0_diff, a_int1], {"c0": Fr(1, 2), "c1": Fr(1, 2)},
+            prespecified_manifest_sha256=SHA_DUMMY, n_bootstrap=100,
+        )
+
+    # Shared cell trace mismatch between Row and Atomic arms on the SAME cohort MUST be rejected!
+    class DiffTokenAtomicBackend(SimulatedServingBackend):
+        def execute_cell_batch(self, tasks, batch):
+            out, ms = super().execute_cell_batch(tasks, batch)
+            for cell in batch:
+                self.record_trace_event("alt_completion_tokens", cell=cell)
+            return out, ms
+
+    a_int0_difftok = run_same_matrix_residency_intervention(
+        "c0", dev_t[:12], 4, [3, 0, 1, 2], "fixed_atomic_cell",
+        DiffTokenAtomicBackend(ch12, ch12, cm), harness_roster_sha256=roster_sha,
+    )
+    with pytest.raises(ValueError, match="shared cell"):
+        evaluate_hypothesis_X_from_interventions(
+            [r_int0, r_int1], [a_int0_difftok, a_int1], {"c0": Fr(1, 2), "c1": Fr(1, 2)},
+            prespecified_manifest_sha256=SHA_DUMMY, n_bootstrap=100,
+        )
+
+    # Native-X built from cohorts OUTSIDE the locked study MUST be HELD at Row 1!
+    foreign_c = [f"ext_{i}" for i in range(6)]
+    foreign_fams = {c: [f"efam_{i}_{k}" for k in range(3)] for i, c in enumerate(foreign_c)}
+    xx_foreign = evaluate_hypothesis_X(
+        evidence_kind="native_regime_a",
+        row_wins_cohort_ids=foreign_c[:3], row_wins_lazy_row_costs={c: 70 for c in foreign_c[:3]}, row_wins_atomic_cell_costs={c: 250 for c in foreign_c[:3]}, row_wins_weights={c: Fr(1, 3) for c in foreign_c[:3]}, row_wins_family_ids={c: foreign_fams[c] for c in foreign_c[:3]},
+        atom_wins_cohort_ids=foreign_c[3:], atom_wins_lazy_row_costs={c: 250 for c in foreign_c[3:]}, atom_wins_atomic_cell_costs={c: 70 for c in foreign_c[3:]}, atom_wins_weights={c: Fr(1, 3) for c in foreign_c[3:]}, atom_wins_family_ids={c: foreign_fams[c] for c in foreign_c[3:]},
+        timing_provenance="measured_wall", prespecified_manifest_sha256=SHA_DUMMY, n_bootstrap=200, seed=13,
+    )
+    full_menu = {"fixed_lazy_row": row_c, "fixed_atomic_cell": atm_c, "fixed_full_no_proxy": {c: 180 for c in c6}}
+    bf_full = evaluate_policy_vs_best_fixed(
+        c6, prosp_c, full_menu, w_even, cohort_family_ids=fams6, cohort_strata=strata6,
+        regime="B_deployment_normal", timing_provenance="measured_wall", n_bootstrap=200, seed=10,
+    )
+    hh_full = evaluate_hypothesis_H_from_menu(
+        c6, prosp_c, naive_c, full_menu, w_even, cohort_family_ids=fams6, cohort_strata=strata6,
+        timing_provenance="measured_wall", n_bootstrap=200, seed=12,
+    )
+    d_for_x = evaluate_confirmatory_preregistered_decision(ConfirmatoryStudyBundle(
+        regime_b_best_fixed=bf_full, regime_b_utility=ut_ok, hypothesis_H=hh_full, hypothesis_X=xx_foreign,
+        required_fixed_menu=frozenset(full_menu.keys()), dev_screen_manifest_sha256=SHA_DUMMY,
+        integrity_invariance_passed=True, dev_separation_and_proxy_passed=True,
+        committed_regime_b_margin=0.01,
+    ))
+    assert d_for_x.precedence_row == 1 and any("native_X_cohorts_outside_locked_study" in r for r in d_for_x.hold_reasons)
+
+    # 80-digit high-precision variable-arm CI preserves 1e-18 margin above 0.80 (never rounds down to 4/5!)
+    p_hi80 = {c: (Fr(79, 100) if i < 3 else Fr(81, 100)) for i, c in enumerate(c6)}
+    bf_v = evaluate_policy_vs_best_fixed(c6, p_hi80, {"a": {c: Fr(1) for c in c6}}, w_even, n_bootstrap=200, seed=0)
+    # Scaling by a rational factor targeting U_B = 4/5 + 1e-18 MUST keep ci_high_exact > 4/5!
+    target_scale = (Fr(4, 5) + Fr(1, 10**18)) / bf_v.ci_high_exact
+    bf_scaled_80 = evaluate_policy_vs_best_fixed(
+        c6, {c: v * target_scale for c, v in p_hi80.items()}, {"a": {c: Fr(1) for c in c6}}, w_even, n_bootstrap=200, seed=0
+    )
+    assert bf_scaled_80.ci_high_exact > Fr(4, 5)

@@ -64,6 +64,12 @@ from gateaudit.selector import (
 )
 
 
+def _require(cond: bool, msg: str) -> None:
+    """Fail-closed acceptance check immune to PYTHONOPTIMIZE=1 / python -O (never stripped like assert!)."""
+    if not cond:
+        raise SystemExit(f"SMOKE TEST FAILED: {msg}")
+
+
 def _synth_matrix_pair(n_rows: int, seed_offset: int = 0) -> tuple[list[list[int]], list[list[int]]]:
     rates = [0.76, 0.48, 0.42, 0.36]
     cheap = [
@@ -81,7 +87,7 @@ def main() -> int:
 
     # 1. M1 & M2 verification on synthetic 57x4 dev matrix
     dev_tasks = make_synthetic_appworld_split("dev")
-    assert len(dev_tasks) == 57
+    _require(len(dev_tasks) == 57, f"Expected 57 dev tasks, got {len(dev_tasks)}")
     dev_cheap, dev_full = _synth_matrix_pair(57, seed_offset=0)
     tr = (3, 0, 1, 2)
     r_row = run_row_cpps(dev_cheap, make_matrix_oracle(dev_full, 57, 4), tr, seed=101)
@@ -89,7 +95,7 @@ def main() -> int:
     r_alp = run_atomic_cell_alpha_adaptive(dev_cheap, make_matrix_oracle(dev_full, 57, 4), tr, seed=101)
     r_pls = run_pulse_ext(dev_cheap, make_matrix_oracle(dev_full, 57, 4), tr, budget_cells=80, seed=101)
     r_ucb = run_ucbe_fixed_budget(57, 4, make_matrix_oracle(dev_full, 57, 4), tr, budget_cells=80, seed=101)
-    assert r_row.winner == r_atm.winner == r_alp.winner == 0
+    _require(r_row.winner == r_atm.winner == r_alp.winner == 0, "M1/M2 certified winner mismatch")
     print(
         f"[M1/M2] dev 57x4: row_cells={r_row.paid_cells}, atom_cells={r_atm.paid_cells}, "
         f"alpha_cells={r_alp.paid_cells}, pulse_winner={r_pls.winner}, ucbe_winner={r_ucb.winner}"
@@ -126,11 +132,11 @@ def main() -> int:
             summarizers=summ_map, experiment_prefix="dry_frk",
         )
         eq = verify_fork_equivalence(ind, frk)
-        assert eq.verdict == "equivalent" and eq.equivalent is True
-        assert set(ind.traces.keys()) == {h.name for h in roster}
+        _require(eq.verdict == "equivalent" and eq.equivalent is True, f"Fork equivalence failed: {eq}")
+        _require(set(ind.traces.keys()) == {h.name for h in roster}, "Missing harness trace(s)")
         total_replays = sum(t.fork_replay_verified for t in frk.traces.values())
-        assert any(t.fork_step is not None for t in frk.traces.values())
-        assert total_replays >= 1 and frk.total_summarizer_calls >= 1
+        _require(any(t.fork_step is not None for t in frk.traces.values()), "Expected genuine post-divergence fork")
+        _require(total_replays >= 1 and frk.total_summarizer_calls >= 1, "Expected verified replay & C3 compaction")
         print(
             f"[M3/M4/M5] All 4 strategies (C0..C3) diverging fork equivalence: verdict={eq.verdict}, "
             f"llm_calls_saved={eq.llm_calls_saved}, verified_replays={total_replays}, "
@@ -156,7 +162,7 @@ def main() -> int:
     # 4. M7 sealed blinded runner on 8 disjoint synthetic test_normal cohorts (4 cold + 4 warm)
     test_tasks = make_synthetic_appworld_split("test_normal")
     cohorts = partition_families_into_cohorts(test_tasks, n_cohorts=8, seed=2027)
-    assert len(cohorts) == 8
+    _require(len(cohorts) == 8, f"Expected 8 cohorts, got {len(cohorts)}")
 
     cohort_ids: list[str] = []
     cohort_fams: dict[str, list[str]] = {}
@@ -168,12 +174,16 @@ def main() -> int:
     full_costs: dict[str, float] = {}
     sealed_records = []
 
-    # Explicit synthetic-only authorization object required by runner's protected-split hold guard!
-    synth_auth = Phase2ReleaseAuthorization(
-        approved_split="test_normal",
-        phase1_dev_gate_passed=True,
-        export_trajectories=False,
-        manifest_sha256=hashlib.sha256(b"synthetic_dry_run_only_not_real_phase2").hexdigest(),
+    dev_screen_synth_sha = hashlib.sha256(b"synthetic_not_real_dev_screen").hexdigest()
+    synth_auth_cold = Phase2ReleaseAuthorization.create_verified(
+        dev_screen_manifest_sha256=dev_screen_synth_sha,
+        harness_roster_sha256=roster_sha,
+        selector_model_sha256=model_cold.model_fingerprint_sha256,
+    )
+    synth_auth_warm = Phase2ReleaseAuthorization.create_verified(
+        dev_screen_manifest_sha256=dev_screen_synth_sha,
+        harness_roster_sha256=roster_sha,
+        selector_model_sha256=model_warm.model_fingerprint_sha256,
     )
 
     for idx, coh_tasks in enumerate(cohorts):
@@ -185,35 +195,36 @@ def main() -> int:
         res = 0.0 if is_cold else 0.95
         cm_cur = cm_cold if is_cold else cm_warm
         model_cur = model_cold if is_cold else model_warm
+        auth_cur = synth_auth_cold if is_cold else synth_auth_warm
         c_ch, c_fu = _synth_matrix_pair(len(coh_tasks), seed_offset=idx * 3)
         be = SimulatedServingBackend(c_ch, c_fu, cm_cur, initial_residency=res, post_p1_residency=res)
 
         rec_p = run_sealed_cohort_policy(
             cid, coh_tasks, 4, tr, "A_same_oracle_deterministic", "prospective",
             be, model=model_cur, harness_roster_sha256=roster_sha,
-            blind_release_mode=True, evaluate_reference=False, release_authorization=synth_auth,
+            blind_release_mode=True, evaluate_reference=False, release_authorization=auth_cur,
             n_stage0_outer=6, n_stage0_inner_eval=2, n_stage1_mc=6,
             audit_seed_provider=lambda _c, k=idx: 1000 + k,
         )
-        assert rec_p.is_protected_test is True
-        assert rec_p.winner_cohort_tgc is None
-        assert verify_record_route_commit(rec_p) is True
+        _require(rec_p.is_protected_test is True, "Expected protected test flag")
+        _require(rec_p.winner_cohort_tgc is None, "Expected withheld TGC under blind release")
+        _require(verify_record_route_commit(rec_p) is True, "In-memory route commit failed")
         sealed_records.append(rec_p)
 
         rec_r = run_sealed_cohort_policy(
             cid, coh_tasks, 4, tr, "A_same_oracle_deterministic", "fixed_lazy_row",
             be, harness_roster_sha256=roster_sha, blind_release_mode=True, evaluate_reference=False,
-            release_authorization=synth_auth, audit_seed_provider=lambda _c, k=idx: 1000 + k,
+            release_authorization=auth_cur, audit_seed_provider=lambda _c, k=idx: 1000 + k,
         )
         rec_a = run_sealed_cohort_policy(
             cid, coh_tasks, 4, tr, "A_same_oracle_deterministic", "fixed_atomic_cell",
             be, harness_roster_sha256=roster_sha, blind_release_mode=True, evaluate_reference=False,
-            release_authorization=synth_auth, audit_seed_provider=lambda _c, k=idx: 1000 + k,
+            release_authorization=auth_cur, audit_seed_provider=lambda _c, k=idx: 1000 + k,
         )
         rec_f = run_sealed_cohort_policy(
             cid, coh_tasks, 4, tr, "A_same_oracle_deterministic", "fixed_full_no_proxy",
             be, harness_roster_sha256=roster_sha, blind_release_mode=True, evaluate_reference=False,
-            release_authorization=synth_auth,
+            release_authorization=auth_cur,
         )
         _, d_naive = compare_stage1_selectors_paired(
             c_ch, tr, model_cur, post_p1_residency=res, sunk_p1_ms=rec_r.p1_reported_ms,
@@ -234,13 +245,13 @@ def main() -> int:
         ledger_path = pathlib.Path(td) / "sealed_dry_ledger.jsonl"
         n_written = write_sealed_ledger_jsonl(ledger_path, sealed_records)
         raw_txt = ledger_path.read_text(encoding="utf-8")
-        assert n_written == 8
+        _require(n_written == 8, f"Expected 8 written records, got {n_written}")
         for t in test_tasks:
-            assert t.task_id not in raw_txt
+            _require(t.task_id not in raw_txt, f"Protected task_id {t.task_id} leaked into ledger!")
         for line in raw_txt.splitlines():
             parsed = json.loads(line)
-            assert parsed["timing_provenance"] == "simulated_model"
-            assert verify_serialized_record_route_commit(parsed) is True
+            _require(parsed["timing_provenance"] == "simulated_model", "Wrong timing provenance")
+            _require(verify_serialized_record_route_commit(parsed) is True, "Serialized route commit failed")
 
     # Same-matrix residency intervention check on dev subset
     dev_be = SimulatedServingBackend(dev_cheap[:48], dev_full[:48], cm_cold, initial_residency=0.0, post_p1_residency=0.0)
@@ -249,8 +260,11 @@ def main() -> int:
         harness_roster_sha256=roster_sha, warm_residency=0.95, cold_residency=0.0,
         audit_seed=4242, order_seed=11, evaluate_reference=True,
     )
-    assert res_int.invariance_scope == "full_oracle_matrix"
-    assert res_int.full_matrix_invariance_verified is True and res_int.warm_to_cold_delta_ms is not None
+    _require(res_int.invariance_scope == "full_oracle_matrix", f"Unexpected scope {res_int.invariance_scope}")
+    _require(
+        res_int.full_matrix_invariance_verified is True and res_int.warm_to_cold_delta_ms is not None,
+        f"Residency invariance failed: {res_int.invariance_failures}",
+    )
     print(
         f"[M6/M7] 8 blinded test_normal cohorts written & round-trip verified (0 task IDs leaked); "
         f"same-matrix invariance={res_int.full_matrix_invariance_verified} (delta={res_int.warm_to_cold_delta_ms:.1f} ms simulated)"
@@ -319,9 +333,9 @@ def main() -> int:
             committed_regime_b_margin=0.01,
         )
     )
-    assert conf_decision.precedence_row == 1
-    assert conf_decision.authorize_gpu_expansion is False
-    assert conf_decision.is_confirmatory_eligible is False
+    _require(conf_decision.precedence_row == 1, f"Expected Row 1 hold, got Row {conf_decision.precedence_row}")
+    _require(conf_decision.authorize_gpu_expansion is False, "Simulated run must NEVER authorize GPU expansion")
+    _require(conf_decision.is_confirmatory_eligible is False, "Simulated run must NEVER be confirmatory eligible")
 
     print(
         f"[M8] Synthetic Stratified Ratio vs Best-Fixed ({bf.best_fixed_arm}): "

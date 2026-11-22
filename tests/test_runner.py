@@ -86,9 +86,10 @@ def test_m7_1_sealed_export_boundary_opaque_alias_blind_release_and_subclass_rej
         )
     assert len(backend.logged_batches) == 0
 
-    synth_auth = Phase2ReleaseAuthorization(
-        approved_split="test_normal", phase1_dev_gate_passed=True,
-        export_trajectories=False, manifest_sha256="d" * 64,
+    synth_auth = Phase2ReleaseAuthorization.create_verified(
+        dev_screen_manifest_sha256="d" * 64,
+        harness_roster_sha256=ROSTER_SHA,
+        selector_model_sha256=model.model_fingerprint_sha256,
     )
     with pytest.raises(ProtectedSplitComplianceError):
         run_sealed_cohort_policy(
@@ -447,9 +448,9 @@ def test_s1_r9_runner_entropy_protected_challenge_phase2_auth_hex_and_full_censu
             "tn_no_auth", tn, 2, [0, 1], "A_same_oracle_deterministic", "fixed_full_no_proxy",
             be_tn, harness_roster_sha256=ROSTER_SHA, blind_release_mode=False, evaluate_reference=True,
         )
-    auth = Phase2ReleaseAuthorization(
-        approved_split="test_normal", phase1_dev_gate_passed=True,
-        export_trajectories=False, manifest_sha256="c" * 64,
+    auth = Phase2ReleaseAuthorization.create_verified(
+        dev_screen_manifest_sha256="c" * 64,
+        harness_roster_sha256=ROSTER_SHA,
     )
     rec_tn_auth = run_sealed_cohort_policy(
         "tn_auth_ok", tn, 2, [0, 1], "A_same_oracle_deterministic", "fixed_full_no_proxy",
@@ -457,6 +458,18 @@ def test_s1_r9_runner_entropy_protected_challenge_phase2_auth_hex_and_full_censu
         release_authorization=auth,
     )
     assert rec_tn_auth.winner_cohort_tgc == 1.0 and rec_tn_auth.oracle_correct_vs_cohort_winner is True
+
+    # S1-R11 M7 regression: authorization bound to wrong roster OR tampered manifest_sha256 MUST fail!
+    with pytest.raises(ProtectedSplitComplianceError, match="harness_roster_sha256"):
+        run_sealed_cohort_policy(
+            "tn_wrong_r", tn, 2, [0, 1], "A_same_oracle_deterministic", "fixed_full_no_proxy",
+            be_tn, harness_roster_sha256=ALT_ROSTER_SHA, blind_release_mode=True, release_authorization=auth,
+        )
+    with pytest.raises(ProtectedSplitComplianceError, match="manifest_sha256 mismatch"):
+        Phase2ReleaseAuthorization(
+            approved_split="test_normal", phase1_dev_gate_passed=True, export_trajectories=False,
+            dev_screen_manifest_sha256="c" * 64, harness_roster_sha256=ROSTER_SHA, manifest_sha256="f" * 64,
+        )
 
     # 4. Non-hex 64-char outcome_digest_sha256 rejected in FullExecutionReceipt and SealedCohortRecord!
     with pytest.raises(ValueError, match="64-hex"):
@@ -474,7 +487,7 @@ def test_s1_r9_runner_entropy_protected_challenge_phase2_auth_hex_and_full_censu
             r = super().run_full_forked_cohort(tasks, tie_ranks, b_cells)
             return replace(r, winner=1 - r.winner)
 
-    with pytest.raises(ValueError, match="contradicting the reference oracle"):
+    with pytest.raises(ValueError, match="contradicts the reference oracle"):
         run_sealed_cohort_policy(
             "dev_lying", dev_c[:3], 2, [0, 1], "A_same_oracle_deterministic", "fixed_full_no_proxy",
             LyingWinnerBackend([(1, 0)] * 3, [(1, 0)] * 3, cm), harness_roster_sha256=ROSTER_SHA,
@@ -497,14 +510,75 @@ def test_s1_r9_runner_entropy_protected_challenge_phase2_auth_hex_and_full_censu
     assert rec_mut_rev.backend_revision == "rev_initial"
     assert verify_record_route_commit(rec_mut_rev) is True
 
-    # 7. S1-R10 M7 regressions: trailing-newline hex rejected, AND cold-side extra retry FAILS invariance!
+    # 7. S1-R10/R11 M7 regressions: trailing-newline hex rejected, cold-side extra retry FAILS invariance,
+    #    general census contradiction rejected, mixed provenance/revision fails, contradictory oracle fails
+    #    even with require_full_matrix_commitment=False, Fr(1,3) residency seals cleanly, and JSON false rejected!
     with pytest.raises(ProtectedSplitComplianceError, match="64-hex"):
         Phase2ReleaseAuthorization(
-            approved_split="test_normal", phase1_dev_gate_passed=True,
-            export_trajectories=False, manifest_sha256=("a" * 64) + "\n",
+            approved_split="test_normal", phase1_dev_gate_passed=True, export_trajectories=False,
+            dev_screen_manifest_sha256="a" * 64, harness_roster_sha256=ROSTER_SHA,
+            manifest_sha256=("a" * 64) + "\n",
         )
     with pytest.raises(ValueError, match="64-hex"):
         RegimeBConfig(utility_noninferiority_margin=0.01, serving_engine_manifest_sha256=("b" * 64) + "\n")
+
+    # Lazy-Row full census contradicting reference MUST raise ValueError!
+    class LyingRefLazyBackend(SimulatedServingBackend):
+        def aggregate_winner_tgc_and_exact_match(self, tasks, tie_ranks, winner):
+            return 0.0, False
+
+    with pytest.raises(ValueError, match="contradicts the reference oracle"):
+        run_sealed_cohort_policy(
+            "dev_lazy_lie", dev_c[:3], 2, [0, 1], "A_same_oracle_deterministic", "fixed_lazy_row",
+            LyingRefLazyBackend([(0, 0)] * 3, [(0, 0)] * 3, cm), harness_roster_sha256=ROSTER_SHA,
+            b_cells=2, evaluate_reference=True,
+        )
+
+    # Mixed warm simulated_model/rev1 vs cold measured_wall/rev2 intervention MUST fail invariance!
+    class MixedClockBackend(SimulatedServingBackend):
+        def apply_residency_treatment(self, target_residency, lock_post_p1_residency=True):
+            snap, tok = super().apply_residency_treatment(target_residency, lock_post_p1_residency)
+            if target_residency > 0.5:
+                self.timing_provenance = "simulated_model"
+                self.backend_revision = "rev1"
+            else:
+                self.timing_provenance = "measured_wall"
+                self.backend_revision = "rev2"
+            return snap, tok
+
+    res_mix = run_same_matrix_residency_intervention(
+        "dev_mixclk", dev_c[:3], 2, [0, 1], "fixed_lazy_row", MixedClockBackend([(1, 0)] * 3, [(1, 0)] * 3, cm),
+        harness_roster_sha256=ROSTER_SHA, warm_residency=0.95, cold_residency=0.0, b_cells=2,
+    )
+    assert res_mix.invariance_verified is False and res_mix.warm_to_cold_delta_ms is None
+    assert any("timing_provenance" in f for f in res_mix.invariance_failures)
+
+    # Known contradictory oracle commitments MUST fail even when require_full_matrix_commitment=False!
+    class ContradictOracleBackend(SimulatedServingBackend):
+        def oracle_matrix_commitment_sha256(self, tasks):
+            return ("1" * 64) if self._residency > 0.5 else ("2" * 64)
+
+    res_contra = run_same_matrix_residency_intervention(
+        "dev_contra", dev_c[:3], 2, [0, 1], "fixed_lazy_row", ContradictOracleBackend([(1, 0)] * 3, [(1, 0)] * 3, cm),
+        harness_roster_sha256=ROSTER_SHA, warm_residency=0.95, cold_residency=0.0, b_cells=2,
+        require_full_matrix_commitment=False,
+    )
+    assert res_contra.invariance_verified is False and res_contra.warm_to_cold_delta_ms is None
+
+    # Exact Fraction expected_post_p1_residency seals cleanly & serialized verifier rejects JSON false!
+    tm_fr = fit_transition_model_from_dev([(1, 0)] * 3, [(1, 0)] * 3)
+    cm_fr = ServingCostModel(10.0, 100.0, 0.0, 50.0, 0.0, expected_post_p1_residency=Fr(1, 3))
+    rec_fr = run_sealed_cohort_policy(
+        "dev_fr_res", dev_c[:3], 2, [0, 1], "A_same_oracle_deterministic", "prospective",
+        SimulatedServingBackend([(1, 0)] * 3, [(1, 0)] * 3, cm_fr),
+        model=ProspectiveSelectorModel(tm_fr, cm_fr), harness_roster_sha256=ROSTER_SHA,
+        b_cells=2, n_stage0_outer=2, n_stage0_inner_eval=1, n_stage1_mc=2, use_family_blocks=False,
+    )
+    assert verify_record_route_commit(rec_fr) is True
+    from gateaudit.runner import _serialize_sealed_record_allowlist
+    raw_d = _serialize_sealed_record_allowlist(rec_fr)
+    raw_d["pre_p1_cache"]["estimated_task_residency"] = False  # JSON bool false != 0.0!
+    assert verify_serialized_record_route_commit(raw_d) is False
 
     class ExtraColdRetryBackend(SimulatedServingBackend):
         def execute_cell_batch(self, tasks, batch):
