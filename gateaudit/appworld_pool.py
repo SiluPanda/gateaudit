@@ -38,6 +38,7 @@ import hashlib
 import io
 import itertools
 import json
+import locale
 import math
 import multiprocessing as mp
 import operator
@@ -46,7 +47,12 @@ import pathlib
 import queue as std_queue
 import random
 import re
+try:
+    import resource as _resource_mod
+except ImportError:
+    _resource_mod = None  # type: ignore[assignment]
 import shutil
+import signal
 import sqlite3
 import struct
 import sys
@@ -525,7 +531,17 @@ def _deep_process_globals_digest(
                 _c_in_tx = False
                 _c_defer_fk: Optional[int] = None
                 _c_restored_factories = False
+                _c_orig_dbconfigs: List[Tuple[int, bool]] = []
                 try:
+                    # Capture limits and DBCONFIG flags BEFORE executing any SQL on `obj`, because
+                    # SQLite resets SQLITE_DBCONFIG_LEGACY_FILE_FORMAT on the first statement executed!
+                    for _cat_c in _SQLITE_LIMIT_CATEGORIES:
+                        h.update(int(obj.getlimit(_cat_c)).to_bytes(8, "little", signed=True))
+                    if hasattr(obj, "getconfig"):
+                        for _op_c in _SQLITE_DBCONFIG_OPS:
+                            _cfg_b = bool(obj.getconfig(_op_c))
+                            _c_orig_dbconfigs.append((_op_c, _cfg_b))
+                            h.update(b"1" if _cfg_b else b"0")
                     _c_in_tx = bool(obj.in_transaction)
                     _c_saved_rf = obj.row_factory
                     _c_saved_tf = obj.text_factory
@@ -553,11 +569,6 @@ def _deep_process_globals_digest(
                             stack.append(tuple(rows_c))
                     _like_row = obj.execute("SELECT ('a' LIKE 'A')").fetchone()
                     stack.append(_like_row)
-                    for _cat_c in _SQLITE_LIMIT_CATEGORIES:
-                        h.update(int(obj.getlimit(_cat_c)).to_bytes(8, "little", signed=True))
-                    if hasattr(obj, "getconfig"):
-                        for _op_c in _SQLITE_DBCONFIG_OPS:
-                            h.update(b"1" if obj.getconfig(_op_c) else b"0")
                     stack.append(
                         tuple(
                             obj.execute(
@@ -588,6 +599,13 @@ def _deep_process_globals_digest(
                             obj.execute("PRAGMA defer_foreign_keys = ON")
                         except Exception:
                             pass
+                    if _c_orig_dbconfigs and hasattr(obj, "setconfig"):
+                        for _op_c, _cfg_b in _c_orig_dbconfigs:
+                            try:
+                                if bool(obj.getconfig(_op_c)) != _cfg_b:
+                                    obj.setconfig(_op_c, _cfg_b)
+                            except Exception:
+                                pass
                 _push_instance_state(obj, t, stack)
             elif isinstance(obj, sqlite3.Cursor):
                 # A live C sqlite3.Cursor holds opaque sqlite3_stmt row-pointer state that cannot
@@ -852,16 +870,14 @@ def _deep_process_globals_digest(
                 if not obj.closed:
                     h.update(int(obj.tell()).to_bytes(8, "little", signed=True))
                     stack.append(obj.getvalue())
-                if t is not io.StringIO:
-                    _push_instance_state(obj, t, stack)
+                _push_instance_state(obj, t, stack)
             elif isinstance(obj, io.BytesIO):
                 h.update(b"BIO")
                 h.update(b"1" if obj.closed else b"0")
                 if not obj.closed:
                     h.update(int(obj.tell()).to_bytes(8, "little", signed=True))
                     stack.append(obj.getvalue())
-                if t is not io.BytesIO:
-                    _push_instance_state(obj, t, stack)
+                _push_instance_state(obj, t, stack)
             elif isinstance(obj, _LOCK_TYPE):
                 h.update(b"LCK")
                 h.update(b"1" if obj.locked() else b"0")
@@ -1036,13 +1052,75 @@ def _snapshot_stdio_and_sqlite_process_state() -> Tuple[Any, ...]:
             except Exception:
                 _ms_list.append((_tid_s, "err", "err"))
         mon_slots_snap = tuple(_ms_list)
+    cur_umask: Optional[int] = None
+    if hasattr(os, "umask"):
+        try:
+            _u_val = os.umask(0)
+            os.umask(_u_val)
+            cur_umask = int(_u_val)
+        except OSError:
+            cur_umask = -1
+    sig_snap: Tuple[Any, ...] = ()
+    try:
+        _valid_sigs = (
+            sorted(int(s) for s in signal.valid_signals())
+            if hasattr(signal, "valid_signals")
+            else list(range(1, getattr(signal, "NSIG", 65)))
+        )
+        _sig_items: List[Tuple[int, Any]] = []
+        for _sig_n in _valid_sigs:
+            try:
+                _sh = signal.getsignal(_sig_n)
+                if isinstance(_sh, int):
+                    _sig_items.append((_sig_n, ("int", int(_sh))))
+                elif _sh is None:
+                    _sig_items.append((_sig_n, ("none",)))
+                else:
+                    _sig_items.append((_sig_n, ("obj", id(_sh), type(_sh).__qualname__)))
+            except (ValueError, OSError):
+                continue
+        sig_snap = tuple(_sig_items)
+    except Exception:
+        sig_snap = ("__signal_error__",)
+    loc_snap: Tuple[Tuple[str, Any], ...] = ()
+    _loc_items: List[Tuple[str, Any]] = []
+    for _lc_name in ("LC_CTYPE", "LC_NUMERIC", "LC_TIME", "LC_COLLATE", "LC_MONETARY", "LC_MESSAGES"):
+        _lc_cat = getattr(locale, _lc_name, None)
+        if _lc_cat is not None:
+            try:
+                _loc_items.append((_lc_name, locale.setlocale(_lc_cat, None)))
+            except Exception:
+                _loc_items.append((_lc_name, "__locale_error__"))
+    loc_snap = tuple(_loc_items)
+    rlim_snap: Tuple[Tuple[str, Any], ...] = ()
+    if _resource_mod is not None:
+        _rl_items: List[Tuple[str, Any]] = []
+        for _rl_name in (
+            "RLIMIT_CPU", "RLIMIT_FSIZE", "RLIMIT_DATA", "RLIMIT_STACK",
+            "RLIMIT_CORE", "RLIMIT_NOFILE", "RLIMIT_AS", "RLIMIT_NPROC",
+        ):
+            _rl_cat = getattr(_resource_mod, _rl_name, None)
+            if _rl_cat is not None:
+                try:
+                    _rl_items.append((_rl_name, _resource_mod.getrlimit(_rl_cat)))
+                except (ValueError, OSError):
+                    continue
+        rlim_snap = tuple(_rl_items)
+    prio_snap: Any = None
+    if hasattr(os, "getpriority") and hasattr(os, "PRIO_PROCESS"):
+        try:
+            prio_snap = int(os.getpriority(os.PRIO_PROCESS, 0))
+        except OSError:
+            prio_snap = None
     hooks_snap = (
         id(sys.gettrace()),
         id(sys.getprofile()),
         id(threading.gettrace()),
         id(threading.getprofile()),
+        threading.stack_size(),
         gc.isenabled(),
         gc.get_threshold(),
+        gc.get_debug(),
         id(sys.excepthook),
         id(sys.unraisablehook),
         id(sys.displayhook),
@@ -1054,6 +1132,11 @@ def _snapshot_stdio_and_sqlite_process_state() -> Tuple[Any, ...]:
         mon_slots_snap,
         dec_snap,
         tuple(cv_items),
+        cur_umask,
+        sig_snap,
+        loc_snap,
+        rlim_snap,
+        prio_snap,
     )
     return stdio_snap, soft_hl, hard_hl, hooks_snap
 
@@ -2376,13 +2459,21 @@ class LocalSQLiteWorld:
         """Return (sha256_digest, digest_kind); gracefully degrades to DB-only digest if opaque Python objects exist."""
         self._check_open()
         assert self.conn is not None
-        # Sample in_transaction, defer_foreign_keys, and last DML counters FIRST (BEFORE any SELECT!),
-        # because SQLite resets PRAGMA defer_foreign_keys=1 at the end of an implicit transaction
-        # outside explicit BEGIN; restore it AND any custom row_factory/text_factory in finally so
-        # state_digest_with_kind() is side-effect-free and never crashes on dict row_factory or SQLITE_IGNORE!
+        # Sample in_transaction, SQLITE_LIMIT_*, SQLITE_DBCONFIG_*, defer_foreign_keys, and last DML counters
+        # FIRST (BEFORE any SELECT!), because SQLite resets SQLITE_DBCONFIG_LEGACY_FILE_FORMAT on the first
+        # statement executed and resets PRAGMA defer_foreign_keys=1 at the end of an implicit transaction;
+        # restore changed DBCONFIG flags, defer_foreign_keys, and row_factory/text_factory in finally so
+        # state_digest_with_kind() is non-mutating and idempotent!
         sql_complete = True
         in_tx = bool(self.conn.in_transaction)
         conn_total_changes = int(self.conn.total_changes)
+        conn_limits = [int(self.conn.getlimit(cat)) for cat in _SQLITE_LIMIT_CATEGORIES]
+        orig_dbconfigs: List[Tuple[int, bool]] = (
+            [(op, bool(self.conn.getconfig(op))) for op in _SQLITE_DBCONFIG_OPS]
+            if hasattr(self.conn, "getconfig")
+            else []
+        )
+        conn_dbconfig_vals = [val for _, val in orig_dbconfigs]
         saved_rf = self.conn.row_factory
         saved_tf = self.conn.text_factory
         if saved_rf is not None or saved_tf is not str:
@@ -2471,8 +2562,8 @@ class LocalSQLiteWorld:
                 self._canon_sql_val(self.conn.isolation_level),
                 self._canon_sql_val(getattr(self.conn, "autocommit", None)),
                 like_ci,
-                [int(self.conn.getlimit(cat)) for cat in _SQLITE_LIMIT_CATEGORIES],
-                [bool(self.conn.getconfig(op)) for op in _SQLITE_DBCONFIG_OPS] if hasattr(self.conn, "getconfig") else [],
+                conn_limits,
+                conn_dbconfig_vals,
                 self._canon_sql_val(conn_total_changes),
                 self._canon_sql_val(last_rowid),
                 self._canon_sql_val(last_changes),
@@ -2577,6 +2668,13 @@ class LocalSQLiteWorld:
                     self.conn.execute("PRAGMA defer_foreign_keys = ON")
                 except Exception:
                     pass
+            if orig_dbconfigs and hasattr(self.conn, "setconfig"):
+                for _op_r, _val_r in orig_dbconfigs:
+                    try:
+                        if bool(self.conn.getconfig(_op_r)) != _val_r:
+                            self.conn.setconfig(_op_r, _val_r)
+                    except Exception:
+                        pass
         try:
             if (
                 type(self.namespace) is not dict
@@ -3674,39 +3772,49 @@ class IsolatedAppWorldPool:
                         slot_idx = self._reserve_slot_and_key(None, (exp, tid))
                     except PoolBusyError:
                         break  # temporary slot contention only; PoolClosedError/PoolUnavailableError propagate!
-                    slot = self._slots[slot_idx]
-                    rid = self._alloc_req_id()
-                    gen = slot.generation
-                    t_sent = self._clock()
-                    t_sent_perf = time.perf_counter()
+                    lease_held = True
                     try:
-                        self._send_if_no_outstanding_callbacks(slot, {
-                            "cmd": "run_episode",
-                            "req_id": rid,
-                            "task_id": tid,
-                            "experiment_name": exp,
-                            "actions": list(acts),
-                        })
-                    except PoolUnavailableError:
-                        self._release_slot_and_key(slot_idx, (exp, tid))
-                        raise
-                    except Exception as exc:
-                        bad_pid = slot.pid
+                        slot = self._slots[slot_idx]
+                        rid = self._alloc_req_id()
+                        gen = slot.generation
+                        t_sent = self._clock()
+                        t_sent_perf = time.perf_counter()
                         try:
-                            self._safe_respawn_slot(slot)
-                        finally:
+                            self._send_if_no_outstanding_callbacks(slot, {
+                                "cmd": "run_episode",
+                                "req_id": rid,
+                                "task_id": tid,
+                                "experiment_name": exp,
+                                "actions": list(acts),
+                            })
+                        except PoolUnavailableError:
+                            raise
+                        except Exception as exc:
+                            bad_pid = slot.pid
+                            try:
+                                self._safe_respawn_slot(slot)
+                            finally:
+                                self._release_slot_and_key(slot_idx, (exp, tid))
+                                lease_held = False
+                            try:
+                                err_wall_ms = (self._clock() - t_sent) * 1000.0
+                            except Exception:
+                                err_wall_ms = (time.perf_counter() - t_sent_perf) * 1000.0
+                            results[next_ep] = WorldEvalResult(
+                                task_id=tid, experiment_name=exp, status="transport_error",
+                                tgc_pass=None, collateral_intact=None, digest="", digest_kind="none",
+                                attempted_steps=0, completed_steps=0, recoverable_step_errors=(),
+                                timed_out=False,
+                                error=f"Failed to send request to worker PID {bad_pid}: {exc!r}",
+                                timing=WorldTimingBreakdown(None, None, None, None, None, err_wall_ms),
+                                worker_pid=bad_pid,
+                            )
+                        else:
+                            in_flight[slot_idx] = (next_ep, rid, gen, tid, exp, t_sent, t_sent + timeout_s, t_sent_perf)
+                            lease_held = False
+                    finally:
+                        if lease_held:
                             self._release_slot_and_key(slot_idx, (exp, tid))
-                        results[next_ep] = WorldEvalResult(
-                            task_id=tid, experiment_name=exp, status="transport_error",
-                            tgc_pass=None, collateral_intact=None, digest="", digest_kind="none",
-                            attempted_steps=0, completed_steps=0, recoverable_step_errors=(),
-                            timed_out=False,
-                            error=f"Failed to send request to worker PID {bad_pid}: {exc!r}",
-                            timing=WorldTimingBreakdown(None, None, None, None, None, (self._clock() - t_sent) * 1000.0),
-                            worker_pid=bad_pid,
-                        )
-                    else:
-                        in_flight[slot_idx] = (next_ep, rid, gen, tid, exp, t_sent, t_sent + timeout_s, t_sent_perf)
                     next_ep += 1
 
                 if not in_flight:
@@ -3868,36 +3976,35 @@ class IsolatedAppWorldPool:
         key = (experiment_name, task_id)
         self._reserve_slot_and_key(slot_index, key)
         slot = self._slots[slot_index]
-        session_gate_closer = (
-            getattr(on_callback_timeout, "close_gate", None)
-            if on_callback_timeout is not None
-            else None
-        )
-        if callable(session_gate_closer):
-            with self._lock:
-                if self._closed:
-                    try:
-                        session_gate_closer()
-                    except Exception:
-                        pass
-                    self._leased_slots.discard(slot_index)
-                    self._active_keys.discard(key)
-                    raise PoolClosedError("Cannot run interactive session on a closed IsolatedAppWorldPool.")
-                self._active_gate_closers.add(session_gate_closer)
+        session_gate_closer: Any = None
         session_open = False
-        t_wall_start = self._clock()
-        task_deadline = (t_wall_start + task_budget_s) if task_budget_s is not None else None
-        fixture_ms: Optional[float] = None
-        reset_ms: Optional[float] = None
-        tool_ms: float = 0.0
-        attempted = 0
-        completed = 0
-        rec_errors: List[str] = []
-
-        def _cap_deadline(local_deadline: float) -> float:
-            return min(local_deadline, task_deadline) if task_deadline is not None else local_deadline
-
         try:
+            session_gate_closer = (
+                getattr(on_callback_timeout, "close_gate", None)
+                if on_callback_timeout is not None
+                else None
+            )
+            if callable(session_gate_closer):
+                with self._lock:
+                    if self._closed:
+                        try:
+                            session_gate_closer()
+                        except Exception:
+                            pass
+                        raise PoolClosedError("Cannot run interactive session on a closed IsolatedAppWorldPool.")
+                    self._active_gate_closers.add(session_gate_closer)
+            t_wall_start = self._clock()
+            task_deadline = (t_wall_start + task_budget_s) if task_budget_s is not None else None
+            fixture_ms: Optional[float] = None
+            reset_ms: Optional[float] = None
+            tool_ms: float = 0.0
+            attempted = 0
+            completed = 0
+            rec_errors: List[str] = []
+
+            def _cap_deadline(local_deadline: float) -> float:
+                return min(local_deadline, task_deadline) if task_deadline is not None else local_deadline
+
             gen = slot.generation
             rid_open = self._alloc_req_id()
             self._send_if_no_outstanding_callbacks(slot, {

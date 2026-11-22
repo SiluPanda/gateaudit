@@ -439,3 +439,21 @@ def test_s1_r9_exact_fraction_validation_and_pricing():
     tm_v99 = replace(tm_2f, model_version="cond_bit_v99")
     assert tm_v99.canonical_law_sha256 != tm_2f.canonical_law_sha256
     assert ProspectiveSelectorModel(tm_v99, cm).model_fingerprint_sha256 != ProspectiveSelectorModel(tm_2f, cm).model_fingerprint_sha256
+    # 14. S1-R40 M6 nit regressions:
+    #     a) cell_count_only Stage1Decision computes its OWN cell-ranked best-vs-runner-up wall SE;
+    #     b) extreme finite costs (full=1e-300, P1=1e300) return clean finite Stage0Decision without OverflowError!
+    ch40 = tuple(
+        tuple(int(((i * 37 + c * 11) % 32) < round(r * 32)) for c, r in enumerate((0.75, 0.45, 0.4, 0.35)))
+        for i in range(32)
+    )
+    tm40 = fit_transition_model_from_dev(ch40, ch40, prior_strength=0.5)
+    m40_se = ProspectiveSelectorModel(tm40, ServingCostModel(0.0, 0.0, 0.0, 1000.0, 0.0, Fr(1, 100)))
+    w40, c40 = compare_stage1_selectors_paired(ch40, (3, 0, 1, 2), m40_se, 1.0, 0.0, n_mc=8, selector_seed=15)
+    assert w40.action != c40.action and w40.best_vs_runner_up_se_ms != c40.best_vs_runner_up_se_ms
+    assert abs(c40.best_vs_runner_up_se_ms - 1936.4916731037085) < 1e-6
+    m40_ext = ProspectiveSelectorModel(
+        fit_transition_model_from_dev([(0, 0)], [(0, 0)]),
+        ServingCostModel(Fr(10**300), Fr(1, 10**300), 0, 0, 0, expected_post_p1_residency=1),
+    )
+    d40_ext = select_stage0_pre_proxy(1, 2, (0, 1), m40_ext, 0.0, b_cells=2, n_outer_mc=1, n_inner_select=1, n_inner_eval=1)
+    assert d40_ext.action == "full_forked_no_proxy" and math.isfinite(d40_ext.predicted_relative_saving)

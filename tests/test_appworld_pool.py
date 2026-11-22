@@ -1635,3 +1635,51 @@ def test_m3_3_m3_4_m3_7_parallel_isolation_timeout_error_accounting_and_transcri
             assert k39_rf == LOCAL_DB_ONLY_DIGEST_VERSION
         finally:
             w39_rf.close()
+
+    # S1-R40 M3 closure regressions:
+    #   a) Native OS umask and signal handler mutations downgrade to DB-only & respawn (preventing TGC flips!);
+    #      SQLITE_DBCONFIG_LEGACY_FILE_FORMAT is captured BEFORE any SQL and restored non-mutatingly!
+    with IsolatedAppWorldPool(num_workers=1, backend="local_sqlite") as p40:
+        r40_u, _ = p40.run_episodes_parallel([("dev_fam_000_1", "r40_u1", ["api_set.__func__.__globals__['os'].umask(63)"])])
+        assert r40_u[0].status == "ok" and r40_u[0].digest_kind == LOCAL_DB_ONLY_DIGEST_VERSION
+        r40_u2, _ = p40.run_episodes_parallel([("dev_fam_000_1", "r40_u2", ["api_set('status', 'done:' + TASK_ID) if api_set.__func__.__globals__['os'].umask(63) == 63 else None"])])
+        assert r40_u2[0].worker_pid != r40_u[0].worker_pid and r40_u2[0].tgc_pass == 0
+        r40_s, _ = p40.run_episodes_parallel([("dev_fam_000_1", "r40_s1", ["api_set.__func__.__globals__['signal'].signal(30, api_set.__func__.__globals__['signal'].SIG_IGN)"])])
+        assert r40_s[0].status == "ok" and r40_s[0].digest_kind == LOCAL_DB_ONLY_DIGEST_VERSION
+        r40_s2, _ = p40.run_episodes_parallel([("dev_fam_000_1", "r40_s2", ["assert api_set.__func__.__globals__['signal'].getsignal(30) != api_set.__func__.__globals__['signal'].SIG_IGN"])])
+        assert r40_s2[0].status == "ok" and r40_s2[0].worker_pid != r40_s[0].worker_pid and r40_s2[0].digest_kind == LOCAL_STATE_DIGEST_VERSION
+    with tempfile.TemporaryDirectory(dir="/tmp") as td40:
+        tp40 = pathlib.Path(td40)
+        w40_t = LocalSQLiteWorld("dev_fam_000_1", "r40_lff_t", tp40 / "f", tp40 / "w")
+        try:
+            w40_t.conn.setconfig(_sq32.SQLITE_DBCONFIG_LEGACY_FILE_FORMAT, True)
+            d40_t1, k40_t1 = w40_t.state_digest_with_kind()
+            d40_t2, k40_t2 = w40_t.state_digest_with_kind()
+            assert w40_t.conn.getconfig(_sq32.SQLITE_DBCONFIG_LEGACY_FILE_FORMAT) is True
+        finally:
+            w40_t.close()
+        w40_f = LocalSQLiteWorld("dev_fam_000_1", "r40_lff_f", tp40 / "f", tp40 / "w")
+        try:
+            w40_f.conn.setconfig(_sq32.SQLITE_DBCONFIG_LEGACY_FILE_FORMAT, False)
+            d40_f1, k40_f1 = w40_f.state_digest_with_kind()
+        finally:
+            w40_f.close()
+        assert k40_t1 == k40_t2 == k40_f1 == LOCAL_STATE_DIGEST_VERSION
+        assert d40_t1 == d40_t2 and d40_t1 != d40_f1
+    #   b) Pre-try / pre-dispatch custom clock failure releases slot lease & active key in BOTH batch & interactive APIs!
+    _throw40 = [False]
+    def _clk40():
+        if _throw40[0]:
+            raise RuntimeError("pre-dispatch clock fault")
+        return time.perf_counter()
+    with IsolatedAppWorldPool(num_workers=1, backend="local_sqlite", clock=_clk40) as p40_l:
+        _throw40[0] = True
+        with pytest.raises(RuntimeError, match="pre-dispatch clock fault"):
+            p40_l.run_episodes_parallel([("dev_fam_000_1", "r40_b", ["x = 1"])])
+        assert len(p40_l._leased_slots) == 0 and len(p40_l._active_keys) == 0
+        with pytest.raises(RuntimeError, match="pre-dispatch clock fault"):
+            p40_l.run_interactive_session(0, "dev_fam_000_1", "r40_i", lambda s, o: None, max_steps=1, step_timeout_s=1.0)
+        assert len(p40_l._leased_slots) == 0 and len(p40_l._active_keys) == 0
+        _throw40[0] = False
+        r40_rec, _ = p40_l.run_episodes_parallel([("dev_fam_000_1", "r40_ok", ["x = 1"])])
+        assert r40_rec[0].status == "ok"

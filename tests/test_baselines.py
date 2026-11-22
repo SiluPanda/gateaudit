@@ -933,6 +933,40 @@ def test_m2_4_evaluate_fixed_budget_curve_immutable_and_validates():
         0, 0, 0, 131_072 * 1_000_007 - 1,
     ) is False
 
+    # S1-R40 M2 closure regressions:
+    #   a) Difference-GCD modular S-filter rejects steps = [K*a+1 for a in (1,2,3,4)], C = K*Q (K=10^7, Q=10^6)!
+    _k40, _q40 = 10_000_000, 1_000_000
+    _c40 = _k40 * _q40
+    _st40 = tuple(_k40 * a + 1 for a in (1, 2, 3, 4))
+    assert _msf36([(0, _q40 * d, d) for d in _st40], 0, 0, 0, _c40) is False
+    with pytest.raises(ValueError, match="not jointly realizable"):
+        FixedBudgetResult(
+            "UCB-E", 0, _c40, _c40, _c40, 1, _c40, _c40, tuple(1 / d for d in _st40), False, 0, 0, _c40 + 1
+        )
+    #   b) Exact IEEE-754 open-endpoint preimage bound rejects partial-to-census curve at n=2^54, N=2^54+1!
+    _n40_c = 1 << 54
+    _N40_c = _n40_c + 1
+    with pytest.raises(ValueError, match="Inconsistent UCB-E curve scores"):
+        evaluate_fixed_budget_curve(
+            [2 * _n40_c, 2 * _N40_c], [0], 0,
+            lambda b_c, s_c: FixedBudgetResult(
+                "UCB-E", 0, b_c, b_c // 2, 1, b_c, b_c, b_c,
+                (_s38_bad, _s38_bad) if b_c == 2 * _n40_c else (0.5, 0.5),
+                False, 0, s_c, _N40_c,
+            ),
+        )
+    #   c) Symmetric lower-bound propagation + floor_sum residue lifting rejects gapped AP (T=2^52+1, C=2*T-1)
+    #      while accepting the adjacent feasible positive C=2*T!
+    _t40_h = (1 << 52) + 1
+    _c40_h = 2 * _t40_h - 1
+    with pytest.raises(ValueError, match="not jointly realizable"):
+        FixedBudgetResult(
+            "UCB-E", 0, _c40_h, _t40_h, _c40_h, 1, _c40_h, _c40_h, (_s38_bad, _s38_bad), False, 0, 0, _t40_h + 1
+        )
+    assert FixedBudgetResult(
+        "UCB-E", 0, _c40_h + 1, _t40_h, _c40_h + 1, 1, _c40_h + 1, _c40_h + 1, (_s38_bad, _s38_bad), False, 0, 0, _t40_h + 1
+    ).paid_cells == _c40_h + 1
+
 
 def test_tie_broken_argmax_max_first_and_production_pulse_prefix_unbiasedness():
     # S1-R2 polish: [1.5e-12, 0.75e-12, 0.0] with ranks (2, 1, 0) must NOT pick candidate 2 (> eps below max!)

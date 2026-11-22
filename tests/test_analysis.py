@@ -1366,3 +1366,15 @@ def test_s1_r9_mixture_binding_cross_arm_intervention_pairing_and_sub_ulp_ni():
             object.__delattr__(_kw38[_comp38], _df38)
             _dec38 = evaluate_confirmatory_preregistered_decision(ConfirmatoryStudyBundle(**_kw38))
             assert _dec38.precedence_row == 1 and _dec38.authorize_gpu_expansion is False
+    # 33. S1-R40 M8 nit regression: extreme finite Hypothesis H costs (prospective=1e300, naive=1+1e-300, oracle=1)
+    #     return a valid non-holding HypothesisHResult without OverflowError!
+    import math as _m40a
+    _hh40_ext = evaluate_hypothesis_H(
+        ("a", "b"),
+        {"a": Fr(10**300), "b": Fr(10**300)},
+        {"a": Fr(1) + Fr(1, 10**300), "b": Fr(1) + Fr(1, 10**300)},
+        {"a": Fr(1), "b": Fr(1)},
+        {"a": Fr(1, 2), "b": Fr(1, 2)},
+        n_bootstrap=100,
+    )
+    assert _hh40_ext.holds is False and _m40a.isfinite(_hh40_ext.relative_regret_reduction)

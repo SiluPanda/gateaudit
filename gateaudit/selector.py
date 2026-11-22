@@ -21,6 +21,7 @@ import json
 import math
 import random
 import re
+import sys
 import time
 from types import MappingProxyType
 from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple, Union
@@ -1217,9 +1218,12 @@ def select_stage0_pre_proxy(
 
     if full_cont_exact > Fr(0):
         rel_saving_exact = (full_cont_exact - p1_cont_exact) / full_cont_exact
-        rel_saving = float(rel_saving_exact)
+        try:
+            rel_saving = float(rel_saving_exact)
+        except OverflowError:
+            rel_saving = -sys.float_info.max if rel_saving_exact < 0 else sys.float_info.max
         if not math.isfinite(rel_saving):
-            raise ValueError(f"Non-finite predicted_relative_saving: {rel_saving!r}.")
+            rel_saving = -sys.float_info.max if rel_saving_exact < 0 else sys.float_info.max
         action = (
             "acquire_p1_proxy"
             if rel_saving_exact > Fr(model.stage0_full_tie_margin)
@@ -1332,8 +1336,13 @@ def compare_stage1_selectors_paired(
         [b - a for a, b in zip(arm_samples_exact[chosen_time], arm_samples_exact[runner_up])]
     )
 
-    # Exact integer cell totals for cell_count_only ranking!
-    chosen_cells = min(tot_cells.keys(), key=lambda arm: (tot_cells[arm], _STAGE1_TIE_PREF[arm]))
+    # Exact integer cell totals for cell_count_only ranking (with its OWN best-vs-runner-up SE)!
+    ranked_cells = sorted(tot_cells.keys(), key=lambda arm: (tot_cells[arm], _STAGE1_TIE_PREF[arm]))
+    chosen_cells = ranked_cells[0]
+    runner_up_cells = ranked_cells[1]
+    diff_se_cells = _sample_se_exact(
+        [b - a for a, b in zip(arm_samples_exact[chosen_cells], arm_samples_exact[runner_up_cells])]
+    )
 
     frozen_post = MappingProxyType(pred_post)
     frozen_e2e = MappingProxyType(pred_e2e)
@@ -1367,7 +1376,7 @@ def compare_stage1_selectors_paired(
         predicted_mean_cells=frozen_cells,
         predicted_mean_tasks=frozen_tasks,
         predicted_mean_waves=frozen_waves,
-        best_vs_runner_up_se_ms=diff_se,
+        best_vs_runner_up_se_ms=diff_se_cells,
         sunk_p1_ms=sunk_ms,
         selector_elapsed_ms=elapsed_ms,
         n_mc=n_mc,

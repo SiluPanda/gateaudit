@@ -660,14 +660,45 @@ def _mult_sum_feasible(
         return True
     if s_low_exact > s_high_exact:
         return False
+    # Exact universal difference-GCD modular S-filter:
+    # Let g_diff = gcd(st_i - st_0). Every sum x_i*st_i == S*st_0 (mod g_diff), so S in [s_low_exact, s_high_exact]
+    # must satisfy (S*st_0 - lo_rem) % g_diff <= hi_rem - lo_rem (checked in O(log g_diff) via _floor_sum!).
+    forced_s_cands: Optional[List[int]] = None
+    if len(caps_asc) >= 2:
+        st_0_g = caps_asc[0][0]
+        g_diff = math.gcd(*(st_v - st_0_g for st_v, _ in caps_asc[1:]))
+        if g_diff > 1:
+            w_int = hi_rem - lo_rem
+            if w_int < g_diff - 1:
+                a_g = st_0_g % g_diff
+                b0_g = (s_low_exact * a_g - lo_rem) % g_diff
+                n_s_g = s_high_exact - s_low_exact + 1
+                hits_g = (
+                    _floor_sum(n_s_g, g_diff, a_g, b0_g + g_diff)
+                    - _floor_sum(n_s_g, g_diff, a_g, b0_g + g_diff - w_int - 1)
+                )
+                if hits_g <= 0:
+                    return False
+                if w_int == 0:
+                    gg_d = math.gcd(a_g, g_diff)
+                    if (lo_rem % gg_d) != 0:
+                        return False
+                    mod_s = g_diff // gg_d
+                    r_s = ((lo_rem // gg_d) * pow((a_g // gg_d) % mod_s, -1, mod_s)) % mod_s
+                    s_first_g = s_low_exact + ((r_s - s_low_exact) % mod_s)
+                    if s_first_g > s_high_exact:
+                        return False
+                    if (s_high_exact - s_first_g) // mod_s + 1 <= 64:
+                        forced_s_cands = list(range(s_first_g, s_high_exact + 1, mod_s))
     # Exact dual-anchor shifted-residual solver when S = sum(x_i) is tightly constrained
-    # (e.g. clustered denominators K, K+2, K+3, K+4 at arbitrary scale q ~ 10^5..10^18):
-    if (s_high_exact - s_low_exact) <= 64 and len(caps_asc) >= 2:
+    # (either small span <= 64 OR <= 64 congruence-forced S candidates!):
+    if ((s_high_exact - s_low_exact) <= 64 or forced_s_cands is not None) and len(caps_asc) >= 2:
+        s_iter = forced_s_cands if forced_s_cands is not None else range(s_low_exact, s_high_exact + 1)
         st_min_c, u_min_c = caps_asc[0]
         st_max_c, u_max_c = caps_asc[-1]
         bot_caps = [(st_v - st_min_c, u_v) for st_v, u_v in caps_asc[1:]]
         top_caps = sorted(((st_max_c - st_v, u_v) for st_v, u_v in caps_asc[:-1]))
-        allow_rec = _depth < 8 and (s_high_exact - s_low_exact) <= 4
+        allow_rec = _depth < 8 and len(s_iter) <= 5
 
         def _check_shifted_side(
             anchor_u: int,
@@ -743,7 +774,7 @@ def _mult_sum_feasible(
             return None
 
         any_s_possible = False
-        for s_cand in range(s_low_exact, s_high_exact + 1):
+        for s_cand in s_iter:
             res_bot = _check_shifted_side(
                 u_min_c, bot_caps, max(0, lo_rem - s_cand * st_min_c), hi_rem - s_cand * st_min_c, s_cand
             )
@@ -1252,23 +1283,33 @@ def _ucbe_scores_jointly_feasible(
                 d_mins.append(1)
                 large_meta[i_sc] = (d_cand, hi_s - lo_s)
 
-    # Propagate tightened per-arm minimum-denominator lower bounds jointly across total paid_cells!
-    sum_lo = sum(arm_lo_mut)
-    if sum_lo > paid_cells or any(arm_lo_mut[i] > arm_hi_mut[i] for i in range(m_cur)):
-        return False
-    for i_sc in range(m_cur):
-        hi_cap = paid_cells - (sum_lo - arm_lo_mut[i_sc])
-        if hi_cap < arm_hi_mut[i_sc]:
-            arm_hi_mut[i_sc] = hi_cap
-        if arm_lo_mut[i_sc] > arm_hi_mut[i_sc]:
+    # Propagate tightened per-arm minimum-denominator lower & upper bounds jointly across total paid_cells!
+    for _ in range(2):
+        sum_lo = sum(arm_lo_mut)
+        sum_hi = sum(arm_hi_mut)
+        if sum_lo > paid_cells or sum_hi < paid_cells or any(arm_lo_mut[i] > arm_hi_mut[i] for i in range(m_cur)):
             return False
-        if arm_lo_mut[i_sc] == arm_hi_mut[i_sc] and not _is_exact_binary_mean(scores_f[i_sc], arm_hi_mut[i_sc]):
-            return False
-        if i_sc in large_meta:
-            d_cand, width_s = large_meta[i_sc]
-            if Fr(1, arm_hi_mut[i_sc] * d_cand) > width_s:
-                d_mins[i_sc] = d_cand
-    if sum(arm_hi_mut) < paid_cells:
+        changed_b = False
+        for i_sc in range(m_cur):
+            hi_cap = paid_cells - (sum_lo - arm_lo_mut[i_sc])
+            lo_cap = paid_cells - (sum_hi - arm_hi_mut[i_sc])
+            if hi_cap < arm_hi_mut[i_sc]:
+                arm_hi_mut[i_sc] = hi_cap
+                changed_b = True
+            if lo_cap > arm_lo_mut[i_sc]:
+                arm_lo_mut[i_sc] = lo_cap
+                changed_b = True
+            if arm_lo_mut[i_sc] > arm_hi_mut[i_sc]:
+                return False
+            if arm_lo_mut[i_sc] == arm_hi_mut[i_sc] and not _is_exact_binary_mean(scores_f[i_sc], arm_hi_mut[i_sc]):
+                return False
+            if i_sc in large_meta:
+                d_cand, width_s = large_meta[i_sc]
+                if Fr(1, arm_hi_mut[i_sc] * d_cand) > width_s:
+                    d_mins[i_sc] = d_cand
+        if not changed_b:
+            break
+    if sum(arm_lo_mut) > paid_cells or sum(arm_hi_mut) < paid_cells:
         return False
     arm_lo = tuple(arm_lo_mut)
     arm_hi = tuple(arm_hi_mut)
@@ -1331,6 +1372,35 @@ def _ucbe_scores_jointly_feasible(
                             if ap_b is None:
                                 return False
                             prog = (prog[0] + ap_b[0] * prog[2], prog[0] + ap_b[1] * prog[2], prog[2])
+                            # Exact residue-class lifting over small primes (2, 3, 5): detects gapped APs
+                            # (e.g. nextafter(0.5, 1.0) valid only on odd denominators) even across 10^15 spans!
+                            for _p_lift in (2, 3, 5):
+                                span_p = (prog[1] - prog[0]) // prog[2]
+                                if span_p < _p_lift:
+                                    break
+                                live_res: List[Tuple[int, int, int]] = []
+                                for _r_l in range(_p_lift):
+                                    if _r_l > span_p:
+                                        break
+                                    k_base_r = prog[0] + _r_l * prog[2]
+                                    st_r = prog[2] * _p_lift
+                                    k_cnt_r = (prog[1] - k_base_r) // st_r
+                                    if _has_exact_binary_mean_in_ap(
+                                        scores_f[idx_a], bv + k_base_r * B, st_r * B, 0, k_cnt_r
+                                    ):
+                                        live_res.append((k_base_r, st_r, k_cnt_r))
+                                        if len(live_res) > 1:
+                                            break
+                                if not live_res:
+                                    return False
+                                if len(live_res) == 1:
+                                    kb_1, st_1, kc_1 = live_res[0]
+                                    sub_b = _exact_binary_mean_ap_bounds(
+                                        scores_f[idx_a], bv + kb_1 * B, st_1 * B, 0, kc_1
+                                    )
+                                    if sub_b is None:
+                                        return False
+                                    prog = (kb_1 + sub_b[0] * st_1, kb_1 + sub_b[1] * st_1, st_1)
                             if (prog[1] - prog[0]) // prog[2] <= 4096:
                                 valid_ks = tuple(
                                     kc for kc in range(prog[0], prog[1] + 1, prog[2])
@@ -3201,14 +3271,24 @@ def evaluate_fixed_budget_curve(
                             else:
                                 sc_lo = (Fr(math.nextafter(sc, 0.0)) + Fr(sc)) / 2
                                 sc_hi = (Fr(sc) + Fr(math.nextafter(sc, 1.0))) / 2
+                                sc_even = (struct.unpack(">Q", struct.pack(">d", sc))[0] & 1) == 0
                                 p_ns = Fr(max_succ_c) / sc_lo
                                 p_nf = Fr(max_fail_c) / (Fr(1) - sc_hi)
-                                n_lo_c = n_min_i
-                                n_hi_c = min(
-                                    n_max_i,
-                                    p_ns.numerator // p_ns.denominator,
-                                    p_nf.numerator // p_nf.denominator,
+                                # Under IEEE-754 round-to-nearest-even, odd-significand floats have OPEN
+                                # preimage endpoints (sc_lo, sc_hi), so m/n > sc_lo => n < max_succ_c / sc_lo
+                                # strictly (when p_ns is an exact integer, max valid n is p_ns - 1!).
+                                n_hi_succ = (
+                                    (p_ns.numerator // p_ns.denominator)
+                                    if sc_even
+                                    else ((p_ns.numerator - 1) // p_ns.denominator if p_ns.numerator > 0 else 0)
                                 )
+                                n_hi_fail = (
+                                    (p_nf.numerator // p_nf.denominator)
+                                    if sc_even
+                                    else ((p_nf.numerator - 1) // p_nf.denominator if p_nf.numerator > 0 else 0)
+                                )
+                                n_lo_c = n_min_i
+                                n_hi_c = min(n_max_i, n_hi_succ, n_hi_fail)
                             if n_lo_c > n_hi_c:
                                 raise ValueError(
                                     f"Inconsistent UCB-E curve scores at budget={req_b_i}, seed={r_i.seed}: "

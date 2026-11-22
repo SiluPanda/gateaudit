@@ -810,7 +810,10 @@ def test_s1_r9_roster_hash_step_status_replay_completion_tokens_and_late_branch_
 
         #   b) Prior branch completing 1 call then timing out on call 2, followed by sibling abort, MUST
         #      preserve the prior branch's completed prompt/completion token subtotals in ForkExecutionPartialReceipt!
+        import threading as _thr_tta
         import time as _t
+
+        release_tta_call2 = _thr_tta.Event()
 
         class TimeoutThenAbortLLM:
             def __init__(self):
@@ -822,20 +825,23 @@ def test_s1_r9_roster_hash_step_status_replay_completion_tokens_and_late_branch_
                     self.prompt0 = len(kw["token_ids"])
                     return LLMResponse("work", "print(1)", self.prompt0, 2, 0, 1.0, (1, 2))
                 if self.n == 2:
-                    _t.sleep(0.15)
+                    release_tta_call2.wait(5.0)
                     return LLMResponse("late", None, len(kw["token_ids"]), 2, 0, 150.0, (1, 2))
                 raise RuntimeError("later sibling abort")
 
         tta_llm = TimeoutThenAbortLLM()
-        with pytest.raises(ForkExecutionError) as exc_tta:
-            run_independent_full_task(
-                pool, task, h_pair, tok, tta_llm, experiment_prefix="r20_tta", step_timeout_s=0.04,
-            )
-        pr_tta = exc_tta.value.partial_receipt
-        assert pr_tta.has_unknown_usage is True
-        assert pr_tta.completed_prompt_tokens_incurred == tta_llm.prompt0 > 0
-        assert pr_tta.completed_completion_tokens_incurred == 2
-        pool.drain_outstanding_callbacks(2.0)
+        try:
+            with pytest.raises(ForkExecutionError) as exc_tta:
+                run_independent_full_task(
+                    pool, task, h_pair, tok, tta_llm, experiment_prefix="r20_tta", step_timeout_s=0.04,
+                )
+            pr_tta = exc_tta.value.partial_receipt
+            assert pr_tta.has_unknown_usage is True
+            assert pr_tta.completed_prompt_tokens_incurred == tta_llm.prompt0 > 0
+            assert pr_tta.completed_completion_tokens_incurred == 2
+        finally:
+            release_tta_call2.set()
+            pool.drain_outstanding_callbacks(2.0)
 
         # S1-R21 M5 regressions:
         #   a) Over-context prompt_token_counts (> admissible_prompt_tokens) under unchanged frozen roster -> inconclusive!
@@ -1698,3 +1704,32 @@ def test_s1_r9_roster_hash_step_status_replay_completion_tokens_and_late_branch_
             ind32, dataclasses.replace(frk32, traces={**frk32.traces, "C3": _c3_del39}), expected_roster=ro_r32
         )
         assert _rep39_c3.verdict == "inconclusive" and _rep39_c3.mismatches == ()
+
+        # S1-R40 M5 closure regressions:
+        #   a) Both-sides list prompt_token_counts MUST NEVER certify 'equivalent' -> clean 'inconclusive';
+        #   b) Unhashable terminal counts, None/huge timing, None llm_calls_attributed, missing traces,
+        #      and dropped-element trajectories return clean 'inconclusive' with empty mismatches (0 raises)!
+        _i40_l = dataclasses.replace(ind38, traces={**ind38.traces, "B38": dataclasses.replace(ind38.traces["B38"], prompt_token_counts=list(ind38.traces["B38"].prompt_token_counts))})
+        _f40_l = dataclasses.replace(frk38, traces={**frk38.traces, "B38": dataclasses.replace(_b38, prompt_token_counts=list(_b38.prompt_token_counts))})
+        _rep40_l = verify_fork_equivalence(_i40_l, _f40_l, expected_roster=ro_2step38)
+        assert _rep40_l.verdict == "inconclusive" and _rep40_l.mismatches == ()
+        for _kw40 in (
+            dict(terminal_prompt_token_count=[]),
+            dict(terminal_summarizer_overflow_input_tokens=[]),
+            dict(prompt_token_counts=None),
+            dict(prompt_token_counts=_b38.prompt_token_counts[1:]),
+            dict(completion_token_counts=_b38.completion_token_counts[:-1]),
+            dict(actions=None),
+            dict(actions=()),
+            dict(step_statuses=None),
+            dict(llm_calls_attributed=None),
+            dict(fork_replay_ms=None),
+            dict(eval_result=dataclasses.replace(_b38.eval_result, timing=None)),
+            dict(eval_result=dataclasses.replace(_b38.eval_result, timing=dataclasses.replace(_b38.eval_result.timing, controller_wall_ms=10**5000))),
+        ):
+            _f40_m = dataclasses.replace(frk38, traces={**frk38.traces, "B38": dataclasses.replace(_b38, **_kw40)})
+            _rep40_m = verify_fork_equivalence(ind38, _f40_m, expected_roster=ro_2step38)
+            assert _rep40_m.verdict == "inconclusive" and _rep40_m.mismatches == ()
+        _f40_tr = dataclasses.replace(frk38, traces={})
+        _rep40_tr = verify_fork_equivalence(ind38, _f40_tr, expected_roster=ro_2step38)
+        assert _rep40_tr.verdict == "inconclusive" and _rep40_tr.mismatches == ()

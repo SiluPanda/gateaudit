@@ -1453,3 +1453,50 @@ def test_s1_r9_runner_entropy_protected_challenge_phase2_auth_hex_and_full_censu
                 early_certificate=True, used_completion=False, globally_determined=False,
                 determined_among_survivors=False, used_statistical_elimination=True,
             )
+
+    # S1-R40 M7 closure regressions:
+    #   a) Dev-sized 9x4 cell_poll short final wave (17 cells / 2 waves / 6 tasks < N=9) MUST be rejected!
+    rec40_cp = run_sealed_cohort_policy(
+        "dev_r40_cp9", dev_9, 4, [0, 1, 2, 3], "A_same_oracle_deterministic", "fixed_cell_poll",
+        SimulatedServingBackend([(1, 0, 0, 0)] * 9, [(1, 0, 0, 0)] * 9, cm),
+        harness_roster_sha256=ROSTER_SHA, b_cells=16, audit_seed_provider=lambda _: 79,
+    )
+    with pytest.raises(ValueError, match="short final wave"):
+        replace(
+            rec40_cp,
+            paid_cells=17, paid_tasks=6, paid_waves=2, max_executed_batch=16,
+            early_certificate=True, used_completion=False, globally_determined=False,
+            determined_among_survivors=False, used_statistical_elimination=True,
+        )
+    #   b) 2D HNF lattice parity check rejects impossible odd cell count (19001) across 1,000 even-sized waves!
+    rec40_rp5 = run_sealed_cohort_policy(
+        "dev_r40_rp5", dev_9, 5, [0, 1, 2, 3, 4], "A_same_oracle_deterministic", "fixed_row_poll",
+        SimulatedServingBackend([(1, 0, 0, 0, 0)] * 9, [(1, 0, 0, 0, 0)] * 9, cm),
+        harness_roster_sha256=ROSTER_SHA, b_cells=20, audit_seed_provider=lambda _: 1,
+    )
+    with pytest.raises(ValueError, match="wave/task/survivor partition"):
+        replace(
+            rec40_rp5,
+            n_tasks=5253, n_families=1751, paid_tasks=5250, paid_cells=19001, paid_waves=1000, max_executed_batch=20,
+            globally_determined=True, determined_among_survivors=True,
+            used_completion=False, used_statistical_elimination=False, early_certificate=False,
+        )
+    #   c) Post-256-step exact rational statistical-elimination wealth floor rejects impossible 258-draw latch!
+    from math import prod as _prod40
+    _n40, _u40, _e40 = 168, 258, Fr(1, 2)
+    _f40 = lambda t: (Fr(1) - _e40) + _e40 * Fr(2 * _n40 - t + 1, max(1, _n40 - t))
+    _bnd40 = _prod40(_f40(t) for t in range(1, _u40 + 1))
+    _pk40 = _prod40(_f40(t) for t in range(1, 257)) * max(_f40(257), _f40(258)) ** 2
+    _d40 = Fr(1) / ((_bnd40 + _pk40) / 2)
+    rec40_w = run_sealed_cohort_policy(
+        "dev_r40_w258", dev_168, 2, [0, 1], "A_same_oracle_deterministic", "fixed_cell_poll",
+        SimulatedServingBackend([(1, 0)] * 168, [(1, 0)] * 168, cm),
+        harness_roster_sha256=ROSTER_SHA, b_cells=1, delta=_d40, eta=_e40, audit_seed_provider=lambda _: 40,
+    )
+    with pytest.raises(ValueError, match="statistical elimination"):
+        replace(
+            rec40_w,
+            paid_cells=_u40, paid_tasks=_n40, paid_waves=_u40, max_executed_batch=1,
+            early_certificate=True, used_completion=False, globally_determined=False,
+            determined_among_survivors=False, used_statistical_elimination=True,
+        )

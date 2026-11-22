@@ -32,6 +32,7 @@ import json
 import math
 import random
 import re
+import sys
 from types import MappingProxyType
 from typing import Any, Dict, FrozenSet, List, Mapping, Optional, Sequence, Tuple, Union
 
@@ -1626,14 +1627,24 @@ class HypothesisHResult:
                 raise ValueError("relative_regret_reduction_exact must be None or Fraction.")
             if self.relative_regret_reduction_exact > Fr(1):
                 raise ValueError("Contradictory HypothesisHResult: relative_regret_reduction cannot exceed 1.")
-            if not _float_matches_exact(self.relative_regret_reduction, self.relative_regret_reduction_exact):
+            _rel_ex = self.relative_regret_reduction_exact
+            _rel_clamped = abs(_rel_ex) > Fr(sys.float_info.max)
+            if _rel_clamped:
+                _exp_rel_disp = -sys.float_info.max if _rel_ex < 0 else sys.float_info.max
+                if (
+                    type(self.relative_regret_reduction) is bool
+                    or not isinstance(self.relative_regret_reduction, (int, float))
+                    or float(self.relative_regret_reduction) != _exp_rel_disp
+                ):
+                    raise ValueError("Contradictory HypothesisHResult clamped display vs exact relative_regret_reduction.")
+            elif not _float_matches_exact(self.relative_regret_reduction, _rel_ex):
                 raise ValueError("Contradictory HypothesisHResult float vs exact relative_regret_reduction.")
             if n_f > 0.0:
-                # Reconcile down to ALL positive float64 values (including subnormals, zero fixed abs_tol!)
+                # Reconcile down to ALL positive float64 values in exact Fraction arithmetic (zero float overflow!)
                 obs_rel = Fr(n_f - p_f) / Fr(n_f)
-                ulp_rel = 4.0 * ((math.ulp(p_f) + math.ulp(n_f)) / n_f)
-                rel_bound = max(1e-6 * max(1.0, abs(float(self.relative_regret_reduction_exact))), ulp_rel)
-                if abs(obs_rel - self.relative_regret_reduction_exact) > Fr(rel_bound):
+                ulp_rel = (Fr(4) * (Fr(math.ulp(p_f)) + Fr(math.ulp(n_f)))) / Fr(n_f)
+                rel_bound = max(Fr(1, 1_000_000) * max(Fr(1), abs(_rel_ex)), ulp_rel)
+                if abs(obs_rel - _rel_ex) > rel_bound:
                     raise ValueError("Contradictory HypothesisHResult regrets vs relative_regret_reduction_exact.")
 
         exact_reg_fields = (
@@ -1797,7 +1808,15 @@ def _evaluate_hypothesis_H_impl(
         regret_diff_ci_low_ms=_fr_to_float_checked(ci_lo_fr, "regret_diff_ci_low_ms"),
         regret_diff_ci_high_ms=_fr_to_float_checked(ci_hi_fr, "regret_diff_ci_high_ms"),
         regret_diff_ci_high_exact=ci_hi_fr,
-        relative_regret_reduction=float(rel_red_fr) if rel_red_fr is not None else None,
+        relative_regret_reduction=(
+            (
+                (-sys.float_info.max if rel_red_fr < 0 else sys.float_info.max)
+                if abs(rel_red_fr) > Fr(sys.float_info.max)
+                else float(rel_red_fr)
+            )
+            if rel_red_fr is not None
+            else None
+        ),
         relative_regret_reduction_exact=rel_red_fr,
         min_relative_reduction=float(min_rel_fr),
         min_relative_reduction_exact=min_rel_fr,
