@@ -1132,7 +1132,7 @@ def test_s1_r9_roster_hash_step_status_replay_completion_tokens_and_late_branch_
         # S1-R26 M5 regression: line-trace preemption right BEFORE dispatch (`tuple(map(operator.call, ...))`)
         # MUST NOT invoke llm.generate_from_token_ids after timeout/cancel_active returns!
         import threading as _thr
-        for pause_substr in ("dispatch_slots[:] =", "if cb_cancelled_box[0]:", "call_results = tuple("):
+        for pause_substr in ("dispatch_slots[:] =", "if cb_cancelled_box[0] or cur_clock()", "call_results = tuple("):
             arrived_e = _thr.Event()
             cancel_done_e = _thr.Event()
             received_e = _thr.Event()
@@ -1255,3 +1255,49 @@ def test_s1_r9_roster_hash_step_status_replay_completion_tokens_and_late_branch_
             i_2c3.traces["C3_high"].terminal_summarizer_overflow_input_tokens
             == f_2c3.traces["C3_high"].terminal_summarizer_overflow_input_tokens
         )
+
+        # S1-R28 M5 regression: controller paused INSIDE timeout branch BEFORE close_gate() MUST STILL
+        # prevent any late LLM dispatch via the shared monotonic deadline inside step_cb's pure-C gate!
+        tb_lns = [ap_s + i for i, ln in enumerate(ap_l) if "if on_callback_timeout is not None:" in ln]
+        assert len(tb_lns) >= 2
+        dec_ln = tb_lns[1]
+        at_d28 = _thr.Event()
+        dec28 = _thr.Event()
+        gen_c28 = [0]
+
+        class _DecGateLLM:
+            def cancel_active(self):
+                pass
+            def generate_from_token_ids(self, **kw):
+                gen_c28[0] += 1
+                return LLMResponse("done", None, len(kw["token_ids"]), 1, 0, 0.0, (1,))
+
+        def _dec_trace(frame, event, arg):
+            if event != "line":
+                return _dec_trace
+            if frame.f_code.co_name == "step_cb" and frame.f_lineno == disp_ln:
+                at_d28.set()
+                dec28.wait(2.0)
+            elif frame.f_code.co_name == "run_interactive_session" and frame.f_lineno == dec_ln:
+                if at_d28.is_set():
+                    dec28.set()
+                    _t.sleep(0.04)
+            return _dec_trace
+
+        _thr.settrace(_dec_trace)
+        old_tr28 = _sys.gettrace()
+        _sys.settrace(_dec_trace)
+        try:
+            r_dg28 = run_forked_full_task(
+                pool, task, h_pair, tok, _DecGateLLM(),
+                experiment_prefix="r28_dec_gate", step_timeout_s=0.08, task_timeout_s=3.0,
+            )
+        finally:
+            _sys.settrace(old_tr28)
+            _thr.settrace(None)
+            dec28.set()
+        pool.drain_outstanding_callbacks(2.0)
+        assert at_d28.is_set() and dec28.is_set()
+        assert gen_c28[0] == 0 and r_dg28.total_llm_calls_issued == 0
+        # Also verify _hash_tokens handles arbitrarily large (>4300-digit) token IDs cleanly!
+        assert _fk_mod2._hash_tokens((10**5000,)) != _fk_mod2._hash_tokens((10**5000 + 1,))

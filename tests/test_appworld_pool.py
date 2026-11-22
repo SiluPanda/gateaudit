@@ -774,3 +774,45 @@ def test_m3_3_m3_4_m3_7_parallel_isolation_timeout_error_accounting_and_transcri
             else:
                 # Calling random.random() itself mutates RNG state, so r_c also cleanly downgrades!
                 assert r_c[0].digest_kind == LOCAL_DB_ONLY_DIGEST_VERSION
+
+    # S1-R28 M3 regressions:
+    #   a) TEMP table shadowing `main.kv_store` MUST NOT mask distinct `main.kv_store` values!
+    #   b) `PRAGMA defer_foreign_keys=1` outside explicit BEGIN MUST distinguish digests AND remain 1 after hashing!
+    with tempfile.TemporaryDirectory() as td_r28:
+        tp28 = pathlib.Path(td_r28)
+        w_sh4 = LocalSQLiteWorld("dev_fam_000_1", "r28_sh4", tp28 / "f", tp28 / "w")
+        w_sh4.conn.execute("UPDATE main.kv_store SET value='4' WHERE key='status'"); w_sh4.conn.commit()
+        w_sh4.conn.execute("CREATE TEMP TABLE kv_store(key TEXT, value TEXT)")
+        d_sh4, k_sh4 = w_sh4.state_digest_with_kind()
+        w_sh4.close()
+        w_sh9 = LocalSQLiteWorld("dev_fam_000_1", "r28_sh9", tp28 / "f", tp28 / "w")
+        w_sh9.conn.execute("UPDATE main.kv_store SET value='9' WHERE key='status'"); w_sh9.conn.commit()
+        w_sh9.conn.execute("CREATE TEMP TABLE kv_store(key TEXT, value TEXT)")
+        d_sh9, k_sh9 = w_sh9.state_digest_with_kind()
+        w_sh9.close()
+        assert k_sh4 == k_sh9 == LOCAL_STATE_DIGEST_VERSION and d_sh4 != d_sh9
+
+        w_df0 = LocalSQLiteWorld("dev_fam_000_1", "r28_df0", tp28 / "f", tp28 / "w")
+        w_df0.conn.execute("PRAGMA foreign_keys=ON")
+        w_df0.conn.execute("PRAGMA defer_foreign_keys=0")
+        d_df0, k_df0 = w_df0.state_digest_with_kind()
+        w_df0.close()
+        w_df1 = LocalSQLiteWorld("dev_fam_000_1", "r28_df1", tp28 / "f", tp28 / "w")
+        w_df1.conn.execute("PRAGMA foreign_keys=ON")
+        w_df1.conn.execute("PRAGMA defer_foreign_keys=1")
+        d_df1, k_df1 = w_df1.state_digest_with_kind()
+        after_df1 = w_df1.conn.execute("PRAGMA defer_foreign_keys").fetchone()[0]
+        w_df1.close()
+        assert k_df0 == k_df1 == LOCAL_STATE_DIGEST_VERSION and d_df0 != d_df1 and after_df1 == 1
+
+    #   c) Deep nested container mutation inside loaded module/class/function/property.__doc__ MUST downgrade & respawn!
+    with IsolatedAppWorldPool(num_workers=1, backend="local_sqlite") as p_r28:
+        r_prop, _ = p_r28.run_episodes_parallel([
+            ("dev_fam_000_1", "r28_prop", ["api_set.__func__.__globals__['TaskDescriptor'].is_protected_test.__doc__ = 'R28'"]),
+        ])
+        assert r_prop[0].status == "ok" and r_prop[0].digest_kind == LOCAL_DB_ONLY_DIGEST_VERSION
+        r_prop2, _ = p_r28.run_episodes_parallel([
+            ("dev_fam_000_1", "r28_prop2", ["assert api_set.__func__.__globals__['TaskDescriptor'].is_protected_test.__doc__ != 'R28'"]),
+        ])
+        assert r_prop2[0].status == "ok" and r_prop2[0].worker_pid != r_prop[0].worker_pid
+        assert r_prop2[0].digest_kind == LOCAL_STATE_DIGEST_VERSION

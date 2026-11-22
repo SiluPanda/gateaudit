@@ -501,6 +501,27 @@ class FixedBudgetResult:
                     f"Budget violation: effective_budget_cells={self.effective_budget_cells} != "
                     f"min(requested={self.requested_budget_cells}, N*M={self.n_tasks * m_cur})."
                 )
+        # Universal full-census binary mean check across ALL THREE implemented fixed-budget comparators
+        # (UCB-E, PULSE-ext, Native-PULSE-adapted): at full census (paid_cells == N * M), every arm has
+        # observed all N binary tasks, so every score in estimated_scores MUST equal exact k / N!
+        if (
+            self.method in ("UCB-E", "PULSE-ext", "Native-PULSE-adapted")
+            and eff_n_tasks is not None
+            and self.paid_cells == eff_n_tasks * m_cur
+        ):
+            for s in scores_f:
+                try:
+                    k_s = round(s * eff_n_tasks)
+                    grid_s = k_s / eff_n_tasks
+                except OverflowError as exc:
+                    raise ValueError(
+                        f"Overflow verifying {self.method} census grid for n_tasks={eff_n_tasks!r}."
+                    ) from exc
+                if not (0 <= k_s <= eff_n_tasks) or s != grid_s:
+                    raise ValueError(
+                        f"Contradictory full-census {self.method} FixedBudgetResult: score {s!r} is not an exact "
+                        f"binary mean k/{eff_n_tasks} ({grid_s!r})."
+                    )
         if self.method == "UCB-E":
             if self.zero_denom_fallbacks != 0:
                 raise ValueError(
@@ -513,21 +534,22 @@ class FixedBudgetResult:
                 raise ValueError(
                     f"Contradictory UCB-E FixedBudgetResult: empirical scores must lie in [0, 1], got {scores_f!r}."
                 )
-            if self.paid_tasks == 1 and any(s not in (0.0, 1.0) for s in scores_f):
+            # UCB-E pulls unpulled arms round-robin first, so no arm can exceed 1 + max(0, paid_cells - M) pulls
+            # (nor paid_tasks). Every empirical score must be an exact binary mean k/d with 1 <= d <= n_max_ucbe (or 0.0).
+            n_max_ucbe = min(self.paid_tasks, 1 + max(0, self.paid_cells - m_cur))
+            if n_max_ucbe == 1 and any(s not in (0.0, 1.0) for s in scores_f):
                 raise ValueError(
-                    f"Contradictory UCB-E FixedBudgetResult: with paid_tasks=1, empirical binary means must be 0.0 or 1.0, got {scores_f!r}."
+                    f"Contradictory UCB-E FixedBudgetResult: with max per-arm pulls=1 (paid_cells={self.paid_cells}, "
+                    f"M={m_cur}, paid_tasks={self.paid_tasks}), empirical binary means must be 0.0 or 1.0, got {scores_f!r}."
                 )
-            if eff_n_tasks is not None and self.paid_cells == eff_n_tasks * m_cur:
+            if 1 < n_max_ucbe <= 32:
                 for s in scores_f:
-                    try:
-                        k_s = round(s * eff_n_tasks)
-                        grid_s = k_s / eff_n_tasks
-                    except OverflowError as exc:
-                        raise ValueError(f"Overflow verifying UCB-E census grid for n_tasks={eff_n_tasks!r}.") from exc
-                    if not (0 <= k_s <= eff_n_tasks) or s != grid_s:
+                    if s != 0.0 and not any(
+                        0 <= round(s * d) <= d and s == round(s * d) / d for d in range(1, n_max_ucbe + 1)
+                    ):
                         raise ValueError(
-                            f"Contradictory full-census UCB-E FixedBudgetResult: score {s!r} is not an exact binary "
-                            f"mean k/{eff_n_tasks} ({grid_s!r})."
+                            f"Contradictory UCB-E FixedBudgetResult: score {s!r} cannot be an exact empirical "
+                            f"binary mean k/d for any 1 <= d <= {n_max_ucbe}."
                         )
             exp_waves = (self.paid_cells + self.max_executed_batch - 1) // self.max_executed_batch
             if self.paid_waves != exp_waves:

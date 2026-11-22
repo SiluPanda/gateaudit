@@ -266,11 +266,11 @@ class TaskExecutionSummary:
 
 
 def _hash_tokens(token_ids: Tuple[int, ...]) -> str:
-    """Unambiguous variable-width token-ID digest supporting arbitrary nonnegative Python ints."""
+    """Unambiguous variable-width token-ID digest supporting arbitrary nonnegative Python ints (even >4300 digits)."""
     h = hashlib.sha256(b"tok_v2:")
     h.update(f"{len(token_ids)}:".encode("ascii"))
     for tid in token_ids:
-        s = str(tid).encode("ascii")
+        s = hex(tid).encode("ascii")
         h.update(f"{len(s)}:".encode("ascii"))
         h.update(s)
         h.update(b",")
@@ -483,18 +483,26 @@ def _run_subgroup_tree(
     term_meta_by_name: Dict[str, Tuple[str, str, int, Optional[int]]] = {}
     cb_cancelled = threading.Event()
     cb_cancelled_box: List[bool] = [False]
+    turn_deadline_box: List[float] = [math.inf]
+    clock_fn_box: List[Callable[[], float]] = [time.perf_counter]
     dispatch_slots: List[Tuple[Callable[[], Any], ...]] = []
 
+    def _arm_turn_deadline(deadline_ts: float, clock_fn: Callable[[], float]) -> None:
+        if not cb_cancelled_box[0]:
+            clock_fn_box[0] = clock_fn
+            turn_deadline_box[0] = deadline_ts
+
     def _cancel_dispatch_gate() -> None:
-        # Dekker/Peterson cancellation barrier paired with step_cb's atomic C dispatch loop:
-        #   _cancel_dispatch_gate: (T1) cb_cancelled_box[0] = True  ->  (T2) dispatch_slots.clear()
-        #   step_cb:               (S1) dispatch_slots[:] = [pack]  ->  (S2) check cb_cancelled_box[0]
-        #                          ->   (S3) tuple(map(operator.call, itertools.chain.from_iterable(dispatch_slots)))
-        # Under CPython's GIL, (T1 < T2) and (S1 < S2 < S3) guarantee that once _cancel_dispatch_gate()
-        # completes, S3 can NEVER observe dispatch_pack (even under arbitrary line/opcode preemption!),
-        # and inside S3 the transition from reading dispatch_slots to accounting + entering
-        # llm.generate_from_token_ids executes uninterrupted in C with zero Python bytecode boundaries.
+        # Shared-deadline + Dekker/Peterson cancellation barrier paired with step_cb's pure-C dispatch loop:
+        #   - Controller enforces `clock() >= turn_deadline` BEFORE entering the timeout branch AND calls
+        #     _cancel_dispatch_gate() synchronously.
+        #   - step_cb checks BOTH `dispatch_slots` AND `turn_deadline > clock()` inside ONE uninterrupted
+        #     C `tuple(map(operator.call, chain.from_iterable(map(itemgetter(0), zip(dispatch_slots, takewhile(...))))))`
+        #     sequence right before accounting + entering llm.generate_from_token_ids!
+        # By clock monotonicity (t_enter < turn_deadline <= t_timeout_decision), NO generation can start
+        # after the controller decides timeout even if paused between timeout decision and close_gate()!
         cb_cancelled_box[0] = True
+        turn_deadline_box[0] = -math.inf
         cb_cancelled.set()
         dispatch_slots.clear()
 
@@ -639,13 +647,28 @@ def _run_subgroup_tree(
             functools.partial(group_prompt_counts.append, prompt_len),
             functools.partial(gen_fn, **gen_kwargs),
         )
-        # (S1) Arm dispatch slot, then (S2) check cancellation barrier, then (S3) execute C-atomic dispatch.
+        # (S1) Arm dispatch slot, (S2) check cancellation & shared turn deadline, then (S3) execute
+        # pure-C atomic (dispatch_slots non-empty AND turn_deadline > clock()) + accounting + gen_fn!
+        cur_deadline = turn_deadline_box[0]
+        cur_clock = clock_fn_box[0]
         dispatch_slots[:] = [dispatch_pack]
-        if cb_cancelled_box[0]:
+        if cb_cancelled_box[0] or cur_clock() >= cur_deadline:
             dispatch_slots.clear()
             return None
         try:
-            call_results = tuple(map(operator.call, itertools.chain.from_iterable(dispatch_slots)))
+            gate_stream = itertools.chain.from_iterable(
+                map(
+                    operator.itemgetter(0),
+                    zip(
+                        dispatch_slots,
+                        itertools.takewhile(
+                            functools.partial(operator.gt, cur_deadline),
+                            map(operator.call, (cur_clock,)),
+                        ),
+                    ),
+                )
+            )
+            call_results = tuple(map(operator.call, gate_stream))
             dispatch_slots.clear()
             if not call_results:
                 return None
@@ -716,8 +739,9 @@ def _run_subgroup_tree(
         if callable(cancel_fn):
             cancel_fn()
 
-    # Expose O(1) non-blocking gate closure so IsolatedAppWorldPool can close the dispatch gate
-    # SYNCHRONOUSLY on the controller thread the instant timeout is decided (before spawning cancel_thr)!
+    # Expose O(1) non-blocking hooks so IsolatedAppWorldPool can arm the shared turn deadline before
+    # callback launch and close the dispatch gate synchronously on timeout (before spawning cancel_thr)!
+    setattr(_on_cb_timeout, "arm_turn_deadline", _arm_turn_deadline)
     setattr(_on_cb_timeout, "close_gate", _cancel_dispatch_gate)
 
     session_kwargs: Dict[str, Any] = {

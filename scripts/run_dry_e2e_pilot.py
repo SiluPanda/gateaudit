@@ -114,7 +114,7 @@ def main() -> int:
         step_markers = prompt.count("STEP_DONE_")
         if step_markers < 13 and "[OBSERVATION_MASKED" not in prompt and "[WORKING_MEMORY_SUMMARY]" not in prompt:
             # ~1,360 mock tokens per turn: C2 masks after turn 6, C1 slides after turn 12,
-            # and C3 hits its 16,384-token compaction trigger by turn 13!
+            # and C3 hits its 8,192-token compaction trigger (16,384-token input cap) well before turn 13!
             return f"Step {step_markers + 1}", f"print('STEP_DONE_{step_markers + 1} ' + 'w ' * 1350)"
         return "Done", f"api_set('status', 'done:{dev_tasks[0].task_id}')"
 

@@ -1940,16 +1940,23 @@ class HypothesisXResult:
         ):
             raise ValueError("HypothesisXResult.cohort_family_digests must map cohort_ids to strict 64-hex SHA-256 digests.")
         if self.family_disjointness_verified:
-            if set(self.cohort_family_digests.keys()) != x_all_cids:
+            if (
+                set(self.cohort_family_digests.keys()) != x_all_cids
+                or len(set(self.cohort_family_digests.values())) != len(x_all_cids)
+            ):
                 raise ValueError("Contradictory HypothesisXResult family_disjointness_verified vs cohort_family_digests.")
         else:
-            if set(self.cohort_family_digests.keys()) not in (
-                set(),
-                set(self.row_wins_cohort_ids),
-                set(self.atom_wins_cohort_ids),
+            if (
+                set(self.cohort_family_digests.keys())
+                not in (
+                    set(),
+                    set(self.row_wins_cohort_ids),
+                    set(self.atom_wins_cohort_ids),
+                )
+                or len(set(self.cohort_family_digests.values())) != len(self.cohort_family_digests)
             ):
                 raise ValueError(
-                    "Contradictory HypothesisXResult: unverified cohort_family_digests must be empty or match one verified side only."
+                    "Contradictory HypothesisXResult: unverified cohort_family_digests must be empty or match one verified disjoint side only."
                 )
         if not (
             isinstance(self.row_side_rel_saving_exact, Fr)

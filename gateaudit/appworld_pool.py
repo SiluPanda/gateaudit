@@ -23,7 +23,9 @@ Design invariants (matching official AppWorld parallelization rules & GateAudit 
 """
 from __future__ import annotations
 
+import array
 import builtins
+import collections
 from dataclasses import dataclass
 import hashlib
 import json
@@ -173,13 +175,197 @@ def _snapshot_monitored_modules_and_classes(
     return tuple(mod_snaps), tuple(cls_snaps), tuple(fn_snaps)
 
 
-def _capture_process_globals_baseline(*, include_main: bool = False) -> Tuple[Any, ...]:
+def _deep_process_globals_digest(
+    *,
+    include_main: bool,
+    ignore_obj_ids: frozenset[int] = frozenset(),
+) -> str:
+    """
+    Deep structural digest of monitored loaded modules in sys.modules (up to depth 32), covering
+    nested containers (dict/dict-subclasses, list, tuple, deque, set, frozenset, bytearray, array),
+    classes & nested classes, function/method/property/descriptor metadata & closures, and custom
+    instance __dict__ / __slots__ with exact type-name tags (distinguishing int(0) vs bool(False)).
+    """
+    h = hashlib.blake2b(digest_size=24)
+    seen: Dict[int, int] = {}
+    lsw_cls = globals().get("LocalSQLiteWorld")
+    mnames = sorted(sys.modules.keys())
+    for mname in mnames:
+        mod = sys.modules.get(mname)
+        if not isinstance(mod, types.ModuleType) or not _should_monitor_module(mname, include_main=include_main):
+            continue
+        h.update(b"\x00M")
+        h.update(mname.encode("utf-8", "surrogatepass"))
+        stack: List[Tuple[Any, int]] = [(mod, 0)]
+        while stack:
+            obj, depth = stack.pop()
+            if isinstance(obj, types.ModuleType) and obj is not mod:
+                h.update(b"m")
+                h.update(str(getattr(obj, "__name__", "")).encode("utf-8", "surrogatepass"))
+                continue
+            oid = id(obj)
+            if oid in ignore_obj_ids:
+                h.update(b"X")
+                continue
+            prev_ref = seen.get(oid)
+            if prev_ref is not None:
+                h.update(b"R")
+                h.update(prev_ref.to_bytes(4, "little", signed=False))
+                continue
+            seen[oid] = len(seen)
+            t = type(obj)
+            h.update(b"T")
+            h.update(t.__qualname__.encode("utf-8", "surrogatepass"))
+            if obj is None:
+                h.update(b"N")
+            elif t is bool:
+                h.update(b"B1" if obj else b"B0")
+            elif t is int:
+                blen = max(1, (obj.bit_length() + 8) // 8)
+                h.update(b"I")
+                h.update(blen.to_bytes(4, "little"))
+                h.update(obj.to_bytes(blen, "little", signed=True))
+            elif t is float:
+                h.update(b"F")
+                h.update(struct.pack(">d", obj))
+            elif t is str:
+                eb = obj.encode("utf-8", "surrogatepass")
+                h.update(b"S")
+                h.update(len(eb).to_bytes(4, "little"))
+                h.update(eb)
+            elif t is bytes:
+                h.update(b"Y")
+                h.update(len(obj).to_bytes(4, "little"))
+                h.update(obj)
+            elif t is bytearray:
+                b_obj = bytes(obj)
+                h.update(b"A")
+                h.update(len(b_obj).to_bytes(4, "little"))
+                h.update(b_obj)
+            elif isinstance(obj, array.array):
+                b_arr = obj.tobytes()
+                h.update(b"a")
+                h.update(obj.typecode.encode("ascii"))
+                h.update(len(b_arr).to_bytes(4, "little"))
+                h.update(b_arr)
+            elif lsw_cls is not None and isinstance(obj, lsw_cls):
+                h.update(b"W")
+            elif isinstance(obj, (sqlite3.Connection, sqlite3.Cursor)):
+                h.update(b"Q")
+            elif depth >= 32:
+                h.update(b"D")
+            elif isinstance(obj, types.ModuleType):
+                if obj is not mod:
+                    h.update(b"m")
+                    h.update(str(getattr(obj, "__name__", "")).encode("utf-8", "surrogatepass"))
+                    continue
+                md = obj.__dict__
+                for k, v in md.items():
+                    if mname == "builtins" and k == "_":
+                        continue
+                    if mname == __name__ and k in ("_PROCESS_ACTIVE_WORLD", "_PROCESS_OUTSTANDING_CALLBACKS"):
+                        continue
+                    if mname == "linecache" and k == "cache":
+                        continue
+                    if mname == "re" and k in ("_cache", "_cache2"):
+                        continue
+                    if mname == "threading" and k in ("_active", "_limbo", "_dangling"):
+                        continue
+                    if mname == "multiprocessing.process" and k == "_children":
+                        continue
+                    if mname == "multiprocessing.util" and k in ("_finalizer_registry", "_finalizer_counter"):
+                        continue
+                    if mname == "multiprocessing.queues" and k == "_sentinel":
+                        continue
+                    stack.append((v, depth + 1))
+                    stack.append((k, depth + 1))
+            elif isinstance(obj, type):
+                h.update(b"C")
+                for k, v in obj.__dict__.items():
+                    if k in ("__weakref__", "__dict__"):
+                        continue
+                    stack.append((v, depth + 1))
+                    stack.append((k, depth + 1))
+            elif isinstance(obj, dict):
+                h.update(b"d")
+                h.update(len(obj).to_bytes(4, "little"))
+                for k, v in obj.items():
+                    stack.append((v, depth + 1))
+                    stack.append((k, depth + 1))
+            elif t is list or t is tuple or isinstance(obj, collections.deque):
+                h.update(b"l")
+                h.update(len(obj).to_bytes(4, "little"))
+                for item in obj:
+                    stack.append((item, depth + 1))
+            elif t is set or t is frozenset:
+                h.update(b"s")
+                h.update(len(obj).to_bytes(4, "little"))
+                try:
+                    ordered_s = sorted(obj, key=lambda x: (type(x).__qualname__, repr(x)))
+                except Exception:
+                    ordered_s = list(obj)
+                for item in ordered_s:
+                    stack.append((item, depth + 1))
+            elif isinstance(obj, types.FunctionType):
+                h.update(b"f")
+                h.update(id(obj.__code__).to_bytes(8, "little", signed=False))
+                stack.append((obj.__dict__, depth + 1))
+                stack.append((obj.__doc__, depth + 1))
+                stack.append((obj.__defaults__, depth + 1))
+                stack.append((obj.__kwdefaults__, depth + 1))
+                stack.append((obj.__annotations__, depth + 1))
+                stack.append((obj.__closure__, depth + 1))
+                stack.append((obj.__name__, depth + 1))
+                stack.append((obj.__qualname__, depth + 1))
+            elif isinstance(obj, types.CellType):
+                h.update(b"c")
+                try:
+                    stack.append((obj.cell_contents, depth + 1))
+                except ValueError:
+                    h.update(b"E")
+            elif isinstance(obj, (staticmethod, classmethod)):
+                h.update(b"g")
+                stack.append((obj.__func__, depth + 1))
+            elif isinstance(obj, property):
+                h.update(b"p")
+                stack.append((obj.__doc__, depth + 1))
+                stack.append((obj.fget, depth + 1))
+                stack.append((obj.fset, depth + 1))
+                stack.append((obj.fdel, depth + 1))
+            else:
+                obj_d = getattr(obj, "__dict__", None)
+                if isinstance(obj_d, dict):
+                    stack.append((obj_d, depth + 1))
+                for cls_m in t.__mro__:
+                    sl = cls_m.__dict__.get("__slots__")
+                    if not sl:
+                        continue
+                    sl_names = (sl,) if isinstance(sl, str) else sl
+                    for sname in sl_names:
+                        if sname in ("__dict__", "__weakref__"):
+                            continue
+                        try:
+                            sval = object.__getattribute__(obj, sname)
+                        except AttributeError:
+                            h.update(b"U")
+                        else:
+                            stack.append((sval, depth + 1))
+                            stack.append((sname, depth + 1))
+    return h.hexdigest()
+
+
+def _capture_process_globals_baseline(
+    *,
+    include_main: bool = False,
+    ignore_obj_ids: frozenset[int] = frozenset(),
+) -> Tuple[Any, ...]:
     mod_dict = sys.modules[__name__].__dict__
     mod_snaps, cls_snaps, fn_snaps = _snapshot_monitored_modules_and_classes(include_main=include_main)
     try:
         cwd_snap = os.getcwd()
     except OSError:
         cwd_snap = ""
+    deep_dig = _deep_process_globals_digest(include_main=include_main, ignore_obj_ids=ignore_obj_ids)
     return (
         include_main,
         tuple((k, v) for k, v in builtins.__dict__.items() if k != "_"),
@@ -200,10 +386,15 @@ def _capture_process_globals_baseline(*, include_main: bool = False) -> Tuple[An
         tuple(warnings.filters),
         random.getstate(),
         (sys.getrecursionlimit(), sys.get_int_max_str_digits(), sys.getswitchinterval()),
+        deep_dig,
     )
 
 
-def _process_globals_drifted(baseline: Tuple[Any, ...]) -> bool:
+def _process_globals_drifted(
+    baseline: Tuple[Any, ...],
+    *,
+    ignore_obj_ids: frozenset[int] = frozenset(),
+) -> bool:
     (
         include_main,
         b_bl,
@@ -224,6 +415,7 @@ def _process_globals_drifted(baseline: Tuple[Any, ...]) -> bool:
         warn_bl,
         rng_bl,
         sys_limits_bl,
+        deep_dig_bl,
     ) = baseline
     mod_dict = sys.modules[__name__].__dict__
     if _dict_items_drifted(builtins.__dict__, b_bl, ignore_keys=frozenset({"_"})):
@@ -287,13 +479,20 @@ def _process_globals_drifted(baseline: Tuple[Any, ...]) -> bool:
         ):
             return True
         cur_kw = tuple(fn_obj.__kwdefaults__.items()) if isinstance(fn_obj.__kwdefaults__, dict) else fn_obj.__kwdefaults__
-        if cur_kw != orig_kwdefs:
+        if cur_kw != orig_kwdefs or (
+            isinstance(cur_kw, tuple)
+            and isinstance(orig_kwdefs, tuple)
+            and any(type(cv) is not type(bv) or cv is not bv for (_ck, cv), (_bk, bv) in zip(cur_kw, orig_kwdefs))
+        ):
             return True
         cur_ann = tuple(fn_obj.__annotations__.items()) if isinstance(fn_obj.__annotations__, dict) else ()
         if len(cur_ann) != len(orig_ann) or any(
             ck is not bk or cv is not bv for (ck, cv), (bk, bv) in zip(cur_ann, orig_ann)
         ):
             return True
+    # Deep structural object-graph check catches arbitrarily nested mutations inside modules/classes/functions/closures/properties!
+    if _deep_process_globals_digest(include_main=include_main, ignore_obj_ids=ignore_obj_ids) != deep_dig_bl:
+        return True
     return False
 
 
@@ -990,6 +1189,8 @@ class LocalSQLiteWorld:
         experiment_name: str,
         fixture_root: pathlib.Path,
         work_root: pathlib.Path,
+        *,
+        _globals_baseline: Optional[Tuple[Any, ...]] = None,
     ) -> None:
         # Initialize failure-safe defaults FIRST before any validation or I/O!
         self.closed = True
@@ -1058,8 +1259,12 @@ class LocalSQLiteWorld:
                 k: self.namespace[k]
                 for k in ("TASK_ID", "CLOCK", "api_set", "api_get", "api_touch_protected", "api_sleep")
             }
-            self._init_globals_baseline = _capture_process_globals_baseline(
-                include_main=(mp.current_process().name != "MainProcess")
+            self._init_globals_baseline = (
+                _globals_baseline
+                if _globals_baseline is not None
+                else _capture_process_globals_baseline(
+                    include_main=(mp.current_process().name != "MainProcess")
+                )
             )
             self._expected_self_attrs: frozenset[str] = frozenset(self.__dict__.keys()) | {
                 "_expected_self_attrs",
@@ -1147,61 +1352,77 @@ class LocalSQLiteWorld:
         """Return (sha256_digest, digest_kind); gracefully degrades to DB-only digest if opaque Python objects exist."""
         self._check_open()
         assert self.conn is not None
-        kv_rows = [
-            [self._canon_sql_val(v) for v in row]
-            for row in self.conn.execute("SELECT key, value FROM kv_store ORDER BY key").fetchall()
-        ]
-        prot_rows = [
-            [self._canon_sql_val(v) for v in row]
-            for row in self.conn.execute("SELECT key, value FROM protected_audit ORDER BY key").fetchall()
-        ]
-        schema_rows_raw = self.conn.execute(
-            "SELECT type, name, tbl_name, sql FROM sqlite_master ORDER BY type, name, tbl_name, sql"
-        ).fetchall()
-        temp_schema_rows_raw = self.conn.execute(
-            "SELECT type, name, tbl_name, sql FROM sqlite_temp_master ORDER BY type, name, tbl_name, sql"
-        ).fetchall()
-        schema_rows = [[self._canon_sql_val(v) for v in row] for row in schema_rows_raw]
-        temp_schema_rows = [[self._canon_sql_val(v) for v in row] for row in temp_schema_rows_raw]
-        sqlite_pragmas = [
-            int(self.conn.execute("PRAGMA foreign_keys").fetchone()[0]),
-            int(self.conn.execute("PRAGMA recursive_triggers").fetchone()[0]),
-            int(self.conn.execute("PRAGMA ignore_check_constraints").fetchone()[0]),
-            int(self.conn.execute("PRAGMA defer_foreign_keys").fetchone()[0]),
-            int(self.conn.execute("PRAGMA query_only").fetchone()[0]),
-            int(self.conn.execute("PRAGMA user_version").fetchone()[0]),
-            int(self.conn.execute("PRAGMA application_id").fetchone()[0]),
-            int(self.conn.execute("PRAGMA legacy_alter_table").fetchone()[0]),
-            int(self.conn.execute("PRAGMA trusted_schema").fetchone()[0]),
-            int(self.conn.execute("PRAGMA cell_size_check").fetchone()[0]),
-        ]
-        extra_tables: List[Any] = []
-        for scope_name, raw_rows in (("main", schema_rows_raw), ("temp", temp_schema_rows_raw)):
-            for obj_type, obj_name, _tbl_name, _sql in raw_rows:
-                if (
-                    obj_type == "table"
-                    and isinstance(obj_name, str)
-                    and (not obj_name.startswith("sqlite_") or obj_name == "sqlite_sequence" or obj_name.startswith("sqlite_stat"))
-                    and not (scope_name == "main" and obj_name in ("kv_store", "protected_audit"))
-                ):
-                    quoted_tbl = '"' + obj_name.replace('"', '""') + '"'
-                    tbl_rows = [
-                        [self._canon_sql_val(v) for v in r]
-                        for r in self.conn.execute(f"SELECT * FROM {scope_name}.{quoted_tbl}").fetchall()
-                    ]
-                    tbl_rows.sort()
-                    extra_tables.append([scope_name, [ord(ch) for ch in obj_name], tbl_rows])
-        db_list = [(str(r[1]), str(r[2])) for r in self.conn.execute("PRAGMA database_list").fetchall()]
-        resolved_db_path = os.path.realpath(str(self.db_path))
-        unexpected_attached_dbs = [
-            (db_nm, db_file)
-            for db_nm, db_file in db_list
-            if not (
-                (db_nm == "main" and os.path.realpath(db_file) == resolved_db_path)
-                or (db_nm == "temp" and db_file == "")
-            )
-        ]
+        # Sample in_transaction and defer_foreign_keys FIRST (BEFORE any SELECT statement!),
+        # because SQLite resets PRAGMA defer_foreign_keys=1 at the end of an implicit transaction
+        # outside explicit BEGIN; restore it in finally so state_digest_with_kind() is side-effect-free!
         in_tx = bool(self.conn.in_transaction)
+        defer_fk_val = int(self.conn.execute("PRAGMA defer_foreign_keys").fetchone()[0])
+        try:
+            # Always schema-qualify main.kv_store and main.protected_audit so a same-named TEMP table
+            # can NEVER shadow canonical main-DB rows!
+            kv_rows = [
+                [self._canon_sql_val(v) for v in row]
+                for row in self.conn.execute("SELECT key, value FROM main.kv_store ORDER BY key").fetchall()
+            ]
+            prot_rows = [
+                [self._canon_sql_val(v) for v in row]
+                for row in self.conn.execute("SELECT key, value FROM main.protected_audit ORDER BY key").fetchall()
+            ]
+            schema_rows_raw = self.conn.execute(
+                "SELECT type, name, tbl_name, sql FROM sqlite_master ORDER BY type, name, tbl_name, sql"
+            ).fetchall()
+            temp_schema_rows_raw = self.conn.execute(
+                "SELECT type, name, tbl_name, sql FROM sqlite_temp_master ORDER BY type, name, tbl_name, sql"
+            ).fetchall()
+            schema_rows = [[self._canon_sql_val(v) for v in row] for row in schema_rows_raw]
+            temp_schema_rows = [[self._canon_sql_val(v) for v in row] for row in temp_schema_rows_raw]
+            sqlite_pragmas = [
+                int(self.conn.execute("PRAGMA foreign_keys").fetchone()[0]),
+                int(self.conn.execute("PRAGMA recursive_triggers").fetchone()[0]),
+                int(self.conn.execute("PRAGMA ignore_check_constraints").fetchone()[0]),
+                defer_fk_val,
+                int(self.conn.execute("PRAGMA query_only").fetchone()[0]),
+                int(self.conn.execute("PRAGMA user_version").fetchone()[0]),
+                int(self.conn.execute("PRAGMA application_id").fetchone()[0]),
+                int(self.conn.execute("PRAGMA legacy_alter_table").fetchone()[0]),
+                int(self.conn.execute("PRAGMA trusted_schema").fetchone()[0]),
+                int(self.conn.execute("PRAGMA cell_size_check").fetchone()[0]),
+                int(self.conn.execute("PRAGMA reverse_unordered_selects").fetchone()[0]),
+            ]
+            extra_tables: List[Any] = []
+            for scope_name, raw_rows in (("main", schema_rows_raw), ("temp", temp_schema_rows_raw)):
+                for obj_type, obj_name, _tbl_name, _sql in raw_rows:
+                    if (
+                        obj_type == "table"
+                        and isinstance(obj_name, str)
+                        and (not obj_name.startswith("sqlite_") or obj_name == "sqlite_sequence" or obj_name.startswith("sqlite_stat"))
+                        and not (scope_name == "main" and obj_name in ("kv_store", "protected_audit"))
+                    ):
+                        quoted_tbl = '"' + obj_name.replace('"', '""') + '"'
+                        try:
+                            raw_tbl_rows = self.conn.execute(f"SELECT rowid, * FROM {scope_name}.{quoted_tbl}").fetchall()
+                        except sqlite3.OperationalError:
+                            # WITHOUT ROWID table or virtual/special internal table without rowid
+                            raw_tbl_rows = self.conn.execute(f"SELECT * FROM {scope_name}.{quoted_tbl}").fetchall()
+                        tbl_rows = [[self._canon_sql_val(v) for v in r] for r in raw_tbl_rows]
+                        tbl_rows.sort()
+                        extra_tables.append([scope_name, [ord(ch) for ch in obj_name], tbl_rows])
+            db_list = [(str(r[1]), str(r[2])) for r in self.conn.execute("PRAGMA database_list").fetchall()]
+            resolved_db_path = os.path.realpath(str(self.db_path))
+            unexpected_attached_dbs = [
+                (db_nm, db_file)
+                for db_nm, db_file in db_list
+                if not (
+                    (db_nm == "main" and os.path.realpath(db_file) == resolved_db_path)
+                    or (db_nm == "temp" and db_file == "")
+                )
+            ]
+        finally:
+            if (not in_tx) and defer_fk_val == 1:
+                try:
+                    self.conn.execute("PRAGMA defer_foreign_keys = ON")
+                except Exception:
+                    pass
         try:
             if (
                 type(self.namespace) is not dict
@@ -1421,6 +1642,10 @@ def _worker_main(
             resp_q.put({"type": "boot_error", "pid": os.getpid(), "generation": generation, "error": f"Failed to initialize appworld backend: {exc}"})
             return
 
+    # Warm up regex/SQLite/Queue feeder-thread internals BEFORE capturing worker_clean_baseline,
+    # and emit "ready" AFTER worker_clean_baseline finishes so the first open_session runs in ~1ms!
+    _validate_safe_identifier("worker_boot_warmup", "task_id")
+    resp_q.put({"type": "boot_warmup", "generation": generation})
     worker_clean_baseline = _capture_process_globals_baseline(include_main=True)
     boot_ms = (time.perf_counter() - t_boot) * 1000.0
     resp_q.put({"type": "ready", "pid": os.getpid(), "generation": generation, "boot_ms": boot_ms})
@@ -1479,7 +1704,10 @@ def _worker_main(
                     active_world = None
 
                 if backend == "local_sqlite":
-                    active_world = LocalSQLiteWorld(task_id, experiment_name, fixture_root, work_root)
+                    active_world = LocalSQLiteWorld(
+                        task_id, experiment_name, fixture_root, work_root,
+                        _globals_baseline=worker_clean_baseline,
+                    )
                     fixture_ms = active_world.fixture_load_ms
                     reset_ms = active_world.db_clone_reset_ms
                     for code in actions:
@@ -1589,7 +1817,10 @@ def _worker_main(
                 active_session_outputs = []
                 active_session_meta = (experiment_name, task_id)
                 if backend == "local_sqlite":
-                    active_world = LocalSQLiteWorld(task_id, experiment_name, fixture_root, work_root)
+                    active_world = LocalSQLiteWorld(
+                        task_id, experiment_name, fixture_root, work_root,
+                        _globals_baseline=worker_clean_baseline,
+                    )
                     resp_q.put({
                         "type": "session_opened", "cmd": cmd, "req_id": req_id, "generation": generation,
                         "pid": os.getpid(), "task_id": task_id, "experiment_name": experiment_name,
@@ -1806,6 +2037,8 @@ class _WorkerSlot:
             )
             self.proc.start()
             msg = self.resp_q.get(timeout=30.0)
+            if msg.get("type") == "boot_warmup" and msg.get("generation") == self.generation:
+                msg = self.resp_q.get(timeout=30.0)
             if msg.get("type") == "boot_error" or msg.get("generation") != self.generation:
                 raise RuntimeError(msg.get("error", f"Worker slot {self.slot_id} bad boot reply: {msg!r}"))
             self.pid = int(msg["pid"])
@@ -2456,9 +2689,24 @@ class IsolatedAppWorldPool:
                     except BaseException as exc:  # noqa: BLE001
                         cb_exc.append(exc)
 
+                if on_callback_timeout is not None:
+                    arm_deadline = getattr(on_callback_timeout, "arm_turn_deadline", None)
+                    if callable(arm_deadline):
+                        try:
+                            arm_deadline(turn_deadline, self._clock)
+                        except Exception:
+                            pass
+
                 cb_thread = threading.Thread(target=_run_cb, daemon=True)
                 cb_thread.start()
                 cb_thread.join(timeout=rem_cb_s)
+                # Ensure monotonic clock has strictly reached turn_deadline before deciding timeout
+                # (guards against OS join wake jitter so callback & controller share ONE exact boundary!).
+                while cb_thread.is_alive() and self._clock() < turn_deadline:
+                    rem_wait = turn_deadline - self._clock()
+                    if rem_wait <= 0.0:
+                        break
+                    cb_thread.join(timeout=rem_wait)
                 if cb_thread.is_alive() or self._clock() >= turn_deadline:
                     # Synchronously close any O(1) non-blocking dispatch gate on the controller thread
                     # THE INSTANT timeout is decided (before spawning the async cancel_active() thread),

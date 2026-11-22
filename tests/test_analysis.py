@@ -1056,3 +1056,10 @@ def test_s1_r9_mixture_binding_cross_arm_intervention_pairing_and_sub_ulp_ni():
     assert bf_r27.ci_high_exact > Fr(19, 20)  # true global upper ~0.9584 > 0.95 (NOT 0.9387!)
     near_lo, near_hi = bf_r27.per_arm_simultaneous_ci_exact["near"]
     assert float(near_hi - near_lo) < 1e-210  # true near-arm CI width ~7.2e-212 (NOT 1.6e-98!)
+
+    # 23. S1-R28 M8 regression: duplicate cohort_family_digests across distinct disjoint cohorts in HypothesisXResult rejected!
+    with pytest.raises(ValueError, match="family_disjointness_verified vs cohort_family_digests"):
+        dataclasses.replace(
+            xx,
+            cohort_family_digests={cid: SHA_DUMMY for cid in set(xx.row_wins_cohort_ids) | set(xx.atom_wins_cohort_ids)},
+        )

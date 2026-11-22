@@ -544,7 +544,7 @@ def test_m2_4_evaluate_fixed_budget_curve_immutable_and_validates():
             estimated_scores=(0.875, 0.0), zero_denom_fallbacks=0,
             is_external_adaptation=False, seed=0, n_tasks=None,
         )
-    with pytest.raises(ValueError, match="exact binary mean"):
+    with pytest.raises(ValueError, match="binary mean"):
         evaluate_fixed_budget_curve(
             [6, 7], [0], true_winner=0,
             runner_factory=lambda b, s: FixedBudgetResult(
@@ -554,6 +554,32 @@ def test_m2_4_evaluate_fixed_budget_curve_immutable_and_validates():
                 zero_denom_fallbacks=0, is_external_adaptation=False, seed=s, n_tasks=None,
             ),
         )
+    # S1-R28 M2 regressions: UCB-E wave-1 score 0.5 with paid_cells<=M AND PULSE-ext / Native-PULSE N=1 census means!
+    with pytest.raises(ValueError, match="empirical binary means must be 0.0 or 1.0"):
+        FixedBudgetResult(
+            method="UCB-E", winner=0, requested_budget_cells=2, effective_budget_cells=2,
+            paid_cells=2, paid_tasks=2, paid_waves=1, max_executed_batch=2,
+            estimated_scores=(0.5, 0.0), zero_denom_fallbacks=0,
+            is_external_adaptation=False, seed=0, n_tasks=3,
+        )
+    for m_p, ext_p, fb_p in (("PULSE-ext", True, 2), ("Native-PULSE-adapted", False, 0)):
+        with pytest.raises(ValueError, match="exact binary mean"):
+            FixedBudgetResult(
+                method=m_p, winner=0, requested_budget_cells=2, effective_budget_cells=2,
+                paid_cells=2, paid_tasks=1, paid_waves=1, max_executed_batch=2,
+                estimated_scores=(0.875, 0.125), zero_denom_fallbacks=fb_p,
+                is_external_adaptation=ext_p, seed=0, n_tasks=1,
+            )
+        with pytest.raises(ValueError, match="exact binary mean"):
+            evaluate_fixed_budget_curve(
+                [2, 3], [0], true_winner=0,
+                runner_factory=lambda b, s, _m=m_p, _e=ext_p, _fb=fb_p: FixedBudgetResult(
+                    method=_m, winner=0, requested_budget_cells=b, effective_budget_cells=2,
+                    paid_cells=2, paid_tasks=1, paid_waves=1, max_executed_batch=2,
+                    estimated_scores=((0.875, 0.125) if b == 2 else (1.0, 0.0)),
+                    zero_denom_fallbacks=_fb, is_external_adaptation=_e, seed=s, n_tasks=None,
+                ),
+            )
 
 
 def test_tie_broken_argmax_max_first_and_production_pulse_prefix_unbiasedness():

@@ -580,8 +580,10 @@ class SealedCohortRecord:
             raise TypeError("SealedCohortRecord subclasses are not permitted.")
         if type(self.cohort_id) is not str or not _OPAQUE_COHORT_RE.match(self.cohort_id):
             raise ValueError(f"Invalid opaque cohort_id {self.cohort_id!r}.")
-        if type(self.split) is not str or not self.split:
-            raise ValueError("split must be non-empty strict str.")
+        if type(self.split) is not str or self.split not in ("train", "dev", "test_normal"):
+            raise ValueError(
+                f"Invalid or deferred split {self.split!r}; executable splits are 'train', 'dev', 'test_normal'."
+            )
         if type(self.is_protected_test) is not bool:
             raise ValueError("is_protected_test must be strict bool.")
         expected_prot = self.split in PROTECTED_SPLITS
@@ -931,6 +933,28 @@ class SealedCohortRecord:
                 f"tasks={self.paid_tasks}, waves={self.paid_waves}, max_batch={self.max_executed_batch}, "
                 f"b_cells={self.b_cells}."
             )
+        # Wave-1 physical floors: before Wave 1 finishes, all M candidates are live and unrevealed,
+        # so Wave 1 ALWAYS buys its full initial chunk!
+        if self.final_action in ("lazy_row", "row_poll"):
+            fw_rows = min(self.n_tasks, self.b_cells // self.n_candidates)
+            fw_cells = fw_rows * self.n_candidates
+            if self.paid_tasks < fw_rows or self.paid_cells < fw_cells or self.max_executed_batch < fw_cells:
+                raise ValueError(
+                    f"Impossible SealedCohortRecord wave-1 floor for final_action={self.final_action!r} "
+                    f"(N={self.n_tasks}, M={self.n_candidates}, b_cells={self.b_cells}): Wave 1 buys "
+                    f"{fw_rows} rows ({fw_cells} cells), got paid_tasks={self.paid_tasks}, "
+                    f"paid_cells={self.paid_cells}, max_executed_batch={self.max_executed_batch}."
+                )
+        elif self.final_action in ("atomic_cell", "cell_poll"):
+            fw_cells = min(self.b_cells, self.n_tasks * self.n_candidates)
+            fw_min_tasks = (fw_cells + self.n_candidates - 1) // self.n_candidates
+            if self.paid_cells < fw_cells or self.max_executed_batch < fw_cells or self.paid_tasks < fw_min_tasks:
+                raise ValueError(
+                    f"Impossible SealedCohortRecord wave-1 floor for final_action={self.final_action!r} "
+                    f"(N={self.n_tasks}, M={self.n_candidates}, b_cells={self.b_cells}): Wave 1 buys "
+                    f"{fw_cells} cells (>= {fw_min_tasks} tasks), got paid_tasks={self.paid_tasks}, "
+                    f"paid_cells={self.paid_cells}, max_executed_batch={self.max_executed_batch}."
+                )
         if self.predicted_post_p1_residency is not None:
             f_pred = _validate_unit_float(
                 self.predicted_post_p1_residency, "predicted_post_p1_residency", allow_fraction=False

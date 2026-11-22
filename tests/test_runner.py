@@ -1110,3 +1110,21 @@ def test_s1_r9_runner_entropy_protected_challenge_phase2_auth_hex_and_full_censu
     #   b) Huge int warm_to_cold_delta_ms (10**1000) MUST raise ValueError (never OverflowError)!
     with pytest.raises(ValueError, match="overflows float range"):
         replace(clean_iv, warm_to_cold_delta_ms=10**1000)
+
+    # S1-R28 M7 regressions:
+    #   a) Row-poll Wave-1 floor rejects 1-cell certificate when N=9, M=3, b_cells=6 (Wave 1 buys 6 cells / 2 rows)!
+    dev_9 = make_synthetic_appworld_split("dev")[:9]
+    rec_rp9 = run_sealed_cohort_policy(
+        "dev_r28_rp9", dev_9, 3, [0, 1, 2], "A_same_oracle_deterministic", "fixed_row_poll",
+        SimulatedServingBackend([(1, 0, 1)] * 9, [(1, 0, 1)] * 9, cm),
+        harness_roster_sha256=ROSTER_SHA, b_cells=6, audit_seed_provider=lambda _: 9,
+    )
+    with pytest.raises(ValueError, match="wave-1 floor"):
+        replace(
+            rec_rp9, paid_tasks=1, paid_cells=1, paid_waves=1, max_executed_batch=1,
+            globally_determined=False, determined_among_survivors=False,
+            early_certificate=True, used_statistical_elimination=True, used_completion=False,
+        )
+    #   b) Unknown / nonexistent split rejected by SealedCohortRecord & serialized verifier!
+    with pytest.raises(ValueError, match="Invalid or deferred split"):
+        replace(rec_rp9, split="not_a_split")
