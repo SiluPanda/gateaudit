@@ -415,3 +415,6 @@ def test_s1_r9_exact_fraction_validation_and_pricing():
     from gateaudit.selector import _sample_se_exact
     se_sub = _sample_se_exact([Fr(0), Fr(1, 10**400)])
     assert se_sub is not None and se_sub > 0.0
+    # 10. S1-R25 M6 nit regression: non-str / mutable model_version rejected on direct ConditionalBitTransitionModel!
+    with pytest.raises(ValueError, match="model_version"):
+        replace(tm_2f, model_version=["mutable"])

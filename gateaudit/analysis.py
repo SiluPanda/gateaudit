@@ -756,11 +756,11 @@ def evaluate_policy_vs_best_fixed(
         raise ValueError(f"Unknown regime {regime!r}.")
     if timing_provenance not in VALID_TIMING_PROVENANCE:
         raise ValueError(f"Unknown timing_provenance {timing_provenance!r}.")
+    if isinstance(cohort_ids, (str, bytes)):
+        raise ValueError("cohort_ids must be a sequence of non-empty strings.")
+    cids_pre = tuple(cohort_ids)
     fam_snap: Optional[Dict[str, Tuple[str, ...]]] = None
     if cohort_family_ids is not None:
-        if isinstance(cohort_ids, (str, bytes)):
-            raise ValueError("cohort_ids must be a sequence of non-empty strings.")
-        cids_pre = tuple(cohort_ids)
         if not isinstance(cohort_family_ids, Mapping) or set(cohort_family_ids.keys()) != set(cids_pre):
             raise ValueError("cohort_family_ids keys must match cohort_ids exactly.")
         fam_snap = {}
@@ -770,7 +770,7 @@ def evaluate_policy_vs_best_fixed(
                 raise ValueError(f"cohort_family_ids[{c!r}] must be a sequence of family IDs.")
             fam_snap[c] = tuple(raw_f)
     cids, w_frs, fam_ok, strata_spec, w_sha, s_sha, fam_sha = _validate_cohorts_weights_and_strata(
-        cohort_ids, weights, fam_snap, cohort_strata, min_cohorts=2
+        cids_pre, weights, fam_snap, cohort_strata, min_cohorts=2
     )
     alpha_fr = _validate_alpha_fr(alpha)
     alpha_f = float(alpha_fr)
@@ -1762,6 +1762,8 @@ def evaluate_hypothesis_H_from_menu(
     """Confirmatory H evaluator deriving oracle_menu_best & locked_menu_sha256 strictly from locked menu arms."""
     if not isinstance(locked_menu_arm_costs, Mapping) or len(locked_menu_arm_costs) < 2:
         raise ValueError("locked_menu_arm_costs must contain >= 2 locked menu arms.")
+    if isinstance(cohort_ids, (str, bytes)):
+        raise ValueError("cohort_ids must be a sequence of non-empty strings.")
     cids = tuple(cohort_ids)
     arm_names = tuple(sorted(locked_menu_arm_costs.keys()))
     arm_frs: Dict[str, Tuple[Fr, ...]] = {}
@@ -1775,7 +1777,7 @@ def evaluate_hypothesis_H_from_menu(
     )
     oracle_best = {c: min(arm_frs[arm][i] for arm in arm_names) for i, c in enumerate(cids)}
     return _evaluate_hypothesis_H_impl(
-        cohort_ids=cohort_ids,
+        cohort_ids=cids,
         prospective_costs=prospective_costs,
         naive_cell_only_costs=naive_cell_only_costs,
         oracle_menu_best_costs=oracle_best,
@@ -2161,10 +2163,14 @@ def _evaluate_hypothesis_X_impl(
         raise ValueError(f"Unknown evidence_kind {evidence_kind!r}; expected one of {sorted(VALID_X_EVIDENCE_KINDS)}.")
     if timing_provenance not in VALID_TIMING_PROVENANCE:
         raise ValueError(f"Unknown timing_provenance {timing_provenance!r}.")
+    if isinstance(row_wins_cohort_ids, (str, bytes)) or isinstance(atom_wins_cohort_ids, (str, bytes)):
+        raise ValueError("row_wins_cohort_ids and atom_wins_cohort_ids must be sequences of non-empty strings.")
+    r_cids_snap = tuple(row_wins_cohort_ids)
+    a_cids_snap = tuple(atom_wins_cohort_ids)
     if prespecified_manifest_sha256 is not None:
         if type(prespecified_manifest_sha256) is not str or not _SHA256_RE.match(prespecified_manifest_sha256):
             raise ValueError("prespecified_manifest_sha256 must be None or a 64-hex SHA-256 digest.")
-        expected_plan_sha = compute_x_sign_plan_sha256(evidence_kind, row_wins_cohort_ids, atom_wins_cohort_ids)
+        expected_plan_sha = compute_x_sign_plan_sha256(evidence_kind, r_cids_snap, a_cids_snap)
         if prespecified_manifest_sha256 != expected_plan_sha:
             raise ValueError(
                 f"prespecified_manifest_sha256 ({prespecified_manifest_sha256}) does not match the supplied "
@@ -2179,8 +2185,6 @@ def _evaluate_hypothesis_X_impl(
     if not _is_strict_int(seed):
         raise ValueError("seed must be strict int.")
 
-    r_cids_snap = tuple(row_wins_cohort_ids)
-    a_cids_snap = tuple(atom_wins_cohort_ids)
     r_fam_snap: Optional[Dict[str, Tuple[str, ...]]] = None
     if row_wins_family_ids is not None:
         if not isinstance(row_wins_family_ids, Mapping) or set(row_wins_family_ids.keys()) != set(r_cids_snap):
@@ -2252,8 +2256,8 @@ def _evaluate_hypothesis_X_impl(
         prespecified_manifest_sha256=prespecified_manifest_sha256,
         intervention_receipts_verified=bool(intervention_receipts_verified),
         family_disjointness_verified=(fam_r and fam_a),
-        row_wins_cohort_ids=tuple(row_wins_cohort_ids),
-        atom_wins_cohort_ids=tuple(atom_wins_cohort_ids),
+        row_wins_cohort_ids=r_cids_snap,
+        atom_wins_cohort_ids=a_cids_snap,
         cohort_family_digests=MappingProxyType(x_fam_digests),
         n_row_wins_cohorts=n_r,
         n_atom_wins_cohorts=n_a,

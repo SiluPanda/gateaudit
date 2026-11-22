@@ -999,3 +999,36 @@ def test_s1_r9_mixture_binding_cross_arm_intervention_pairing_and_sub_ulp_ni():
     )
     assert bf_can.point_ratio_exact == Fr(4, 5)
     assert bf_can.ci_low_exact == Fr(4, 5) and bf_can.ci_high_exact == Fr(4, 5)
+
+    # 21. S1-R25 M8 regression: caller-owned cohort_ids iterable MUST be iterated strictly ONCE across BF, H-menu, and X!
+    class _OnceOnlySeq:
+        def __init__(self, items):
+            self._items = tuple(items)
+            self.iters = 0
+        def __iter__(self):
+            self.iters += 1
+            if self.iters > 1:
+                raise AssertionError(f"cohort_ids iterated {self.iters} times!")
+            return iter(self._items)
+
+    s_bf = _OnceOnlySeq(c_can)
+    evaluate_policy_vs_best_fixed(
+        s_bf, p_can, {"fixed_full_no_proxy": f_can}, w_can,
+        cohort_family_ids={c: (f"fam_{c}",) for c in c_can}, cohort_strata=st_can, n_bootstrap=100, seed=1,
+    )
+    assert s_bf.iters == 1
+    s_hm = _OnceOnlySeq(c_can)
+    evaluate_hypothesis_H_from_menu(
+        s_hm, f_can, f_can, {"fixed_full_no_proxy": p_can, "fixed_lazy_row": f_can}, w_can, n_bootstrap=100, seed=1,
+    )
+    assert s_hm.iters == 1
+    s_xr = _OnceOnlySeq(("r1", "r2"))
+    s_xa = _OnceOnlySeq(("a1", "a2"))
+    plan_once = compute_x_sign_plan_sha256("native_regime_a", ("r1", "r2"), ("a1", "a2"))
+    evaluate_hypothesis_X(
+        evidence_kind="native_regime_a",
+        row_wins_cohort_ids=s_xr, row_wins_lazy_row_costs={"r1": 80, "r2": 80}, row_wins_atomic_cell_costs={"r1": 100, "r2": 100}, row_wins_weights={"r1": Fr(1, 2), "r2": Fr(1, 2)},
+        atom_wins_cohort_ids=s_xa, atom_wins_lazy_row_costs={"a1": 100, "a2": 100}, atom_wins_atomic_cell_costs={"a1": 80, "a2": 80}, atom_wins_weights={"a1": Fr(1, 2), "a2": Fr(1, 2)},
+        prespecified_manifest_sha256=plan_once, n_bootstrap=100, seed=1,
+    )
+    assert s_xr.iters == 1 and s_xa.iters == 1

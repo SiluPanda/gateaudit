@@ -121,7 +121,7 @@ def _exact_wave_min_fb(
       - -1: NO allocation is reachable with max(counts) <= paid_tasks (infeasible!),
       - None: problem size exceeded exact BFS cap (caller falls back to analytic lower bound).
     """
-    if m_cur > 5:
+    if m_cur > 8:
         return None
     if w_cand == 0:
         counts = [0] * m_cur
@@ -166,7 +166,7 @@ def _exact_wave_min_fb(
         return min(sum(min(v - w_cand, 2) for v in s) for s in init_states)
 
     n_post_waves = (rem_cells + max_batch - 1) // max_batch
-    if n_post_waves > 12:
+    if n_post_waves > 32:
         return None
 
     states = init_states
@@ -177,7 +177,7 @@ def _exact_wave_min_fb(
         nxt_states: Set[Tuple[int, ...]] = set()
         for s in states:
             nxt_states.update(_spill_wave_sorted_states(s, ws, n_tasks, paid_tasks))
-            if len(nxt_states) > 1024:
+            if len(nxt_states) > 4096:
                 return None
         if not nxt_states:
             return -1
@@ -194,6 +194,46 @@ def _pulse_ext_min_unavoidable_fallbacks(
         extra_pulls = paid_cells - m_cur
         min_second = (extra_pulls + (paid_tasks - 2)) // (paid_tasks - 1)
         base_min = max(m_cur + min_second, min(max_batch, 2 * m_cur))
+    # Simulate exact O(M) unpulled-phase round-robin waves + analytic post-wave block bound (valid for ANY M!):
+    eff_n = n_tasks if n_tasks is not None else paid_tasks
+    counts = [0] * m_cur
+    unpulled = m_cur
+    paid = 0
+    while paid < paid_cells and unpulled > 0:
+        ws = min(max_batch, paid_cells - paid)
+        if ws >= unpulled * eff_n:
+            unpulled_fb = sum(min(c, 2) for c in counts[: m_cur - unpulled]) + unpulled * min(eff_n, 2)
+            base_min = max(base_min, unpulled_fb)
+            paid = paid_cells
+            unpulled = 0
+            break
+        q, r = divmod(ws, unpulled)
+        s0 = m_cur - unpulled
+        for j in range(unpulled):
+            counts[s0 + j] = q + (1 if j < r else 0)
+        unpulled -= min(unpulled, ws)
+        paid += ws
+    unpulled_fb = sum(min(c, 2) for c in counts)
+    base_min = max(base_min, unpulled_fb)
+    rem_cells = paid_cells - paid
+    if rem_cells > 0 and n_tasks is not None and paid_tasks < n_tasks and max_batch >= 2:
+        # When paid_tasks < n_tasks, post-waves NEVER spill across arms!
+        # Each full wave of size max_batch >= 2 adds max_batch to one arm.
+        # Arms starting at count == 1 can hold at most (paid_tasks - 1) // max_batch full waves;
+        # arms starting at count >= 2 already contributed 2 to unpulled_fb and hold at most (paid_tasks - c) // max_batch!
+        k_full = rem_cells // max_batch
+        rem_tail = rem_cells % max_batch
+        cap_already2 = sum(max(0, (paid_tasks - c) // max_batch) for c in counts if c >= 2)
+        cap_one_each = max(0, (paid_tasks - 1) // max_batch)
+        leftover_full = max(0, k_full - cap_already2)
+        if leftover_full > 0 and cap_one_each > 0:
+            min_one_arms_hit = (leftover_full + cap_one_each - 1) // cap_one_each
+            base_min = max(base_min, unpulled_fb + min_one_arms_hit)
+        elif leftover_full > 0 and cap_one_each == 0:
+            return paid_cells + 1
+        elif rem_tail > 0 and sum(max(0, paid_tasks - c) for c in counts if c >= 2) < rem_cells:
+            # At least one count==1 arm must absorb >= 1 post cell -> +1 fallback!
+            base_min = max(base_min, unpulled_fb + 1)
     if n_tasks is not None:
         exact_min = _exact_wave_min_fb(m_cur, n_tasks, paid_cells, max_batch, paid_tasks, w_cand=0)
         if exact_min == -1:
@@ -218,7 +258,7 @@ def _native_pulse_jointly_feasible(
         sharing one fixed wave cap `b_cells`, which attains `(paid_waves, max_batch)` iff
         `max_batch <= max(w * M, post)` and `paid_waves == ceil(w*M/max_batch) + ceil(post/max_batch)`.
       - Exact reachable single-arm wave allocation + unavoidable post-warmup `n < 2` fallback lower bound.
-      - O(M) exact breakpoint search for huge warmups (no truncated span false negatives!).
+      - O(M) exact sub-interval endpoint search across ALL warm/post/residue breakpoints for huge warmups!
     """
     w_hi = min(paid_tasks, (paid_cells - fallbacks) // m_cur)
     if w_hi < 1:
@@ -248,6 +288,15 @@ def _native_pulse_jointly_feasible(
                 min_fb = post
             else:
                 min_fb = 2 * (post // cap_post) + min(post % cap_post, 2)
+            # Analytic non-spilling post-wave block bound (valid for ANY M!):
+            if n_tasks is not None and paid_tasks < n_tasks and max_batch >= 2:
+                k_f = post // max_batch
+                w_cap_arm = cap_post // max_batch
+                if k_f > 0:
+                    if w_cap_arm == 0:
+                        return False
+                    min_arms_f = (k_f + w_cap_arm - 1) // w_cap_arm
+                    min_fb = max(min_fb, 2 * min_arms_f)
         if fallbacks < min_fb:
             return False
         if n_tasks is not None and post > 0:
@@ -268,38 +317,43 @@ def _native_pulse_jointly_feasible(
 
     if w_hi <= 16384:
         return any(_w_ok(w_c) for w_c in range(w_hi, 0, -1))
-    # For arbitrarily large w_hi: evaluate exact O(M) algebraic breakpoints across step-aligned warmups,
-    # post-multiple-of-B breakpoints (minimizing max_arm), and max(warm, post)==B boundaries!
+    # For arbitrarily large w_hi: between consecutive warm/post/residue breakpoints (q*B, q*B + r_p, C - j*B),
+    # (w_waves + p_waves) is constant, max_arm(w) is monotone, and min_fb(w) is non-increasing in w!
+    # Therefore EVERY feasible period-B class attains feasibility at an exact O(M) sub-interval endpoint!
     step = max_batch // math.gcd(max_batch, m_cur)
+    r_p = paid_cells % max_batch
     cands: Set[int] = {1, w_hi}
+
+    def _add_nbhd(w_val: int) -> None:
+        for off in (-1, 0, 1):
+            wc = w_val + off
+            if 1 <= wc <= w_hi:
+                cands.add(wc)
+
+    # 1) Step-aligned multiples near w_hi and 1:
     w_zero_top = (w_hi // step) * step
     for k in range(0, m_cur + 3):
-        for w_base in (w_zero_top - k * step, (k + 1) * step):
-            for off in (-1, 0, 1):
-                wc = w_base + off
-                if 1 <= wc <= w_hi:
-                    cands.add(wc)
+        _add_nbhd(w_zero_top - k * step)
+        _add_nbhd((k + 1) * step)
+    # 2) Warm-block boundaries: warm = q*B and warm = q*B + r_p near w_hi and 1:
+    q_hi = (w_hi * m_cur) // max_batch
+    for q in list(range(max(0, q_hi - 2 * m_cur - 3), q_hi + 2)) + list(range(0, 2 * m_cur + 3)):
+        _add_nbhd((q * max_batch) // m_cur)
+        if r_p > 0:
+            _add_nbhd((q * max_batch + r_p) // m_cur)
+    # 3) Post-block boundaries: post = j*B near w_hi and 1:
     j_hi = (paid_cells - w_hi * m_cur) // max_batch
     j_lo = (paid_cells - m_cur) // max_batch
     for j in list(range(max(0, j_hi - 1), j_hi + 2 * m_cur + 4)) + list(
         range(max(0, j_lo - 2 * m_cur - 3), j_lo + 2)
     ):
-        w_j = (paid_cells - j * max_batch) // m_cur
-        for off in (-1, 0, 1):
-            wc = w_j + off
-            if 1 <= wc <= w_hi:
-                cands.add(wc)
-    for w_b in (
-        (max_batch + m_cur - 1) // m_cur,
-        (paid_cells - max_batch) // m_cur,
-    ):
-        for off in (-1, 0, 1):
-            wc = w_b + off
-            if 1 <= wc <= w_hi:
-                cands.add(wc)
+        _add_nbhd((paid_cells - j * max_batch) // m_cur)
+    # 4) max(warm, post) == B boundaries:
+    _add_nbhd((max_batch + m_cur - 1) // m_cur)
+    _add_nbhd((paid_cells - max_batch) // m_cur)
+
     if any(_w_ok(w_c) for w_c in sorted(cands, reverse=True)):
         return True
-    # Also scan small residue windows near w_hi and 1 in case of non-aligned residue feasibility:
     span = min(w_hi, step, 2048)
     if any(_w_ok(w_c) for w_c in range(w_hi - 1, max(1, w_hi - span) - 1, -1)):
         return True

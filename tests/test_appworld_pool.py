@@ -227,6 +227,8 @@ def test_m3_2_m3_3_m3_7_cross_call_leasing_transport_error_and_callback_abort():
 
 def test_m3_3_m3_4_m3_7_parallel_isolation_timeout_error_accounting_and_transcript_digest():
     assert compute_appworld_transcript_digest("t1", ["a", "b"], 1) == compute_appworld_transcript_digest("t1", ["a", "b"], 1)
+    # S1-R25 M3 nit regression: transcript digest preserves exact Unicode codepoints (astral vs surrogate pair)!
+    assert compute_appworld_transcript_digest("t1", ["\U0001f680"], 1) != compute_appworld_transcript_digest("t1", ["\ud83d\ude80"], 1)
 
     with IsolatedAppWorldPool(num_workers=4, backend="local_sqlite") as pool:
         assert len(set(pool.worker_pids)) == 4

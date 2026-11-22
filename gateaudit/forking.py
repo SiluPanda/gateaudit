@@ -23,6 +23,7 @@ from __future__ import annotations
 
 from dataclasses import asdict, dataclass
 import hashlib
+import inspect
 import json
 import math
 import re
@@ -224,6 +225,7 @@ class BranchExecutionTrace:
     prompt_token_counts: Tuple[int, ...] = ()
     terminal_prompt_token_hash: Optional[str] = None
     terminal_prompt_token_count: Optional[int] = None
+    terminal_summarizer_overflow_input_tokens: Optional[int] = None
     max_generation_tokens: Optional[int] = None
     completed_prompt_tokens_total: int = 0
     completed_completion_tokens_total: int = 0
@@ -475,6 +477,8 @@ def _run_subgroup_tree(
     term_reason = "agent_done"
     term_prompt_hash: Optional[str] = None
     term_prompt_count: Optional[int] = None
+    term_sum_overflow_count: Optional[int] = None
+    cb_cancelled = threading.Event()
 
     last_asst = [""]
     last_action = [""]
@@ -484,7 +488,10 @@ def _run_subgroup_tree(
         nonlocal active_group, run_llm_calls_issued, run_llm_calls_completed, run_llm_calls_failed
         nonlocal active_llm_started_ts, run_prompt_toks, run_comp_toks, run_kv_toks, run_llm_ms
         nonlocal replay_issued, replay_completed, replay_verified, replay_t_start, replay_t_end
-        nonlocal replay_mismatch_msg, term_reason, term_prompt_hash, term_prompt_count, pending_live_action
+        nonlocal replay_mismatch_msg, term_reason, term_prompt_hash, term_prompt_count, term_sum_overflow_count, pending_live_action
+
+        if cb_cancelled.is_set():
+            return None
 
         # 1. Process outcome of previous step (verify BOTH structured step_ok AND tool output!)
         if step_idx > 1 and (step_idx - 1) <= n_prefix:
@@ -524,7 +531,13 @@ def _run_subgroup_tree(
             return act_code
 
         # 3. Live lockstep step: prepare next prompt for every harness in active_group (idempotently cached!)
-        rps = {h.name: builders[h.name].build_next_prompt() for h in active_group}
+        rps: Dict[str, Any] = {}
+        for h in active_group:
+            if cb_cancelled.is_set():
+                return None
+            rps[h.name] = builders[h.name].build_next_prompt()
+        if cb_cancelled.is_set():
+            return None
 
         # Partition active_group into exact equivalence buckets by (is_terminal, terminal_reason, token_ids, decode_cfg)
         buckets_order: List[Tuple[Any, ...]] = []
@@ -568,16 +581,19 @@ def _run_subgroup_tree(
             term_reason = ref_rp.terminal_reason or "step_limit_reached"
             term_prompt_hash = _hash_tokens(ref_rp.token_ids)
             term_prompt_count = ref_rp.token_count
+            term_sum_overflow_count = ref_rp.summarizer_overflow_input_tokens
             return None
 
-        group_prompt_hashes.append(_hash_tokens(ref_rp.token_ids))
-        group_prompt_counts.append(len(ref_rp.token_ids))
         max_gen_cap = active_group[0].max_generation_tokens
         t_gen_start = time.perf_counter()
         resp_reported_ms = 0.0
         with llm_lock:
+            if cb_cancelled.is_set():
+                return None
             run_llm_calls_issued += 1
             active_llm_started_ts = t_gen_start
+        group_prompt_hashes.append(_hash_tokens(ref_rp.token_ids))
+        group_prompt_counts.append(len(ref_rp.token_ids))
         try:
             resp = llm.generate_from_token_ids(
                 token_ids=ref_rp.token_ids,
@@ -645,6 +661,13 @@ def _run_subgroup_tree(
 
     replay_ms = 0.0
     cancel_fn = getattr(llm, "cancel_active", None)
+
+    def _on_cb_timeout() -> None:
+        with llm_lock:
+            cb_cancelled.set()
+        if callable(cancel_fn):
+            cancel_fn()
+
     session_kwargs: Dict[str, Any] = {
         "slot_index": slot_idx,
         "task_id": task.task_id,
@@ -655,11 +678,21 @@ def _run_subgroup_tree(
         "receive_step_status": True,
         "task_timeout_s": task_timeout_s,
     }
-    if callable(cancel_fn):
-        session_kwargs["on_callback_timeout"] = cancel_fn
+    try:
+        _run_sig = inspect.signature(pool.run_interactive_session)
+        _accepts_timeout_hook = (
+            "on_callback_timeout" in _run_sig.parameters
+            or any(p.kind == inspect.Parameter.VAR_KEYWORD for p in _run_sig.parameters.values())
+        )
+    except (TypeError, ValueError):
+        _accepts_timeout_hook = callable(cancel_fn)
+    if _accepts_timeout_hook:
+        session_kwargs["on_callback_timeout"] = _on_cb_timeout
     try:
         eval_res = pool.run_interactive_session(**session_kwargs)
     except Exception as exc:
+        with llm_lock:
+            cb_cancelled.set()
         if replay_t_start is not None:
             end_t = replay_t_end if replay_t_end is not None else time.perf_counter()
             replay_ms = (end_t - replay_t_start) * 1000.0
@@ -727,6 +760,8 @@ def _run_subgroup_tree(
             partial_receipt=partial,
         ) from exc
     finally:
+        with llm_lock:
+            cb_cancelled.set()
         if replay_t_start is not None:
             end_t = replay_t_end if replay_t_end is not None else time.perf_counter()
             replay_ms = (end_t - replay_t_start) * 1000.0
@@ -834,6 +869,7 @@ def _run_subgroup_tree(
         prompt_token_counts=pcounts_t,
         terminal_prompt_token_hash=term_prompt_hash,
         terminal_prompt_token_count=term_prompt_count,
+        terminal_summarizer_overflow_input_tokens=term_sum_overflow_count,
         max_generation_tokens=active_group[0].max_generation_tokens,
         completed_prompt_tokens_total=known_p_snap,
         completed_completion_tokens_total=known_c_snap,
@@ -887,6 +923,7 @@ def _run_subgroup_tree(
             prompt_token_counts=pcounts_t,
             terminal_prompt_token_hash=term_prompt_hash,
             terminal_prompt_token_count=term_prompt_count,
+            terminal_summarizer_overflow_input_tokens=term_sum_overflow_count,
             max_generation_tokens=follower.max_generation_tokens,
         )
 
@@ -1091,17 +1128,20 @@ def _logical_compaction_signature(events: Tuple[CompactionEvent, ...]) -> Tuple[
 def _reconstruct_expected_fork_tree(
     roster_names: Tuple[str, ...],
     traces: Mapping[str, BranchExecutionTrace],
-) -> Tuple[Dict[str, Optional[int]], Dict[str, Optional[str]], int, int]:
+) -> Tuple[Dict[str, Optional[int]], Dict[str, Optional[str]], int, int, List[str]]:
     """
     Deterministically reconstruct the exact recursive subgroup fork tree
     (`expected_fork_step`, `expected_shared_worker_leader`, `expected_shared_llm_generations`,
-    `expected_shared_tool_turns`) directly from recorded per-step `prompt_token_hashes`,
-    `actions`, and `terminal_reason` across all harnesses in `roster_names`.
+    `expected_shared_tool_turns`, `shared_inconsistencies`) directly from recorded per-step
+    `prompt_token_hashes`, completions, `actions`, and `terminal_reason` across `roster_names`.
+    Verifies that every subgroup sharing a physical LLM generation or tool turn records identical
+    completion/action/tool/status evidence (and identical terminal verdict if sharing to completion).
     """
     exp_fork_step: Dict[str, Optional[int]] = {}
     exp_leader: Dict[str, Optional[str]] = {}
     shared_llm = 0
     shared_tool_turns = 0
+    shared_inconsistencies: List[str] = []
 
     def _sim(group: List[str], start_step: int, fork_step_in: Optional[int]) -> None:
         nonlocal shared_llm, shared_tool_turns
@@ -1135,11 +1175,43 @@ def _reconstruct_expected_fork_tree(
                 for sig in buckets_order[1:]:
                     pending.append((buckets[sig], step))
 
-            ref = traces[active[0]]
+            ref_nm = active[0]
+            ref = traces[ref_nm]
             if idx >= len(ref.prompt_token_hashes):
                 break
             if len(active) > 1:
                 shared_llm += 1
+                for fol_nm in active[1:]:
+                    ftr = traces[fol_nm]
+                    if (
+                        idx >= len(ftr.assistant_outputs)
+                        or idx >= len(ref.assistant_outputs)
+                        or idx >= len(ftr.completion_token_hashes)
+                        or idx >= len(ref.completion_token_hashes)
+                        or idx >= len(ftr.completion_token_counts)
+                        or idx >= len(ref.completion_token_counts)
+                        or ftr.assistant_outputs[idx] != ref.assistant_outputs[idx]
+                        or ftr.completion_token_hashes[idx] != ref.completion_token_hashes[idx]
+                        or ftr.completion_token_counts[idx] != ref.completion_token_counts[idx]
+                        or (idx < len(ftr.actions)) != (idx < len(ref.actions))
+                    ):
+                        shared_inconsistencies.append(
+                            f"shared LLM generation at step {step} between {ref_nm} and {fol_nm} "
+                            f"has inconsistent completion/action evidence"
+                        )
+                    elif idx < len(ref.actions) and (
+                        idx >= len(ftr.tool_outputs)
+                        or idx >= len(ref.tool_outputs)
+                        or idx >= len(ftr.step_statuses)
+                        or idx >= len(ref.step_statuses)
+                        or ftr.actions[idx] != ref.actions[idx]
+                        or ftr.tool_outputs[idx] != ref.tool_outputs[idx]
+                        or ftr.step_statuses[idx] != ref.step_statuses[idx]
+                    ):
+                        shared_inconsistencies.append(
+                            f"shared tool turn at step {step} between {ref_nm} and {fol_nm} "
+                            f"has inconsistent action/tool/status evidence"
+                        )
             if idx < len(ref.actions):
                 if len(active) > 1:
                     shared_tool_turns += 1
@@ -1148,17 +1220,29 @@ def _reconstruct_expected_fork_tree(
                 break
 
         leader = active[0]
+        ref_end = traces[leader]
         exp_fork_step[leader] = fork_step_in
         exp_leader[leader] = None
         for follower in active[1:]:
             exp_fork_step[follower] = fork_step_in
             exp_leader[follower] = leader
+            ftr_end = traces[follower]
+            if (
+                ftr_end.terminal_reason != ref_end.terminal_reason
+                or ftr_end.eval_result.tgc_pass != ref_end.eval_result.tgc_pass
+                or ftr_end.eval_result.collateral_intact != ref_end.eval_result.collateral_intact
+                or ftr_end.eval_result.digest != ref_end.eval_result.digest
+                or ftr_end.eval_result.digest_kind != ref_end.eval_result.digest_kind
+            ):
+                shared_inconsistencies.append(
+                    f"shared follower {follower} disagrees with leader {leader} on terminal outcome/digest"
+                )
 
         for child_group, f_step in pending:
             _sim(child_group, f_step, f_step)
 
     _sim(list(roster_names), 1, None)
-    return exp_fork_step, exp_leader, shared_llm, shared_tool_turns
+    return exp_fork_step, exp_leader, shared_llm, shared_tool_turns, shared_inconsistencies
 
 
 def _is_valid_nonneg_ms(val: Any) -> bool:
@@ -1261,9 +1345,10 @@ def verify_fork_equivalence(
         exp_shared_llm = 0
         exp_shared_tool_turns = 0
         if all_ok_traces:
-            exp_fork_step, exp_leader, exp_shared_llm, exp_shared_tool_turns = _reconstruct_expected_fork_tree(
+            exp_fork_step, exp_leader, exp_shared_llm, exp_shared_tool_turns, shared_inconsistencies = _reconstruct_expected_fork_tree(
                 indep.roster_names, forked.traces
             )
+            inconclusive.extend(shared_inconsistencies)
 
         for name in indep.roster_names:
             ti = indep.traces[name]
@@ -1528,7 +1613,11 @@ def verify_fork_equivalence(
                         inconclusive.append(
                             f"{name} ({side_lbl}): terminal_reason='agent_done' requires n_generations={n_act + 1}, got {n_gen}"
                         )
-                    if tr_s.terminal_prompt_token_hash is not None or tr_s.terminal_prompt_token_count is not None:
+                    if (
+                        tr_s.terminal_prompt_token_hash is not None
+                        or tr_s.terminal_prompt_token_count is not None
+                        or tr_s.terminal_summarizer_overflow_input_tokens is not None
+                    ):
                         inconclusive.append(
                             f"{name} ({side_lbl}): terminal_reason='agent_done' cannot carry terminal_prompt_token_hash/count"
                         )
@@ -1541,28 +1630,61 @@ def verify_fork_equivalence(
                         inconclusive.append(
                             f"{name} ({side_lbl}): terminal_reason='step_limit_reached' requires empty terminal_prompt_token_hash"
                         )
-                    if type(tr_s.terminal_prompt_token_count) is not int or tr_s.terminal_prompt_token_count != 0:
+                    if (
+                        type(tr_s.terminal_prompt_token_count) is not int
+                        or tr_s.terminal_prompt_token_count != 0
+                        or tr_s.terminal_summarizer_overflow_input_tokens is not None
+                    ):
                         inconclusive.append(
-                            f"{name} ({side_lbl}): terminal_reason='step_limit_reached' requires terminal_prompt_token_count==0, "
-                            f"got {tr_s.terminal_prompt_token_count!r}"
+                            f"{name} ({side_lbl}): terminal_reason='step_limit_reached' requires terminal_prompt_token_count==0 "
+                            f"and no summarizer overflow count, got ({tr_s.terminal_prompt_token_count!r}, {tr_s.terminal_summarizer_overflow_input_tokens!r})"
                         )
-                elif tr_s.terminal_reason in ("context_overflow", "compaction_overflow"):
+                elif tr_s.terminal_reason == "context_overflow":
                     if n_gen != n_act:
                         inconclusive.append(
-                            f"{name} ({side_lbl}): terminal_reason={tr_s.terminal_reason!r} requires n_generations={n_act}, got {n_gen}"
+                            f"{name} ({side_lbl}): terminal_reason='context_overflow' requires n_generations={n_act}, got {n_gen}"
                         )
                     if type(tr_s.terminal_prompt_token_hash) is not str or not _sha256_pat.match(tr_s.terminal_prompt_token_hash):
                         inconclusive.append(
-                            f"{name} ({side_lbl}): terminal_reason={tr_s.terminal_reason!r} requires valid 64-hex terminal_prompt_token_hash"
+                            f"{name} ({side_lbl}): terminal_reason='context_overflow' requires valid 64-hex terminal_prompt_token_hash"
                         )
                     if (
                         type(tr_s.terminal_prompt_token_count) is not int
                         or tr_s.terminal_prompt_token_count <= cfg_h.admissible_prompt_tokens
+                        or tr_s.terminal_summarizer_overflow_input_tokens is not None
                     ):
                         inconclusive.append(
-                            f"{name} ({side_lbl}): terminal_reason={tr_s.terminal_reason!r} requires "
+                            f"{name} ({side_lbl}): terminal_reason='context_overflow' requires "
                             f"terminal_prompt_token_count > admissible_prompt_tokens ({cfg_h.admissible_prompt_tokens}), "
                             f"got {tr_s.terminal_prompt_token_count!r}"
+                        )
+                elif tr_s.terminal_reason == "compaction_overflow":
+                    if n_gen != n_act:
+                        inconclusive.append(
+                            f"{name} ({side_lbl}): terminal_reason='compaction_overflow' requires n_generations={n_act}, got {n_gen}"
+                        )
+                    if type(tr_s.terminal_prompt_token_hash) is not str or not _sha256_pat.match(tr_s.terminal_prompt_token_hash):
+                        inconclusive.append(
+                            f"{name} ({side_lbl}): terminal_reason='compaction_overflow' requires valid 64-hex terminal_prompt_token_hash"
+                        )
+                    main_prompt_overflow = (
+                        type(tr_s.terminal_prompt_token_count) is int
+                        and tr_s.terminal_prompt_token_count > cfg_h.admissible_prompt_tokens
+                        and tr_s.terminal_summarizer_overflow_input_tokens is None
+                    )
+                    sum_input_overflow = (
+                        type(tr_s.terminal_summarizer_overflow_input_tokens) is int
+                        and tr_s.terminal_summarizer_overflow_input_tokens > cfg_h.max_summarizer_input_tokens
+                        and type(tr_s.terminal_prompt_token_count) is int
+                        and tr_s.terminal_prompt_token_count >= 1
+                    )
+                    if not (main_prompt_overflow or sum_input_overflow):
+                        inconclusive.append(
+                            f"{name} ({side_lbl}): terminal_reason='compaction_overflow' requires either "
+                            f"terminal_prompt_token_count > admissible_prompt_tokens ({cfg_h.admissible_prompt_tokens}) "
+                            f"or terminal_summarizer_overflow_input_tokens > max_summarizer_input_tokens "
+                            f"({cfg_h.max_summarizer_input_tokens}), got "
+                            f"(prompt={tr_s.terminal_prompt_token_count!r}, sum_in={tr_s.terminal_summarizer_overflow_input_tokens!r})"
                         )
                 else:
                     inconclusive.append(f"{name} ({side_lbl}): unexpected terminal_reason={tr_s.terminal_reason!r} for ok trace")
@@ -1762,12 +1884,10 @@ def verify_fork_equivalence(
                             or not isinstance(ev.compacted_turn_indices, tuple)
                             or not ev.compacted_turn_indices
                             or any(type(ti_idx) is not int for ti_idx in ev.compacted_turn_indices)
-                            or any(
-                                ev.compacted_turn_indices[k] >= ev.compacted_turn_indices[k + 1]
-                                for k in range(len(ev.compacted_turn_indices) - 1)
+                            or ev.compacted_turn_indices != tuple(
+                                range(max_compacted_turn + 1, max_compacted_turn + 1 + len(ev.compacted_turn_indices))
                             )
-                            or ev.compacted_turn_indices[0] <= max_compacted_turn
-                            or ev.compacted_turn_indices[-1] >= ev.step_index
+                            or ev.compacted_turn_indices[-1] > (ev.step_index - 1) - cfg_h.compaction_keep_recent
                         ):
                             ev_struct_bad = True
                             break
@@ -1838,6 +1958,11 @@ def verify_fork_equivalence(
             if ti.terminal_prompt_token_count != tf.terminal_prompt_token_count:
                 mismatches.append(
                     f"{name}: terminal_prompt_token_count {ti.terminal_prompt_token_count!r} != {tf.terminal_prompt_token_count!r}"
+                )
+            if ti.terminal_summarizer_overflow_input_tokens != tf.terminal_summarizer_overflow_input_tokens:
+                mismatches.append(
+                    f"{name}: terminal_summarizer_overflow_input_tokens "
+                    f"{ti.terminal_summarizer_overflow_input_tokens!r} != {tf.terminal_summarizer_overflow_input_tokens!r}"
                 )
             if ti.prompt_token_counts != tf.prompt_token_counts:
                 mismatches.append(f"{name}: prompt_token_counts differ")

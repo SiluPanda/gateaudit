@@ -740,11 +740,17 @@ class SealedCohortRecord:
         if self.winner_cohort_tgc is not None:
             tgc_f = _validate_unit_float(self.winner_cohort_tgc, "winner_cohort_tgc")
             if self.regime == "A_same_oracle_deterministic":
-                k_near = round(tgc_f * self.n_tasks)
-                if not math.isclose(tgc_f, k_near / self.n_tasks, rel_tol=1e-9, abs_tol=1e-9):
+                try:
+                    k_near = round(tgc_f * self.n_tasks)
+                    grid_val = k_near / self.n_tasks
+                except OverflowError as exc:
+                    raise ValueError(
+                        f"Overflow verifying Regime-A TGC grid for n_tasks={self.n_tasks!r}."
+                    ) from exc
+                if not (0 <= k_near <= self.n_tasks) or tgc_f != grid_val:
                     raise ValueError(
                         f"Impossible Regime-A winner_cohort_tgc={tgc_f!r} for n_tasks={self.n_tasks}: "
-                        f"mean of {self.n_tasks} binary task outcomes must lie on the exact k/{self.n_tasks} grid."
+                        f"mean of {self.n_tasks} binary task outcomes must equal exact k/{self.n_tasks} ({grid_val!r})."
                     )
         if self.oracle_correct_vs_cohort_winner is not None and type(self.oracle_correct_vs_cohort_winner) is not bool:
             raise ValueError("oracle_correct_vs_cohort_winner must be None or strict bool.")
@@ -760,6 +766,11 @@ class SealedCohortRecord:
         ):
             if type(getattr(self, bname)) is not bool:
                 raise ValueError(f"{bname} must be strict bool.")
+        if self.paid_cells == 0:
+            raise ValueError(
+                f"Impossible zero-cell SealedCohortRecord: a completed cohort audit (n_tasks={self.n_tasks}, "
+                f"n_candidates={self.n_candidates}) cannot terminate with paid_cells=0."
+            )
         if self.early_certificate and self.used_completion:
             raise ValueError(
                 "Contradictory SealedCohortRecord: early_certificate=True and used_completion=True are mutually exclusive."
@@ -775,6 +786,16 @@ class SealedCohortRecord:
                     "Contradictory SealedCohortRecord: globally_determined=True requires "
                     "determined_among_survivors=True, early_certificate=False, "
                     "used_statistical_elimination=False, and oracle_correct_vs_cohort_winner != False."
+                )
+            # Deterministic global winner certification over M >= 2 arms requires w_win + l_c >= N
+            # for every rival c != winner (and >= N + 1 for any rival with better tie_rank):
+            # sum_{c!=w} l_c + w_win >= N (and >= N + 1 if winner does not hold tie_rank 0)!
+            min_det_cells = self.n_tasks + (1 if self.tie_ranks[self.winner] > 0 else 0)
+            if self.paid_cells < min_det_cells:
+                raise ValueError(
+                    f"Impossible deterministic global certificate: globally_determined=True on "
+                    f"n_tasks={self.n_tasks}, M={self.n_candidates}, winner_tie_rank={self.tie_ranks[self.winner]} "
+                    f"requires paid_cells >= {min_det_cells}, got {self.paid_cells}."
                 )
         is_full_action = self.final_action in ("full_forked_no_proxy", "complete_full")
         is_full_grid = self.paid_cells == self.n_tasks * self.n_candidates
@@ -841,11 +862,6 @@ class SealedCohortRecord:
                 raise ValueError(
                     "Contradictory SealedCohortRecord seed provenance: audit_seed_source='os_system_random_per_draw' requires audit_seed=None."
                 )
-        if self.paid_cells == 0:
-            raise ValueError(
-                f"Impossible zero-cell SealedCohortRecord: a completed cohort audit (n_tasks={self.n_tasks}, "
-                f"n_candidates={self.n_candidates}) cannot terminate with paid_cells=0."
-            )
         if (
             not self.globally_determined
             and not self.determined_among_survivors
@@ -1488,7 +1504,7 @@ def verify_serialized_record_route_commit(raw: Mapping[str, Any]) -> bool:
             "timing_provenance": rec.timing_provenance,
         }
         return _compute_route_commit_hash(manifest) == rec.route_commit_sha256
-    except (TypeError, ValueError, KeyError):
+    except (TypeError, ValueError, KeyError, OverflowError):
         return False
 
 
@@ -1982,12 +1998,30 @@ def _run_sealed_cohort_policy_internal(
         ref_eval_wall_ms = (time.perf_counter() - t_ref) * 1000.0
         agg_tgc = _validate_unit_float(raw_tgc, "winner_cohort_tgc")
         if regime == "A_same_oracle_deterministic":
-            k_near_ref = round(agg_tgc * N)
-            if not math.isclose(agg_tgc, k_near_ref / N, rel_tol=1e-9, abs_tol=1e-9):
+            try:
+                k_near_ref = round(agg_tgc * N)
+                grid_ref = k_near_ref / N
+            except OverflowError as exc:
+                raise ValueError(f"Overflow verifying Regime-A reference TGC grid for N={N}.") from exc
+            if not (0 <= k_near_ref <= N) or agg_tgc != grid_ref:
                 raise ValueError(
                     f"Impossible Regime-A reference winner_cohort_tgc={agg_tgc!r} for N={N}: "
-                    f"mean of {N} binary task outcomes must lie on the exact k/{N} grid."
+                    f"mean of {N} binary task outcomes must equal exact k/{N} ({grid_ref!r})."
                 )
+            if obs_full_mat is None and ordered_batch_outcomes:
+                obs_w_by_task: Dict[int, int] = {}
+                for batch_ev in ordered_batch_outcomes:
+                    for (t_i, c_i), y_i in batch_ev:
+                        if c_i == winner:
+                            obs_w_by_task[t_i] = y_i
+                obs_w_ones = sum(obs_w_by_task.values())
+                obs_w_zeros = len(obs_w_by_task) - obs_w_ones
+                if not (obs_w_ones <= k_near_ref <= N - obs_w_zeros):
+                    raise ValueError(
+                        f"Contradictory Regime-A reference winner_cohort_tgc={agg_tgc!r} ({k_near_ref}/{N}): "
+                        f"observed {obs_w_ones} wins and {obs_w_zeros} losses on winner={winner} "
+                        f"bound true successes to [{obs_w_ones}, {N - obs_w_zeros}]."
+                    )
         if type(raw_exact) is not bool:
             raise ValueError(f"oracle_correct_vs_cohort_winner must be strict bool, got {raw_exact!r}.")
         exact_match = raw_exact
@@ -2572,6 +2606,8 @@ def run_same_matrix_residency_intervention(
     # BEFORE applying any residency treatment to the backend!
     task_snap = _validate_task_descriptors(tasks, require_complete_families=True)
     clean_cohort_id = _validate_cohort_alias(cohort_id, task_snap)
+    _validate_cohort_alias(f"{clean_cohort_id}_warm", task_snap)
+    _validate_cohort_alias(f"{clean_cohort_id}_cold", task_snap)
     if type(harness_roster_sha256) is not str or not _SHA256_RE.match(harness_roster_sha256):
         raise ValueError("harness_roster_sha256 must be a strict 64-hex SHA-256 digest.")
     if type(evaluate_reference) is not bool or type(blind_release_mode) is not bool:

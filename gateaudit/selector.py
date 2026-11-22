@@ -444,6 +444,8 @@ class ConditionalBitTransitionModel:
             raise ValueError(f"n_dev_tasks must be positive strict int, got {self.n_dev_tasks!r}.")
         if type(self.dev_fingerprint_sha256) is not str or not _SHA256_RE.match(self.dev_fingerprint_sha256):
             raise ValueError("dev_fingerprint_sha256 must be a valid lowercase 64-hex SHA-256 string.")
+        if type(self.model_version) is not str or not self.model_version:
+            raise ValueError(f"model_version must be a non-empty strict str, got {self.model_version!r}.")
         ps_fr = _validate_exact_nonneg_fr(self.prior_strength, "prior_strength")
         if ps_fr <= 0:
             raise ValueError(f"prior_strength must be strictly positive, got {self.prior_strength!r}.")

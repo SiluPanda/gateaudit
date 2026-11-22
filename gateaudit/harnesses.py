@@ -437,6 +437,7 @@ class RenderedPrompt:
     terminal_reason: Optional[str]  # None | "step_limit_reached" | "context_overflow" | "compaction_overflow"
     intervention_active: bool
     compaction_event: Optional[CompactionEvent]
+    summarizer_overflow_input_tokens: Optional[int] = None
 
     @property
     def context_overflow(self) -> bool:
@@ -690,11 +691,13 @@ class HarnessContextBuilder:
                 # Enforce max_summarizer_input_tokens on the ACTUAL rendered chat-templated request!
                 bounded_turns: List[TurnRecord] = []
                 rendered_req_tokens = 0
+                overflow_sum_req_tokens: Optional[int] = None
                 for tr in base_sum_turns:
                     cand_turns = bounded_turns + [tr]
                     cand_msgs = format_summarizer_messages(PINNED_SUMMARIZER_PROMPT, self.task_instruction, cand_turns)
                     _, cand_req_ids = self.tokenizer.render_and_tokenize(cand_msgs, enable_thinking=False)
                     if len(cand_req_ids) > self.config.max_summarizer_input_tokens:
+                        overflow_sum_req_tokens = len(cand_req_ids)
                         break
                     bounded_turns = cand_turns
                     rendered_req_tokens = len(cand_req_ids)
@@ -718,6 +721,7 @@ class HarnessContextBuilder:
                         terminal_reason="compaction_overflow",
                         intervention_active=True,
                         compaction_event=None,
+                        summarizer_overflow_input_tokens=overflow_sum_req_tokens,
                     )
                     self._cached_step_prompt = rp
                     return rp

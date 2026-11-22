@@ -1040,3 +1040,91 @@ def test_s1_r9_roster_hash_step_status_replay_completion_tokens_and_late_branch_
             expected_roster=h_c3_pair,
         )
         assert rep_bad_ev.verdict == "inconclusive" and any("compaction_events" in r for r in rep_bad_ev.inconclusive_reasons)
+
+        # S1-R25 M4/M5 regressions:
+        #   a) Shared physical LLM generation reporting two distinct completions across leader & follower -> inconclusive!
+        ind_diff_c = dataclasses.replace(
+            ind_frz,
+            traces={
+                **ind_frz.traces,
+                frozen_r[1].name: dataclasses.replace(
+                    ind_frz.traces[frozen_r[1].name],
+                    assistant_outputs=("different_completion",),
+                    completion_token_hashes=("f" * 64,),
+                ),
+            },
+        )
+        frk_diff_c = dataclasses.replace(
+            frk_frz,
+            traces={
+                **frk_frz.traces,
+                frozen_r[1].name: dataclasses.replace(
+                    frk_frz.traces[frozen_r[1].name],
+                    assistant_outputs=("different_completion",),
+                    completion_token_hashes=("f" * 64,),
+                ),
+            },
+        )
+        rep_diff_c = verify_fork_equivalence(ind_diff_c, frk_diff_c, expected_roster=frozen_r)
+        assert rep_diff_c.verdict == "inconclusive" and any("shared LLM generation" in r for r in rep_diff_c.inconclusive_reasons)
+
+        #   b) Shifted C3 compaction indices consuming protected recent turns -> inconclusive!
+        bad_ev_shift = tuple(
+            dataclasses.replace(ev, compacted_turn_indices=tuple(idx + 1 for idx in ev.compacted_turn_indices))
+            for ev in ind_c3_ok.traces["C3_cmp"].compaction_events
+        )
+        rep_shift = verify_fork_equivalence(
+            dataclasses.replace(ind_c3_ok, traces={**ind_c3_ok.traces, "C3_cmp": dataclasses.replace(ind_c3_ok.traces["C3_cmp"], compaction_events=bad_ev_shift)}),
+            dataclasses.replace(frk_c3_ok, traces={**frk_c3_ok.traces, "C3_cmp": dataclasses.replace(frk_c3_ok.traces["C3_cmp"], compaction_events=bad_ev_shift)}),
+            expected_roster=h_c3_pair,
+        )
+        assert rep_shift.verdict == "inconclusive" and any("compaction_events" in r for r in rep_shift.inconclusive_reasons)
+
+        #   c) Genuine C3 summarizer-input overflow (< admissible_prompt_tokens) MUST verify as equivalent!
+        c3_sum_ov_h = (
+            HarnessConfig("C0_s", "full_history", max_steps=6, max_context_tokens=4000, max_generation_tokens=50),
+            HarnessConfig(
+                "C3_s", "working_memory", max_steps=6, max_context_tokens=4000, max_generation_tokens=50,
+                compaction_trigger_tokens=1, compaction_keep_recent=1, max_summarizer_input_tokens=40,
+            ),
+        )
+        ov_pol = lambda ids, pr, s: ("big", "print('x' * 400)") if pr.count("x" * 300) < 2 else ("done", None)
+        ind_sov = run_independent_full_task(
+            pool, task, c3_sum_ov_h, tok, MockDeterministicLLM(ov_pol),
+            summarizers={"C3_s": make_mock_test_summarizer(tok)}, experiment_prefix="r25_sovi",
+        )
+        frk_sov = run_forked_full_task(
+            pool, task, c3_sum_ov_h, tok, MockDeterministicLLM(ov_pol),
+            summarizers={"C3_s": make_mock_test_summarizer(tok)}, experiment_prefix="r25_sovf",
+        )
+        assert ind_sov.traces["C3_s"].terminal_reason == "compaction_overflow"
+        assert ind_sov.traces["C3_s"].terminal_summarizer_overflow_input_tokens is not None
+        rep_sov = verify_fork_equivalence(ind_sov, frk_sov, expected_roster=c3_sum_ov_h)
+        assert rep_sov.verdict == "equivalent" and rep_sov.full_state_equivalent
+
+        #   d) Timed-out C3 summarizer callback MUST NOT dispatch a subsequent LLM call after timeout/cancel!
+        sum_calls_t = [0]
+        llm_calls_t = [0]
+        def slow_c3_sum(sys_p, inst, turns):
+            sum_calls_t[0] += 1
+            _t.sleep(0.14)
+            return make_mock_test_summarizer(tok)(sys_p, inst, turns)
+
+        class CountingCancelLLM:
+            def __init__(self):
+                self.cancels = 0
+            def cancel_active(self):
+                self.cancels += 1
+            def generate_from_token_ids(self, **kw):
+                llm_calls_t[0] += 1
+                return LLMResponse("work", "print('z' * 50)", len(kw["token_ids"]), 2, 0, 1.0, (1, 2))
+
+        c_llm = CountingCancelLLM()
+        s_to_c3 = run_forked_full_task(
+            pool, task, h_c3_pair, tok, c_llm,
+            summarizers={"C3_cmp": slow_c3_sum}, experiment_prefix="r25_c3to", step_timeout_s=0.05,
+        )
+        at_ret_calls = llm_calls_t[0]
+        pool.drain_outstanding_callbacks(2.0)
+        assert llm_calls_t[0] == at_ret_calls == s_to_c3.total_llm_calls_issued
+        assert c_llm.cancels >= 1

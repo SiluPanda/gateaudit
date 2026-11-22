@@ -789,8 +789,8 @@ def compute_appworld_transcript_digest(task_id: str, outputs: Sequence[str], tgc
     payload = json.dumps(
         {
             "version": APPWORLD_TRANSCRIPT_DIGEST_VERSION,
-            "task_id": task_id,
-            "outputs": [str(o) for o in outputs],
+            "task_id": _encode_str_exact(str(task_id)),
+            "outputs": [[len(str(o)), _encode_str_exact(str(o))] for o in outputs],
             "tgc_pass": int(tgc_pass),
         },
         sort_keys=True,

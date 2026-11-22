@@ -1026,3 +1026,31 @@ def test_s1_r9_runner_entropy_protected_challenge_phase2_auth_hex_and_full_censu
             harness_roster_sha256=ROSTER_SHA, b_cells=0,
         )
     assert spy_b.touches == 0
+
+    # S1-R25 M7 regressions:
+    #   a) Sub-ULP off-grid Regime-A TGC (0.9999999999999999), 1-of-12 impossible deterministic global cert,
+    #      and huge n_tasks=10**400 OverflowError in serialized verifier MUST all fail cleanly!
+    with pytest.raises(ValueError, match="exact k/"):
+        replace(
+            clean_iv.warm_record,
+            winner_cohort_tgc=0.9999999999999999, oracle_correct_vs_cohort_winner=True, reference_eval_wall_ms=1.0,
+        )
+    with pytest.raises(ValueError, match="Impossible deterministic global certificate"):
+        replace(
+            clean_iv.warm_record,
+            paid_cells=1, paid_tasks=1, paid_waves=1, max_executed_batch=1,
+            globally_determined=True, determined_among_survivors=True,
+            early_certificate=False, used_completion=False, used_statistical_elimination=False,
+        )
+    raw_big_n = _serialize_sealed_record_allowlist(clean_iv.warm_record)
+    raw_big_n["n_tasks"] = 3 * (10**400)
+    raw_big_n["n_families"] = 10**400
+    assert verify_serialized_record_route_commit(raw_big_n) is False
+    #   b) 60-char base alias (65 chars with _warm) MUST fail BEFORE calling apply_residency_treatment!
+    spy_b2 = _SpyBackend([(1, 0, 0, 0)] * 3, [(1, 0, 0, 0)] * 3, cm)
+    with pytest.raises(ValueError, match="opaque alias"):
+        run_same_matrix_residency_intervention(
+            "A" * 60, dev_c[:3], 4, [0, 1, 2, 3], "fixed_lazy_row", spy_b2,
+            harness_roster_sha256=ROSTER_SHA, b_cells=4,
+        )
+    assert spy_b2.touches == 0

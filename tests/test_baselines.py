@@ -469,6 +469,33 @@ def test_m2_4_evaluate_fixed_budget_curve_immutable_and_validates():
         estimated_scores=(1.0, 0.0), zero_denom_fallbacks=4, is_external_adaptation=False, seed=1, n_tasks=200000,
     )
     assert ok_large.zero_denom_fallbacks == 4
+    # S1-R25 M2 regressions:
+    #   a) Exact analytic/BFS fallback lower bounds for >12 post-waves AND M >= 6:
+    with pytest.raises(ValueError, match="minimum unavoidable n<2 fallbacks 8"):
+        FixedBudgetResult(
+            method="PULSE-ext", winner=0, requested_budget_cells=30, effective_budget_cells=30,
+            paid_cells=30, paid_tasks=10, paid_waves=15, max_executed_batch=2,
+            estimated_scores=(1.0, 0.0, 0.0, 0.0), zero_denom_fallbacks=7, is_external_adaptation=True, seed=7, n_tasks=11,
+        )
+    with pytest.raises(ValueError, match="minimum unavoidable n<2 fallbacks 8"):
+        FixedBudgetResult(
+            method="PULSE-ext", winner=0, requested_budget_cells=8, effective_budget_cells=8,
+            paid_cells=8, paid_tasks=3, paid_waves=2, max_executed_batch=4,
+            estimated_scores=(1.0, 0.0, 0.0, 0.0, 0.0, 0.0), zero_denom_fallbacks=7, is_external_adaptation=True, seed=7, n_tasks=3,
+        )
+    with pytest.raises(ValueError, match="mathematically infeasible"):
+        FixedBudgetResult(
+            method="Native-PULSE-adapted", winner=0, requested_budget_cells=10, effective_budget_cells=10,
+            paid_cells=10, paid_tasks=4, paid_waves=5, max_executed_batch=2,
+            estimated_scores=(1.0, 0.0, 0.0, 0.0, 0.0, 0.0), zero_denom_fallbacks=3, is_external_adaptation=False, seed=7, n_tasks=5,
+        )
+    #   b) Valid large stock Native-PULSE receipt (warm=50000, post=6000, waves=[10001]*4+[9996,6000]) MUST be accepted!
+    ok_stock_large = FixedBudgetResult(
+        method="Native-PULSE-adapted", winner=0, requested_budget_cells=56000, effective_budget_cells=56000,
+        paid_cells=56000, paid_tasks=31782, paid_waves=6, max_executed_batch=10001,
+        estimated_scores=(1.0, 0.01), zero_denom_fallbacks=2, is_external_adaptation=False, seed=1, n_tasks=32000,
+    )
+    assert ok_stock_large.paid_cells == 56000
 
 
 def test_tie_broken_argmax_max_first_and_production_pulse_prefix_unbiasedness():
