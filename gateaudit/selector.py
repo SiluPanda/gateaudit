@@ -1080,6 +1080,9 @@ def _sample_se_exact(vals: Sequence[Fr]) -> Optional[float]:
         ctx.prec = 80
         se_d = (Decimal(var_se_fr.numerator) / Decimal(var_se_fr.denominator)).sqrt()
         se_f = float(se_d)
+        if se_f == 0.0:
+            # Never report exact 0.0 for a strictly positive rational SE that underflows binary64!
+            return math.nextafter(0.0, math.inf)
     if not math.isfinite(se_f):
         raise ValueError(f"Non-finite standard error: {se_f!r}.")
     return se_f

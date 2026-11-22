@@ -449,6 +449,26 @@ def test_m2_4_evaluate_fixed_budget_curve_immutable_and_validates():
             paid_cells=6, paid_tasks=3, paid_waves=3, max_executed_batch=3,
             estimated_scores=(1.0, 0.0), zero_denom_fallbacks=4, is_external_adaptation=False, seed=0, n_tasks=6,
         )
+    # S1-R24 M2 regressions: exact wave-reachable fallback minimum + large-warmup breakpoint exactness!
+    with pytest.raises(ValueError, match="mathematically infeasible"):
+        FixedBudgetResult(
+            method="Native-PULSE-adapted", winner=0, requested_budget_cells=6, effective_budget_cells=6,
+            paid_cells=6, paid_tasks=4, paid_waves=3, max_executed_batch=2,
+            estimated_scores=(1.0, 0.0), zero_denom_fallbacks=3, is_external_adaptation=False, seed=1, n_tasks=5,
+        )
+    with pytest.raises(ValueError, match="minimum unavoidable n<2 fallbacks 6"):
+        FixedBudgetResult(
+            method="PULSE-ext", winner=0, requested_budget_cells=7, effective_budget_cells=7,
+            paid_cells=7, paid_tasks=3, paid_waves=2, max_executed_batch=5,
+            estimated_scores=(1.0, 0.0, 0.0), zero_denom_fallbacks=5, is_external_adaptation=True, seed=1, n_tasks=4,
+        )
+    # Positive large-warmup witness (w=90000, 3 warm waves + 2 post waves of 60000, counts (150000, 150000)):
+    ok_large = FixedBudgetResult(
+        method="Native-PULSE-adapted", winner=0, requested_budget_cells=300000, effective_budget_cells=300000,
+        paid_cells=300000, paid_tasks=150000, paid_waves=5, max_executed_batch=60000,
+        estimated_scores=(1.0, 0.0), zero_denom_fallbacks=4, is_external_adaptation=False, seed=1, n_tasks=200000,
+    )
+    assert ok_large.zero_denom_fallbacks == 4
 
 
 def test_tie_broken_argmax_max_first_and_production_pulse_prefix_unbiasedness():

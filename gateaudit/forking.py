@@ -223,6 +223,7 @@ class BranchExecutionTrace:
     shared_worker_leader: Optional[str] = None
     prompt_token_counts: Tuple[int, ...] = ()
     terminal_prompt_token_hash: Optional[str] = None
+    terminal_prompt_token_count: Optional[int] = None
     max_generation_tokens: Optional[int] = None
     completed_prompt_tokens_total: int = 0
     completed_completion_tokens_total: int = 0
@@ -473,6 +474,7 @@ def _run_subgroup_tree(
     actual_replay_statuses: List[bool] = []
     term_reason = "agent_done"
     term_prompt_hash: Optional[str] = None
+    term_prompt_count: Optional[int] = None
 
     last_asst = [""]
     last_action = [""]
@@ -482,7 +484,7 @@ def _run_subgroup_tree(
         nonlocal active_group, run_llm_calls_issued, run_llm_calls_completed, run_llm_calls_failed
         nonlocal active_llm_started_ts, run_prompt_toks, run_comp_toks, run_kv_toks, run_llm_ms
         nonlocal replay_issued, replay_completed, replay_verified, replay_t_start, replay_t_end
-        nonlocal replay_mismatch_msg, term_reason, term_prompt_hash, pending_live_action
+        nonlocal replay_mismatch_msg, term_reason, term_prompt_hash, term_prompt_count, pending_live_action
 
         # 1. Process outcome of previous step (verify BOTH structured step_ok AND tool output!)
         if step_idx > 1 and (step_idx - 1) <= n_prefix:
@@ -565,6 +567,7 @@ def _run_subgroup_tree(
         if ref_rp.is_terminal:
             term_reason = ref_rp.terminal_reason or "step_limit_reached"
             term_prompt_hash = _hash_tokens(ref_rp.token_ids)
+            term_prompt_count = ref_rp.token_count
             return None
 
         group_prompt_hashes.append(_hash_tokens(ref_rp.token_ids))
@@ -830,6 +833,7 @@ def _run_subgroup_tree(
         summarizer_min_sent_prompt_tokens=lead_sum["min_sent_prompt_tokens"],
         prompt_token_counts=pcounts_t,
         terminal_prompt_token_hash=term_prompt_hash,
+        terminal_prompt_token_count=term_prompt_count,
         max_generation_tokens=active_group[0].max_generation_tokens,
         completed_prompt_tokens_total=known_p_snap,
         completed_completion_tokens_total=known_c_snap,
@@ -882,6 +886,7 @@ def _run_subgroup_tree(
             shared_worker_leader=active_group[0].name,
             prompt_token_counts=pcounts_t,
             terminal_prompt_token_hash=term_prompt_hash,
+            terminal_prompt_token_count=term_prompt_count,
             max_generation_tokens=follower.max_generation_tokens,
         )
 
@@ -1506,25 +1511,42 @@ def verify_fork_equivalence(
                 exp_comp_steps = sum(1 for ok in tr_s.step_statuses if ok is True)
                 exp_rec_errs = sum(1 for ok in tr_s.step_statuses if ok is False)
                 if (
-                    tr_s.eval_result.attempted_steps != n_act
+                    type(tr_s.eval_result.attempted_steps) is not int
+                    or type(tr_s.eval_result.completed_steps) is not int
+                    or tr_s.eval_result.attempted_steps != n_act
                     or tr_s.eval_result.completed_steps != exp_comp_steps
                     or len(tr_s.eval_result.recoverable_step_errors) != exp_rec_errs
                 ):
                     inconclusive.append(
                         f"{name} ({side_lbl}): action/status evidence ({n_act}/{exp_comp_steps}/{exp_rec_errs}) "
                         f"disagrees with eval_result step counters "
-                        f"({tr_s.eval_result.attempted_steps}/{tr_s.eval_result.completed_steps}/{len(tr_s.eval_result.recoverable_step_errors)})"
+                        f"({tr_s.eval_result.attempted_steps!r}/{tr_s.eval_result.completed_steps!r}/{len(tr_s.eval_result.recoverable_step_errors)})"
                     )
+                cfg_h = roster_by_name[name]
                 if tr_s.terminal_reason == "agent_done":
                     if n_gen != n_act + 1:
                         inconclusive.append(
                             f"{name} ({side_lbl}): terminal_reason='agent_done' requires n_generations={n_act + 1}, got {n_gen}"
                         )
-                    if tr_s.terminal_prompt_token_hash is not None:
+                    if tr_s.terminal_prompt_token_hash is not None or tr_s.terminal_prompt_token_count is not None:
                         inconclusive.append(
-                            f"{name} ({side_lbl}): terminal_reason='agent_done' cannot carry terminal_prompt_token_hash"
+                            f"{name} ({side_lbl}): terminal_reason='agent_done' cannot carry terminal_prompt_token_hash/count"
                         )
-                elif tr_s.terminal_reason in ("step_limit_reached", "context_overflow", "compaction_overflow"):
+                elif tr_s.terminal_reason == "step_limit_reached":
+                    if n_gen != n_act:
+                        inconclusive.append(
+                            f"{name} ({side_lbl}): terminal_reason='step_limit_reached' requires n_generations={n_act}, got {n_gen}"
+                        )
+                    if tr_s.terminal_prompt_token_hash != _hash_tokens(()):
+                        inconclusive.append(
+                            f"{name} ({side_lbl}): terminal_reason='step_limit_reached' requires empty terminal_prompt_token_hash"
+                        )
+                    if type(tr_s.terminal_prompt_token_count) is not int or tr_s.terminal_prompt_token_count != 0:
+                        inconclusive.append(
+                            f"{name} ({side_lbl}): terminal_reason='step_limit_reached' requires terminal_prompt_token_count==0, "
+                            f"got {tr_s.terminal_prompt_token_count!r}"
+                        )
+                elif tr_s.terminal_reason in ("context_overflow", "compaction_overflow"):
                     if n_gen != n_act:
                         inconclusive.append(
                             f"{name} ({side_lbl}): terminal_reason={tr_s.terminal_reason!r} requires n_generations={n_act}, got {n_gen}"
@@ -1532,6 +1554,15 @@ def verify_fork_equivalence(
                     if type(tr_s.terminal_prompt_token_hash) is not str or not _sha256_pat.match(tr_s.terminal_prompt_token_hash):
                         inconclusive.append(
                             f"{name} ({side_lbl}): terminal_reason={tr_s.terminal_reason!r} requires valid 64-hex terminal_prompt_token_hash"
+                        )
+                    if (
+                        type(tr_s.terminal_prompt_token_count) is not int
+                        or tr_s.terminal_prompt_token_count <= cfg_h.admissible_prompt_tokens
+                    ):
+                        inconclusive.append(
+                            f"{name} ({side_lbl}): terminal_reason={tr_s.terminal_reason!r} requires "
+                            f"terminal_prompt_token_count > admissible_prompt_tokens ({cfg_h.admissible_prompt_tokens}), "
+                            f"got {tr_s.terminal_prompt_token_count!r}"
                         )
                 else:
                     inconclusive.append(f"{name} ({side_lbl}): unexpected terminal_reason={tr_s.terminal_reason!r} for ok trace")
@@ -1686,20 +1717,67 @@ def verify_fork_equivalence(
                         f"(llm={tr_s.has_unknown_llm_usage}, summarizer={tr_s.has_unknown_summarizer_usage})"
                     )
                 if (
-                    tr_s.summarizer_calls != tr_s.summarizer_calls_issued
+                    any(
+                        type(x) is not int or x < 0
+                        for x in (
+                            tr_s.summarizer_calls,
+                            tr_s.summarizer_calls_issued,
+                            tr_s.summarizer_calls_completed,
+                            tr_s.summarizer_calls_failed,
+                            tr_s.summarizer_calls_outstanding,
+                            tr_s.summarizer_min_sent_prompt_tokens,
+                            tr_s.fork_replay_issued,
+                            tr_s.fork_replay_completed,
+                            tr_s.fork_replay_verified,
+                        )
+                    )
+                    or tr_s.summarizer_calls != tr_s.summarizer_calls_issued
                     or tr_s.summarizer_calls_failed != 0
                     or tr_s.summarizer_calls_outstanding != 0
                     or tr_s.summarizer_calls_completed != tr_s.summarizer_calls_issued
                     or tr_s.summarizer_calls != len(tr_s.compaction_events)
                 ):
                     inconclusive.append(
-                        f"{name} ({side_lbl}): inconsistent summarizer counters vs compaction_events"
+                        f"{name} ({side_lbl}): inconsistent or non-int summarizer/replay counters vs compaction_events"
                     )
                 else:
                     if tr_s.compaction_events and cfg_h.strategy != "working_memory":
                         inconclusive.append(
                             f"{name} ({side_lbl}): non-working_memory harness strategy={cfg_h.strategy!r} "
                             f"cannot record compaction_events"
+                        )
+                    seen_ev_ids: set[str] = set()
+                    prev_ev_step = 0
+                    max_compacted_turn = 0
+                    ev_struct_bad = False
+                    for ev in tr_s.compaction_events:
+                        if (
+                            type(ev.event_id) is not str
+                            or not ev.event_id
+                            or ev.event_id in seen_ev_ids
+                            or type(ev.step_index) is not int
+                            or ev.step_index <= prev_ev_step
+                            or ev.step_index > cfg_h.max_steps
+                            or ev.step_index > n_act + 1
+                            or not isinstance(ev.compacted_turn_indices, tuple)
+                            or not ev.compacted_turn_indices
+                            or any(type(ti_idx) is not int for ti_idx in ev.compacted_turn_indices)
+                            or any(
+                                ev.compacted_turn_indices[k] >= ev.compacted_turn_indices[k + 1]
+                                for k in range(len(ev.compacted_turn_indices) - 1)
+                            )
+                            or ev.compacted_turn_indices[0] <= max_compacted_turn
+                            or ev.compacted_turn_indices[-1] >= ev.step_index
+                        ):
+                            ev_struct_bad = True
+                            break
+                        seen_ev_ids.add(ev.event_id)
+                        prev_ev_step = ev.step_index
+                        max_compacted_turn = ev.compacted_turn_indices[-1]
+                    if ev_struct_bad:
+                        inconclusive.append(
+                            f"{name} ({side_lbl}): compaction_events contains invalid step_index, "
+                            f"compacted_turn_indices, or duplicate/malformed event_id"
                         )
                     if any(
                         type(ev.prompt_tokens) is not int
@@ -1757,6 +1835,10 @@ def verify_fork_equivalence(
                 mismatches.append(f"{name}: terminal_reason {ti.terminal_reason} != {tf.terminal_reason}")
             if ti.terminal_prompt_token_hash != tf.terminal_prompt_token_hash:
                 mismatches.append(f"{name}: terminal_prompt_token_hash differs")
+            if ti.terminal_prompt_token_count != tf.terminal_prompt_token_count:
+                mismatches.append(
+                    f"{name}: terminal_prompt_token_count {ti.terminal_prompt_token_count!r} != {tf.terminal_prompt_token_count!r}"
+                )
             if ti.prompt_token_counts != tf.prompt_token_counts:
                 mismatches.append(f"{name}: prompt_token_counts differ")
             if _logical_compaction_signature(ti.compaction_events) != _logical_compaction_signature(tf.compaction_events):
@@ -1780,7 +1862,21 @@ def verify_fork_equivalence(
             exp_rms = sum(t.fork_replay_ms for t in trs)
             exp_unk = any(t.has_unknown_llm_usage or t.has_unknown_summarizer_usage for t in trs)
             if (
-                summ.total_llm_calls != exp_attr
+                any(
+                    type(x) is not int
+                    for x in (
+                        summ.total_llm_calls,
+                        summ.total_llm_calls_issued,
+                        summ.total_llm_calls_completed,
+                        summ.total_llm_calls_failed,
+                        summ.total_llm_calls_outstanding,
+                        summ.total_summarizer_calls,
+                        summ.shared_llm_generations,
+                        summ.shared_tool_turns,
+                    )
+                )
+                or type(summ.has_unknown_usage) is not bool
+                or summ.total_llm_calls != exp_attr
                 or summ.total_llm_calls_issued != exp_iss
                 or summ.total_llm_calls_completed != exp_comp
                 or summ.total_llm_calls_failed != exp_fail

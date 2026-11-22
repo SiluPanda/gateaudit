@@ -422,3 +422,13 @@ def test_s1_r12_summarize_records_rejects_impossible_max_executed_batch():
     ):
         with pytest.raises(ValueError):
             summarize_records_direct([{**base_gd, **bad_upd}])
+    # S1-R24 M1 nit regression: partial v2 stopping flags (passing relies_on_statistical_elimination without
+    # globally_determined / determined_among_survivors) MUST raise ValueError!
+    partial_v2 = {
+        "N": 3, "regime": "legacy", "arm": "x", "winner": 0, "true_winner": 0,
+        "paid_cells": 2, "paid_tasks": 1, "paid_waves": 1,
+        "early_certificate": False, "used_completion": False,
+        "relies_on_statistical_elimination": False,
+    }
+    with pytest.raises(ValueError, match="Partial v2 stopping flags"):
+        summarize_records_direct([partial_v2])

@@ -36,6 +36,7 @@ import random
 import shutil
 import sqlite3
 import struct
+import sys
 import tempfile
 import threading
 import time
@@ -64,6 +65,70 @@ PROTECTED_SPLITS: frozenset[str] = frozenset({"test_normal", "test_challenge"})
 LOCAL_STATE_DIGEST_VERSION = "local_sqlite_state_v2"
 LOCAL_DB_ONLY_DIGEST_VERSION = "local_sqlite_db_only_v2"
 APPWORLD_TRANSCRIPT_DIGEST_VERSION = "appworld_transcript_v1"
+
+# Clean baseline snapshots for detecting process-global module mutations (e.g. `len.__self__.x = 1`
+# mutating `builtins`, `api_sleep.__self__` mutating `time`, or `api_set.__globals__` mutating module state).
+_MODULE_IMPORT_BUILTINS_BASELINE: Tuple[Tuple[Any, Any], ...] = tuple(
+    (k, v) for k, v in builtins.__dict__.items() if k != "_"
+)
+_MODULE_IMPORT_TIME_BASELINE: Tuple[Tuple[Any, Any], ...] = tuple(time.__dict__.items())
+
+
+def _dict_items_drifted(
+    cur_dict: Mapping[Any, Any],
+    baseline: Tuple[Tuple[Any, Any], ...],
+    *,
+    ignore_keys: frozenset[str] = frozenset(),
+) -> bool:
+    cur_items = [(k, v) for k, v in cur_dict.items() if k not in ignore_keys]
+    if len(cur_items) != len(baseline):
+        return True
+    return any(ck is not bk or cv is not bv for (ck, cv), (bk, bv) in zip(cur_items, baseline))
+
+
+def _capture_process_globals_baseline() -> Tuple[
+    Tuple[Tuple[Any, Any], ...],
+    Tuple[Tuple[Any, Any], ...],
+    Tuple[Tuple[Any, Any], ...],
+    Tuple[Tuple[Any, Any], ...],
+    Tuple[Tuple[str, str], ...],
+]:
+    mod_dict = sys.modules[__name__].__dict__
+    return (
+        tuple((k, v) for k, v in builtins.__dict__.items() if k != "_"),
+        tuple(time.__dict__.items()),
+        tuple((k, v) for k, v in mod_dict.items() if k != "_PROCESS_ACTIVE_WORLD"),
+        tuple(sys.modules.items()),
+        tuple(os.environ.items()),
+    )
+
+
+def _process_globals_drifted(
+    baseline: Tuple[
+        Tuple[Tuple[Any, Any], ...],
+        Tuple[Tuple[Any, Any], ...],
+        Tuple[Tuple[Any, Any], ...],
+        Tuple[Tuple[Any, Any], ...],
+        Tuple[Tuple[str, str], ...],
+    ],
+) -> bool:
+    b_bl, t_bl, m_bl, sm_bl, env_bl = baseline
+    mod_dict = sys.modules[__name__].__dict__
+    if _dict_items_drifted(builtins.__dict__, b_bl, ignore_keys=frozenset({"_"})):
+        return True
+    if _dict_items_drifted(builtins.__dict__, _MODULE_IMPORT_BUILTINS_BASELINE, ignore_keys=frozenset({"_"})):
+        return True
+    if _dict_items_drifted(time.__dict__, t_bl):
+        return True
+    if _dict_items_drifted(time.__dict__, _MODULE_IMPORT_TIME_BASELINE):
+        return True
+    if _dict_items_drifted(mod_dict, m_bl, ignore_keys=frozenset({"_PROCESS_ACTIVE_WORLD"})):
+        return True
+    if _dict_items_drifted(sys.modules, sm_bl):
+        return True
+    if tuple(os.environ.items()) != env_bl:
+        return True
+    return False
 
 
 @dataclass(frozen=True)
@@ -826,6 +891,12 @@ class LocalSQLiteWorld:
                 k: self.namespace[k]
                 for k in ("TASK_ID", "CLOCK", "api_set", "api_get", "api_touch_protected", "api_sleep")
             }
+            self._init_globals_baseline = _capture_process_globals_baseline()
+            self._expected_self_attrs: frozenset[str] = frozenset(self.__dict__.keys()) | {
+                "_expected_self_attrs",
+                "db_clone_reset_ms",
+                "closed",
+            }
             t2 = time.perf_counter()
             self.db_clone_reset_ms = (t2 - t1) * 1000.0
         except Exception:
@@ -896,6 +967,8 @@ class LocalSQLiteWorld:
         kv_rows = self.conn.execute("SELECT key, value FROM kv_store ORDER BY key").fetchall()
         prot_rows = self.conn.execute("SELECT key, value FROM protected_audit ORDER BY key").fetchall()
         try:
+            if _process_globals_drifted(self._init_globals_baseline) or not set(self.__dict__.keys()).issubset(self._expected_self_attrs):
+                raise TypeError("Process-global module or host-world state drifted; downgrading to DB-only digest.")
             ref_ids: Dict[int, int] = {}
             active: Set[int] = set()
             keepalive: List[Any] = []
@@ -1095,6 +1168,7 @@ def _worker_main(
             resp_q.put({"type": "boot_error", "pid": os.getpid(), "generation": generation, "error": f"Failed to initialize appworld backend: {exc}"})
             return
 
+    worker_clean_baseline = _capture_process_globals_baseline()
     boot_ms = (time.perf_counter() - t_boot) * 1000.0
     resp_q.put({"type": "ready", "pid": os.getpid(), "generation": generation, "boot_ms": boot_ms})
 
@@ -1121,7 +1195,10 @@ def _worker_main(
                 active_world = None
             active_session_outputs = []
             active_session_meta = None
-            resp_q.put({"type": "session_aborted", "cmd": cmd, "req_id": req_id, "generation": generation, "pid": os.getpid()})
+            resp_q.put({
+                "type": "session_aborted", "cmd": cmd, "req_id": req_id, "generation": generation,
+                "pid": os.getpid(), "worker_dirty": _process_globals_drifted(worker_clean_baseline),
+            })
             continue
 
         if cmd == "run_episode":
@@ -1237,6 +1314,7 @@ def _worker_main(
                 "recoverable_step_errors": step_errors,
                 "error": fatal_err,
                 "worker_finished_ts": t_finished,
+                "worker_dirty": _process_globals_drifted(worker_clean_baseline),
                 "timing": {
                     "fixture_load_ms": fixture_ms,
                     "db_clone_reset_ms": reset_ms,
@@ -1373,6 +1451,7 @@ def _worker_main(
                     "tgc_pass": tgc_pass, "collateral_intact": collateral_intact,
                     "digest": digest, "digest_kind": digest_kind,
                     "eval_tgc_ms": eval_ms, "error": None, "backend_timed_out": False,
+                    "worker_dirty": _process_globals_drifted(worker_clean_baseline),
                 })
             except TimeoutError:
                 resp_q.put({
@@ -1380,6 +1459,7 @@ def _worker_main(
                     "pid": os.getpid(), "task_id": task_id, "experiment_name": experiment_name,
                     "tgc_pass": None, "collateral_intact": None, "digest": "", "digest_kind": "none",
                     "eval_tgc_ms": eval_ms, "error": traceback.format_exc(), "backend_timed_out": True,
+                    "worker_dirty": _process_globals_drifted(worker_clean_baseline),
                 })
             except Exception:
                 resp_q.put({
@@ -1387,6 +1467,7 @@ def _worker_main(
                     "pid": os.getpid(), "task_id": task_id, "experiment_name": experiment_name,
                     "tgc_pass": None, "collateral_intact": None, "digest": "", "digest_kind": "none",
                     "eval_tgc_ms": eval_ms, "error": traceback.format_exc(), "backend_timed_out": False,
+                    "worker_dirty": _process_globals_drifted(worker_clean_baseline),
                 })
             finally:
                 if active_world is not None:
@@ -1734,9 +1815,20 @@ class IsolatedAppWorldPool:
             slot.quarantined = True
 
     def _reserve_slot_and_key(self, slot_idx: Optional[int], key: Tuple[str, str]) -> int:
+        # Drain any timed-out callbacks first, then atomically re-check under lock so a queued
+        # dispatch waiting on PoolBusyError can NEVER claim a slot after a concurrent callback timeout!
+        self._ensure_no_outstanding_callbacks()
         with self._lock:
             if self._closed:
                 raise PoolClosedError("IsolatedAppWorldPool is closed.")
+            self._outstanding_callbacks = [e for e in self._outstanding_callbacks if e[0].is_alive()]
+            with _PROCESS_CB_LOCK:
+                _PROCESS_OUTSTANDING_CALLBACKS[:] = [e for e in _PROCESS_OUTSTANDING_CALLBACKS if e[0].is_alive()]
+                live_cb = len(self._outstanding_callbacks) + len(_PROCESS_OUTSTANDING_CALLBACKS)
+            if live_cb > 0:
+                raise PoolUnavailableError(
+                    "Refusing to reserve worker slot while timed-out callback thread(s) remain running."
+                )
             if key in self._active_keys:
                 raise ValueError(f"Active (experiment_name, task_id) collision for {key!r}.")
             if slot_idx is not None:
@@ -1959,7 +2051,11 @@ class IsolatedAppWorldPool:
                         worker_pid=int(msg["pid"]),
                     )
                     del in_flight[slot_idx]
-                    self._release_slot_and_key(slot_idx, (exp, tid))
+                    try:
+                        if msg.get("worker_dirty"):
+                            self._safe_respawn_slot(slot)
+                    finally:
+                        self._release_slot_and_key(slot_idx, (exp, tid))
                     progressed = True
 
                 # 3. Now handle timeouts & transport failures cleanly (respawning after ready replies drained)
@@ -2222,6 +2318,8 @@ class IsolatedAppWorldPool:
                     bad_pid,
                 )
             _verify_reply_envelope(e_msg, "eval_result", "eval_and_close_session", rid_eval, gen, experiment_name, task_id)
+            if e_msg.get("worker_dirty"):
+                self._safe_respawn_slot(slot)
             wall_ms = (self._clock() - t_wall_start) * 1000.0
             err = e_msg["error"]
             eval_b_to = bool(e_msg.get("backend_timed_out", False))
@@ -2259,7 +2357,7 @@ class IsolatedAppWorldPool:
                         st_ab, ab_msg = self._recv_before_deadline(slot, self._clock() + 2.0)
                         if st_ab == "ok":
                             _verify_reply_envelope(ab_msg, "session_aborted", "abort_session", rid_abort, gen)
-                            aborted_ok = True
+                            aborted_ok = not bool(ab_msg.get("worker_dirty"))
                     except Exception:
                         aborted_ok = False
                     if not aborted_ok:

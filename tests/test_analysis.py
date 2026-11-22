@@ -982,3 +982,20 @@ def test_s1_r9_mixture_binding_cross_arm_intervention_pairing_and_sub_ulp_ni():
             bf_full, family_disjointness_verified=False, family_partition_sha256=None,
             cohort_family_digests={c: "not-a-sha" for c in bf_full.cohort_ids},
         )
+
+    # 20. S1-R24 M8 regression: stratified cross-stratum cancellation where EVERY stratified resample has
+    #     exact ratio 4/5 (p_i = 0.8*a_i + 1 in stratum A, p_i = 0.8*a_i - 1 in stratum B with equal masses)
+    #     MUST be recognized as exact constant ratio [4/5, 4/5] with ZERO 10^-97 Decimal ln() drift!
+    c_can = ("s1a", "s1b", "s2a", "s2b")
+    f_can = {"s1a": 10, "s1b": 20, "s2a": 10, "s2b": 20}
+    p_can = {
+        "s1a": Fr(4, 5) * 10 + 1, "s1b": Fr(4, 5) * 20 + 1,
+        "s2a": Fr(4, 5) * 10 - 1, "s2b": Fr(4, 5) * 20 - 1,
+    }
+    w_can = {c: Fr(1, 4) for c in c_can}
+    st_can = {"s1a": "A", "s1b": "A", "s2a": "B", "s2b": "B"}
+    bf_can = evaluate_policy_vs_best_fixed(
+        c_can, p_can, {"fixed_full_no_proxy": f_can}, w_can, cohort_strata=st_can, n_bootstrap=200, seed=9,
+    )
+    assert bf_can.point_ratio_exact == Fr(4, 5)
+    assert bf_can.ci_low_exact == Fr(4, 5) and bf_can.ci_high_exact == Fr(4, 5)

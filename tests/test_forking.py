@@ -998,3 +998,45 @@ def test_s1_r9_roster_hash_step_status_replay_completion_tokens_and_late_branch_
         )
         rep_ist = verify_fork_equivalence(ind_int_st, frk_int_st, expected_roster=h_pair)
         assert rep_ist.verdict == "inconclusive" and any("strict bool" in r for r in rep_ist.inconclusive_reasons)
+
+        # S1-R24 M5 regressions:
+        #   a) Relabeling an under-budget prompt as context_overflow (missing/under-cap terminal_prompt_token_count) -> inconclusive!
+        ind_fo = dataclasses.replace(
+            ind_frz,
+            traces={
+                nm: dataclasses.replace(
+                    t,
+                    terminal_reason="context_overflow",
+                    terminal_prompt_token_hash=t.prompt_token_hashes[0],
+                    terminal_prompt_token_count=t.prompt_token_counts[0],
+                    assistant_outputs=(), prompt_token_hashes=(), prompt_token_counts=(),
+                    completion_token_hashes=(), completion_token_counts=(),
+                    llm_calls_attributed=0, llm_calls_issued=0, llm_calls_completed=0, llm_simulated_or_wall_ms=0.0,
+                    prompt_tokens_total=0, completion_tokens_total=0, kv_cached_tokens_total=0,
+                    completed_prompt_tokens_total=0, completed_completion_tokens_total=0, completed_kv_cached_tokens_total=0,
+                )
+                for nm, t in ind_frz.traces.items()
+            },
+            total_llm_calls=0, total_llm_calls_issued=0, total_llm_calls_completed=0,
+            shared_llm_generations=0, shared_tool_turns=0,
+        )
+        frk_fo = dataclasses.replace(ind_fo, mode="forked", schedule_mode="recursive_tree_fork_sequential_replay")
+        rep_fo = verify_fork_equivalence(ind_fo, frk_fo, expected_roster=frozen_r)
+        assert rep_fo.verdict == "inconclusive" and any("terminal_prompt_token_count" in r for r in rep_fo.inconclusive_reasons)
+        #   b) Bool world/summary counters AND impossible C3 compaction_events step_index/duplicate event_id -> inconclusive!
+        ind_b_cnt = dataclasses.replace(
+            ind_frz,
+            traces={nm: dataclasses.replace(t, eval_result=dataclasses.replace(t.eval_result, attempted_steps=False, completed_steps=False)) for nm, t in ind_frz.traces.items()},
+        )
+        frk_b_cnt = dataclasses.replace(
+            frk_frz,
+            traces={nm: dataclasses.replace(t, eval_result=dataclasses.replace(t.eval_result, attempted_steps=False, completed_steps=False)) for nm, t in frk_frz.traces.items()},
+        )
+        assert verify_fork_equivalence(ind_b_cnt, frk_b_cnt, expected_roster=frozen_r).verdict == "inconclusive"
+        bad_ev_step = tuple(dataclasses.replace(ev, step_index=999999) for ev in ind_c3_ok.traces["C3_cmp"].compaction_events)
+        rep_bad_ev = verify_fork_equivalence(
+            dataclasses.replace(ind_c3_ok, traces={**ind_c3_ok.traces, "C3_cmp": dataclasses.replace(ind_c3_ok.traces["C3_cmp"], compaction_events=bad_ev_step)}),
+            dataclasses.replace(frk_c3_ok, traces={**frk_c3_ok.traces, "C3_cmp": dataclasses.replace(frk_c3_ok.traces["C3_cmp"], compaction_events=bad_ev_step)}),
+            expected_roster=h_c3_pair,
+        )
+        assert rep_bad_ev.verdict == "inconclusive" and any("compaction_events" in r for r in rep_bad_ev.inconclusive_reasons)

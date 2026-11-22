@@ -823,12 +823,19 @@ def evaluate_policy_vs_best_fixed(
 
     def _is_arm_exact_constant(arm: str) -> bool:
         av = norm_arm_frs[arm]
-        r0 = norm_prosp_frs[0] / av[0]
-        if all((norm_prosp_frs[i] / av[i]) == r0 for i in range(1, G)):
+        r_mix = point_ratios_fr[arm]
+        if all((norm_prosp_frs[i] - r_mix * av[i]) == 0 for i in range(G)):
             return True
         if strata_spec is not None:
+            # Necessary & sufficient algebraic condition for every stratified resample to yield the
+            # exact same ratio r_mix: residual (p_i - r_mix * a_i) is constant within every stratum s
+            # (since sum_s s_mass * d_s == P_mix - r_mix * A_mix == 0 identically!).
             return all(
-                all(norm_prosp_frs[i] == norm_prosp_frs[s_idxs[0]] and av[i] == av[s_idxs[0]] for i in s_idxs[1:])
+                all(
+                    (norm_prosp_frs[i] - r_mix * av[i])
+                    == (norm_prosp_frs[s_idxs[0]] - r_mix * av[s_idxs[0]])
+                    for i in s_idxs[1:]
+                )
                 for _, s_idxs, _, _ in strata_spec
             )
         return False

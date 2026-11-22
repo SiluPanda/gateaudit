@@ -411,3 +411,7 @@ def test_s1_r9_exact_fraction_validation_and_pricing():
                 (2,), 2 if bad_idxs == (0,) else len(bad_idxs), 0.5,
                 opened_task_indices=bad_idxs, per_task_cold_setup_ms=(10.0, 20.0, 30.0),
             )
+    # 9. S1-R24 M6 nit regression: strictly positive rational SE below binary64 range never displays false 0.0!
+    from gateaudit.selector import _sample_se_exact
+    se_sub = _sample_se_exact([Fr(0), Fr(1, 10**400)])
+    assert se_sub is not None and se_sub > 0.0

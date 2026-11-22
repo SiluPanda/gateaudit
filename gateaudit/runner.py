@@ -106,7 +106,10 @@ def _validate_finite_nonneg(val: Any, name: str) -> float:
         if not math.isfinite(f):
             raise ValueError(f"{name} must be finite nonnegative number, got {val!r}.")
         return f
-    f = float(val)
+    try:
+        f = float(val)
+    except OverflowError as exc:
+        raise ValueError(f"{name} overflows float range, got {val!r}.") from exc
     if not math.isfinite(f) or f < 0.0:
         raise ValueError(f"{name} must be finite nonnegative number, got {val!r}.")
     return f
@@ -724,10 +727,29 @@ class SealedCohortRecord:
             raise ValueError("selector_seed_stage1 must be None or strict int.")
         if self.audit_seed is not None and (not _is_strict_int(self.audit_seed) or self.audit_seed < 0):
             raise ValueError("audit_seed must be None or nonnegative strict int.")
+        ref_present = (
+            self.winner_cohort_tgc is not None,
+            self.oracle_correct_vs_cohort_winner is not None,
+            self.reference_eval_wall_ms is not None,
+        )
+        if any(ref_present) and not all(ref_present):
+            raise ValueError(
+                "Contradictory SealedCohortRecord reference fields: winner_cohort_tgc, "
+                "oracle_correct_vs_cohort_winner, and reference_eval_wall_ms must be all-present or all-None."
+            )
         if self.winner_cohort_tgc is not None:
-            _validate_unit_float(self.winner_cohort_tgc, "winner_cohort_tgc")
+            tgc_f = _validate_unit_float(self.winner_cohort_tgc, "winner_cohort_tgc")
+            if self.regime == "A_same_oracle_deterministic":
+                k_near = round(tgc_f * self.n_tasks)
+                if not math.isclose(tgc_f, k_near / self.n_tasks, rel_tol=1e-9, abs_tol=1e-9):
+                    raise ValueError(
+                        f"Impossible Regime-A winner_cohort_tgc={tgc_f!r} for n_tasks={self.n_tasks}: "
+                        f"mean of {self.n_tasks} binary task outcomes must lie on the exact k/{self.n_tasks} grid."
+                    )
         if self.oracle_correct_vs_cohort_winner is not None and type(self.oracle_correct_vs_cohort_winner) is not bool:
             raise ValueError("oracle_correct_vs_cohort_winner must be None or strict bool.")
+        if self.reference_eval_wall_ms is not None:
+            _validate_finite_nonneg(self.reference_eval_wall_ms, "reference_eval_wall_ms")
         for bname in (
             "use_family_blocks",
             "early_certificate",
@@ -1959,6 +1981,13 @@ def _run_sealed_cohort_policy_internal(
         raw_tgc, raw_exact = backend.aggregate_winner_tgc_and_exact_match(task_snap, tr_snap, winner)
         ref_eval_wall_ms = (time.perf_counter() - t_ref) * 1000.0
         agg_tgc = _validate_unit_float(raw_tgc, "winner_cohort_tgc")
+        if regime == "A_same_oracle_deterministic":
+            k_near_ref = round(agg_tgc * N)
+            if not math.isclose(agg_tgc, k_near_ref / N, rel_tol=1e-9, abs_tol=1e-9):
+                raise ValueError(
+                    f"Impossible Regime-A reference winner_cohort_tgc={agg_tgc!r} for N={N}: "
+                    f"mean of {N} binary task outcomes must lie on the exact k/{N} grid."
+                )
         if type(raw_exact) is not bool:
             raise ValueError(f"oracle_correct_vs_cohort_winner must be strict bool, got {raw_exact!r}.")
         exact_match = raw_exact
@@ -2539,12 +2568,26 @@ def run_same_matrix_residency_intervention(
             f"got warm={w_res}, cold={c_res}."
         )
 
-    # Snapshot ordered cohort and tie ranks ONCE before either run!
+    # Snapshot ordered cohort and tie ranks ONCE before either run, and validate ALL run parameters
+    # BEFORE applying any residency treatment to the backend!
     task_snap = _validate_task_descriptors(tasks, require_complete_families=True)
     clean_cohort_id = _validate_cohort_alias(cohort_id, task_snap)
+    if type(harness_roster_sha256) is not str or not _SHA256_RE.match(harness_roster_sha256):
+        raise ValueError("harness_roster_sha256 must be a strict 64-hex SHA-256 digest.")
+    if type(evaluate_reference) is not bool or type(blind_release_mode) is not bool:
+        raise ValueError("evaluate_reference and blind_release_mode must be strict bool.")
+    if not _is_strict_int(M) or M < 2:
+        raise ValueError(f"M must be strict int >= 2, got {M!r}.")
     if isinstance(tie_ranks, (str, bytes)):
         raise ValueError("tie_ranks must be a sequence of strict ints.")
     tr_snap = tuple(tie_ranks)
+    if len(tr_snap) != M or any(not _is_strict_int(x) for x in tr_snap) or set(tr_snap) != set(range(M)):
+        raise ValueError(f"tie_ranks must be strict permutation of 0..{M-1}.")
+    _to_strict_unit_fraction(delta, "delta")
+    _to_strict_unit_fraction(eta, "eta")
+    min_b_iv = M if policy_arm == "fixed_lazy_row" else 1
+    if not _is_strict_int(b_cells) or b_cells < min_b_iv:
+        raise ValueError(f"b_cells must be strict int >= {min_b_iv} for policy_arm={policy_arm!r}, got {b_cells!r}.")
 
     # Enforce protected split hold BEFORE applying any residency treatment or touching the backend!
     split_name = task_snap[0].split
@@ -2561,6 +2604,11 @@ def run_same_matrix_residency_intervention(
             raise ProtectedSplitComplianceError(
                 f"HOLD on protected AppWorld split {split_name!r}: refusing intervention without verified "
                 f"Phase2ReleaseAuthorization bound to this harness_roster_sha256."
+            )
+        if evaluate_reference and blind_release_mode:
+            raise ProtectedSplitComplianceError(
+                f"Refusing immediate per-cohort reference evaluation on protected split {split_name!r} "
+                f"while blind_release_mode=True."
             )
 
     order: Tuple[str, str] = ("warm", "cold") if random.Random(order_seed).random() < 0.5 else ("cold", "warm")

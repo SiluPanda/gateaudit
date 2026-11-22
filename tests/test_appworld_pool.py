@@ -597,6 +597,39 @@ def test_m3_3_m3_4_m3_7_parallel_isolation_timeout_error_accounting_and_transcri
         big2_d, big2_k = _run_dig("n = 10**5000 + 1", "r23_big2")
         assert big1_k == big2_k == LOCAL_STATE_DIGEST_VERSION and big1_d != big2_d
 
+        # S1-R24 M3 regressions:
+        #   a) Mutating process-global builtins via `len.__self__.r24_marker = 1` MUST downgrade digest to DB-only
+        #      AND trigger automatic worker subprocess respawn so subsequent episodes see clean isolated state!
+        with IsolatedAppWorldPool(num_workers=1, backend="local_sqlite") as p_r24:
+            r_mut, _ = p_r24.run_episodes_parallel([("dev_fam_000_1", "r24_mut", ["len.__self__.r24_marker = 1"])])
+            assert r_mut[0].status == "ok" and r_mut[0].digest_kind == LOCAL_DB_ONLY_DIGEST_VERSION
+            r_chk, _ = p_r24.run_episodes_parallel([("dev_fam_000_1", "r24_chk", ["assert 'r24_marker' not in len.__self__.__dict__"])])
+            assert r_chk[0].status == "ok" and r_chk[0].worker_pid != r_mut[0].worker_pid
+            assert r_chk[0].digest_kind == LOCAL_STATE_DIGEST_VERSION
+
+    #   b) Queued batch waiting on a busy slot MUST raise PoolUnavailableError if the running interactive session
+    #      times out with a still-alive callback (zero dispatch-race window)!
+    ev_q = threading.Event()
+    ent_q = threading.Event()
+    with IsolatedAppWorldPool(num_workers=1, backend="local_sqlite", callback_drain_timeout_s=0.05) as p_q:
+        q_holder = {}
+        def _q_int():
+            q_holder["res"] = p_q.run_interactive_session(
+                0, "dev_fam_000_1", "r24_q_int",
+                lambda s, o: (ent_q.set(), ev_q.wait(5.0), None)[2],
+                max_steps=2, step_timeout_s=0.12,
+            )
+        th_q = threading.Thread(target=_q_int)
+        th_q.start()
+        assert ent_q.wait(2.0)
+        try:
+            with pytest.raises(PoolUnavailableError):
+                p_q.run_episodes_parallel([("dev_fam_000_1", "r24_q_bat", ["api_set('status','done:dev_fam_000_1')"])])
+        finally:
+            ev_q.set()
+            th_q.join(2.0)
+            p_q.drain_outstanding_callbacks(2.0)
+
     # S1-R13 M3 timeout regressions:
     #   a) Blocking on_callback_timeout MUST NOT delay timeout return past deadline!
     blk_cancel = threading.Event()

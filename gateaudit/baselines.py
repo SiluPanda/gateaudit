@@ -79,6 +79,130 @@ def _min_single_loop_max_arm(paid_cells: int, m_cur: int, max_batch: int, n_task
     return min(n_tasks, max(counts))
 
 
+def _spill_wave_sorted_states(
+    counts: Tuple[int, ...], ws: int, n_tasks: int, paid_tasks: int
+) -> Set[Tuple[int, ...]]:
+    """Exact sorted reachable arm-count tuples after assigning one single-arm wave of size `ws`."""
+    m_cur = len(counts)
+    out: Set[Tuple[int, ...]] = set()
+    seen_vals: Set[int] = set()
+    for i, v in enumerate(counts):
+        if v == n_tasks or v in seen_vals:
+            continue
+        seen_vals.add(v)
+        cap = n_tasks - v
+        if ws <= cap:
+            nv = v + ws
+            if nv <= paid_tasks:
+                nxt = list(counts)
+                nxt[i] = nv
+                out.add(tuple(sorted(nxt)))
+        else:
+            # Arm i reaches n_tasks; only possible under paid_tasks cap if paid_tasks == n_tasks!
+            if n_tasks <= paid_tasks:
+                nxt = list(counts)
+                nxt[i] = n_tasks
+                out.update(_spill_wave_sorted_states(tuple(sorted(nxt)), ws - cap, n_tasks, paid_tasks))
+    return out
+
+
+def _exact_wave_min_fb(
+    m_cur: int,
+    n_tasks: int,
+    paid_cells: int,
+    max_batch: int,
+    paid_tasks: int,
+    w_cand: int,
+) -> Optional[int]:
+    """
+    Exact minimum unavoidable n < 2 fallback count over all structurally reachable wave allocations
+    with max(counts) <= paid_tasks. Returns:
+      - int >= 0: exact minimum unavoidable fallbacks across reachable allocations <= paid_tasks,
+      - -1: NO allocation is reachable with max(counts) <= paid_tasks (infeasible!),
+      - None: problem size exceeded exact BFS cap (caller falls back to analytic lower bound).
+    """
+    if m_cur > 5:
+        return None
+    if w_cand == 0:
+        counts = [0] * m_cur
+        unpulled = m_cur
+        paid = 0
+        while paid < paid_cells and unpulled > 0:
+            ws = min(max_batch, paid_cells - paid)
+            if ws >= unpulled * n_tasks:
+                if n_tasks > paid_tasks:
+                    return -1
+                s0 = m_cur - unpulled
+                for j in range(unpulled):
+                    counts[s0 + j] = n_tasks
+                rem_ws = ws - unpulled * n_tasks
+                unpulled = 0
+                paid += ws
+                if rem_ws > 0:
+                    st_set = _spill_wave_sorted_states(tuple(sorted(counts)), rem_ws, n_tasks, paid_tasks)
+                    if not st_set:
+                        return -1
+                    init_states = st_set
+                    break
+            else:
+                q, r = divmod(ws, unpulled)
+                s0 = m_cur - unpulled
+                for j in range(unpulled):
+                    counts[s0 + j] = q + (1 if j < r else 0)
+                unpulled -= min(unpulled, ws)
+                paid += ws
+        else:
+            if max(counts) > paid_tasks:
+                return -1
+            init_states = {tuple(sorted(counts))}
+        rem_cells = paid_cells - paid
+    else:
+        if w_cand > paid_tasks:
+            return -1
+        init_states = {(w_cand,) * m_cur}
+        rem_cells = paid_cells - w_cand * m_cur
+
+    if rem_cells == 0:
+        return min(sum(min(v - w_cand, 2) for v in s) for s in init_states)
+
+    n_post_waves = (rem_cells + max_batch - 1) // max_batch
+    if n_post_waves > 12:
+        return None
+
+    states = init_states
+    rem_left = rem_cells
+    while rem_left > 0:
+        ws = min(max_batch, rem_left)
+        rem_left -= ws
+        nxt_states: Set[Tuple[int, ...]] = set()
+        for s in states:
+            nxt_states.update(_spill_wave_sorted_states(s, ws, n_tasks, paid_tasks))
+            if len(nxt_states) > 1024:
+                return None
+        if not nxt_states:
+            return -1
+        states = nxt_states
+    return min(sum(min(v - w_cand, 2) for v in s) for s in states)
+
+
+def _pulse_ext_min_unavoidable_fallbacks(
+    paid_cells: int, m_cur: int, paid_tasks: int, max_batch: int, n_tasks: Optional[int]
+) -> int:
+    if paid_cells <= m_cur:
+        base_min = paid_cells
+    else:
+        extra_pulls = paid_cells - m_cur
+        min_second = (extra_pulls + (paid_tasks - 2)) // (paid_tasks - 1)
+        base_min = max(m_cur + min_second, min(max_batch, 2 * m_cur))
+    if n_tasks is not None:
+        exact_min = _exact_wave_min_fb(m_cur, n_tasks, paid_cells, max_batch, paid_tasks, w_cand=0)
+        if exact_min == -1:
+            return paid_cells + 1  # infeasible allocation
+        if exact_min is not None:
+            return max(base_min, exact_min)
+    return base_min
+
+
 def _native_pulse_jointly_feasible(
     paid_cells: int,
     m_cur: int,
@@ -93,9 +217,8 @@ def _native_pulse_jointly_feasible(
       - Separate warmup chunked loop (`w * M`) and post-warmup chunked loop (`post = paid_cells - w * M`)
         sharing one fixed wave cap `b_cells`, which attains `(paid_waves, max_batch)` iff
         `max_batch <= max(w * M, post)` and `paid_waves == ceil(w*M/max_batch) + ceil(post/max_batch)`.
-      - Unavoidable post-warmup `n < 2` fallback lower bound `min_fb <= fallbacks <= post`.
-      - When `n_tasks` is known, single-arm post-warmup wave allocation forces
-        `min(n_tasks, max_post_arm(w)) <= paid_tasks`.
+      - Exact reachable single-arm wave allocation + unavoidable post-warmup `n < 2` fallback lower bound.
+      - O(M) exact breakpoint search for huge warmups (no truncated span false negatives!).
     """
     w_hi = min(paid_tasks, (paid_cells - fallbacks) // m_cur)
     if w_hi < 1:
@@ -105,6 +228,8 @@ def _native_pulse_jointly_feasible(
         return False
 
     def _w_ok(w_cand: int) -> bool:
+        if w_cand < 1 or w_cand > w_hi:
+            return False
         warm = w_cand * m_cur
         post = paid_cells - warm
         if fallbacks > post:
@@ -136,17 +261,46 @@ def _native_pulse_jointly_feasible(
                 max_arm = w_cand + (q_k + 1) * max_batch
             if min(n_tasks, max_arm) > paid_tasks:
                 return False
+            exact_fb = _exact_wave_min_fb(m_cur, n_tasks, paid_cells, max_batch, paid_tasks, w_cand=w_cand)
+            if exact_fb == -1 or (exact_fb is not None and fallbacks < exact_fb):
+                return False
         return True
 
     if w_hi <= 16384:
         return any(_w_ok(w_c) for w_c in range(w_hi, 0, -1))
-    # For huge w_hi: wave sum and max_arm are periodic in w with period dividing max_batch, while min_fb
-    # is non-increasing in w and max(warm, post) is maximized at the endpoints w=1 and w=w_hi.
+    # For arbitrarily large w_hi: evaluate exact O(M) algebraic breakpoints across step-aligned warmups,
+    # post-multiple-of-B breakpoints (minimizing max_arm), and max(warm, post)==B boundaries!
     step = max_batch // math.gcd(max_batch, m_cur)
-    if _w_ok(1) or _w_ok(w_hi):
+    cands: Set[int] = {1, w_hi}
+    w_zero_top = (w_hi // step) * step
+    for k in range(0, m_cur + 3):
+        for w_base in (w_zero_top - k * step, (k + 1) * step):
+            for off in (-1, 0, 1):
+                wc = w_base + off
+                if 1 <= wc <= w_hi:
+                    cands.add(wc)
+    j_hi = (paid_cells - w_hi * m_cur) // max_batch
+    j_lo = (paid_cells - m_cur) // max_batch
+    for j in list(range(max(0, j_hi - 1), j_hi + 2 * m_cur + 4)) + list(
+        range(max(0, j_lo - 2 * m_cur - 3), j_lo + 2)
+    ):
+        w_j = (paid_cells - j * max_batch) // m_cur
+        for off in (-1, 0, 1):
+            wc = w_j + off
+            if 1 <= wc <= w_hi:
+                cands.add(wc)
+    for w_b in (
+        (max_batch + m_cur - 1) // m_cur,
+        (paid_cells - max_batch) // m_cur,
+    ):
+        for off in (-1, 0, 1):
+            wc = w_b + off
+            if 1 <= wc <= w_hi:
+                cands.add(wc)
+    if any(_w_ok(w_c) for w_c in sorted(cands, reverse=True)):
         return True
-    # Check one full period near w_hi (minimizing min_fb) and near w=1 (maximizing post).
-    span = min(w_hi, step, 16384)
+    # Also scan small residue windows near w_hi and 1 in case of non-aligned residue feasibility:
+    span = min(w_hi, step, 2048)
     if any(_w_ok(w_c) for w_c in range(w_hi - 1, max(1, w_hi - span) - 1, -1)):
         return True
     return any(_w_ok(w_c) for w_c in range(2, min(w_hi, 1 + span)))
@@ -297,21 +451,9 @@ class FixedBudgetResult:
                         f"minimum reachable max-arm pulls {min_tasks} for paid_cells={self.paid_cells}, "
                         f"M={m_cur}, max_batch={self.max_executed_batch}, N={self.n_tasks}."
                     )
-            # Tight pigeonhole + wave-1 round-robin lower bound for PULSE-ext unavoidable n < 2 fallbacks:
-            # 1) First min(paid_cells, M) pulls hit unpulled arms (n=0). Each arm is sampled WOR over
-            #    the observed `paid_tasks` distinct opened tasks (<= N), so each arm has at most
-            #    (paid_tasks - 1) pulls beyond its first => at least ceil((paid_cells - M) / (paid_tasks - 1))
-            #    arms receive a 2nd pull (n=1).
-            # 2) Wave 1 always has size W_1 == max_executed_batch (waves are non-increasing) and round-robins
-            #    across all M initially-unpulled arms => Wave 1 alone incurs at least min(max_executed_batch, 2*M)
-            #    unavoidable n < 2 fallbacks (e.g. 4 cells in 1 wave across M=2 arms forces 4 fallbacks!).
-            if self.paid_cells <= m_cur:
-                min_pulse_fb = self.paid_cells
-            else:
-                # paid_tasks * m_cur >= paid_cells > m_cur guarantees paid_tasks >= 2
-                extra_pulls = self.paid_cells - m_cur
-                min_second = (extra_pulls + (self.paid_tasks - 2)) // (self.paid_tasks - 1)
-                min_pulse_fb = max(m_cur + min_second, min(self.max_executed_batch, 2 * m_cur))
+            min_pulse_fb = _pulse_ext_min_unavoidable_fallbacks(
+                self.paid_cells, m_cur, self.paid_tasks, self.max_executed_batch, self.n_tasks
+            )
             if self.zero_denom_fallbacks < min_pulse_fb:
                 raise ValueError(
                     f"Contradictory PULSE-ext FixedBudgetResult: zero_denom_fallbacks={self.zero_denom_fallbacks} "
@@ -1657,17 +1799,9 @@ def evaluate_fixed_budget_curve(
                             )
                 if expected_method == "PULSE-ext":
                     for r_i in grp_results:
-                        cap_i = min(expected_N, r_i.paid_tasks)
-                        if eff_b_i <= expected_M:
-                            min_fb_i = eff_b_i
-                        elif cap_i >= 2:
-                            extra_i = eff_b_i - expected_M
-                            min_fb_i = max(
-                                expected_M + ((extra_i + (cap_i - 2)) // (cap_i - 1)),
-                                min(r_i.max_executed_batch, 2 * expected_M),
-                            )
-                        else:
-                            min_fb_i = eff_b_i
+                        min_fb_i = _pulse_ext_min_unavoidable_fallbacks(
+                            eff_b_i, expected_M, min(expected_N, r_i.paid_tasks), r_i.max_executed_batch, expected_N
+                        )
                         if r_i.zero_denom_fallbacks < min_fb_i:
                             raise ValueError(
                                 f"Contradictory PULSE-ext FixedBudgetResult at budget={req_b_i}: "

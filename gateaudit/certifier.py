@@ -1287,6 +1287,12 @@ def summarize_records_direct(records: Iterable[Dict[str, Any]]) -> Dict[Tuple[in
                 raise ValueError(
                     f"Invalid record relies_on_statistical_elimination={relies_stat!r}."
                 )
+        v2_flags = (glob_det, det_surv, relies_stat)
+        if any(x is not None for x in v2_flags) and any(x is None for x in v2_flags):
+            raise ValueError(
+                "Partial v2 stopping flags in record: globally_determined, determined_among_survivors, "
+                "and relies_on_statistical_elimination must be all-present or all-omitted."
+            )
         if paid_cells == 0:
             if glob_det is True or det_surv is True or relies_stat is True:
                 raise ValueError(

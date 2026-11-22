@@ -996,3 +996,33 @@ def test_s1_r9_runner_entropy_protected_challenge_phase2_auth_hex_and_full_censu
             replace(clean_iv.warm_record, **{bad_field: bad_val})
     with pytest.raises(ValueError, match="regime_b_manifest_sha256"):
         replace(clean_iv.warm_record, regime="B_deployment_normal", regime_b_manifest_sha256=None)
+
+    # S1-R24 M7 regressions:
+    #   a) Off-grid Regime-A winner_cohort_tgc (e.g. 0.12345 on N=3), unpaired reference fields, and huge ints
+    #      MUST raise ValueError (never OverflowError) and return False in verify_serialized_record_route_commit!
+    with pytest.raises(ValueError, match="exact k/"):
+        replace(
+            clean_iv.warm_record,
+            winner_cohort_tgc=0.12345, oracle_correct_vs_cohort_winner=True, reference_eval_wall_ms=1.0,
+        )
+    with pytest.raises(ValueError, match="all-present or all-None"):
+        replace(clean_iv.warm_record, winner_cohort_tgc=1.0, oracle_correct_vs_cohort_winner=None, reference_eval_wall_ms=None)
+    raw_huge = _serialize_sealed_record_allowlist(clean_iv.warm_record)
+    raw_huge["execution_reported_ms"] = 10**400
+    assert verify_serialized_record_route_commit(raw_huge) is False
+    #   b) Invalid b_cells in run_same_matrix_residency_intervention MUST fail before touching apply_residency_treatment!
+    class _SpyBackend(SimulatedServingBackend):
+        def __init__(self, *a, **kw):
+            super().__init__(*a, **kw)
+            self.touches = 0
+        def apply_residency_treatment(self, *a, **kw):
+            self.touches += 1
+            return super().apply_residency_treatment(*a, **kw)
+
+    spy_b = _SpyBackend([(1, 0, 0, 0)] * 3, [(1, 0, 0, 0)] * 3, cm)
+    with pytest.raises(ValueError, match="b_cells"):
+        run_same_matrix_residency_intervention(
+            "dev_spy_b0", dev_c[:3], 4, [0, 1, 2, 3], "fixed_lazy_row", spy_b,
+            harness_roster_sha256=ROSTER_SHA, b_cells=0,
+        )
+    assert spy_b.touches == 0
