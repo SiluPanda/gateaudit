@@ -1,0 +1,920 @@
+"""
+Recursive common-prefix trajectory tree forking and 3-way equivalence verification for Optimized
+Full Execution (`schedule_mode = "recursive_tree_fork_sequential_replay"`).
+
+Key systems guarantees:
+  1. Immutable run plan: snapshots harnesses and summarizer mapping BEFORE validation or any callback,
+     committing a deterministic `roster_sha256` fingerprint on every TaskExecutionSummary.
+  2. Recursive subgroup sharing: active harnesses share lockstep world & LLM execution while their
+     prepared prompts `(is_terminal, terminal_reason, token_ids)` match identically. Whenever a
+     subgroup diverges, bucket 0 continues in-place (zero replay) and each sibling bucket of size
+     >= 1 forks onto an isolated worker via explicit billed prefix action replay — preserving live
+     `HarnessContextBuilder` state (chained summaries, compaction boundaries, cached split-step prompt,
+     and deduplicated compaction events) with ZERO state loss and ZERO duplicate summarizer calls!
+  3. Exact failure & replay accounting: tracks `fork_replay_issued`, `fork_replay_completed`,
+     `fork_replay_verified`, finalizes `fork_replay_ms` in `finally` on every exit, and records
+     structured `replay_mismatch` / `world_error` traces without discarding incurred costs.
+  4. Honest 3-way `ForkEquivalenceReport.verdict` (`"equivalent" | "mismatch" | "inconclusive"`):
+     validates modes (`independent` vs `forked`), committed `roster_sha256`, `status == "ok"`,
+     full-state digest scope, all assistant outputs (including final answer), actions, tool outputs,
+     prompt hashes, terminal reasons, collateral, step counters, recoverable errors, and compaction events.
+"""
+from __future__ import annotations
+
+from dataclasses import asdict, dataclass
+import hashlib
+import json
+import math
+import time
+from typing import Any, Callable, Dict, List, Mapping, Optional, Protocol, Sequence, Tuple
+
+from gateaudit.appworld_pool import (
+    LOCAL_STATE_DIGEST_VERSION,
+    IsolatedAppWorldPool,
+    TaskDescriptor,
+    WorldEvalResult,
+)
+from gateaudit.harnesses import (
+    ChatTemplateTokenizer,
+    CompactionEvent,
+    HarnessConfig,
+    HarnessContextBuilder,
+    SummarizerFn,
+    compute_harness_roster_sha256,
+)
+
+
+@dataclass(frozen=True)
+class LLMResponse:
+    assistant_text: str
+    action_code: Optional[str]  # None means agent signals episode completion
+    prompt_tokens: int
+    completion_tokens: int
+    kv_cached_tokens: int
+    simulated_or_wall_ms: float
+    completion_token_ids: Optional[Tuple[int, ...]] = None
+
+    @property
+    def wall_ms(self) -> float:
+        return self.simulated_or_wall_ms
+
+    def __post_init__(self) -> None:
+        if type(self.assistant_text) is not str:
+            raise ValueError("assistant_text must be strict str.")
+        if self.action_code is not None and type(self.action_code) is not str:
+            raise ValueError("action_code must be strict str or None.")
+        for fn in ("prompt_tokens", "completion_tokens", "kv_cached_tokens"):
+            v = getattr(self, fn)
+            if type(v) is not int or v < 0:
+                raise ValueError(f"{fn} must be nonnegative strict int, got {v!r}.")
+        if self.kv_cached_tokens > self.prompt_tokens:
+            raise ValueError("kv_cached_tokens cannot exceed prompt_tokens.")
+        if self.completion_token_ids is not None:
+            if type(self.completion_token_ids) is not tuple or any(
+                type(tid) is not int or tid < 0 for tid in self.completion_token_ids
+            ):
+                raise ValueError("completion_token_ids must be None or a tuple of nonnegative strict ints.")
+            if len(self.completion_token_ids) != self.completion_tokens:
+                raise ValueError(
+                    f"len(completion_token_ids)={len(self.completion_token_ids)} != completion_tokens={self.completion_tokens}."
+                )
+        if (
+            type(self.simulated_or_wall_ms) is bool
+            or not isinstance(self.simulated_or_wall_ms, (int, float))
+            or not math.isfinite(float(self.simulated_or_wall_ms))
+            or float(self.simulated_or_wall_ms) < 0.0
+        ):
+            raise ValueError(f"simulated_or_wall_ms must be finite nonnegative number, got {self.simulated_or_wall_ms!r}.")
+
+
+class DeterministicLLMClient(Protocol):
+    def generate_from_token_ids(
+        self,
+        token_ids: Tuple[int, ...],
+        rendered_text: str,
+        max_generation_tokens: int,
+        temperature: float,
+        top_p: float,
+        decode_seed: int,
+    ) -> LLMResponse:
+        ...
+
+
+class MockDeterministicLLM:
+    """
+    Deterministic pure-function test LLM mapping exact `token_ids` + decoding config to actions.
+    Computes longest prior submitted prompt prefix (not a real GPU radix-trie) and strictly
+    enforces `max_generation_tokens` on completion token counts.
+    """
+
+    def __init__(
+        self,
+        policy_fn: Callable[[Tuple[int, ...], str, int], Tuple[str, Optional[str]]],
+        ms_per_uncached_token: float = 0.01,
+        ms_per_decode_token: float = 0.05,
+    ) -> None:
+        self._policy_fn = policy_fn
+        self._ms_uncached = float(ms_per_uncached_token)
+        self._ms_decode = float(ms_per_decode_token)
+        self._submitted_prompts: List[Tuple[int, ...]] = []
+        self.total_calls = 0
+
+    def reset_cache(self) -> None:
+        self._submitted_prompts.clear()
+
+    def generate_from_token_ids(
+        self,
+        token_ids: Tuple[int, ...],
+        rendered_text: str,
+        max_generation_tokens: int,
+        temperature: float,
+        top_p: float,
+        decode_seed: int,
+    ) -> LLMResponse:
+        if temperature != 0.0:
+            raise ValueError("MockDeterministicLLM requires temperature=0.0 for deterministic tests.")
+        if type(max_generation_tokens) is not int or max_generation_tokens < 1:
+            raise ValueError(f"max_generation_tokens must be positive strict int, got {max_generation_tokens!r}.")
+        self.total_calls += 1
+        best_hit = 0
+        for prev in self._submitted_prompts:
+            n = min(len(prev), len(token_ids))
+            k = 0
+            while k < n and prev[k] == token_ids[k]:
+                k += 1
+            if k > best_hit:
+                best_hit = k
+        self._submitted_prompts.append(token_ids)
+
+        text, action = self._policy_fn(token_ids, rendered_text, decode_seed)
+        # Strictly enforce max_generation_tokens on the actual emitted completion text (4 bytes/tok mock)!
+        max_bytes = max_generation_tokens * 4
+        raw_bytes = text.encode("utf-8")
+        if len(raw_bytes) > max_bytes:
+            text = raw_bytes[:max_bytes].decode("utf-8", errors="ignore")
+            action = None  # truncated completion cannot emit an unverified full tool action
+        final_bytes = text.encode("utf-8")
+        if not final_bytes:
+            comp_ids: Tuple[int, ...] = (0,)
+        else:
+            comp_ids = tuple(
+                int.from_bytes(final_bytes[i : i + 4].ljust(4, b"\x00"), "big")
+                for i in range(0, len(final_bytes), 4)
+            )
+        c_toks = len(comp_ids)
+        p_toks = len(token_ids)
+        uncached = p_toks - best_hit
+        sim_ms = uncached * self._ms_uncached + c_toks * self._ms_decode
+        return LLMResponse(
+            assistant_text=text,
+            action_code=action,
+            prompt_tokens=p_toks,
+            completion_tokens=c_toks,
+            kv_cached_tokens=best_hit,
+            simulated_or_wall_ms=sim_ms,
+            completion_token_ids=comp_ids,
+        )
+
+
+@dataclass(frozen=True)
+class BranchExecutionTrace:
+    harness_name: str
+    task_id: str
+    eval_result: WorldEvalResult
+    prompt_token_hashes: Tuple[str, ...]
+    completion_token_hashes: Tuple[str, ...]
+    completion_token_counts: Tuple[int, ...]
+    assistant_outputs: Tuple[str, ...]  # includes final answer when action_code is None!
+    actions: Tuple[str, ...]
+    tool_outputs: Tuple[str, ...]
+    step_statuses: Tuple[bool, ...]
+    terminal_reason: str  # "agent_done" | "step_limit_reached" | "context_overflow" | "compaction_overflow" | "replay_mismatch" | "world_error"
+    llm_calls_attributed: int
+    prompt_tokens_total: int
+    completion_tokens_total: int
+    kv_cached_tokens_total: int
+    llm_simulated_or_wall_ms: float
+    summarizer_calls: int
+    summarizer_prompt_tokens: int
+    summarizer_completion_tokens: int
+    summarizer_wall_ms: float
+    compaction_events: Tuple[CompactionEvent, ...]
+    fork_step: Optional[int]
+    fork_replay_issued: int
+    fork_replay_completed: int
+    fork_replay_verified: int
+    fork_replay_ms: float
+    shared_failure_from: Optional[str] = None
+
+    @property
+    def fork_replay_steps(self) -> int:
+        return self.fork_replay_verified
+
+
+@dataclass(frozen=True)
+class TaskExecutionSummary:
+    task_id: str
+    mode: str  # "independent" | "forked"
+    schedule_mode: str  # "independent_sequential" | "recursive_tree_fork_sequential_replay"
+    roster_names: Tuple[str, ...]
+    roster_sha256: str
+    traces: Mapping[str, BranchExecutionTrace]
+    total_llm_calls: int
+    shared_llm_generations: int
+    shared_tool_turns: int
+    total_summarizer_calls: int
+    total_fork_replay_ms: float
+    total_wall_ms: float
+
+    @property
+    def shared_prefix_steps(self) -> int:
+        return self.shared_tool_turns
+
+
+def _hash_tokens(token_ids: Tuple[int, ...]) -> str:
+    """Unambiguous variable-width token-ID digest supporting arbitrary nonnegative Python ints."""
+    h = hashlib.sha256(b"tok_v2:")
+    h.update(f"{len(token_ids)}:".encode("ascii"))
+    for tid in token_ids:
+        s = str(tid).encode("ascii")
+        h.update(f"{len(s)}:".encode("ascii"))
+        h.update(s)
+        h.update(b",")
+    return h.hexdigest()
+
+
+def _roster_fingerprint(harnesses: Tuple[HarnessConfig, ...]) -> str:
+    return compute_harness_roster_sha256(harnesses)
+
+
+def _snapshot_and_validate_harnesses(harnesses: Sequence[HarnessConfig]) -> Tuple[HarnessConfig, ...]:
+    snap = tuple(harnesses)
+    if len(snap) < 2:
+        raise ValueError("Need at least 2 harnesses.")
+    for h in snap:
+        if not isinstance(h, HarnessConfig):
+            raise ValueError(f"Expected HarnessConfig, got {type(h).__name__}.")
+    names = [h.name for h in snap]
+    if len(set(names)) != len(names):
+        raise ValueError("Harness names must be unique.")
+    ref = snap[0]
+    for h in snap[1:]:
+        if (
+            h.temperature != ref.temperature
+            or h.top_p != ref.top_p
+            or h.decode_seed != ref.decode_seed
+            or h.enable_thinking != ref.enable_thinking
+            or h.max_generation_tokens != ref.max_generation_tokens
+        ):
+            raise ValueError(
+                f"Cannot safely fork across incompatible decoding configs: {h.name} vs {ref.name}."
+            )
+    return snap
+
+
+@dataclass(frozen=True)
+class ForkExecutionPartialReceipt:
+    """
+    Run-level partial cost & replay receipt preserved if an interactive session raises an escaping
+    exception. Captures BOTH the throwing branch's work AND all run-wide incurred summarizer/LLM
+    events across every live builder and every previously completed sibling branch.
+    """
+    harness_name: str
+    task_id: str
+    fork_step: Optional[int]
+    replay_issued: int
+    replay_completed: int
+    replay_verified: int
+    replay_wall_ms: float
+    llm_calls_attributed: int
+    llm_simulated_or_wall_ms: float
+    summarizer_calls: int
+    summarizer_wall_ms: float
+    total_llm_calls_incurred: int = 0
+    total_llm_ms_incurred: float = 0.0
+    total_summarizer_calls_incurred: int = 0
+    total_summarizer_wall_ms_incurred: float = 0.0
+    total_replay_wall_ms_incurred: float = 0.0
+    completed_branch_traces: Tuple["BranchExecutionTrace", ...] = ()
+
+
+class ForkExecutionError(RuntimeError):
+    """Raised when an interactive forked branch aborts via an escaping exception; preserves partial receipt."""
+    def __init__(self, message: str, partial_receipt: ForkExecutionPartialReceipt) -> None:
+        super().__init__(message)
+        self.partial_receipt = partial_receipt
+
+
+def _run_subgroup_tree(
+    pool: IsolatedAppWorldPool,
+    task: TaskDescriptor,
+    subgroup: Tuple[HarnessConfig, ...],
+    builders: Dict[str, HarnessContextBuilder],
+    prefix_turns: Tuple[Tuple[str, str, str, bool], ...],  # (assistant_text, action_code, expected_tool_output, expected_step_ok)
+    prefix_prompt_hashes: Tuple[str, ...],
+    prefix_comp_hashes: Tuple[str, ...],
+    prefix_comp_counts: Tuple[int, ...],
+    prefix_assistant_outputs: Tuple[str, ...],
+    experiment_prefix: str,
+    llm: DeterministicLLMClient,
+    step_timeout_s: float,
+    fork_step_in: Optional[int],
+    traces_out: Dict[str, BranchExecutionTrace],
+    counters: Dict[str, int],
+    slot_cursor: List[int],
+    all_builders: Optional[Dict[str, HarnessContextBuilder]] = None,
+) -> None:
+    """
+    Execute a subgroup of harnesses sharing an identical prefix history & pre-advanced builders:
+      1. Replays `prefix_turns` ONLY into the fresh isolated world (verifying BOTH exact tool output
+         AND exact structured step_ok status without re-recording turns into pre-advanced builders!).
+      2. Runs lockstep shared steps while every harness in `subgroup` produces identical
+         `(is_terminal, terminal_reason, token_ids)`.
+      3. Whenever the subgroup splits into >= 2 equivalence buckets, bucket 0 continues in-place on
+         the active worker slot (zero replay!) and sibling buckets recurse with their live builders!
+    """
+    leader_h = subgroup[0]
+    slot_idx = slot_cursor[0] % pool.num_workers
+    slot_cursor[0] += 1
+    n_prefix = len(prefix_turns)
+    run_builders = all_builders if all_builders is not None else builders
+
+    # Mutable state for the currently active group on this worker slot
+    active_group: List[HarnessConfig] = list(subgroup)
+    group_turns: List[Tuple[str, str, str, bool]] = list(prefix_turns)
+    group_prompt_hashes: List[str] = list(prefix_prompt_hashes)
+    group_comp_hashes: List[str] = list(prefix_comp_hashes)
+    group_comp_counts: List[int] = list(prefix_comp_counts)
+    group_asst_outputs: List[str] = list(prefix_assistant_outputs)
+
+    # Child subgroups scheduled to fork after this worker finishes (preserving exact live builders!)
+    pending_forks: List[
+        Tuple[
+            Tuple[HarnessConfig, ...],
+            Tuple[Tuple[str, str, str, bool], ...],
+            Tuple[str, ...],
+            Tuple[str, ...],
+            Tuple[int, ...],
+            Tuple[str, ...],
+            int,
+        ]
+    ] = []
+
+    # Physical LLM accounting attributed to the leader of this worker run
+    run_llm_calls = 0
+    run_prompt_toks = 0
+    run_comp_toks = 0
+    run_kv_toks = 0
+    run_llm_ms = 0.0
+
+    # Exact replay counters & mismatch provenance
+    replay_issued = 0
+    replay_completed = 0
+    replay_verified = 0
+    replay_t_start: Optional[float] = None
+    replay_t_end: Optional[float] = None
+    replay_mismatch_msg: Optional[str] = None
+    actual_replay_outputs: List[str] = []
+    actual_replay_statuses: List[bool] = []
+    term_reason = "agent_done"
+
+    last_asst = [""]
+    last_action = [""]
+
+    def step_cb(step_idx: int, last_out: str, last_step_ok: bool = True) -> Optional[str]:
+        nonlocal active_group, run_llm_calls, run_prompt_toks, run_comp_toks, run_kv_toks, run_llm_ms
+        nonlocal replay_issued, replay_completed, replay_verified, replay_t_start, replay_t_end
+        nonlocal replay_mismatch_msg, term_reason
+
+        # 1. Process outcome of previous step (verify BOTH structured step_ok AND tool output!)
+        if step_idx > 1 and (step_idx - 1) <= n_prefix:
+            prev_idx = step_idx - 2
+            actual_replay_outputs.append(last_out)
+            actual_replay_statuses.append(bool(last_step_ok))
+            if last_step_ok:
+                replay_completed += 1
+            _, _, exp_out, exp_ok = prefix_turns[prev_idx]
+            if (last_out != exp_out) or (bool(last_step_ok) != bool(exp_ok)):
+                replay_mismatch_msg = (
+                    f"Replay divergence at step {step_idx - 1} for {leader_h.name}: "
+                    f"got (ok={last_step_ok}, out={last_out!r}) != expected (ok={exp_ok}, out={exp_out!r})"
+                )
+                replay_t_end = time.perf_counter()
+                term_reason = "replay_mismatch"
+                return None
+            replay_verified += 1
+            if (step_idx - 1) == n_prefix:
+                replay_t_end = time.perf_counter()
+        elif step_idx > 1:
+            # Record completed live turn (with structured step_ok!) into ALL harnesses sharing this worker!
+            group_turns.append((last_asst[0], last_action[0], last_out, bool(last_step_ok)))
+            if len(active_group) > 1:
+                counters["shared_tool_turns"] += 1
+            for h in active_group:
+                builders[h.name].record_turn(step_idx - 1, last_asst[0], last_out)
+
+        # 2. Replay prefix actions into fresh isolated world (ZERO LLM calls, ZERO duplicate record_turn!)
+        if step_idx <= n_prefix:
+            if step_idx == 1:
+                replay_t_start = time.perf_counter()
+            _, act_code, _, _ = prefix_turns[step_idx - 1]
+            replay_issued += 1
+            return act_code
+
+        # 3. Live lockstep step: prepare next prompt for every harness in active_group (idempotently cached!)
+        rps = {h.name: builders[h.name].build_next_prompt() for h in active_group}
+
+        # Partition active_group into exact equivalence buckets by (is_terminal, terminal_reason, token_ids)
+        buckets_order: List[Tuple[bool, Optional[str], Tuple[int, ...]]] = []
+        buckets: Dict[Tuple[bool, Optional[str], Tuple[int, ...]], List[HarnessConfig]] = {}
+        for h in active_group:
+            rp = rps[h.name]
+            sig = (rp.is_terminal, rp.terminal_reason, rp.token_ids)
+            if sig not in buckets:
+                buckets_order.append(sig)
+                buckets[sig] = []
+            buckets[sig].append(h)
+
+        if len(buckets_order) > 1:
+            # Divergence! Keep bucket 0 (containing active_group[0]) in-place; schedule sibling buckets!
+            stay_group = buckets[buckets_order[0]]
+            snap_turns = tuple(group_turns)
+            snap_hashes = tuple(group_prompt_hashes)
+            snap_chashes = tuple(group_comp_hashes)
+            snap_ccounts = tuple(group_comp_counts)
+            snap_asst = tuple(group_asst_outputs)
+            for sig in buckets_order[1:]:
+                pending_forks.append(
+                    (tuple(buckets[sig]), snap_turns, snap_hashes, snap_chashes, snap_ccounts, snap_asst, step_idx)
+                )
+            active_group = stay_group
+
+        ref_rp = rps[active_group[0].name]
+        if ref_rp.is_terminal:
+            term_reason = ref_rp.terminal_reason or "step_limit_reached"
+            return None
+
+        group_prompt_hashes.append(_hash_tokens(ref_rp.token_ids))
+        resp = llm.generate_from_token_ids(
+            token_ids=ref_rp.token_ids,
+            rendered_text=ref_rp.rendered_text,
+            max_generation_tokens=active_group[0].max_generation_tokens,
+            temperature=active_group[0].temperature,
+            top_p=active_group[0].top_p,
+            decode_seed=active_group[0].decode_seed,
+        )
+        run_llm_calls += 1
+        run_prompt_toks += resp.prompt_tokens
+        run_comp_toks += resp.completion_tokens
+        run_kv_toks += resp.kv_cached_tokens
+        run_llm_ms += resp.simulated_or_wall_ms
+        if len(active_group) > 1:
+            counters["shared_llm_generations"] += 1
+
+        comp_hash = (
+            _hash_tokens(resp.completion_token_ids)
+            if resp.completion_token_ids is not None
+            else "unprovided_tokens"
+        )
+        group_comp_hashes.append(comp_hash)
+        group_comp_counts.append(resp.completion_tokens)
+        group_asst_outputs.append(resp.assistant_text)
+        last_asst[0] = resp.assistant_text
+        if resp.action_code is None:
+            term_reason = "agent_done"
+            return None
+        last_action[0] = resp.action_code
+        return resp.action_code
+
+    replay_ms = 0.0
+    try:
+        eval_res = pool.run_interactive_session(
+            slot_index=slot_idx,
+            task_id=task.task_id,
+            experiment_name=f"{experiment_prefix}_{leader_h.name}",
+            step_callback=step_cb,
+            max_steps=max(h.max_steps for h in subgroup) + 1,
+            step_timeout_s=step_timeout_s,
+            receive_step_status=True,
+        )
+    except Exception as exc:
+        if replay_t_start is not None:
+            end_t = replay_t_end if replay_t_end is not None else time.perf_counter()
+            replay_ms = (end_t - replay_t_start) * 1000.0
+        b_part = builders[active_group[0].name]
+        completed_traces = tuple(traces_out.values())
+        tot_summ_calls = sum(b.total_summarizer_calls for b in run_builders.values())
+        tot_summ_ms = sum(b.total_summarizer_wall_ms for b in run_builders.values())
+        tot_llm_calls = run_llm_calls + sum(t.llm_calls_attributed for t in completed_traces)
+        tot_llm_ms = run_llm_ms + sum(t.llm_simulated_or_wall_ms for t in completed_traces)
+        tot_rep_ms = replay_ms + sum(t.fork_replay_ms for t in completed_traces)
+        partial = ForkExecutionPartialReceipt(
+            harness_name=leader_h.name,
+            task_id=task.task_id,
+            fork_step=fork_step_in,
+            replay_issued=replay_issued,
+            replay_completed=replay_completed,
+            replay_verified=replay_verified,
+            replay_wall_ms=replay_ms,
+            llm_calls_attributed=run_llm_calls,
+            llm_simulated_or_wall_ms=run_llm_ms,
+            summarizer_calls=b_part.total_summarizer_calls,
+            summarizer_wall_ms=b_part.total_summarizer_wall_ms,
+            total_llm_calls_incurred=tot_llm_calls,
+            total_llm_ms_incurred=tot_llm_ms,
+            total_summarizer_calls_incurred=tot_summ_calls,
+            total_summarizer_wall_ms_incurred=tot_summ_ms,
+            total_replay_wall_ms_incurred=tot_rep_ms,
+            completed_branch_traces=completed_traces,
+        )
+        raise ForkExecutionError(
+            f"Forked branch {leader_h.name} on {task.task_id} aborted: {exc}",
+            partial_receipt=partial,
+        ) from exc
+    finally:
+        if replay_t_start is not None:
+            end_t = replay_t_end if replay_t_end is not None else time.perf_counter()
+            replay_ms = (end_t - replay_t_start) * 1000.0
+
+    if replay_mismatch_msg is not None:
+        term_reason = "replay_mismatch"
+        eval_res = WorldEvalResult(
+            task_id=eval_res.task_id,
+            experiment_name=eval_res.experiment_name,
+            status="replay_mismatch",
+            tgc_pass=None,
+            collateral_intact=None,
+            digest="",
+            digest_kind="none",
+            attempted_steps=eval_res.attempted_steps,
+            completed_steps=eval_res.completed_steps,
+            recoverable_step_errors=eval_res.recoverable_step_errors,
+            timed_out=False,
+            error=replay_mismatch_msg,
+            timing=eval_res.timing,
+            worker_pid=eval_res.worker_pid,
+        )
+        actions_t = tuple(a for (_, a, _, _) in prefix_turns[:replay_issued])
+        tool_outs_t = tuple(actual_replay_outputs)
+        statuses_t = tuple(actual_replay_statuses)
+    else:
+        if eval_res.status != "ok":
+            term_reason = "world_error"
+        actions_t = tuple(a for (_, a, _, _) in group_turns)
+        tool_outs_t = tuple(o for (_, _, o, _) in group_turns)
+        statuses_t = tuple(st for (_, _, _, st) in group_turns)
+    hashes_t = tuple(group_prompt_hashes)
+    comp_hashes_t = tuple(group_comp_hashes)
+    comp_counts_t = tuple(group_comp_counts)
+    asst_t = tuple(group_asst_outputs)
+
+    # Record leader's trace
+    b_lead = builders[active_group[0].name]
+    traces_out[active_group[0].name] = BranchExecutionTrace(
+        harness_name=active_group[0].name,
+        task_id=task.task_id,
+        eval_result=eval_res,
+        prompt_token_hashes=hashes_t,
+        completion_token_hashes=comp_hashes_t,
+        completion_token_counts=comp_counts_t,
+        assistant_outputs=asst_t,
+        actions=actions_t,
+        tool_outputs=tool_outs_t,
+        step_statuses=statuses_t,
+        terminal_reason=term_reason,
+        llm_calls_attributed=run_llm_calls,
+        prompt_tokens_total=run_prompt_toks,
+        completion_tokens_total=run_comp_toks,
+        kv_cached_tokens_total=run_kv_toks,
+        llm_simulated_or_wall_ms=run_llm_ms,
+        summarizer_calls=b_lead.total_summarizer_calls,
+        summarizer_prompt_tokens=b_lead.total_summarizer_prompt_tokens,
+        summarizer_completion_tokens=b_lead.total_summarizer_completion_tokens,
+        summarizer_wall_ms=b_lead.total_summarizer_wall_ms,
+        compaction_events=tuple(b_lead.compaction_events),
+        fork_step=fork_step_in,
+        fork_replay_issued=replay_issued,
+        fork_replay_completed=replay_completed,
+        fork_replay_verified=replay_verified,
+        fork_replay_ms=replay_ms,
+        shared_failure_from=None,
+    )
+
+    # Any followers that remained 100% identical to active_group[0] through termination reuse the logical trace
+    for follower in active_group[1:]:
+        b_f = builders[follower.name]
+        traces_out[follower.name] = BranchExecutionTrace(
+            harness_name=follower.name,
+            task_id=task.task_id,
+            eval_result=eval_res,
+            prompt_token_hashes=hashes_t,
+            completion_token_hashes=comp_hashes_t,
+            completion_token_counts=comp_counts_t,
+            assistant_outputs=asst_t,
+            actions=actions_t,
+            tool_outputs=tool_outs_t,
+            step_statuses=statuses_t,
+            terminal_reason=term_reason,
+            llm_calls_attributed=0,
+            prompt_tokens_total=0,
+            completion_tokens_total=0,
+            kv_cached_tokens_total=0,
+            llm_simulated_or_wall_ms=0.0,
+            summarizer_calls=b_f.total_summarizer_calls,
+            summarizer_prompt_tokens=b_f.total_summarizer_prompt_tokens,
+            summarizer_completion_tokens=b_f.total_summarizer_completion_tokens,
+            summarizer_wall_ms=b_f.total_summarizer_wall_ms,
+            compaction_events=tuple(b_f.compaction_events),
+            fork_step=fork_step_in,
+            fork_replay_issued=0,
+            fork_replay_completed=0,
+            fork_replay_verified=0,
+            fork_replay_ms=0.0,
+            shared_failure_from=(active_group[0].name if eval_res.status != "ok" or replay_mismatch_msg else None),
+        )
+
+    # Recurse sequentially onto every forked sibling subgroup with their LIVE preserved builders!
+    for child_group, c_turns, c_hashes, c_chashes, c_ccounts, c_asst, f_step in pending_forks:
+        _run_subgroup_tree(
+            pool=pool,
+            task=task,
+            subgroup=child_group,
+            builders=builders,
+            prefix_turns=c_turns,
+            prefix_prompt_hashes=c_hashes,
+            prefix_comp_hashes=c_chashes,
+            prefix_comp_counts=c_ccounts,
+            prefix_assistant_outputs=c_asst,
+            experiment_prefix=experiment_prefix,
+            llm=llm,
+            step_timeout_s=step_timeout_s,
+            fork_step_in=f_step,
+            traces_out=traces_out,
+            counters=counters,
+            slot_cursor=slot_cursor,
+            all_builders=run_builders,
+        )
+
+
+def run_independent_full_task(
+    pool: IsolatedAppWorldPool,
+    task: TaskDescriptor,
+    harnesses: Sequence[HarnessConfig],
+    tokenizer: ChatTemplateTokenizer,
+    llm: DeterministicLLMClient,
+    summarizers: Optional[Mapping[str, SummarizerFn]] = None,
+    experiment_prefix: str = "indep",
+    step_timeout_s: float = 10.0,
+) -> TaskExecutionSummary:
+    """Run all committed harnesses completely independently from step 1 (immutable run plan)."""
+    harnesses_snap = _snapshot_and_validate_harnesses(harnesses)
+    sum_snap = dict(summarizers or {})
+    roster_sha = _roster_fingerprint(harnesses_snap)
+
+    t0 = time.perf_counter()
+    traces: Dict[str, BranchExecutionTrace] = {}
+    all_builders: Dict[str, HarnessContextBuilder] = {}
+    counters = {"shared_llm_generations": 0, "shared_tool_turns": 0}
+    slot_cursor = [0]
+
+    for h in harnesses_snap:
+        b = HarnessContextBuilder(h, task.task_id, task.instruction, tokenizer, summarizer=sum_snap.get(h.name))
+        all_builders[h.name] = b
+        _run_subgroup_tree(
+            pool=pool,
+            task=task,
+            subgroup=(h,),
+            builders={h.name: b},
+            prefix_turns=(),
+            prefix_prompt_hashes=(),
+            prefix_comp_hashes=(),
+            prefix_comp_counts=(),
+            prefix_assistant_outputs=(),
+            experiment_prefix=experiment_prefix,
+            llm=llm,
+            step_timeout_s=step_timeout_s,
+            fork_step_in=None,
+            traces_out=traces,
+            counters=counters,
+            slot_cursor=slot_cursor,
+            all_builders=all_builders,
+        )
+
+    wall_ms = (time.perf_counter() - t0) * 1000.0
+    return TaskExecutionSummary(
+        task_id=task.task_id,
+        mode="independent",
+        schedule_mode="independent_sequential",
+        roster_names=tuple(h.name for h in harnesses_snap),
+        roster_sha256=roster_sha,
+        traces=traces,
+        total_llm_calls=sum(t.llm_calls_attributed for t in traces.values()),
+        shared_llm_generations=0,
+        shared_tool_turns=0,
+        total_summarizer_calls=sum(t.summarizer_calls for t in traces.values()),
+        total_fork_replay_ms=0.0,
+        total_wall_ms=wall_ms,
+    )
+
+
+def run_forked_full_task(
+    pool: IsolatedAppWorldPool,
+    task: TaskDescriptor,
+    harnesses: Sequence[HarnessConfig],
+    tokenizer: ChatTemplateTokenizer,
+    llm: DeterministicLLMClient,
+    summarizers: Optional[Mapping[str, SummarizerFn]] = None,
+    experiment_prefix: str = "forked",
+    step_timeout_s: float = 10.0,
+) -> TaskExecutionSummary:
+    """
+    Optimized Full Execution via recursive subgroup common-prefix tree forking (immutable plan):
+      - Preserves every harness's live HarnessContextBuilder across splits (zero lost summary state,
+        zero duplicate summarizer invocations).
+      - Continues sharing within diverged subgroups of size >= 2 until they diverge further.
+    """
+    harnesses_snap = _snapshot_and_validate_harnesses(harnesses)
+    sum_snap = dict(summarizers or {})
+    roster_sha = _roster_fingerprint(harnesses_snap)
+
+    t0 = time.perf_counter()
+    builders = {
+        h.name: HarnessContextBuilder(h, task.task_id, task.instruction, tokenizer, summarizer=sum_snap.get(h.name))
+        for h in harnesses_snap
+    }
+    traces: Dict[str, BranchExecutionTrace] = {}
+    counters = {"shared_llm_generations": 0, "shared_tool_turns": 0}
+    slot_cursor = [0]
+
+    _run_subgroup_tree(
+        pool=pool,
+        task=task,
+        subgroup=harnesses_snap,
+        builders=builders,
+        prefix_turns=(),
+        prefix_prompt_hashes=(),
+        prefix_comp_hashes=(),
+        prefix_comp_counts=(),
+        prefix_assistant_outputs=(),
+        experiment_prefix=experiment_prefix,
+        llm=llm,
+        step_timeout_s=step_timeout_s,
+        fork_step_in=None,
+        traces_out=traces,
+        counters=counters,
+        slot_cursor=slot_cursor,
+        all_builders=builders,
+    )
+
+    wall_ms = (time.perf_counter() - t0) * 1000.0
+    return TaskExecutionSummary(
+        task_id=task.task_id,
+        mode="forked",
+        schedule_mode="recursive_tree_fork_sequential_replay",
+        roster_names=tuple(h.name for h in harnesses_snap),
+        roster_sha256=roster_sha,
+        traces=traces,
+        total_llm_calls=sum(t.llm_calls_attributed for t in traces.values()),
+        shared_llm_generations=counters["shared_llm_generations"],
+        shared_tool_turns=counters["shared_tool_turns"],
+        total_summarizer_calls=sum(t.summarizer_calls for t in traces.values()),
+        total_fork_replay_ms=sum(t.fork_replay_ms for t in traces.values()),
+        total_wall_ms=wall_ms,
+    )
+
+
+@dataclass(frozen=True)
+class ForkEquivalenceReport:
+    task_id: str
+    verdict: str  # "equivalent" | "mismatch" | "inconclusive"
+    mismatches: Tuple[str, ...]
+    inconclusive_reasons: Tuple[str, ...]
+    independent_llm_calls: int
+    forked_llm_calls: int
+    llm_calls_saved: int
+    shared_llm_generations: int
+    shared_tool_turns: int
+    total_fork_replay_ms: float
+
+    @property
+    def equivalent(self) -> bool:
+        return self.verdict == "equivalent"
+
+
+def _logical_compaction_signature(events: Tuple[CompactionEvent, ...]) -> Tuple[Tuple[int, Tuple[int, ...], int, int], ...]:
+    return tuple((e.step_index, e.compacted_turn_indices, e.prompt_tokens, e.completion_tokens) for e in events)
+
+
+def verify_fork_equivalence(
+    indep: TaskExecutionSummary,
+    forked: TaskExecutionSummary,
+    require_full_state_digest: bool = True,
+) -> ForkEquivalenceReport:
+    """
+    3-way equivalence verifier (`"equivalent" | "mismatch" | "inconclusive"`):
+      - Enforces indep.mode == "independent", forked.mode == "forked", matching task_id and roster_sha256.
+      - Any failed / timed-out / replay-mismatched trace or downgraded DB-only/transcript digest
+        (when require_full_state_digest=True) prevents certifying `"equivalent"` -> `"inconclusive"` or `"mismatch"`.
+      - Compares full logical outputs (including final assistant answer!), actions, tool outputs,
+        prompt token hashes, terminal_reason, tgc_pass, collateral_intact, step counters, recoverable
+        step errors, state digest & kind, and logical compaction events!
+    """
+    if indep.task_id != forked.task_id or not indep.task_id:
+        raise ValueError(f"Mismatched or empty task_id: {indep.task_id!r} vs {forked.task_id!r}.")
+    if indep.mode != "independent" or forked.mode != "forked":
+        raise ValueError(f"Expected (independent, forked) modes, got ({indep.mode!r}, {forked.mode!r}).")
+    if len(indep.roster_names) < 2 or len(set(indep.roster_names)) != len(indep.roster_names):
+        raise ValueError("verify_fork_equivalence requires a committed roster of >= 2 distinct harnesses.")
+    if not indep.roster_sha256 or indep.roster_sha256 != forked.roster_sha256 or indep.roster_names != forked.roster_names:
+        raise ValueError("Committed non-empty harness rosters differ between independent and forked summaries.")
+
+    mismatches: List[str] = []
+    inconclusive: List[str] = []
+
+    expected_names = set(indep.roster_names)
+    if set(indep.traces.keys()) != expected_names or set(forked.traces.keys()) != expected_names:
+        mismatches.append("Missing trace(s) relative to committed roster_names.")
+    else:
+        for name in indep.roster_names:
+            ti = indep.traces[name]
+            tf = forked.traces[name]
+
+            if ti.eval_result.status != "ok" or tf.eval_result.status != "ok":
+                if tf.terminal_reason == "replay_mismatch":
+                    mismatches.append(f"{name}: forked replay_mismatch")
+                else:
+                    inconclusive.append(
+                        f"{name}: non-ok status (indep={ti.eval_result.status}, forked={tf.eval_result.status})"
+                    )
+                continue
+
+            if require_full_state_digest and (
+                ti.eval_result.digest_kind != LOCAL_STATE_DIGEST_VERSION
+                or tf.eval_result.digest_kind != LOCAL_STATE_DIGEST_VERSION
+            ):
+                inconclusive.append(
+                    f"{name}: digest scope ({ti.eval_result.digest_kind} vs {tf.eval_result.digest_kind}) "
+                    f"does not establish full Python+DB state equivalence"
+                )
+
+            if ti.eval_result.tgc_pass != tf.eval_result.tgc_pass:
+                mismatches.append(f"{name}: tgc_pass {ti.eval_result.tgc_pass} != {tf.eval_result.tgc_pass}")
+            if ti.eval_result.collateral_intact != tf.eval_result.collateral_intact:
+                mismatches.append(f"{name}: collateral_intact {ti.eval_result.collateral_intact} != {tf.eval_result.collateral_intact}")
+            if ti.eval_result.digest_kind != tf.eval_result.digest_kind or ti.eval_result.digest != tf.eval_result.digest:
+                mismatches.append(f"{name}: digest mismatch")
+            if ti.eval_result.attempted_steps != tf.eval_result.attempted_steps or ti.eval_result.completed_steps != tf.eval_result.completed_steps:
+                mismatches.append(
+                    f"{name}: step counts ({ti.eval_result.attempted_steps}/{ti.eval_result.completed_steps} "
+                    f"vs {tf.eval_result.attempted_steps}/{tf.eval_result.completed_steps})"
+                )
+            if ti.eval_result.recoverable_step_errors != tf.eval_result.recoverable_step_errors:
+                mismatches.append(f"{name}: recoverable_step_errors differ")
+            if ti.assistant_outputs != tf.assistant_outputs:
+                mismatches.append(f"{name}: assistant_outputs (incl. final answer) differ")
+            if ti.completion_token_counts != tf.completion_token_counts:
+                mismatches.append(
+                    f"{name}: per-step completion_token_counts differ ({ti.completion_token_counts} vs {tf.completion_token_counts})"
+                )
+            if ti.completion_token_hashes != tf.completion_token_hashes:
+                mismatches.append(f"{name}: generated completion_token_hashes differ")
+            elif ("unprovided_tokens" in ti.completion_token_hashes) or ("unprovided_tokens" in tf.completion_token_hashes):
+                inconclusive.append(f"{name}: LLM client did not provide generated completion_token_ids")
+            if ti.actions != tf.actions:
+                mismatches.append(f"{name}: actions differ")
+            if ti.tool_outputs != tf.tool_outputs:
+                mismatches.append(f"{name}: tool_outputs differ")
+            if ti.step_statuses != tf.step_statuses:
+                mismatches.append(f"{name}: structured step_statuses differ")
+            if ti.prompt_token_hashes != tf.prompt_token_hashes:
+                mismatches.append(f"{name}: prompt_token_hashes differ")
+            if ti.terminal_reason != tf.terminal_reason:
+                mismatches.append(f"{name}: terminal_reason {ti.terminal_reason} != {tf.terminal_reason}")
+            if _logical_compaction_signature(ti.compaction_events) != _logical_compaction_signature(tf.compaction_events):
+                mismatches.append(f"{name}: logical compaction_events differ")
+            if (
+                ti.summarizer_calls != tf.summarizer_calls
+                or ti.summarizer_prompt_tokens != tf.summarizer_prompt_tokens
+                or ti.summarizer_completion_tokens != tf.summarizer_completion_tokens
+            ):
+                mismatches.append(f"{name}: summarizer usage differs")
+
+    if mismatches:
+        verdict = "mismatch"
+    elif inconclusive:
+        verdict = "inconclusive"
+    else:
+        verdict = "equivalent"
+
+    return ForkEquivalenceReport(
+        task_id=indep.task_id,
+        verdict=verdict,
+        mismatches=tuple(mismatches),
+        inconclusive_reasons=tuple(inconclusive),
+        independent_llm_calls=indep.total_llm_calls,
+        forked_llm_calls=forked.total_llm_calls,
+        llm_calls_saved=indep.total_llm_calls - forked.total_llm_calls,
+        shared_llm_generations=forked.shared_llm_generations,
+        shared_tool_turns=forked.shared_tool_turns,
+        total_fork_replay_ms=forked.total_fork_replay_ms,
+    )

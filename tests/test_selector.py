@@ -1,0 +1,217 @@
+import math
+import random
+import pytest
+
+from gateaudit.selector import (
+    ConditionalBitTransitionModel,
+    ProspectiveSelectorModel,
+    ServingCostModel,
+    compare_stage1_selectors_paired,
+    fit_transition_model_from_dev,
+    select_stage0_pre_proxy,
+    select_stage1_cell_count_only,
+    select_stage1_post_proxy,
+)
+
+
+def _make_clean_pair(N: int):
+    rates = [0.75, 0.45, 0.40, 0.35]
+    ch = [[1 if ((i * 37 + c * 11) % N) < round(rates[c] * N) else 0 for c in range(4)] for i in range(N)]
+    return ch, [r[:] for r in ch]
+
+
+def test_m6_1_stage0_eliminates_jensen_perfect_information_bias():
+    """
+    Exact S1-R6 M6-1 reproducer:
+      - Direct full = 1,500 ms; ideal blind P1 = 1,650 ms; naive E[min] = 1,402 ms.
+      - Split-sample Stage 0 MUST route to `full_forked_no_proxy` (NOT `acquire_p1_proxy`)!
+    """
+    tm = fit_transition_model_from_dev([(0, 0)] * 40, [(0, 0), (0, 1)] * 20)
+    model = ProspectiveSelectorModel(tm, ServingCostModel(150.0, 0.0, 0.0, 1000.0, 0.0, 0.75))
+    d = select_stage0_pre_proxy(
+        1, 2, (0, 1), model, 0.0, 0.0, b_cells=2,
+        n_outer_mc=80, n_inner_select=6, n_inner_eval=4, selector_seed=0,
+    )
+    assert d.action == "full_forked_no_proxy"
+    assert d.predicted_full_continuation_ms == 1500.0
+    assert d.predicted_p1_continuation_ms > 1500.0
+
+
+def test_m6_2_stage0_symmetric_decision_point_and_future_stage1_overhead():
+    tm = fit_transition_model_from_dev([(0, 0)] * 10, [(0, 0)] * 10)
+    cm_low_s1 = ServingCostModel(
+        p1_proxy_ms_per_task=25.0, cold_task_setup_ms=100.0, private_reset_ms=0.0,
+        marginal_cell_ms=0.0, wave_barrier_ms=0.0, expected_stage1_selector_ms=5.0,
+        expected_post_p1_residency=0.5,
+    )
+    d_p1 = select_stage0_pre_proxy(
+        1, 2, (0, 1), ProspectiveSelectorModel(tm, cm_low_s1), 0.0,
+        b_cells=2, n_outer_mc=4, n_inner_select=2, n_inner_eval=2, selector_seed=1,
+    )
+    assert d_p1.action == "acquire_p1_proxy"
+    assert abs(d_p1.predicted_p1_continuation_ms - 80.0) < 1e-9
+
+    cm_high_s1 = ServingCostModel(
+        p1_proxy_ms_per_task=25.0, cold_task_setup_ms=100.0, private_reset_ms=0.0,
+        marginal_cell_ms=0.0, wave_barrier_ms=0.0, expected_stage1_selector_ms=35.0,
+        expected_post_p1_residency=0.5,
+    )
+    d_full = select_stage0_pre_proxy(
+        1, 2, (0, 1), ProspectiveSelectorModel(tm, cm_high_s1), 0.0,
+        b_cells=2, n_outer_mc=4, n_inner_select=2, n_inner_eval=2, selector_seed=1,
+    )
+    assert d_full.action == "full_forked_no_proxy"
+
+
+def test_m6_3_m6_4_m6_6_immutability_numerical_stability_and_wave_occupancy():
+    # M6-3: transitions mapping AND dev_family_blocks deeply frozen & validated; complete {0,1}^M support enforced!
+    tm = fit_transition_model_from_dev([(0, 0), (1, 0)], [(0, 0), (1, 0)])
+    with pytest.raises(TypeError):
+        tm.transitions[(0, 0)] = (((2, -1), 1.0),)  # type: ignore[index]
+    with pytest.raises(ValueError):
+        tm.sample_full_matrix([(False, 0.0)], random.Random(0))  # type: ignore[list-item]
+    with pytest.raises(ValueError):
+        tm.sample_full_matrix([], random.Random(0))
+
+    # Caller-owned mutable dev_family_blocks list MUST be deeply copied/frozen & validated!
+    mut_row = [0, 0]
+    mut_blocks = [[(mut_row, [1, 1]), ([0, 0], [1, 1]), ([0, 0], [1, 1])]]
+    tm_direct = ConditionalBitTransitionModel(
+        M=2, n_dev_tasks=3,
+        transitions=dict(tm.transitions),
+        cheap_pattern_probs=tm.cheap_pattern_probs,
+        dev_family_blocks=mut_blocks,  # type: ignore[arg-type]
+        dev_fingerprint_sha256="a" * 64,
+    )
+    mut_row[0] = 2
+    mut_blocks.append([([0, 0], [2, -1])] * 3)
+    assert tm_direct.dev_family_blocks == ((((0, 0), (1, 1)), ((0, 0), (1, 1)), ((0, 0), (1, 1))),)
+
+    # Reject non-binary block entries, incomplete target support, and incomplete cheap_pattern_probs!
+    with pytest.raises(ValueError):
+        ConditionalBitTransitionModel(
+            M=2, n_dev_tasks=3, transitions=dict(tm.transitions), cheap_pattern_probs=tm.cheap_pattern_probs,
+            dev_family_blocks=[(((0, 0), (2, -1)),) * 3], dev_fingerprint_sha256="a" * 64,  # type: ignore[arg-type]
+        )
+    incomplete_trans = dict(tm.transitions)
+    incomplete_trans[(0, 0)] = (((0, 0), 1.0),)  # missing 3 targets!
+    with pytest.raises(ValueError):
+        ConditionalBitTransitionModel(
+            M=2, n_dev_tasks=2, transitions=incomplete_trans, cheap_pattern_probs=tm.cheap_pattern_probs,
+            dev_family_blocks=(), dev_fingerprint_sha256="a" * 64,
+        )
+    with pytest.raises(ValueError):
+        ConditionalBitTransitionModel(
+            M=2, n_dev_tasks=2, transitions=dict(tm.transitions), cheap_pattern_probs=(((0, 0), 1.0),),
+            dev_family_blocks=(), dev_fingerprint_sha256="a" * 64,
+        )
+
+    # M6-4: 5e-324 prior, 1e308 full cost, 1e200 Stage-1 SE (ZERO OverflowError!), and single draw -> None SE!
+    tm_tiny = fit_transition_model_from_dev([[0, 0]], [[1, 1]], prior_strength=5e-324)
+    assert abs(sum(p for _, p in tm_tiny.transitions[(1, 1)]) - 1.0) < 1e-12
+    cm_huge = ServingCostModel(0.0, 0.0, 0.0, 1e308, 0.0, 0.5, 0.0, 2.0)
+    full_ms = cm_huge.predict_full_forked_wall_ms(1, 2, 2, 0.0)
+    assert math.isfinite(full_ms) and full_ms == 5e307
+    with pytest.raises(ValueError):
+        cm_huge.predict_audit_wall_ms(-1.0, 1.0, 1.0, 0.0)
+
+    cm_1e200 = ServingCostModel(0.0, 0.0, 0.0, 1e200, 0.0, 1.0, 0.0, 1.0)
+    d_big = select_stage1_post_proxy(
+        [(0, 1), (0, 1), (0, 0)], (0, 1), ProspectiveSelectorModel(tm, cm_1e200),
+        post_p1_residency=1.0, sunk_p1_ms=0.0, b_cells=2, n_mc=5, selector_seed=19,
+    )
+    assert d_big.best_vs_runner_up_se_ms is not None and math.isfinite(d_big.best_vs_runner_up_se_ms)
+
+    # Single MC draw MUST return None SE (unavailable uncertainty, NOT 0.0!)
+    d_one_s1 = select_stage1_post_proxy(
+        [(0, 1), (0, 0)], (0, 1), ProspectiveSelectorModel(tm, cm_1e200),
+        post_p1_residency=1.0, sunk_p1_ms=0.0, b_cells=2, n_mc=1, selector_seed=7,
+    )
+    assert d_one_s1.best_vs_runner_up_se_ms is None
+    d_one_s0 = select_stage0_pre_proxy(
+        2, 2, (0, 1), ProspectiveSelectorModel(tm, cm_1e200), 0.0, 0.0,
+        b_cells=2, n_outer_mc=1, n_inner_select=1, n_inner_eval=1, selector_seed=7,
+    )
+    assert d_one_s0.predicted_diff_se_ms is None
+
+    # M6-6: 1-cell wave pays >= 1 slot AND full execution [4,2] at conc=3 EXACTLY matches wave-sequence pricer (233.333... ms)!
+    cm_conc = ServingCostModel(0.0, 0.0, 0.0, 100.0, 0.0, 1.0, 0.0, 100.0)
+    assert cm_conc.predict_wave_sequence_wall_ms([1], paid_tasks=1, cache_residency=1.0) == 100.0
+    cm_c3 = ServingCostModel(0.0, 0.0, 0.0, 100.0, 0.0, 1.0, 0.0, 3.0)
+    assert cm_c3.predict_full_forked_wall_ms(3, 2, 4, 1.0) == cm_c3.predict_wave_sequence_wall_ms([4, 2], 3, 1.0)
+    assert abs(cm_c3.predict_full_forked_wall_ms(3, 2, 4, 1.0) - (700.0 / 3.0)) < 1e-12
+
+
+def test_m6_5_m6_7_paired_comparison_occupancy_reversal_and_family_block_preservation():
+    # M6-5: Exact S1-R7 proportional tie witness (marginal=0.1, mean 5.2 cells -> ZERO 0.52 vs 0.5200000000000001 drift!)
+    tm_tie = fit_transition_model_from_dev([(0, 1), (0, 1), (0, 0)], [(1, 1), (0, 0), (1, 1)])
+    cm_p1 = ServingCostModel(0.0, 0.0, 0.0, 0.1, 0.0, 1.0, 0.0, 1.0)
+    d_t, d_c = compare_stage1_selectors_paired(
+        [(0, 1), (0, 1), (0, 0)], (0, 1), ProspectiveSelectorModel(tm_tie, cm_p1),
+        post_p1_residency=1.0, sunk_p1_ms=0.0, b_cells=2, n_mc=5, selector_seed=19,
+    )
+    assert d_t.action == d_c.action
+
+    # M6-7: Strict 3-variant intact families, no truncation, and actual family grouping committed into fingerprint!
+    dev_ch = [(0, 0)] * 6
+    dev_fu = [(0, 0)] * 3 + [(1, 1)] * 3
+    fids_a = ["fam_A", "fam_A", "fam_A", "fam_B", "fam_B", "fam_B"]
+    fids_b = ["fam_A", "fam_B", "fam_A", "fam_B", "fam_A", "fam_B"]
+    tm_a = fit_transition_model_from_dev(dev_ch, dev_fu, dev_family_ids=fids_a)
+    tm_b = fit_transition_model_from_dev(dev_ch, dev_fu, dev_family_ids=fids_b)
+    assert tm_a.dev_fingerprint_sha256 != tm_b.dev_fingerprint_sha256
+
+    # Reject 2-row "families" and refuse truncating a triple during sampling (N=4 % 3 != 0)
+    with pytest.raises(ValueError):
+        fit_transition_model_from_dev([(0, 0)] * 4, [(0, 0)] * 4, dev_family_ids=["f1", "f1", "f2", "f2"])
+    with pytest.raises(ValueError):
+        tm_a.sample_cheap_matrix(4, random.Random(0), use_family_blocks=True)
+
+    # Full model fingerprint reflects cost, expected_post_p1_residency, 2**53 vs 2**53+1, AND replaced transition law!
+    from dataclasses import replace
+
+    m1 = ProspectiveSelectorModel(tm_a, ServingCostModel(10.0, 100.0, 0.0, 10.0, 0.0, expected_post_p1_residency=0.0))
+    m2 = ProspectiveSelectorModel(tm_a, ServingCostModel(10.0, 100.0, 0.0, 10.0, 0.0, expected_post_p1_residency=0.5))
+    assert m1.model_fingerprint_sha256 != m2.model_fingerprint_sha256
+
+    m_big1 = ProspectiveSelectorModel(tm_a, ServingCostModel(0.0, 0.0, 0.0, 2**53, 0.0))
+    m_big2 = ProspectiveSelectorModel(tm_a, ServingCostModel(0.0, 0.0, 0.0, 2**53 + 1, 0.0))
+    assert m_big1.model_fingerprint_sha256 != m_big2.model_fingerprint_sha256
+
+    alt_trans = dict(tm_a.transitions)
+    alt_trans[(0, 0)] = (((0, 0), 0.1), ((0, 1), 0.2), ((1, 0), 0.3), ((1, 1), 0.4))
+    tm_replaced = replace(tm_a, transitions=alt_trans)
+    assert tm_replaced.canonical_law_sha256 != tm_a.canonical_law_sha256
+    assert ProspectiveSelectorModel(tm_replaced, m1.cost_model).model_fingerprint_sha256 != m1.model_fingerprint_sha256
+
+    rng = random.Random(7)
+    for _ in range(30):
+        sampled = tm_a.sample_full_matrix([(0, 0)] * 3, rng, family_ids=["test_f", "test_f", "test_f"])
+        assert len(set(sampled)) == 1
+
+    # Occupancy crossover on clean 64x4: warm -> atomic_cell, cold heavy -> lazy_row (while cell_count stays atomic_cell)
+    ch64, fu64 = _make_clean_pair(64)
+    tm64 = fit_transition_model_from_dev(ch64, fu64, prior_strength=0.5)
+    m_warm = ProspectiveSelectorModel(tm64, ServingCostModel(500.0, 500.0, 50.0, 2000.0, 100.0))
+    m_cold = ProspectiveSelectorModel(tm64, ServingCostModel(500.0, 20000.0, 500.0, 1000.0, 100.0))
+    d_warm = select_stage1_post_proxy(ch64, [3, 0, 1, 2], m_warm, post_p1_residency=0.9, sunk_p1_ms=32000.0, n_mc=6, selector_seed=201)
+    d_cold, d_naive = compare_stage1_selectors_paired(ch64, [3, 0, 1, 2], m_cold, post_p1_residency=0.0, sunk_p1_ms=32000.0, n_mc=6, selector_seed=202)
+    assert d_warm.action == "atomic_cell"
+    assert d_cold.action == "lazy_row"
+    assert d_naive.action == "atomic_cell"
+
+
+def test_s1_r9_exact_fraction_validation_and_pricing():
+    """S1-R9 M6 regression: exact Fraction bounds reject 1+1e-40 and price Fr(1,3) without float rounding!"""
+    from fractions import Fraction as Fr
+
+    with pytest.raises(ValueError, match="fork_discount_factor"):
+        ServingCostModel(0.0, 0.0, 0.0, 1.0, 0.0, fork_discount_factor=Fr(1) + Fr(1, 10**40))  # type: ignore[arg-type]
+    with pytest.raises(ValueError, match="expected_post_p1_residency"):
+        ServingCostModel(0.0, 0.0, 0.0, 1.0, 0.0, expected_post_p1_residency=Fr(1) + Fr(1, 10**40))  # type: ignore[arg-type]
+
+    cm = ServingCostModel(0.0, 3, 0.0, 0.0, 0.0)
+    assert cm._effective_task_open_exact(Fr(1, 3)) == Fr(2, 1)
+    assert cm.predict_wave_sequence_wall_exact([2], 1, Fr(1, 3)) == Fr(2, 1)
+    assert cm.predict_full_forked_wall_exact(1, 2, 2, Fr(1, 3)) == Fr(2, 1)
+    assert cm.predict_audit_wall_ms(2, 1, 1, Fr(1, 3)) == 2.0

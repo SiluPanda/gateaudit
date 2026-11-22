@@ -1,0 +1,360 @@
+from fractions import Fraction as Fr
+import hashlib
+import pytest
+
+from gateaudit.analysis import (
+    ConfirmatoryStudyBundle,
+    check_regime_b_utility_noninferiority,
+    evaluate_confirmatory_preregistered_decision,
+    evaluate_decision_precedence,
+    evaluate_hypothesis_H,
+    evaluate_hypothesis_H_from_menu,
+    evaluate_hypothesis_X,
+    evaluate_hypothesis_X_from_interventions,
+    evaluate_policy_vs_best_fixed,
+)
+from gateaudit.appworld_pool import make_synthetic_appworld_split
+from gateaudit.harnesses import compute_harness_roster_sha256, make_default_full_harnesses
+from gateaudit.runner import SimulatedServingBackend, run_same_matrix_residency_intervention
+from gateaudit.selector import ServingCostModel
+
+
+SHA_DUMMY = hashlib.sha256(b"preregistered_test_manifest").hexdigest()
+
+
+def test_m8_1_m8_3_scale_invariance_best_fixed_and_stratified_fixed_mixture():
+    # S1-R8 M8-1 Witness: multiplying EVERY cost by 1, 1e308, or 5e-324 MUST yield IDENTICAL CI & critical value!
+    c6 = [f"c{i}" for i in range(6)]
+    w_skew = {"c0": 0.9, "c1": 0.02, "c2": 0.02, "c3": 0.02, "c4": 0.02, "c5": 0.02}
+    base_p = {"c0": 0.7, "c1": 0.2, "c2": 0.4, "c3": 0.6, "c4": 0.8, "c5": 1.0}
+    base_f = {c: 1.0 for c in c6}
+
+    r_1 = evaluate_policy_vs_best_fixed(c6, base_p, {"a": base_f}, w_skew, n_bootstrap=1000, seed=0)
+    r_big = evaluate_policy_vs_best_fixed(
+        c6, {c: v * 1e308 for c, v in base_p.items()}, {"a": {c: 1e308 for c in c6}}, w_skew, n_bootstrap=1000, seed=0
+    )
+    assert abs(r_1.point_ratio - 0.69) < 1e-12
+    assert abs(r_big.point_ratio - r_1.point_ratio) < 1e-12
+    assert abs(r_big.ci_low - r_1.ci_low) < 1e-12
+    assert abs(r_big.ci_high - r_1.ci_high) < 1e-12
+    assert abs(r_big.simultaneous_critical_value - r_1.simultaneous_critical_value) < 1e-12
+    assert r_big.simultaneous_critical_value > 0.0  # NEVER collapses to 0!
+
+    # Identical 5e-324 costs -> exact ratio 1.0 (NO ZeroDivisionError!)
+    r_tiny = evaluate_policy_vs_best_fixed(
+        c6, {c: 5e-324 for c in c6}, {"a": {c: 5e-324 for c in c6}}, w_skew, n_bootstrap=200, seed=0
+    )
+    assert r_tiny.point_ratio_exact == Fr(1, 1) and r_tiny.ci_low_exact == Fr(1, 1) and r_tiny.ci_high_exact == Fr(1, 1)
+
+    # S1-R8 M8-3 Witness: Stratified fixed-mixture preserves 90:10 cold/warm stratum weights!
+    w_mix = {"c0": Fr(3, 10), "c1": Fr(3, 10), "c2": Fr(3, 10), "c3": Fr(1, 30), "c4": Fr(1, 30), "c5": Fr(1, 30)}
+    strata = {"c0": "cold", "c1": "cold", "c2": "cold", "c3": "warm", "c4": "warm", "c5": "warm"}
+    p_mix = {"c0": 20, "c1": 20, "c2": 20, "c3": 100, "c4": 100, "c5": 100}
+    f_mix = {c: 100 for c in c6}
+    r_strat = evaluate_policy_vs_best_fixed(c6, p_mix, {"a": f_mix}, w_mix, cohort_strata=strata, n_bootstrap=500, seed=7)
+    r_unstrat = evaluate_policy_vs_best_fixed(c6, p_mix, {"a": f_mix}, w_mix, n_bootstrap=500, seed=7)
+    assert r_strat.resampling_design == "stratified_fixed_mixture"
+    assert r_strat.point_ratio_exact == Fr(28, 100)
+    assert r_strat.ci_low_exact == Fr(28, 100) and r_strat.ci_high_exact == Fr(28, 100)
+    assert r_unstrat.resampling_design == "random_cohort_pairs" and r_unstrat.ci_high > r_unstrat.ci_low
+
+    # Best-fixed estimand & simultaneous widening across 2 competing arms
+    c8 = [f"c{i}" for i in range(8)]
+    w8 = {c: Fr(1, 8) for c in c8}
+    fams8 = {c: [f"fam_{i}_{k}" for k in range(7)] for i, c in enumerate(c8)}
+    row_c = {c: (100 if i < 4 else 200) for i, c in enumerate(c8)}
+    atm_c = {c: (200 if i < 4 else 100) for i, c in enumerate(c8)}
+    prp_c = {c: 110 for c in c8}
+    res_2 = evaluate_policy_vs_best_fixed(c8, prp_c, {"row": row_c, "atm": atm_c}, w8, cohort_family_ids=fams8, n_bootstrap=2000, seed=101)
+    res_1 = evaluate_policy_vs_best_fixed(c8, prp_c, {"row": row_c}, w8, cohort_family_ids=fams8, n_bootstrap=2000, seed=101)
+    assert res_2.best_fixed_mixture_cost == 150.0 and res_2.point_ratio_exact == Fr(11, 15)
+    assert res_2.simultaneous_critical_value > res_1.simultaneous_critical_value
+    assert res_2.ci_high > res_1.ci_high
+
+    # Duplicate cohorts & overlapping families rejected
+    with pytest.raises(ValueError, match="Duplicate"):
+        evaluate_policy_vs_best_fixed(["c0", "c0"], {"c0": 1}, {"a": {"c0": 1}}, {"c0": 1})
+    bad_fams = dict(fams8); bad_fams["c1"] = list(fams8["c0"])
+    with pytest.raises(ValueError, match="Overlapping"):
+        evaluate_policy_vs_best_fixed(c8, prp_c, {"row": row_c}, w8, cohort_family_ids=bad_fams, n_bootstrap=200)
+
+
+def test_m8_4_exact_rational_boundaries_zero_float_rounding_flips():
+    """Verify ALL 6 S1-R8 M8-4 constant-cohort boundary witnesses pass exact rational semantics!"""
+    c6 = [f"c{i}" for i in range(6)]
+    w6_float = {c: 1.0 / 6.0 for c in c6}
+
+    # 1. Six equal weights, 20/25 -> exact 4/5 (0.80) -> Row 2!
+    bf_80 = evaluate_policy_vs_best_fixed(c6, {c: 20 for c in c6}, {"a": {c: 25 for c in c6}}, w6_float, n_bootstrap=200, seed=1)
+    assert bf_80.ci_high_exact == Fr(4, 5)
+    dec_80 = evaluate_decision_precedence(
+        L_B=bf_80.ci_low_exact, U_B=bf_80.ci_high_exact, H_holds=True, native_X_holds=True, same_oracle_X_holds=True,
+        integrity_invariance_passed=True, regime_b_utility_matched=True, dev_separation_and_proxy_passed=True, n_independent_cohorts=6,
+    )
+    assert dec_80.precedence_row == 2 and dec_80.outcome == "proceed_deployment_win"
+
+    # 2. 45/50 -> exact 9/10 (0.90) -> does NOT trigger strict L_B > 0.90!
+    bf_90 = evaluate_policy_vs_best_fixed(c6, {c: 45 for c in c6}, {"a": {c: 50 for c in c6}}, w6_float, n_bootstrap=200, seed=1)
+    assert bf_90.ci_low_exact == Fr(9, 10)
+    dec_90 = evaluate_decision_precedence(
+        L_B=bf_90.ci_low_exact, U_B=bf_90.ci_high_exact, H_holds=True, native_X_holds=False, same_oracle_X_holds=False,
+        integrity_invariance_passed=True, regime_b_utility_matched=True, dev_separation_and_proxy_passed=True, n_independent_cohorts=6,
+    )
+    assert dec_90.precedence_row == 4
+
+    # 3. 95/100 -> exact 19/20 (0.95) -> inclusive U_B <= 0.95!
+    bf_95 = evaluate_policy_vs_best_fixed(c6, {c: 95 for c in c6}, {"a": {c: 100 for c in c6}}, w6_float, n_bootstrap=200, seed=1)
+    assert bf_95.ci_high_exact == Fr(19, 20)
+
+    # 4. Constant ratio 0.1 contains itself exactly!
+    bf_01 = evaluate_policy_vs_best_fixed(c6, {c: 1 for c in c6}, {"a": {c: 10 for c in c6}}, w6_float, n_bootstrap=200, seed=1)
+    assert bf_01.ci_low <= bf_01.point_ratio <= bf_01.ci_high and bf_01.ci_low_exact == Fr(1, 10)
+
+    # 5. Utility 0.59 vs 0.60, margin 0.01 -> exact -1/100 >= -1/100 -> PASS! (and relaxed margin 0.2 rejected!)
+    ni_eq = check_regime_b_utility_noninferiority(
+        c6, {c: 0.59 for c in c6}, {c: 0.60 for c in c6}, w6_float, noninferiority_margin=0.01, n_bootstrap=200, seed=1
+    )
+    assert ni_eq.passed is True and ni_eq.ci_low_exact == Fr(-1, 100)
+    with pytest.raises(ValueError, match="0.01"):
+        check_regime_b_utility_noninferiority(
+            c6, {c: 0.50 for c in c6}, {c: 0.60 for c in c6}, w6_float, noninferiority_margin=0.2, n_bootstrap=200,
+        )
+
+    # 6. H exact 5%: prosp=96, naive=101, oracle=1 -> H TRUE!
+    h_exact = evaluate_hypothesis_H(
+        c6, {c: 96 for c in c6}, {c: 101 for c in c6}, {c: 1 for c in c6}, w6_float, n_bootstrap=200, seed=1
+    )
+    assert h_exact.holds is True and h_exact.relative_regret_reduction_exact == Fr(1, 20)
+
+    # 7. X exact 5%: faster=95, slower=100 on both sides -> X TRUE!
+    r_c = ["r0", "r1", "r2"]
+    a_c = ["a0", "a1", "a2"]
+    w3 = {c: 1.0 / 3.0 for c in r_c}
+    w3a = {c: 1.0 / 3.0 for c in a_c}
+    x_exact = evaluate_hypothesis_X(
+        evidence_kind="native_regime_a",
+        row_wins_cohort_ids=r_c, row_wins_lazy_row_costs={c: 95 for c in r_c}, row_wins_atomic_cell_costs={c: 100 for c in r_c}, row_wins_weights=w3,
+        atom_wins_cohort_ids=a_c, atom_wins_lazy_row_costs={c: 100 for c in a_c}, atom_wins_atomic_cell_costs={c: 95 for c in a_c}, atom_wins_weights=w3a,
+        n_bootstrap=200, seed=1,
+    )
+    assert x_exact.crossover_verified is True and x_exact.native_X_holds is True
+
+
+def test_m8_5_m8_6_confirmatory_provenance_gate_and_intervention_bound_X():
+    c6 = [f"c{i}" for i in range(6)]
+    w6 = {c: Fr(1, 6) for c in c6}
+    fams6 = {c: [f"fam_{i}_{k}" for k in range(3)] for i, c in enumerate(c6)}
+    strata6 = {c: ("cold" if i < 3 else "warm") for i, c in enumerate(c6)}
+    r_c = c6[:3]
+    a_c = c6[3:]
+    w3_r = {c: Fr(1, 3) for c in r_c}
+    w3_a = {c: Fr(1, 3) for c in a_c}
+
+    row_costs = {c: (70 if i < 3 else 250) for i, c in enumerate(c6)}
+    atm_costs = {c: (250 if i < 3 else 70) for i, c in enumerate(c6)}
+    prosp_costs = {c: 75 for c in c6}
+    naive_costs = {c: atm_costs[c] for c in c6}
+    menu = {"fixed_lazy_row": row_costs, "fixed_atomic_cell": atm_costs}
+
+    def _build_bundle(prov: str, *, use_menu_H: bool = True, commit_X: bool = True, x_kind: str = "native_regime_a"):
+        bf = evaluate_policy_vs_best_fixed(
+            c6, prosp_costs, menu, w6, cohort_family_ids=fams6, cohort_strata=strata6,
+            regime="B_deployment_normal", timing_provenance=prov, n_bootstrap=500, seed=10,
+        )
+        ut = check_regime_b_utility_noninferiority(
+            c6, {c: 0.70 for c in c6}, {c: 0.70 for c in c6}, w6,
+            cohort_family_ids=fams6, cohort_strata=strata6,
+            regime="B_deployment_normal", timing_provenance=prov, n_bootstrap=500, seed=11,
+        )
+        if use_menu_H:
+            hh = evaluate_hypothesis_H_from_menu(
+                c6, prosp_costs, naive_costs, menu, w6, cohort_family_ids=fams6, cohort_strata=strata6,
+                timing_provenance=prov, n_bootstrap=500, seed=12,
+            )
+        else:
+            hh = evaluate_hypothesis_H(
+                c6, prosp_costs, naive_costs, {c: 70 for c in c6}, w6, cohort_family_ids=fams6,
+                timing_provenance=prov, n_bootstrap=500, seed=12,
+            )
+        xx = evaluate_hypothesis_X(
+            evidence_kind=x_kind,
+            row_wins_cohort_ids=r_c, row_wins_lazy_row_costs={c: row_costs[c] for c in r_c}, row_wins_atomic_cell_costs={c: atm_costs[c] for c in r_c}, row_wins_weights=w3_r, row_wins_family_ids={c: fams6[c] for c in r_c},
+            atom_wins_cohort_ids=a_c, atom_wins_lazy_row_costs={c: row_costs[c] for c in a_c}, atom_wins_atomic_cell_costs={c: atm_costs[c] for c in a_c}, atom_wins_weights=w3_a, atom_wins_family_ids={c: fams6[c] for c in a_c},
+            timing_provenance=prov,
+            prespecified_manifest_sha256=(SHA_DUMMY if commit_X else None),
+            n_bootstrap=500, seed=13,
+        )
+        return ConfirmatoryStudyBundle(
+            regime_b_best_fixed=bf, regime_b_utility=ut, hypothesis_H=hh, hypothesis_X=xx,
+            required_fixed_menu=frozenset(menu.keys()), dev_screen_manifest_sha256=SHA_DUMMY,
+            integrity_invariance_passed=True, dev_separation_and_proxy_passed=True,
+        )
+
+    # 1. SYNTHETIC (simulated_model) evidence MUST BE HELD at Row 1 — NEVER authorizing GPU expansion!
+    dec_sim = evaluate_confirmatory_preregistered_decision(_build_bundle("simulated_model"))
+    assert dec_sim.precedence_row == 1 and dec_sim.authorize_gpu_expansion is False
+    assert any("non_measured_timing_provenance" in r for r in dec_sim.hold_reasons)
+
+    # 2. Non-menu-derived H or unprecommitted X MUST BE HELD at Row 1!
+    dec_no_menu = evaluate_confirmatory_preregistered_decision(_build_bundle("measured_wall", use_menu_H=False))
+    assert dec_no_menu.precedence_row == 1 and "H_oracle_not_derived_from_locked_menu" in dec_no_menu.hold_reasons
+    dec_no_commit = evaluate_confirmatory_preregistered_decision(_build_bundle("measured_wall", commit_X=False))
+    assert dec_no_commit.precedence_row == 1 and "X_signs_not_precommitted" in dec_no_commit.hold_reasons
+
+    # 3. Constructed X with measured_wall drops to Row 4 (NEVER Row 2!)
+    dec_constr = evaluate_confirmatory_preregistered_decision(_build_bundle("measured_wall", x_kind="constructed_stress"))
+    assert dec_constr.precedence_row == 4 and dec_constr.authorize_gpu_expansion is False
+    assert dec_constr.constructed_crossover_explicitly_labeled is True
+
+    # 4. Fully verified measured_wall Regime-B bundle reaches Row 2!
+    dec_ok = evaluate_confirmatory_preregistered_decision(_build_bundle("measured_wall"))
+    assert dec_ok.precedence_row == 2 and dec_ok.authorize_gpu_expansion is True and dec_ok.is_confirmatory_eligible is True
+
+    # 5. evaluate_decision_precedence handles omitted keywords (Row 1, NO TypeError) and 10**1000 (Row 3, NO OverflowError)!
+    dec_empty = evaluate_decision_precedence()
+    assert dec_empty.precedence_row == 1 and dec_empty.outcome == "engineering_hold"
+    dec_huge = evaluate_decision_precedence(
+        L_B=10**1000, U_B=10**1000, H_holds=False, native_X_holds=False, same_oracle_X_holds=False,
+        integrity_invariance_passed=True, regime_b_utility_matched=True, dev_separation_and_proxy_passed=True, n_independent_cohorts=6,
+    )
+    assert dec_huge.precedence_row == 3
+
+    # 6. Receipt-bound evaluate_hypothesis_X_from_interventions
+    dev_t = make_synthetic_appworld_split("dev")
+    roster_sha = compute_harness_roster_sha256(make_default_full_harnesses())
+    cm = ServingCostModel(300.0, 15000.0, 200.0, 1000.0, 100.0)
+    rates = [0.76, 0.48, 0.42, 0.36]
+    row_ints, atm_ints = [], []
+    for k in range(2):
+        sub = dev_t[k * 24 : (k + 1) * 24]
+        ch = [[1 if ((i * 37 + c * 11 + k) % 24) < round(rates[c] * 24) else 0 for c in range(4)] for i in range(24)]
+        be = SimulatedServingBackend(ch, ch, cm)
+        row_ints.append(run_same_matrix_residency_intervention(f"c{k}", sub, 4, [3, 0, 1, 2], "fixed_lazy_row", be, harness_roster_sha256=roster_sha))
+        atm_ints.append(run_same_matrix_residency_intervention(f"c{k}", sub, 4, [3, 0, 1, 2], "fixed_atomic_cell", be, harness_roster_sha256=roster_sha))
+    x_int = evaluate_hypothesis_X_from_interventions(
+        row_ints, atm_ints, {"c0": Fr(1, 2), "c1": Fr(1, 2)}, prespecified_manifest_sha256=SHA_DUMMY, n_bootstrap=200, seed=5
+    )
+    assert x_int.evidence_kind == "same_matrix_intervention"
+    assert x_int.intervention_receipts_verified is True and x_int.native_X_holds is False
+
+
+def test_five_row_decision_precedence_boundaries():
+    base_ok = dict(
+        integrity_invariance_passed=True, regime_b_utility_matched=True,
+        dev_separation_and_proxy_passed=True, n_independent_cohorts=6,
+    )
+    # Row 3 strictly precedes Row 4 at [0.91, 0.94]
+    r3 = evaluate_decision_precedence(L_B=0.91, U_B=0.94, H_holds=True, native_X_holds=True, same_oracle_X_holds=True, **base_ok)
+    assert r3.precedence_row == 3 and r3.outcome == "stop_deployment_expansion_retain_regime_a"
+    # Row 5 at [0.85, 0.99] without same_oracle_X
+    r5 = evaluate_decision_precedence(L_B=0.85, U_B=0.99, H_holds=True, native_X_holds=False, same_oracle_X_holds=False, **base_ok)
+    assert r5.precedence_row == 5 and r5.outcome == "inconclusive_no_expansion"
+    # S1-R9 M8 regression: bare evaluate_decision_precedence is descriptive-only (NEVER authorizes GPU expansion!)
+    r2_bare = evaluate_decision_precedence(L_B=0.70, U_B=0.79, H_holds=True, native_X_holds=True, same_oracle_X_holds=True, **base_ok)
+    assert r2_bare.precedence_row == 2 and r2_bare.outcome == "proceed_deployment_win"
+    assert r2_bare.authorize_gpu_expansion is False and r2_bare.is_confirmatory_eligible is False
+
+
+def test_s1_r9_mixture_binding_cross_arm_intervention_pairing_and_sub_ulp_ni():
+    """
+    S1-R9 M8 regressions:
+      1. Utility evaluated on mismatched weights (3%/97% vs 50%/50%) HELD at Row 1!
+      2. H evaluated on unrelated locked menu HELD at Row 1!
+      3. Mismatched committed_regime_b_margin HELD at Row 1!
+      4. evaluate_hypothesis_X_from_interventions rejects mismatched task slices / oracle matrices with same alias!
+      5. Sub-ULP non-inferiority witness (Fr(1,2) vs Fr(49,100) - Fr(i+1, 10**32)) FAILS NI strictly!
+    """
+    c6 = [f"c{i}" for i in range(6)]
+    w_even = {c: Fr(1, 6) for c in c6}
+    w_skew = {c: (Fr(1, 100) if i < 3 else Fr(97, 300)) for i, c in enumerate(c6)}
+    fams6 = {c: [f"fam_{i}_{k}" for k in range(3)] for i, c in enumerate(c6)}
+    strata6 = {c: ("cold" if i < 3 else "warm") for i, c in enumerate(c6)}
+    row_c = {c: (70 if i < 3 else 250) for i, c in enumerate(c6)}
+    atm_c = {c: (250 if i < 3 else 70) for i, c in enumerate(c6)}
+    prosp_c = {c: 75 for c in c6}
+    naive_c = {c: atm_c[c] for c in c6}
+    menu = {"fixed_lazy_row": row_c, "fixed_atomic_cell": atm_c}
+    alt_menu = {"fixed_lazy_row": {c: v + 1 for c, v in row_c.items()}, "fixed_atomic_cell": atm_c}
+
+    bf = evaluate_policy_vs_best_fixed(
+        c6, prosp_c, menu, w_even, cohort_family_ids=fams6, cohort_strata=strata6,
+        regime="B_deployment_normal", timing_provenance="measured_wall", n_bootstrap=200, seed=10,
+    )
+    ut_ok = check_regime_b_utility_noninferiority(
+        c6, {c: 0.70 for c in c6}, {c: 0.70 for c in c6}, w_even,
+        cohort_family_ids=fams6, cohort_strata=strata6,
+        regime="B_deployment_normal", timing_provenance="measured_wall", n_bootstrap=200, seed=11,
+    )
+    ut_bad_w = check_regime_b_utility_noninferiority(
+        c6, {c: 0.70 for c in c6}, {c: 0.70 for c in c6}, w_skew,
+        cohort_family_ids=fams6, cohort_strata=strata6,
+        regime="B_deployment_normal", timing_provenance="measured_wall", n_bootstrap=200, seed=11,
+    )
+    hh_ok = evaluate_hypothesis_H_from_menu(
+        c6, prosp_c, naive_c, menu, w_even, cohort_family_ids=fams6, cohort_strata=strata6,
+        timing_provenance="measured_wall", n_bootstrap=200, seed=12,
+    )
+    hh_bad_menu = evaluate_hypothesis_H_from_menu(
+        c6, prosp_c, naive_c, alt_menu, w_even, cohort_family_ids=fams6, cohort_strata=strata6,
+        timing_provenance="measured_wall", n_bootstrap=200, seed=12,
+    )
+    xx = evaluate_hypothesis_X(
+        evidence_kind="native_regime_a",
+        row_wins_cohort_ids=c6[:3], row_wins_lazy_row_costs={c: row_c[c] for c in c6[:3]}, row_wins_atomic_cell_costs={c: atm_c[c] for c in c6[:3]}, row_wins_weights={c: Fr(1, 3) for c in c6[:3]}, row_wins_family_ids={c: fams6[c] for c in c6[:3]},
+        atom_wins_cohort_ids=c6[3:], atom_wins_lazy_row_costs={c: row_c[c] for c in c6[3:]}, atom_wins_atomic_cell_costs={c: atm_c[c] for c in c6[3:]}, atom_wins_weights={c: Fr(1, 3) for c in c6[3:]}, atom_wins_family_ids={c: fams6[c] for c in c6[3:]},
+        timing_provenance="measured_wall", prespecified_manifest_sha256=SHA_DUMMY, n_bootstrap=200, seed=13,
+    )
+
+    # 1. Utility weights mismatch -> Row 1 HOLD!
+    d_w = evaluate_confirmatory_preregistered_decision(ConfirmatoryStudyBundle(
+        regime_b_best_fixed=bf, regime_b_utility=ut_bad_w, hypothesis_H=hh_ok, hypothesis_X=xx,
+        required_fixed_menu=frozenset(menu.keys()), dev_screen_manifest_sha256=SHA_DUMMY,
+        integrity_invariance_passed=True, dev_separation_and_proxy_passed=True,
+    ))
+    assert d_w.precedence_row == 1 and "mismatched_locked_weights_across_best_fixed_utility_H" in d_w.hold_reasons
+
+    # 2. H locked menu mismatch -> Row 1 HOLD!
+    d_m = evaluate_confirmatory_preregistered_decision(ConfirmatoryStudyBundle(
+        regime_b_best_fixed=bf, regime_b_utility=ut_ok, hypothesis_H=hh_bad_menu, hypothesis_X=xx,
+        required_fixed_menu=frozenset(menu.keys()), dev_screen_manifest_sha256=SHA_DUMMY,
+        integrity_invariance_passed=True, dev_separation_and_proxy_passed=True,
+    ))
+    assert d_m.precedence_row == 1 and "mismatched_locked_menu_between_best_fixed_and_H" in d_m.hold_reasons
+
+    # 3. Committed margin mismatch -> Row 1 HOLD!
+    d_mg = evaluate_confirmatory_preregistered_decision(ConfirmatoryStudyBundle(
+        regime_b_best_fixed=bf, regime_b_utility=ut_ok, hypothesis_H=hh_ok, hypothesis_X=xx,
+        required_fixed_menu=frozenset(menu.keys()), dev_screen_manifest_sha256=SHA_DUMMY,
+        integrity_invariance_passed=True, dev_separation_and_proxy_passed=True,
+        committed_regime_b_margin=0.005,
+    ))
+    assert d_mg.precedence_row == 1 and any("utility_margin_mismatch_vs_committed_regime_b" in r for r in d_mg.hold_reasons)
+
+    # 4. Cross-arm intervention pairing rejects mismatched task slices with same cohort alias!
+    dev_t = make_synthetic_appworld_split("dev")
+    roster_sha = compute_harness_roster_sha256(make_default_full_harnesses())
+    cm = ServingCostModel(300.0, 15000.0, 200.0, 1000.0, 100.0)
+    ch12 = [[1, 0, 0, 0]] * 9 + [[0, 1, 0, 0]] * 3
+    be12 = SimulatedServingBackend(ch12, ch12, cm)
+    r_int0 = run_same_matrix_residency_intervention("c0", dev_t[:12], 4, [3, 0, 1, 2], "fixed_lazy_row", be12, harness_roster_sha256=roster_sha)
+    r_int1 = run_same_matrix_residency_intervention("c1", dev_t[24:36], 4, [3, 0, 1, 2], "fixed_lazy_row", be12, harness_roster_sha256=roster_sha)
+    a_int0_diff = run_same_matrix_residency_intervention("c0", dev_t[12:24], 4, [3, 0, 1, 2], "fixed_atomic_cell", be12, harness_roster_sha256=roster_sha)
+    a_int1 = run_same_matrix_residency_intervention("c1", dev_t[24:36], 4, [3, 0, 1, 2], "fixed_atomic_cell", be12, harness_roster_sha256=roster_sha)
+    with pytest.raises(ValueError, match="task_manifest"):
+        evaluate_hypothesis_X_from_interventions(
+            [r_int0, r_int1], [a_int0_diff, a_int1], {"c0": Fr(1, 2), "c1": Fr(1, 2)},
+            prespecified_manifest_sha256=SHA_DUMMY, n_bootstrap=100,
+        )
+
+    # 5. Sub-ULP non-inferiority witness strictly FAILS NI (never falsely rounds to -0.01 and passes!)
+    ni_sub_ulp = check_regime_b_utility_noninferiority(
+        c6,
+        {c: Fr(49, 100) - Fr(i + 1, 10**32) for i, c in enumerate(c6)},
+        {c: Fr(1, 2) for c in c6},
+        w_even,
+        noninferiority_margin=Fr(1, 100),
+        n_bootstrap=200,
+        seed=1,
+    )
+    assert ni_sub_ulp.passed is False
+    assert ni_sub_ulp.ci_low_exact < Fr(-1, 100)

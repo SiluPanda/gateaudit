@@ -1,0 +1,346 @@
+import pytest
+
+from gateaudit.appworld_pool import IsolatedAppWorldPool, TaskDescriptor
+from gateaudit.forking import (
+    MockDeterministicLLM,
+    _hash_tokens,
+    run_forked_full_task,
+    run_independent_full_task,
+    verify_fork_equivalence,
+)
+from gateaudit.harnesses import (
+    HarnessConfig,
+    MockTestTokenizer,
+    SummarizerOutput,
+    make_mock_test_summarizer,
+)
+
+
+def test_m5_1_and_m5_2_chained_compaction_preserved_and_zero_duplicate_summarizer_calls():
+    """
+    Exact S1-R5 M5-1 + M5-2 reproducer:
+      - Two working_memory harnesses (max_steps=3 vs 4, trigger=1, keep=1) share 3 actions;
+      - Leader stops at step 4; follower chains its previous summary `((7)|7)` -> TGC=1!
+      - Verifies:
+        1. Forked long-arm achieves TGC=1 (identical to independent, NOT TGC=0!),
+        2. Physical summarizer call count in forked mode equals logical reported calls (ZERO duplicate calls!).
+    """
+    tok = MockTestTokenizer()
+    task = TaskDescriptor("dev_fam_000_1", "dev_fam_000", "dev", 1, "Chain compaction test.")
+    harnesses = (
+        HarnessConfig(
+            "C3_short", "working_memory", max_steps=3, max_context_tokens=4000, max_generation_tokens=100,
+            compaction_trigger_tokens=1, compaction_keep_recent=1, max_summarizer_input_tokens=2000,
+        ),
+        HarnessConfig(
+            "C3_long", "working_memory", max_steps=4, max_context_tokens=4000, max_generation_tokens=100,
+            compaction_trigger_tokens=1, compaction_keep_recent=1, max_summarizer_input_tokens=2000,
+        ),
+    )
+
+    def make_counting_summarizer():
+        calls = [0]
+
+        def _sum(system, task_inst, turns):
+            calls[0] += 1
+            text = "(" + "|".join(t.tool_output for t in turns) + ")"
+            return SummarizerOutput(text, 8, 2, 1.0, is_mock=True)
+
+        return _sum, calls
+
+    def policy(ids, prompt, seed):
+        action = "api_set('status','done:'+TASK_ID)" if "((7)|7)" in prompt else "print(7)"
+        return "A", action
+
+    sum_ind_s, cnt_ind_s = make_counting_summarizer()
+    sum_ind_l, cnt_ind_l = make_counting_summarizer()
+    sum_frk_s, cnt_frk_s = make_counting_summarizer()
+    sum_frk_l, cnt_frk_l = make_counting_summarizer()
+
+    with IsolatedAppWorldPool(num_workers=2, backend="local_sqlite") as pool:
+        indep = run_independent_full_task(
+            pool, task, harnesses, tok, MockDeterministicLLM(policy),
+            summarizers={"C3_short": sum_ind_s, "C3_long": sum_ind_l},
+            experiment_prefix="m51_ind",
+        )
+        forked = run_forked_full_task(
+            pool, task, harnesses, tok, MockDeterministicLLM(policy),
+            summarizers={"C3_short": sum_frk_s, "C3_long": sum_frk_l},
+            experiment_prefix="m51_frk",
+        )
+
+    rep = verify_fork_equivalence(indep, forked)
+    assert rep.verdict == "equivalent", f"mismatches={rep.mismatches}, inc={rep.inconclusive_reasons}"
+    assert indep.traces["C3_long"].eval_result.tgc_pass == 1
+    assert forked.traces["C3_long"].eval_result.tgc_pass == 1
+    # Physical summarizer calls MUST equal reported summarizer calls (zero duplicate invocations!)
+    assert cnt_frk_s[0] == forked.traces["C3_short"].summarizer_calls
+    assert cnt_frk_l[0] == forked.traces["C3_long"].summarizer_calls
+    assert cnt_frk_l[0] == cnt_ind_l[0]
+
+
+def test_recursive_subgroup_tree_forking_achieves_optimal_sharing_and_branch_isolation():
+    """
+    3-arm 8-step test: arm 0 diverges at step 4 (window=3), while arms 1 & 2 stay identical
+    through all 8 steps -> recursive subgroup sharing runs 13 LLM calls (not 18 or 24)!
+    """
+    tok = MockTestTokenizer()
+    task = TaskDescriptor("dev_fam_001_1", "dev_fam_001", "dev", 1, "Multi-stage tree fork.")
+    harnesses = (
+        HarnessConfig("C1_win3", "sliding_window", max_steps=8, max_context_tokens=8000, max_generation_tokens=200, window_turns=3),
+        HarnessConfig("C0_full_a", "full_history", max_steps=8, max_context_tokens=8000, max_generation_tokens=200),
+        HarnessConfig("C0_full_b", "full_history", max_steps=8, max_context_tokens=8000, max_generation_tokens=200),
+    )
+
+    def policy(ids, prompt, seed):
+        cnt = prompt.count("STEP_OK_")
+        if cnt < 7:
+            return f"step_{cnt + 1}", f"print('STEP_OK_{cnt + 1}')"
+        return "finish", "api_set('status', 'done:' + TASK_ID)\nprint('STEP_OK_8')"
+
+    with IsolatedAppWorldPool(num_workers=3, backend="local_sqlite") as pool:
+        indep = run_independent_full_task(pool, task, harnesses, tok, MockDeterministicLLM(policy), experiment_prefix="tree_ind")
+        forked = run_forked_full_task(pool, task, harnesses, tok, MockDeterministicLLM(policy), experiment_prefix="tree_frk")
+
+    rep = verify_fork_equivalence(indep, forked)
+    assert rep.verdict == "equivalent", f"mismatches={rep.mismatches}"
+    assert indep.total_llm_calls == 24
+    # Optimal recursive tree sharing: C1(window=3) drops turn 1 at step 5 -> 4 shared (all 3) + 4 (arm 0) + 4 shared (arms 1 & 2) = 12!
+    assert forked.total_llm_calls == 12
+    assert rep.llm_calls_saved == 12
+
+
+def test_m5_3_and_m5_5_strict_3way_verdict_immutable_plan_and_large_token_hash():
+    # Token hashing handles >= 2**32 without OverflowError
+    assert _hash_tokens((0, 2**40, 2**65)) != _hash_tokens((0, 2**40, 2**65 + 1))
+
+    tok = MockTestTokenizer()
+    task = TaskDescriptor("dev_fam_002_1", "dev_fam_002", "dev", 1, "Final answer & mutation tests.")
+    h_list = [
+        HarnessConfig("C0", "full_history", max_steps=3, max_context_tokens=4000, max_generation_tokens=50),
+        HarnessConfig("C1", "sliding_window", max_steps=3, max_context_tokens=4000, max_generation_tokens=50, window_turns=2),
+    ]
+
+    # M5-5: Callback mutating caller-owned harnesses list MUST NOT drop C1!
+    def mutating_policy(ids, prompt, seed):
+        if len(h_list) > 1:
+            h_list.pop()
+        return "Final answer A", None
+
+    def alt_final_policy(ids, prompt, seed):
+        return "Final answer B (DIFFERENT)", None
+
+    with IsolatedAppWorldPool(num_workers=2, backend="local_sqlite") as pool:
+        ind_a = run_independent_full_task(pool, task, h_list, tok, MockDeterministicLLM(mutating_policy), experiment_prefix="m55_i")
+        assert set(ind_a.traces.keys()) == {"C0", "C1"}
+
+        # M5-3: Same-mode comparison rejected
+        with pytest.raises(ValueError, match="modes"):
+            verify_fork_equivalence(ind_a, ind_a)
+
+        # M5-3: Different final assistant answer with action_code=None MUST return verdict='mismatch'!
+        h_pair = (
+            HarnessConfig("C0", "full_history", max_steps=3, max_context_tokens=4000, max_generation_tokens=50),
+            HarnessConfig("C1", "sliding_window", max_steps=3, max_context_tokens=4000, max_generation_tokens=50, window_turns=2),
+        )
+        frk_b = run_forked_full_task(pool, task, h_pair, tok, MockDeterministicLLM(alt_final_policy), experiment_prefix="m53_f")
+        rep_diff = verify_fork_equivalence(ind_a, frk_b)
+        assert rep_diff.verdict == "mismatch" and rep_diff.equivalent is False
+
+        # M5-3: Timeout in both runs MUST yield verdict='inconclusive' (NEVER 'equivalent'!)
+        def slow_policy(ids, prompt, seed):
+            return "sleep", "api_sleep(1.5)"
+
+        ind_to = run_independent_full_task(pool, task, h_pair, tok, MockDeterministicLLM(slow_policy), experiment_prefix="to_i", step_timeout_s=0.15)
+        frk_to = run_forked_full_task(pool, task, h_pair, tok, MockDeterministicLLM(slow_policy), experiment_prefix="to_f", step_timeout_s=0.15)
+        rep_to = verify_fork_equivalence(ind_to, frk_to)
+        assert rep_to.verdict == "inconclusive" and rep_to.equivalent is False
+
+        # M5-4 polish: Benign tool output starting with "ERROR: " counts as completed replay via structured status,
+        # and an escaping session exception raises ForkExecutionError carrying a partial cost receipt!
+        from gateaudit.forking import ForkExecutionError
+
+        def error_prefix_policy(ids, prompt, seed):
+            n_tool = prompt.count("<tool_response>")
+            if n_tool == 0:
+                return "Step 1", "print('ERROR: benign payload from tool')"
+            if n_tool == 1:
+                return "Step 2", "api_set('k', '1')"
+            return "Step 3", "api_set('status', 'done:dev_fam_002_1')"
+
+        h_div = (
+            HarnessConfig("C0", "full_history", max_steps=3, max_context_tokens=4000, max_generation_tokens=50),
+            HarnessConfig("C1", "sliding_window", max_steps=3, max_context_tokens=4000, max_generation_tokens=50, window_turns=1),
+        )
+        frk_err_str = run_forked_full_task(pool, task, h_div, tok, MockDeterministicLLM(error_prefix_policy), experiment_prefix="errpfx_f")
+        assert frk_err_str.traces["C1"].fork_replay_issued == 2
+        assert frk_err_str.traces["C1"].fork_replay_completed == 2  # NOT miscounted as failed due to "ERROR: "!
+
+        def crashing_policy(ids, prompt, seed):
+            if prompt.count("<tool_response>") >= 1:
+                raise RuntimeError("injected LLM outage")
+            return "Step 1", "api_set('k', '1')"
+
+        with pytest.raises(ForkExecutionError) as exc_info:
+            run_forked_full_task(pool, task, h_div, tok, MockDeterministicLLM(crashing_policy), experiment_prefix="crash_f")
+        assert exc_info.value.partial_receipt.llm_calls_attributed == 1
+        assert exc_info.value.partial_receipt.task_id == task.task_id
+
+        # S1-R8 M5 regression: TWO C3 working-memory arms both summarize before next LLM call raises ->
+        # partial_receipt MUST preserve total_summarizer_calls_incurred == 2 (not just leader's 1)!
+        from gateaudit.harnesses import make_mock_test_summarizer
+
+        h_two_c3 = (
+            HarnessConfig("C3a", "working_memory", max_steps=6, max_context_tokens=4000, max_generation_tokens=50, compaction_trigger_tokens=120, compaction_keep_recent=1),
+            HarnessConfig("C3b", "working_memory", max_steps=6, max_context_tokens=4000, max_generation_tokens=50, compaction_trigger_tokens=125, compaction_keep_recent=1),
+        )
+        summ_calls = [0]
+        base_summ = make_mock_test_summarizer(tok)
+
+        def counting_summ(*args):
+            summ_calls[0] += 1
+            return base_summ(*args)
+
+        def two_c3_crash_policy(ids, prompt, seed):
+            if summ_calls[0] >= 2:
+                raise RuntimeError("post-compaction LLM outage")
+            return "Big step " + ("w " * 25), "print('" + ("x" * 220) + "')"
+
+        with pytest.raises(ForkExecutionError) as exc_c3:
+            run_forked_full_task(
+                pool, task, h_two_c3, tok, MockDeterministicLLM(two_c3_crash_policy),
+                summarizers={"C3a": counting_summ, "C3b": counting_summ}, experiment_prefix="c3crash_f",
+            )
+        assert summ_calls[0] == 2
+        assert exc_c3.value.partial_receipt.total_summarizer_calls_incurred == 2
+
+
+def test_s1_r9_roster_hash_step_status_replay_completion_tokens_and_late_branch_crash(tmp_path):
+    """
+    S1-R9 M5 regressions:
+      1. M4 compute_harness_roster_sha256 == M5 summary.roster_sha256.
+      2. Replay status mismatch (failed step replaying as succeeded with identical text) -> replay_mismatch.
+      3. Completion token count / token-ID mismatch on identical text -> verdict='mismatch'; unprovided -> 'inconclusive'.
+      4. Late-branch crash AFTER a completed C3 arm in BOTH independent & forked raises ForkExecutionError
+         (NO AttributeError on fork_replay_ms!) preserving ALL completed traces, summarizer calls, and replay time!
+    """
+    from gateaudit.forking import ForkExecutionError, LLMResponse
+    from gateaudit.harnesses import compute_harness_roster_sha256
+
+    tok = MockTestTokenizer()
+    task = TaskDescriptor("dev_fam_002_1", "dev_fam_002", "dev", 1, "S1-R9 M5 checks.")
+    h_pair = (
+        HarnessConfig("C0", "full_history", max_steps=3, max_context_tokens=4000, max_generation_tokens=50),
+        HarnessConfig("C1", "sliding_window", max_steps=3, max_context_tokens=4000, max_generation_tokens=50, window_turns=1),
+    )
+
+    with IsolatedAppWorldPool(num_workers=2, backend="local_sqlite") as pool:
+        # 1. Exact M4/M5 roster SHA-256 identity
+        def simple_policy(ids, prompt, seed):
+            return "Done", "api_set('status', 'done:dev_fam_002_1')"
+
+        ind = run_independent_full_task(pool, task, h_pair, tok, MockDeterministicLLM(simple_policy), experiment_prefix="r9_r_i")
+        frk = run_forked_full_task(pool, task, h_pair, tok, MockDeterministicLLM(simple_policy), experiment_prefix="r9_r_f")
+        assert ind.roster_sha256 == frk.roster_sha256 == compute_harness_roster_sha256(h_pair)
+
+        # 2. Completion token count / ID mismatch on identical decoded text -> verdict='mismatch'
+        class CustomTokenLLM:
+            def __init__(self, ctoks, cids):
+                self._ctoks = ctoks
+                self._cids = cids
+
+            def generate_from_token_ids(self, token_ids, rendered_text, max_generation_tokens, temperature, top_p, decode_seed):
+                return LLMResponse(
+                    assistant_text="Done", action_code="api_set('status', 'done:dev_fam_002_1')",
+                    prompt_tokens=len(token_ids), completion_tokens=self._ctoks,
+                    kv_cached_tokens=0, simulated_or_wall_ms=1.0, completion_token_ids=self._cids,
+                )
+
+        ind_3 = run_independent_full_task(pool, task, h_pair, tok, CustomTokenLLM(3, (10, 20, 30)), experiment_prefix="r9_t3_i")
+        frk_4 = run_forked_full_task(pool, task, h_pair, tok, CustomTokenLLM(4, (10, 20, 30, 40)), experiment_prefix="r9_t4_f")
+        rep_ct = verify_fork_equivalence(ind_3, frk_4)
+        assert rep_ct.verdict == "mismatch" and rep_ct.equivalent is False
+
+        frk_diff_ids = run_forked_full_task(pool, task, h_pair, tok, CustomTokenLLM(3, (10, 20, 99)), experiment_prefix="r9_tid_f")
+        rep_id = verify_fork_equivalence(ind_3, frk_diff_ids)
+        assert rep_id.verdict == "mismatch" and rep_id.equivalent is False
+
+        ind_none = run_independent_full_task(pool, task, h_pair, tok, CustomTokenLLM(3, None), experiment_prefix="r9_tn_i")
+        frk_none = run_forked_full_task(pool, task, h_pair, tok, CustomTokenLLM(3, None), experiment_prefix="r9_tn_f")
+        rep_inc = verify_fork_equivalence(ind_none, frk_none)
+        assert rep_inc.verdict == "inconclusive" and rep_inc.equivalent is False
+
+        # 3. Replay step_ok divergence (failed step replaying as succeeded with IDENTICAL output text!)
+        class StatusFlipPoolWrapper:
+            """Forwards to real pool, flipping step-1 structured step_ok from False (leader) to True (replay)
+            while keeping the exact identical tool output text!"""
+
+            def __init__(self, inner):
+                self._inner = inner
+                self.num_workers = inner.num_workers
+                self._session_calls = 0
+
+            def run_interactive_session(
+                self, slot_index, task_id, experiment_name, step_callback,
+                max_steps=40, step_timeout_s=10.0, receive_step_status=False,
+            ):
+                self._session_calls += 1
+                is_first = self._session_calls == 1
+
+                def wrapped_cb(step_idx, last_out, last_ok=True):
+                    if step_idx == 2:
+                        return step_callback(step_idx, "ERROR: identical_text", False if is_first else True)
+                    return step_callback(step_idx, last_out, last_ok)
+
+                return self._inner.run_interactive_session(
+                    slot_index=slot_index, task_id=task_id, experiment_name=experiment_name,
+                    step_callback=wrapped_cb, max_steps=max_steps, step_timeout_s=step_timeout_s,
+                    receive_step_status=receive_step_status,
+                )
+
+        def three_step_policy(ids, prompt, seed):
+            n_tool = prompt.count("<tool_response>")
+            if n_tool == 0:
+                return "Step 1", "print('ERROR: identical_text')"
+            if n_tool == 1:
+                return "Step 2", "print('ok2')"
+            return "Step 3", "api_set('status', 'done:dev_fam_002_1')"
+
+        frk_rstat = run_forked_full_task(
+            StatusFlipPoolWrapper(pool), task, h_pair, tok,  # type: ignore[arg-type]
+            MockDeterministicLLM(three_step_policy), experiment_prefix="r9_rstat",
+        )
+        assert frk_rstat.traces["C1"].eval_result.status == "replay_mismatch"
+        assert "ok=True" in (frk_rstat.traces["C1"].eval_result.error or "")
+        assert "ok=False" in (frk_rstat.traces["C1"].eval_result.error or "")
+
+        # 4. Late-branch crash AFTER completed C3 branch in BOTH independent & forked -> NO AttributeError, FULL receipt!
+        h_c3_late = (
+            HarnessConfig("C3_first", "working_memory", max_steps=3, max_context_tokens=4000, max_generation_tokens=50, compaction_trigger_tokens=100, compaction_keep_recent=1),
+            HarnessConfig("C0_second", "full_history", max_steps=4, max_context_tokens=4000, max_generation_tokens=50),
+        )
+        base_s = make_mock_test_summarizer(tok)
+
+        def late_crash_policy(ids, prompt, seed):
+            n_tool = prompt.count("<tool_response>")
+            # After 3 steps, C3_first finishes (max_steps=3); on step 4 (only C0_second), crash!
+            if n_tool >= 3:
+                raise RuntimeError("late second-branch crash")
+            return "Big step " + ("w " * 20), "print('" + ("z" * 160) + "')"
+
+        with pytest.raises(ForkExecutionError) as exc_ind:
+            run_independent_full_task(
+                pool, task, h_c3_late, tok, MockDeterministicLLM(late_crash_policy),
+                summarizers={"C3_first": base_s}, experiment_prefix="r9_lc_i",
+            )
+        assert exc_ind.value.partial_receipt.total_summarizer_calls_incurred >= 1
+        assert any(t.harness_name == "C3_first" for t in exc_ind.value.partial_receipt.completed_branch_traces)
+
+        with pytest.raises(ForkExecutionError) as exc_frk:
+            run_forked_full_task(
+                pool, task, h_c3_late, tok, MockDeterministicLLM(late_crash_policy),
+                summarizers={"C3_first": base_s}, experiment_prefix="r9_lc_f",
+            )
+        assert exc_frk.value.partial_receipt.total_summarizer_calls_incurred >= 1
+        assert any(t.harness_name == "C3_first" for t in exc_frk.value.partial_receipt.completed_branch_traces)
+        assert exc_frk.value.partial_receipt.total_replay_wall_ms_incurred >= 0.0

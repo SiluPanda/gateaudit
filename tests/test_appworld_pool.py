@@ -1,0 +1,231 @@
+import dataclasses
+import queue as std_queue
+import pytest
+
+from gateaudit.appworld_pool import (
+    LOCAL_DB_ONLY_DIGEST_VERSION,
+    LOCAL_STATE_DIGEST_VERSION,
+    OFFICIAL_SPLIT_COUNTS,
+    PROTECTED_SPLITS,
+    IsolatedAppWorldPool,
+    LocalSQLiteWorld,
+    TaskDescriptor,
+    compute_appworld_transcript_digest,
+    group_tasks_by_family,
+    make_synthetic_appworld_split,
+    partition_families_into_cohorts,
+    verify_split_counts,
+)
+import gateaudit.appworld_pool as ap
+
+
+def test_m3_1_split_immutability_and_swapped_family_detection():
+    # Read-only counts and frozenset protected splits
+    with pytest.raises(TypeError):
+        OFFICIAL_SPLIT_COUNTS["dev"] = (1, 1)  # type: ignore[index]
+    assert isinstance(PROTECTED_SPLITS, frozenset)
+
+    for split, (exp_t, exp_f) in OFFICIAL_SPLIT_COUNTS.items():
+        tasks = make_synthetic_appworld_split(split)
+        assert verify_split_counts(split, tasks) == (exp_t, exp_f)
+
+    # S1-R3 M3-1 minimal witness: swapping family_id on variant 2 of two families MUST fail!
+    dev = list(make_synthetic_appworld_split("dev"))
+    t_a = dataclasses.replace(dev[1], family_id=dev[4].family_id)
+    t_b = dataclasses.replace(dev[4], family_id=dev[1].family_id)
+    dev[1], dev[4] = t_a, t_b
+    with pytest.raises(ValueError, match="canonical ID mismatch"):
+        verify_split_counts("dev", dev)
+    with pytest.raises(ValueError, match="canonical ID mismatch"):
+        partition_families_into_cohorts(dev, n_cohorts=19, seed=1)
+
+    # Reject bool variant_index, mixed splits, and incomplete families
+    with pytest.raises(ValueError):
+        verify_split_counts("dev", [TaskDescriptor("dev_fam_000_1", "dev_fam_000", "dev", True)])  # type: ignore[arg-type]
+    mixed = list(make_synthetic_appworld_split("dev")[:3]) + list(make_synthetic_appworld_split("train")[:3])
+    with pytest.raises(ValueError, match="Mixed split"):
+        partition_families_into_cohorts(mixed, n_cohorts=2, seed=0)
+
+    # Valid intact 8-cohort partition of test_normal (56 families -> 7 families / 21 tasks each)
+    test_tasks = make_synthetic_appworld_split("test_normal")
+    cohorts = partition_families_into_cohorts(test_tasks, n_cohorts=8, seed=42)
+    assert len(cohorts) == 8 and all(len(c) == 21 for c in cohorts)
+    assert len({f for c in cohorts for f in group_tasks_by_family(c)}) == 56
+
+
+def test_m3_5_and_m3_6_failure_safe_init_unified_namespace_and_canonical_digest(tmp_path):
+    # Failure during validation MUST NOT disturb existing active world or leave broken pointer
+    w_ok = LocalSQLiteWorld("dev_fam_000_1", "exp_ok", tmp_path / "fix", tmp_path / "run")
+    with pytest.raises(ValueError):
+        LocalSQLiteWorld("../escape", "exp_bad", tmp_path / "fix", tmp_path / "run")
+    assert ap._PROCESS_ACTIVE_WORLD is w_ok
+    assert w_ok.closed is False
+
+    # Unified Python namespace: function accessing module-level variable works across steps!
+    w_ok.execute("a = 2\ndef twice():\n    return 2 * a")
+    out, _ = w_ok.execute("print(twice())")
+    assert out == "4"
+    d1 = w_ok.state_digest()
+    w_ok.close()
+
+    # Reproducible canonical digest for functions WITH nested definitions, defaults, and closures!
+    w_a = LocalSQLiteWorld("dev_fam_000_1", "exp_fn_a", tmp_path / "fix", tmp_path / "run")
+    w_a.execute("def outer(k=3):\n    def inner(x): return x + k\n    return inner\nf = outer(5)")
+    dig_a, kind_a = w_a.state_digest_with_kind()
+    w_a.close()
+
+    w_b = LocalSQLiteWorld("dev_fam_000_1", "exp_fn_b", tmp_path / "fix", tmp_path / "run")
+    w_b.execute("def outer(k=3):\n    def inner(x): return x + k\n    return inner\nf = outer(5)")
+    dig_b, kind_b = w_b.state_digest_with_kind()
+    w_b.close()
+    assert kind_a == kind_b == LOCAL_STATE_DIGEST_VERSION and dig_a == dig_b
+
+    # Different closure value MUST produce a different digest!
+    w_c = LocalSQLiteWorld("dev_fam_000_1", "exp_fn_c", tmp_path / "fix", tmp_path / "run")
+    w_c.execute("def outer(k=3):\n    def inner(x): return x + k\n    return inner\nf = outer(9)")
+    dig_c, _ = w_c.state_digest_with_kind()
+    w_c.close()
+    assert dig_c != dig_a
+
+    # S1-R9 M3 regression: aliased mutable references (a=[]; b=a) vs distinct (a=[]; b=[]) MUST differ!
+    w_alias_1 = LocalSQLiteWorld("dev_fam_000_1", "exp_alias_1", tmp_path / "fix", tmp_path / "run")
+    w_alias_1.execute("a = []; b = a")
+    dig_alias_1, kind_alias_1 = w_alias_1.state_digest_with_kind()
+    w_alias_1.close()
+
+    w_alias_2 = LocalSQLiteWorld("dev_fam_000_1", "exp_alias_2", tmp_path / "fix", tmp_path / "run")
+    w_alias_2.execute("a = []; b = a")
+    dig_alias_2, _ = w_alias_2.state_digest_with_kind()
+    w_alias_2.close()
+
+    w_distinct = LocalSQLiteWorld("dev_fam_000_1", "exp_distinct", tmp_path / "fix", tmp_path / "run")
+    w_distinct.execute("a = []; b = []")
+    dig_distinct, _ = w_distinct.state_digest_with_kind()
+    w_distinct.close()
+
+    assert kind_alias_1 == LOCAL_STATE_DIGEST_VERSION
+    assert dig_alias_1 == dig_alias_2  # Deterministic across fresh worlds!
+    assert dig_alias_1 != dig_distinct  # Distinguishes alias topology!
+
+    # Closure cell aliasing: shared mutable list inside two closures vs separate lists!
+    w_ca = LocalSQLiteWorld("dev_fam_000_1", "exp_ca", tmp_path / "fix", tmp_path / "run")
+    w_ca.execute("def mk():\n    xs = []\n    return (lambda: xs), (lambda: xs)\nf, g = mk()")
+    dig_ca, _ = w_ca.state_digest_with_kind()
+    w_ca.close()
+
+    w_cd = LocalSQLiteWorld("dev_fam_000_1", "exp_cd", tmp_path / "fix", tmp_path / "run")
+    w_cd.execute("def mk():\n    xs = []\n    ys = []\n    return (lambda: xs), (lambda: ys)\nf, g = mk()")
+    dig_cd, _ = w_cd.state_digest_with_kind()
+    w_cd.close()
+    assert dig_ca != dig_cd
+
+    # Fail-closed check: making a base fixture writable must raise PermissionError
+    import os
+    base_f = tmp_path / "fix" / "dev_fam_000_1.sqlite3"
+    os.chmod(base_f, 0o644)
+    with pytest.raises(PermissionError):
+        LocalSQLiteWorld("dev_fam_000_1", "exp_writable_fail", tmp_path / "fix", tmp_path / "run")
+    os.chmod(base_f, 0o444)
+
+    # Real backend without provisioned data/ root MUST fail at init
+    with pytest.raises(ValueError, match="data/"):
+        IsolatedAppWorldPool(num_workers=1, backend="appworld", appworld_data_root=tmp_path / "empty_root")
+
+    # Same-process collision still closes prior world
+    w1 = LocalSQLiteWorld("dev_fam_000_1", "exp_1", tmp_path / "fix", tmp_path / "run")
+    w2 = LocalSQLiteWorld("dev_fam_000_1", "exp_2", tmp_path / "fix", tmp_path / "run")
+    with pytest.raises(RuntimeError):
+        w1.execute("api_set('status', 'done:dev_fam_000_1')")
+    w2.close()
+
+
+def test_m3_2_m3_3_m3_7_cross_call_leasing_transport_error_and_callback_abort():
+    with IsolatedAppWorldPool(num_workers=2, backend="local_sqlite") as pool:
+        # Cross-call reservation check: while slot 0 holds ('exp_x', 'dev_fam_000_1'),
+        # run_episodes_parallel must reject the colliding key cleanly!
+        def cb_colliding(step_idx, last_out):
+            if step_idx == 1:
+                with pytest.raises(ValueError, match="collision"):
+                    pool.run_episodes_parallel([("dev_fam_000_1", "exp_x", [])])
+                return "api_set('status', 'done:dev_fam_000_1')"
+            return None
+
+        res = pool.run_interactive_session(0, "dev_fam_000_1", "exp_x", cb_colliding, max_steps=5)
+        assert res.status == "ok" and res.tgc_pass == 1 and res.digest_kind == LOCAL_STATE_DIGEST_VERSION
+
+        # Callback exception MUST abort session cleanly and release slot & key in finally!
+        def cb_boom(step_idx, last_out):
+            raise RuntimeError("controller boom")
+
+        with pytest.raises(RuntimeError, match="controller boom"):
+            pool.run_interactive_session(0, "dev_fam_000_1", "exp_boom", cb_boom, max_steps=5)
+
+        # Slot 0 and key ('exp_boom', 'dev_fam_000_1') must be cleanly reusable now!
+        res_after = pool.run_interactive_session(
+            0, "dev_fam_000_1", "exp_boom",
+            lambda s, _: "api_set('status', 'done:dev_fam_000_1')" if s == 1 else None,
+            max_steps=5,
+        )
+        assert res_after.status == "ok" and res_after.tgc_pass == 1
+
+        # Deterministic fake-transport test: EOFError MUST yield status='transport_error', timed_out=False!
+        class BrokenQueue:
+            def get_nowait(self):
+                raise EOFError("pipe closed")
+            def get(self, timeout=None):
+                raise EOFError("pipe closed")
+
+        orig_q = pool._slots[0].resp_q
+        pool._slots[0].resp_q = BrokenQueue()
+        try:
+            st, info = pool._recv_before_deadline(pool._slots[0], pool._clock() + 5.0)
+            assert st == "transport_error" and "EOFError" in str(info)
+        finally:
+            pool._slots[0].resp_q = orig_q
+
+        # Invalid non-finite timeouts rejected strictly
+        with pytest.raises(ValueError):
+            pool.run_episodes_parallel([("dev_fam_000_1", "e1", [])], episode_timeout_s=float("nan"))
+        with pytest.raises(ValueError):
+            pool.run_interactive_session(0, "dev_fam_000_1", "e1", lambda s, o: None, step_timeout_s=float("inf"))
+
+
+def test_m3_3_m3_4_m3_7_parallel_isolation_timeout_error_accounting_and_transcript_digest():
+    assert compute_appworld_transcript_digest("t1", ["a", "b"], 1) == compute_appworld_transcript_digest("t1", ["a", "b"], 1)
+
+    with IsolatedAppWorldPool(num_workers=4, backend="local_sqlite") as pool:
+        assert len(set(pool.worker_pids)) == 4
+        episodes = [
+            ("dev_fam_000_1", "C0_corrupt", ["api_set('status', 'done:dev_fam_000_1')", "api_touch_protected('bad')"]),
+            ("dev_fam_000_1", "C1_pass", ["api_set('status', 'done:dev_fam_000_1')"]),
+            ("dev_fam_000_1", "C2_mid_err", ["api_set('k', 'v')", "1 / 0"]),
+            ("dev_fam_000_1", "C3_pass", ["extra = 42", "api_set('status', 'done:dev_fam_000_1')"]),
+        ]
+        results, batch_wall_ms = pool.run_episodes_parallel(episodes, episode_timeout_s=10.0)
+        assert batch_wall_ms > 0.0
+        assert results[0].status == "ok" and results[0].tgc_pass == 0 and results[0].collateral_intact is False
+        assert results[1].status == "ok" and results[1].tgc_pass == 1 and results[1].collateral_intact is True
+        # Mid-episode exception preserves attempted_steps=2, completed_steps=1, and tgc_pass=None!
+        assert results[2].status == "worker_error" and results[2].tgc_pass is None
+        assert results[2].attempted_steps == 2 and results[2].completed_steps == 1
+        assert results[2].timing.db_clone_reset_ms is not None and results[2].timing.eval_tgc_ms is None
+        assert results[3].status == "ok" and results[3].tgc_pass == 1 and results[3].digest != results[1].digest
+
+    # Real timeout yields status='timeout', tgc_pass=None, and live worker_pids updates after respawn!
+    with IsolatedAppWorldPool(num_workers=1, backend="local_sqlite") as pool:
+        orig_pid = pool.worker_pids[0]
+        res_to, _ = pool.run_episodes_parallel([("dev_fam_000_1", "slow_exp", ["api_sleep(2.0)"])], episode_timeout_s=0.2)
+        assert res_to[0].status == "timeout" and res_to[0].timed_out is True and res_to[0].tgc_pass is None
+        assert pool.worker_pids[0] != orig_pid
+        res_ok, _ = pool.run_episodes_parallel([("dev_fam_000_1", "fast_exp", ["api_set('status', 'done:dev_fam_000_1')"])], episode_timeout_s=5.0)
+        assert res_ok[0].status == "ok" and res_ok[0].tgc_pass == 1
+
+    # Typed PoolClosedError and PoolUnavailableError (zero string matching!)
+    from gateaudit.appworld_pool import PoolClosedError, PoolUnavailableError
+    p2 = IsolatedAppWorldPool(num_workers=1, backend="local_sqlite")
+    p2._slots[0].quarantined = True
+    with pytest.raises(PoolUnavailableError):
+        p2.run_episodes_parallel([("dev_fam_000_1", "q_exp", ["x = 1"])])
+    p2.close()
+    with pytest.raises(PoolClosedError):
+        p2.run_episodes_parallel([("dev_fam_000_1", "c_exp", ["x = 1"])])

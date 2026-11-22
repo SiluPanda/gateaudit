@@ -1,0 +1,1305 @@
+"""
+Competitive statistical comparators for GateAudit:
+  1. Adaptive-betting weighted-WOR (Stark ALPHA / Shekhar-style predictable null-slack eta_t,
+     exact rational wealth, sequential draw updates with paid-wave deterministic precedence).
+  2. PULSE-ext (arXiv:2605.10405 Lemma 1 exact finite-population predictable residual correction
+     on external S_hat with O(1) running sufficient stats, max-UCB acquisition, zero-denom fallback).
+  3. UCB-E (Audibert et al. COLT 2010 / PULSE §4 empirical-mean without-replacement fixed-budget
+     baseline; completely separate from PULSE pseudo-observations).
+  4. Native PULSE (arXiv:2605.10405 Algorithm 1: frozen low-rank logit item embeddings learned
+     strictly from historical checkpoints on the SAME task IDs, equal charged warm-up, and
+     periodic wave-start candidate-factor refitting preserving Lemma-1 predictability).
+"""
+from __future__ import annotations
+
+from dataclasses import dataclass
+from fractions import Fraction as Fr
+import math
+import random
+from typing import Any, Callable, Dict, List, Optional, Sequence, Set, Tuple
+
+from gateaudit.certifier import (
+    AuditResult,
+    OracleFn,
+    _ScoreBounds,
+    _call_oracle_strict,
+    _chunked_survivor_completion,
+    _count_tasks,
+    _cpps_step_fast,
+    _is_strict_binary,
+    _is_strict_bool,
+    _is_strict_int,
+    _materialize_binary_matrix,
+    _snapshot_and_validate,
+    _to_strict_unit_fraction,
+    exact_winner,
+    pps_draw_ordered_batch,
+    tie_better,
+)
+
+
+class NativePulseUnavailableError(RuntimeError):
+    """Raised when qualifying same-task-ID historical checkpoints are unavailable for Native PULSE."""
+
+
+@dataclass(frozen=True)
+class FixedBudgetResult:
+    method: str
+    winner: int
+    paid_cells: int
+    paid_tasks: int
+    paid_waves: int
+    max_executed_batch: int
+    requested_budget_cells: int
+    effective_budget_cells: int
+    estimated_scores: Tuple[float, ...]
+    is_external_adaptation: bool
+    zero_denom_fallbacks: int
+
+    @property
+    def budget_cells(self) -> int:
+        return self.effective_budget_cells
+
+
+def _validate_finite_nonneg(val: Any, name: str) -> float:
+    if _is_strict_bool(val) or not isinstance(val, (int, float)) or not math.isfinite(float(val)) or float(val) < 0.0:
+        raise ValueError(f"{name} must be a finite nonnegative number, got {val!r}.")
+    return float(val)
+
+
+def _validate_finite_pos(val: Any, name: str) -> float:
+    if _is_strict_bool(val) or not isinstance(val, (int, float)) or not math.isfinite(float(val)) or float(val) <= 0.0:
+        raise ValueError(f"{name} must be a finite positive number, got {val!r}.")
+    return float(val)
+
+
+def _validate_tie_ranks(tie_ranks: Sequence[int], M: int) -> Tuple[int, ...]:
+    if isinstance(tie_ranks, (str, bytes)):
+        raise ValueError("tie_ranks must be a sequence of ints.")
+    tr = tuple(tie_ranks)
+    if len(tr) != M or any(not _is_strict_int(x) for x in tr) or set(tr) != set(range(M)):
+        raise ValueError(f"tie_ranks must be a strict permutation of 0..{M-1}, got {tr}.")
+    return tr
+
+
+def _tie_broken_argmax_float(scores: Sequence[float], tie_ranks: Tuple[int, ...], eps: float = 1e-12) -> int:
+    """
+    Max-first tie-preserving argmax over finite scores:
+      1. Validate every score is finite.
+      2. Find exact maximum M = max(scores).
+      3. Among candidates with M - score <= eps, return the one with minimum tie_ranks[c].
+    """
+    if len(scores) != len(tie_ranks) or len(scores) < 2:
+        raise ValueError("scores and tie_ranks must have matching length >= 2.")
+    for c, s in enumerate(scores):
+        if not math.isfinite(s):
+            raise ValueError(f"Non-finite score {s!r} for candidate {c}.")
+    max_s = max(scores)
+    tied = [c for c, s in enumerate(scores) if (max_s - s) <= eps]
+    return min(tied, key=lambda c: tie_ranks[c])
+
+
+def _predictable_alpha_null_slack_eta(
+    sum_b_obs: int,
+    sum_u_obs: int,
+    prior_strength: int,
+    D_val: int,
+    U_rem: int,
+    eta_min: Fr,
+    eta_max: Fr,
+) -> Fr:
+    """
+    Strictly F_{t-1}-predictable exact-rational null-slack bettor inspired by ALPHA / Kelly-WOR:
+      - Estimates the shrunk empirical ratio r_hat = (prior_num + sum_b_obs) / (prior_den + sum_u_obs)
+        of observed normalized payoff B_u / U_u in [0, 2].
+      - Compares against the current null cap ratio mu_0 = D / U_rem in (0, 1].
+      - Sets eta_t = clip((r_hat - mu_0) / (r_hat + mu_0) * 2 or strong Kelly fraction) into [eta_min, eta_max].
+        When proxy matches cleanly (r_hat >= 1) and null slack mu_0 is small, bets aggressively up to eta_max;
+        when noise lowers r_hat toward mu_0, backs off smoothly toward eta_min.
+    """
+    if D_val <= 0 or U_rem <= 0:
+        return eta_max
+    # Shrunk expected payoff-to-cap ratio (prior centered at 1.0 = clean match)
+    r_hat = Fr(prior_strength + sum_b_obs, prior_strength + sum_u_obs)
+    mu_0 = Fr(D_val, U_rem)
+    if r_hat <= mu_0:
+        return eta_min
+    # Exact rational plug-in fraction proportional to excess edge (r_hat - mu_0) / r_hat,
+    # scaled so strong edges quickly reach eta_max (up to 0.95) while small edges stay conservative.
+    raw = Fr(19, 20) * (r_hat - mu_0) / r_hat
+    if raw < eta_min:
+        return eta_min
+    if raw > eta_max:
+        return eta_max
+    return raw
+
+
+# ---------------------------------------------------------------------------
+# 1. Adaptive-Betting Weighted-WOR (Predictable Null-Slack Exact-Rational)
+# ---------------------------------------------------------------------------
+
+def run_row_alpha_adaptive(
+    cheap: Sequence[Sequence[int]],
+    oracle: OracleFn,
+    tie_ranks: Sequence[int],
+    row_weights: Optional[Sequence[int]] = None,
+    delta: Any = Fr(1, 20),
+    b_cells: int = 16,
+    eta_min: Any = Fr(1, 10),
+    eta_max: Any = Fr(19, 20),
+    prior_strength: int = 2,
+    seed: Optional[int] = None,
+) -> AuditResult:
+    """
+    Adaptive-betting Lazy-Row weighted-WOR comparator with strictly F_{t-1}-predictable rational
+    betting fractions eta_t(rv) in [eta_min, eta_max]. Processes sequential draw-by-draw wealth
+    updates across every wave before applying paid-wave deterministic precedence to reporting.
+    """
+    ch = _materialize_binary_matrix(cheap, "cheap")
+    N = len(ch)
+    M = len(ch[0])
+    e_min = _to_strict_unit_fraction(eta_min, "eta_min")
+    e_max = _to_strict_unit_fraction(eta_max, "eta_max")
+    if e_min > e_max:
+        raise ValueError(f"eta_min ({e_min}) must be <= eta_max ({e_max}).")
+    if not _is_strict_int(prior_strength) or prior_strength < 1:
+        raise ValueError(f"prior_strength must be positive strict int, got {prior_strength!r}.")
+    tr, rw, _, d_fr, _, rng = _snapshot_and_validate(
+        N, M, tie_ranks, row_weights, delta, e_max, b_cells, seed, require_row_wave_fit=True
+    )
+
+    tots_c = [sum(rw[i] * ch[i][c] for i in range(N)) for c in range(M)]
+    w_hat = exact_winner(tots_c, tr)
+    rivals = [c for c in range(M) if c != w_hat]
+    h_map = {rv: (tots_c[w_hat] - tots_c[rv]) + (0 if tie_better(rv, w_hat, tr) else 1) for rv in rivals}
+    U_mat = {rv: [rw[i] * max(0, 1 + ch[i][w_hat] - ch[i][rv]) for i in range(N)] for rv in rivals}
+    thresh = Fr(1, 1) / d_fr
+
+    rem = list(range(N))
+    w_q = {rv: Fr(1, 1) for rv in rivals}
+    latched_exact: Set[int] = set()
+    latched_stat: Set[int] = set()
+    cum_e = {rv: 0 for rv in rivals}
+    U_rem = {rv: sum(U_mat[rv]) for rv in rivals}
+    # Strictly predictable per-rival sufficient statistics (updated ONLY AFTER betting on draw t):
+    sum_b_obs = {rv: 0 for rv in rivals}
+    sum_u_obs = {rv: 0 for rv in rivals}
+    revealed: Dict[Tuple[int, int], int] = {}
+    bounds = _ScoreBounds(M, sum(rw), tr)
+    paid_cells = 0
+    paid_waves = 0
+    max_batch = 0
+
+    while rem:
+        g_win = bounds.global_exact_winner()
+        if g_win is not None:
+            return AuditResult(
+                g_win, True, True, False, False, False,
+                paid_cells, _count_tasks(revealed), paid_waves, max_batch,
+            )
+        live = [rv for rv in rivals if rv not in latched_exact and rv not in latched_stat]
+        if not live:
+            if bounds.is_globally_possible(w_hat):
+                return AuditResult(
+                    w_hat, False, False, len(latched_stat) > 0, True, False,
+                    paid_cells, _count_tasks(revealed), paid_waves, max_batch,
+                )
+            return _chunked_survivor_completion(
+                oracle, revealed, bounds, N, M, rw, tr,
+                bounds.possible_candidates(), b_cells, paid_cells, paid_waves, max_batch, False,
+            )
+
+        wave_survivors = [w_hat] + live
+        rows_per_wave = b_cells // len(wave_survivors)
+        W_t = {i: max(U_mat[rv][i] for rv in live) for i in rem}
+        batch = pps_draw_ordered_batch(rem, W_t, rows_per_wave, rng)
+        if not batch:
+            break
+
+        req = [(idx, c) for idx in batch for c in wave_survivors if (idx, c) not in revealed]
+        if req:
+            res = _call_oracle_strict(oracle, req, N, M, b_cells)
+            paid_waves += 1
+            max_batch = max(max_batch, len(req))
+            for cell, v in res.items():
+                revealed[cell] = v
+                bounds.record(cell[1], rw[cell[0]], v)
+                paid_cells += 1
+
+        # Process sequential draw-by-draw wealth updates strictly from pre-drawn prefixes FIRST:
+        w_act_rem = {rv: sum(W_t[j] for j in rem if U_mat[rv][j] > 0) for rv in live}
+        stat_cross_wave: Set[int] = set()
+        for idx in batch:
+            Wi = W_t[idx]
+            for rv in list(live):
+                if rv in latched_exact or rv in latched_stat or rv in stat_cross_wave:
+                    continue
+                ui = U_mat[rv][idx]
+                ei = rw[idx] * ((ch[idx][w_hat] - ch[idx][rv]) - (revealed[(idx, w_hat)] - revealed[(idx, rv)]))
+                rem_need = h_map[rv] - cum_e[rv]
+                if rem_need > U_rem[rv]:
+                    latched_exact.add(rv)
+                    latched_stat.discard(rv)
+                elif Wi > 0 and ui > 0:
+                    D_val = U_rem[rv] - rem_need
+                    eta_t = _predictable_alpha_null_slack_eta(
+                        sum_b_obs[rv], sum_u_obs[rv], prior_strength, D_val, U_rem[rv], e_min, e_max
+                    )
+                    b_val = ui - ei
+                    w_q[rv], cr = _cpps_step_fast(w_q[rv], b_val, w_act_rem[rv], Wi, D_val, eta_t, thresh)
+                    if cr and D_val > 0:
+                        stat_cross_wave.add(rv)
+                    # Update predictable state strictly AFTER betting on draw t:
+                    sum_b_obs[rv] += b_val
+                    sum_u_obs[rv] += ui
+                cum_e[rv] += ei
+                U_rem[rv] -= ui
+                if h_map[rv] - cum_e[rv] > U_rem[rv]:
+                    latched_exact.add(rv)
+                    latched_stat.discard(rv)
+                    stat_cross_wave.discard(rv)
+            rem.remove(idx)
+            for rv in live:
+                if U_mat[rv][idx] > 0:
+                    w_act_rem[rv] -= Wi
+
+        # Paid-wave deterministic precedence on reporting decision:
+        g_win = bounds.global_exact_winner()
+        if g_win is not None:
+            return AuditResult(
+                g_win, True, True, False, False, False,
+                paid_cells, _count_tasks(revealed), paid_waves, max_batch,
+            )
+        s_win_pre = bounds.exact_winner_among(wave_survivors)
+        if s_win_pre is not None:
+            return AuditResult(
+                s_win_pre, False, True, len(latched_stat) > 0, False, False,
+                paid_cells, _count_tasks(revealed), paid_waves, max_batch,
+            )
+
+        # Deterministic eliminations first, then non-inferior statistical latches:
+        for rv in list(live):
+            if not bounds.is_globally_possible(rv):
+                latched_exact.add(rv)
+                latched_stat.discard(rv)
+                stat_cross_wave.discard(rv)
+        for rv in stat_cross_wave:
+            if rv not in latched_exact and not bounds.beats_deterministically(rv, w_hat):
+                latched_stat.add(rv)
+
+        live_after = [rv for rv in rivals if rv not in latched_exact and rv not in latched_stat]
+        surv_after = [c for c in ([w_hat] + live_after) if bounds.is_globally_possible(c)]
+        if not surv_after:
+            return _chunked_survivor_completion(
+                oracle, revealed, bounds, N, M, rw, tr,
+                bounds.possible_candidates(), b_cells, paid_cells, paid_waves, max_batch, False,
+            )
+        s_win = bounds.exact_winner_among(surv_after)
+        if s_win is not None:
+            return AuditResult(
+                s_win, False, True, len(latched_stat) > 0, False, False,
+                paid_cells, _count_tasks(revealed), paid_waves, max_batch,
+            )
+        if len(surv_after) == 1:
+            return AuditResult(
+                surv_after[0], False, False, len(latched_stat) > 0, True, False,
+                paid_cells, _count_tasks(revealed), paid_waves, max_batch,
+            )
+
+    survivors = [w_hat] + [rv for rv in rivals if rv not in latched_exact and rv not in latched_stat]
+    return _chunked_survivor_completion(
+        oracle, revealed, bounds, N, M, rw, tr, survivors, b_cells, paid_cells, paid_waves, max_batch, len(latched_stat) > 0
+    )
+
+
+def run_atomic_cell_alpha_adaptive(
+    cheap: Sequence[Sequence[int]],
+    oracle: OracleFn,
+    tie_ranks: Sequence[int],
+    row_weights: Optional[Sequence[int]] = None,
+    delta: Any = Fr(1, 20),
+    b_cells: int = 16,
+    eta_min: Any = Fr(1, 10),
+    eta_max: Any = Fr(19, 20),
+    prior_strength: int = 2,
+    seed: Optional[int] = None,
+) -> AuditResult:
+    """Adaptive-betting Atomic-Cell weighted-WOR comparator with predictable null-slack rational eta_t(rv)."""
+    ch = _materialize_binary_matrix(cheap, "cheap")
+    N = len(ch)
+    M = len(ch[0])
+    e_min = _to_strict_unit_fraction(eta_min, "eta_min")
+    e_max = _to_strict_unit_fraction(eta_max, "eta_max")
+    if e_min > e_max:
+        raise ValueError(f"eta_min ({e_min}) must be <= eta_max ({e_max}).")
+    if not _is_strict_int(prior_strength) or prior_strength < 1:
+        raise ValueError(f"prior_strength must be positive strict int, got {prior_strength!r}.")
+    tr, rw, _, d_fr, _, rng = _snapshot_and_validate(
+        N, M, tie_ranks, row_weights, delta, e_max, b_cells, seed
+    )
+
+    tots_c = [sum(rw[i] * ch[i][c] for i in range(N)) for c in range(M)]
+    w_hat = exact_winner(tots_c, tr)
+    rivals = [c for c in range(M) if c != w_hat]
+    h_map = {rv: (tots_c[w_hat] - tots_c[rv]) + (0 if tie_better(rv, w_hat, tr) else 1) for rv in rivals}
+    all_cells = [(i, c) for i in range(N) for c in range(M)]
+    U_cell = {
+        rv: {
+            (i, c): (rw[i] * ch[i][w_hat] if c == w_hat else (rw[i] * (1 - ch[i][rv]) if c == rv else 0))
+            for i, c in all_cells
+        }
+        for rv in rivals
+    }
+    thresh = Fr(1, 1) / d_fr
+
+    rem = list(all_cells)
+    w_q = {rv: Fr(1, 1) for rv in rivals}
+    latched_exact: Set[int] = set()
+    latched_stat: Set[int] = set()
+    cum_e = {rv: 0 for rv in rivals}
+    U_rem = {rv: sum(U_cell[rv][c] for c in rem) for rv in rivals}
+    sum_b_obs = {rv: 0 for rv in rivals}
+    sum_u_obs = {rv: 0 for rv in rivals}
+    revealed: Dict[Tuple[int, int], int] = {}
+    bounds = _ScoreBounds(M, sum(rw), tr)
+    paid_cells = 0
+    paid_waves = 0
+    max_batch = 0
+
+    while rem:
+        g_win = bounds.global_exact_winner()
+        if g_win is not None:
+            return AuditResult(
+                g_win, True, True, False, False, False,
+                paid_cells, _count_tasks(revealed), paid_waves, max_batch,
+            )
+        live = [rv for rv in rivals if rv not in latched_exact and rv not in latched_stat]
+        if not live:
+            if bounds.is_globally_possible(w_hat):
+                return AuditResult(
+                    w_hat, False, False, len(latched_stat) > 0, True, False,
+                    paid_cells, _count_tasks(revealed), paid_waves, max_batch,
+                )
+            return _chunked_survivor_completion(
+                oracle, revealed, bounds, N, M, rw, tr,
+                bounds.possible_candidates(), b_cells, paid_cells, paid_waves, max_batch, False,
+            )
+
+        wave_survivors = [w_hat] + live
+        W_t = {cell: max(U_cell[rv][cell] for rv in live) for cell in rem}
+        batch = pps_draw_ordered_batch(rem, W_t, b_cells, rng)
+        if not batch:
+            break
+
+        res = _call_oracle_strict(oracle, batch, N, M, b_cells)
+        paid_waves += 1
+        max_batch = max(max_batch, len(batch))
+        for cell, v in res.items():
+            revealed[cell] = v
+            bounds.record(cell[1], rw[cell[0]], v)
+            paid_cells += 1
+
+        w_act_rem = {rv: sum(W_t[c] for c in rem if U_cell[rv][c] > 0) for rv in live}
+        stat_cross_wave: Set[int] = set()
+        for (i, c_draw) in batch:
+            val = revealed[(i, c_draw)]
+            Wi = W_t[(i, c_draw)]
+            for rv in list(live):
+                if rv in latched_exact or rv in latched_stat or rv in stat_cross_wave:
+                    continue
+                ui = U_cell[rv][(i, c_draw)]
+                gi = (
+                    rw[i] * (ch[i][w_hat] - val)
+                    if c_draw == w_hat
+                    else (-rw[i] * (ch[i][rv] - val) if c_draw == rv else 0)
+                )
+                rem_need = h_map[rv] - cum_e[rv]
+                if rem_need > U_rem[rv]:
+                    latched_exact.add(rv)
+                    latched_stat.discard(rv)
+                elif ui > 0:
+                    D_val = U_rem[rv] - rem_need
+                    eta_t = _predictable_alpha_null_slack_eta(
+                        sum_b_obs[rv], sum_u_obs[rv], prior_strength, D_val, U_rem[rv], e_min, e_max
+                    )
+                    b_val = ui - gi
+                    w_q[rv], cr = _cpps_step_fast(w_q[rv], b_val, w_act_rem[rv], Wi, D_val, eta_t, thresh)
+                    if cr and D_val > 0:
+                        stat_cross_wave.add(rv)
+                    sum_b_obs[rv] += b_val
+                    sum_u_obs[rv] += ui
+                cum_e[rv] += gi
+                U_rem[rv] -= ui
+                if h_map[rv] - cum_e[rv] > U_rem[rv]:
+                    latched_exact.add(rv)
+                    latched_stat.discard(rv)
+                    stat_cross_wave.discard(rv)
+            rem.remove((i, c_draw))
+            for rv in live:
+                if U_cell[rv][(i, c_draw)] > 0:
+                    w_act_rem[rv] -= Wi
+
+        g_win = bounds.global_exact_winner()
+        if g_win is not None:
+            return AuditResult(
+                g_win, True, True, False, False, False,
+                paid_cells, _count_tasks(revealed), paid_waves, max_batch,
+            )
+        s_win_pre = bounds.exact_winner_among(wave_survivors)
+        if s_win_pre is not None:
+            return AuditResult(
+                s_win_pre, False, True, len(latched_stat) > 0, False, False,
+                paid_cells, _count_tasks(revealed), paid_waves, max_batch,
+            )
+
+        for rv in list(live):
+            if not bounds.is_globally_possible(rv):
+                latched_exact.add(rv)
+                latched_stat.discard(rv)
+                stat_cross_wave.discard(rv)
+        for rv in stat_cross_wave:
+            if rv not in latched_exact and not bounds.beats_deterministically(rv, w_hat):
+                latched_stat.add(rv)
+
+        live_after = [rv for rv in rivals if rv not in latched_exact and rv not in latched_stat]
+        surv_after = [c for c in ([w_hat] + live_after) if bounds.is_globally_possible(c)]
+        if not surv_after:
+            return _chunked_survivor_completion(
+                oracle, revealed, bounds, N, M, rw, tr,
+                bounds.possible_candidates(), b_cells, paid_cells, paid_waves, max_batch, False,
+            )
+        s_win = bounds.exact_winner_among(surv_after)
+        if s_win is not None:
+            return AuditResult(
+                s_win, False, True, len(latched_stat) > 0, False, False,
+                paid_cells, _count_tasks(revealed), paid_waves, max_batch,
+            )
+        if len(surv_after) == 1:
+            return AuditResult(
+                surv_after[0], False, False, len(latched_stat) > 0, True, False,
+                paid_cells, _count_tasks(revealed), paid_waves, max_batch,
+            )
+
+    survivors = [w_hat] + [rv for rv in rivals if rv not in latched_exact and rv not in latched_stat]
+    return _chunked_survivor_completion(
+        oracle, revealed, bounds, N, M, rw, tr, survivors, b_cells, paid_cells, paid_waves, max_batch, len(latched_stat) > 0
+    )
+
+
+# ---------------------------------------------------------------------------
+# 2. UCB-E Fixed-Budget Baseline (Audibert et al. COLT 2010 / PULSE §4)
+# ---------------------------------------------------------------------------
+
+def run_ucbe_fixed_budget(
+    N: int,
+    M: int,
+    oracle: OracleFn,
+    tie_ranks: Sequence[int],
+    budget_cells: int,
+    b_cells: int = 16,
+    ucb_a: float = 2.0,
+    seed: int = 0,
+) -> FixedBudgetResult:
+    """
+    Faithful without-replacement UCB-E (Audibert et al., COLT 2010; PULSE §4):
+      - Pure empirical sample means (no proxy / no pseudo-observations).
+      - Index B_c = mean_c + sqrt(ucb_a / n_c) (+inf if n_c == 0).
+      - Each wave pulls unpulled arms first, then allocates the wave to the available arm
+        maximizing B_c (preserving strict tie_ranks on equal indices, honoring exploration even at b_cells=1).
+    """
+    if not _is_strict_int(N) or N < 1 or not _is_strict_int(M) or M < 2:
+        raise ValueError(f"Invalid dimensions N={N!r}, M={M!r}.")
+    tr_snap = _validate_tie_ranks(tie_ranks, M)
+    if not _is_strict_int(budget_cells) or budget_cells < 1:
+        raise ValueError(f"budget_cells must be positive strict int, got {budget_cells!r}.")
+    if not _is_strict_int(b_cells) or b_cells < 1:
+        raise ValueError(f"b_cells must be positive strict int, got {b_cells!r}.")
+    a_val = _validate_finite_nonneg(ucb_a, "ucb_a")
+    if not _is_strict_int(seed):
+        raise ValueError("Explicit strict int seed is mandatory.")
+
+    rng = random.Random(seed)
+    rem_by_col: List[List[int]] = []
+    for c in range(M):
+        col = list(range(N))
+        rng.shuffle(col)
+        rem_by_col.append(col)
+
+    revealed: Dict[Tuple[int, int], int] = {}
+    obs_cnt = [0] * M
+    obs_sum = [0] * M
+    paid_cells = 0
+    paid_waves = 0
+    max_batch = 0
+    eff_budget = min(budget_cells, N * M)
+
+    while paid_cells < eff_budget:
+        avail = [c for c in range(M) if rem_by_col[c]]
+        if not avail:
+            break
+        wave_size = min(b_cells, eff_budget - paid_cells)
+        req: List[Tuple[int, int]] = []
+
+        # Pull unpulled arms round-robin in tie-rank order so initial waves allocate equally
+        # before any empirical outcomes exist (avoiding tie-rank bias on wave 1).
+        unpulled = sorted([c for c in avail if obs_cnt[c] == 0], key=lambda c: tr_snap[c])
+        if unpulled:
+            idx_u = 0
+            while len(req) < wave_size and any(rem_by_col[c] for c in unpulled):
+                c = unpulled[idx_u % len(unpulled)]
+                if rem_by_col[c]:
+                    req.append((rem_by_col[c].pop(), c))
+                idx_u += 1
+
+        if len(req) < wave_size:
+            # Select the available arm maximizing UCB-E index B_c = mean_c + sqrt(a / n_c)
+            # and fill the rest of the wave from that arm (spilling over only if that arm exhausts N).
+            while len(req) < wave_size:
+                avail_now = [c for c in range(M) if rem_by_col[c]]
+                if not avail_now:
+                    break
+                best_arm = max(
+                    avail_now,
+                    key=lambda c: (
+                        float("inf") if obs_cnt[c] == 0 else (obs_sum[c] / obs_cnt[c] + math.sqrt(a_val / obs_cnt[c])),
+                        -tr_snap[c],
+                    ),
+                )
+                take = min(wave_size - len(req), len(rem_by_col[best_arm]))
+                for _ in range(take):
+                    req.append((rem_by_col[best_arm].pop(), best_arm))
+
+        res = _call_oracle_strict(oracle, req, N, M, b_cells)
+        paid_waves += 1
+        max_batch = max(max_batch, len(req))
+        for (i, c) in req:
+            y = res[(i, c)]
+            revealed[(i, c)] = y
+            obs_cnt[c] += 1
+            obs_sum[c] += y
+            paid_cells += 1
+
+    final_ests = [obs_sum[c] / obs_cnt[c] if obs_cnt[c] > 0 else 0.0 for c in range(M)]
+    if all(obs_cnt[c] == N for c in range(M)):
+        winner = exact_winner(obs_sum, tr_snap)
+    else:
+        winner = _tie_broken_argmax_float(final_ests, tr_snap)
+
+    return FixedBudgetResult(
+        method="UCB-E",
+        winner=winner,
+        paid_cells=paid_cells,
+        paid_tasks=_count_tasks(revealed),
+        paid_waves=paid_waves,
+        max_executed_batch=max_batch,
+        requested_budget_cells=budget_cells,
+        effective_budget_cells=eff_budget,
+        estimated_scores=tuple(final_ests),
+        is_external_adaptation=False,
+        zero_denom_fallbacks=0,
+    )
+
+
+# ---------------------------------------------------------------------------
+# 3. PULSE-ext & Native PULSE (Exact Finite-Population Lemma-1 WOR + Max-UCB)
+# ---------------------------------------------------------------------------
+
+class _RunningBetaTracker:
+    """O(1) running sufficient statistics for strictly predictable beta = clip(Cov(Y,P)/Var(P), 0, 1)."""
+
+    __slots__ = ("n", "sum_p", "sum_y", "sum_pp", "sum_py")
+
+    def __init__(self) -> None:
+        self.n = 0
+        self.sum_p = 0.0
+        self.sum_y = 0.0
+        self.sum_pp = 0.0
+        self.sum_py = 0.0
+
+    def predictable_beta(self, clip_low: float = 0.0, clip_high: float = 1.0) -> Tuple[float, bool]:
+        if self.n < 2:
+            return 0.0, True
+        mean_p = self.sum_p / self.n
+        mean_y = self.sum_y / self.n
+        var_p = self.sum_pp - self.n * mean_p * mean_p
+        if var_p <= 1e-12:
+            return 0.0, True
+        cov = self.sum_py - self.n * mean_p * mean_y
+        beta = cov / var_p
+        if beta < clip_low:
+            beta = clip_low
+        elif beta > clip_high:
+            beta = clip_high
+        return beta, False
+
+    def update(self, p: float, y: int) -> None:
+        self.n += 1
+        self.sum_p += p
+        self.sum_y += y
+        self.sum_pp += p * p
+        self.sum_py += p * y
+
+
+def _sigmoid(x: float) -> float:
+    if x >= 0.0:
+        z = math.exp(-x)
+        return 1.0 / (1.0 + z)
+    z = math.exp(x)
+    return z / (1.0 + z)
+
+
+@dataclass(frozen=True)
+class FrozenItemEmbeddings:
+    task_ids: Tuple[str, ...]
+    rank: int
+    item_vecs: Tuple[Tuple[float, ...], ...]  # N x rank
+    item_bias: Tuple[float, ...]  # N
+    n_historical_models: int
+
+
+def _validate_embeddings_strict(
+    embeddings: Any, expected_task_ids: Tuple[str, ...], min_hist_models: int = 2
+) -> FrozenItemEmbeddings:
+    if embeddings is None:
+        raise NativePulseUnavailableError("Native PULSE unavailable: no same-task-ID item embeddings provided.")
+    if not isinstance(embeddings, FrozenItemEmbeddings):
+        raise ValueError(f"embeddings must be FrozenItemEmbeddings, got {type(embeddings).__name__}.")
+    if embeddings.task_ids != expected_task_ids:
+        raise NativePulseUnavailableError(
+            "Native PULSE unavailable: provided embeddings do not match exact target task_ids."
+        )
+    N = len(expected_task_ids)
+    if not _is_strict_int(embeddings.n_historical_models) or embeddings.n_historical_models < min_hist_models:
+        raise NativePulseUnavailableError(
+            f"Native PULSE requires >= {min_hist_models} historical models, got {embeddings.n_historical_models!r}."
+        )
+    if not _is_strict_int(embeddings.rank) or embeddings.rank < 1 or embeddings.rank >= embeddings.n_historical_models:
+        raise ValueError(
+            f"Invalid embeddings rank={embeddings.rank!r} for n_historical_models={embeddings.n_historical_models}."
+        )
+    if len(embeddings.item_vecs) != N or len(embeddings.item_bias) != N:
+        raise ValueError("embeddings item_vecs / item_bias length mismatch with task_ids.")
+    clean_vecs: List[Tuple[float, ...]] = []
+    clean_bias: List[float] = []
+    for i in range(N):
+        b = embeddings.item_bias[i]
+        if _is_strict_bool(b) or not isinstance(b, (int, float)) or not math.isfinite(float(b)):
+            raise ValueError(f"Non-finite item_bias at index {i}: {b!r}.")
+        clean_bias.append(float(b))
+        v = tuple(embeddings.item_vecs[i])
+        if len(v) != embeddings.rank:
+            raise ValueError(f"item_vecs[{i}] length {len(v)} != rank {embeddings.rank}.")
+        row_f: List[float] = []
+        for k, x in enumerate(v):
+            if _is_strict_bool(x) or not isinstance(x, (int, float)) or not math.isfinite(float(x)):
+                raise ValueError(f"Non-finite item_vecs[{i}][{k}]: {x!r}.")
+            row_f.append(float(x))
+        clean_vecs.append(tuple(row_f))
+    return FrozenItemEmbeddings(
+        task_ids=expected_task_ids,
+        rank=embeddings.rank,
+        item_vecs=tuple(clean_vecs),
+        item_bias=tuple(clean_bias),
+        n_historical_models=embeddings.n_historical_models,
+    )
+
+
+def _materialize_history_matrix(mat: Any, expected_N: int) -> Tuple[Tuple[int, ...], ...]:
+    """History-specific rectangular binary validator permitting width 0 or 1 so insufficient history raises NativePulseUnavailableError."""
+    if isinstance(mat, (str, bytes)):
+        raise ValueError("historical_matrix must be a 2D sequence of binary ints.")
+    declared_len = len(mat) if hasattr(mat, "__len__") else None
+    rows: List[Tuple[int, ...]] = []
+    width: Optional[int] = None
+    for i, row in enumerate(mat):
+        if isinstance(row, (str, bytes)):
+            raise ValueError(f"historical_matrix row {i} must be a sequence of binary ints.")
+        declared_row_len = len(row) if hasattr(row, "__len__") else None
+        rt = tuple(row)
+        if declared_row_len is not None and declared_row_len != len(rt):
+            raise ValueError(f"historical_matrix row {i} __len__ disagrees with yielded entries.")
+        if width is None:
+            width = len(rt)
+        elif len(rt) != width:
+            raise ValueError(f"historical_matrix row {i} width {len(rt)} != {width}.")
+        for c, v in enumerate(rt):
+            if not _is_strict_binary(v):
+                raise ValueError(f"historical_matrix[{i}][{c}] must be strict binary int, got {v!r}.")
+        rows.append(rt)
+    if declared_len is not None and declared_len != len(rows):
+        raise ValueError("historical_matrix __len__ disagrees with yielded row count.")
+    if len(rows) != expected_N:
+        raise ValueError(f"historical_matrix row count {len(rows)} != expected N={expected_N}.")
+    return tuple(rows)
+
+
+def fit_native_pulse_item_embeddings(
+    task_ids: Sequence[str],
+    historical_matrix: Sequence[Sequence[int]],
+    rank: int = 2,
+    reg: float = 0.5,
+    steps: int = 120,
+    lr: float = 0.15,
+    min_hist_models: int = 4,
+    seed: int = 0,
+) -> FrozenItemEmbeddings:
+    """
+    Fit frozen low-rank logistic item embeddings strictly from historical checkpoints evaluated on
+    the EXACT SAME task IDs. Raises NativePulseUnavailableError if width < min_hist_models.
+    """
+    if isinstance(task_ids, (str, bytes)):
+        raise ValueError("task_ids must be a sequence of unique non-empty strings.")
+    tids = tuple(task_ids)
+    if not tids or any(type(t) is not str or not t for t in tids) or len(set(tids)) != len(tids):
+        raise ValueError("task_ids must be a non-empty sequence of unique non-empty strings.")
+    if not _is_strict_int(min_hist_models) or min_hist_models < 2:
+        raise ValueError("min_hist_models must be strict int >= 2.")
+    reg_f = _validate_finite_nonneg(reg, "reg")
+    lr_f = _validate_finite_pos(lr, "lr")
+    if not _is_strict_int(steps) or steps < 1 or not _is_strict_int(seed):
+        raise ValueError("steps (>= 1) and seed must be strict ints.")
+
+    hist = _materialize_history_matrix(historical_matrix, expected_N=len(tids))
+    N = len(hist)
+    H = len(hist[0]) if N > 0 else 0
+    if H < min_hist_models:
+        raise NativePulseUnavailableError(
+            f"Native PULSE requires >= {min_hist_models} historical models on the same task IDs, got {H}."
+        )
+    if not _is_strict_int(rank) or rank < 1 or rank >= H:
+        raise ValueError(f"rank must satisfy 1 <= rank < H ({H}), got {rank!r}.")
+
+    rng = random.Random(seed)
+    V = [[rng.uniform(-0.2, 0.2) for _ in range(rank)] for _ in range(N)]
+    U = [[rng.uniform(-0.2, 0.2) for _ in range(rank)] for _ in range(H)]
+    b_i = [0.0] * N
+    b_h = [0.0] * H
+
+    inv_nh = 1.0 / (N * H)
+    for step in range(steps):
+        gV = [[reg_f * V[i][k] * inv_nh for k in range(rank)] for i in range(N)]
+        gU = [[reg_f * U[h][k] * inv_nh for k in range(rank)] for h in range(H)]
+        gbi = [reg_f * b_i[i] * inv_nh for i in range(N)]
+        gbh = [reg_f * b_h[h] * inv_nh for h in range(H)]
+        for i in range(N):
+            vi = V[i]
+            bi = b_i[i]
+            row = hist[i]
+            for h in range(H):
+                uh = U[h]
+                logit = bi + b_h[h] + sum(vi[k] * uh[k] for k in range(rank))
+                if not math.isfinite(logit):
+                    raise ValueError(f"Optimization diverged (non-finite logit) at step {step}.")
+                diff = (_sigmoid(logit) - row[h]) * inv_nh
+                gbi[i] += diff
+                gbh[h] += diff
+                for k in range(rank):
+                    gV[i][k] += diff * uh[k]
+                    gU[h][k] += diff * vi[k]
+        for i in range(N):
+            b_i[i] -= lr_f * gbi[i]
+            if not math.isfinite(b_i[i]):
+                raise ValueError(f"Optimization diverged (non-finite item_bias) at step {step}.")
+            for k in range(rank):
+                V[i][k] -= lr_f * gV[i][k]
+                if not math.isfinite(V[i][k]):
+                    raise ValueError(f"Optimization diverged (non-finite item_vec) at step {step}.")
+        for h in range(H):
+            b_h[h] -= lr_f * gbh[h]
+            if not math.isfinite(b_h[h]):
+                raise ValueError(f"Optimization diverged (non-finite model_bias) at step {step}.")
+            for k in range(rank):
+                U[h][k] -= lr_f * gU[h][k]
+                if not math.isfinite(U[h][k]):
+                    raise ValueError(f"Optimization diverged (non-finite model_vec) at step {step}.")
+
+    return FrozenItemEmbeddings(
+        task_ids=tids,
+        rank=rank,
+        item_vecs=tuple(tuple(row) for row in V),
+        item_bias=tuple(b_i),
+        n_historical_models=H,
+    )
+
+
+def _fit_candidate_logit_vec(
+    item_vecs: Tuple[Tuple[float, ...], ...],
+    item_bias: Tuple[float, ...],
+    obs_indices: Sequence[int],
+    obs_y: Sequence[int],
+    reg: float = 0.5,
+    steps: int = 80,
+    lr: float = 0.25,
+) -> Tuple[List[float], float]:
+    """Fit candidate factor u_c and bias b_c strictly from previously observed pulls; guard divergence."""
+    rank = len(item_vecs[0])
+    u = [0.0] * rank
+    b_c = 0.0
+    n = len(obs_indices)
+    if n == 0:
+        return u, b_c
+    inv_n = 1.0 / n
+    for step in range(steps):
+        gu = [reg * u[k] * inv_n for k in range(rank)]
+        gb = reg * b_c * inv_n
+        for idx, y in zip(obs_indices, obs_y):
+            vi = item_vecs[idx]
+            logit = item_bias[idx] + b_c + sum(vi[k] * u[k] for k in range(rank))
+            if not math.isfinite(logit):
+                raise ValueError(f"Candidate factor optimization diverged at step {step}.")
+            diff = (_sigmoid(logit) - y) * inv_n
+            gb += diff
+            for k in range(rank):
+                gu[k] += diff * vi[k]
+        b_c -= lr * gb
+        if not math.isfinite(b_c):
+            raise ValueError(f"Candidate bias diverged at step {step}.")
+        for k in range(rank):
+            u[k] -= lr * gu[k]
+            if not math.isfinite(u[k]):
+                raise ValueError(f"Candidate vector diverged at step {step}.")
+    return u, b_c
+
+
+def _run_pulse_core(
+    N: int,
+    M: int,
+    oracle: OracleFn,
+    tr_snap: Tuple[int, ...],
+    requested_budget: int,
+    b_cells: int,
+    ucb_alpha: float,
+    seed: int,
+    method_name: str,
+    is_external_adaptation: bool,
+    static_preds: Optional[Tuple[Tuple[float, ...], ...]] = None,
+    embeddings: Optional[FrozenItemEmbeddings] = None,
+    warmup_per_candidate: int = 0,
+    reg: float = 0.5,
+    lr: float = 0.25,
+) -> FixedBudgetResult:
+    """
+    Shared PULSE Lemma-1 exact finite-population WOR core with maximum-UCB arm selection:
+      - In PULSE-ext mode (static_preds provided): external frozen S_hat with O(1) predictable beta.
+      - In Native PULSE mode (embeddings provided): equal per-arm charged warm-up followed by
+        periodic wave-start candidate-factor refitting strictly from F_{t-1} observations, so the
+        wave predictor p^{(t-1)} is 100% F_{t-1}-predictable on the remaining pool P_{t-1} and
+        every draw satisfies E[Z_t | F_{t-1}] == mu_R EXACTLY.
+    """
+    rng = random.Random(seed)
+    eff_budget = min(requested_budget, N * M)
+
+    rem_by_col: List[List[int]] = []
+    for c in range(M):
+        col = list(range(N))
+        rng.shuffle(col)
+        rem_by_col.append(col)
+
+    revealed: Dict[Tuple[int, int], int] = {}
+    paid_cells = 0
+    paid_waves = 0
+    max_batch = 0
+    zero_denom_fallbacks = 0
+
+    warmup_count = [0] * M
+    warmup_y_sum = [0] * M
+
+    # Equal per-candidate charged warm-up for Native PULSE:
+    if embeddings is not None and warmup_per_candidate > 0:
+        eff_warm_per_cand = min(warmup_per_candidate, N, eff_budget // M)
+        if eff_warm_per_cand < 1:
+            raise ValueError(
+                f"budget_cells={requested_budget} is too small for equal warm-up across M={M} candidates."
+            )
+        warm_cells: List[Tuple[int, int]] = []
+        for _ in range(eff_warm_per_cand):
+            for c in range(M):
+                warm_cells.append((rem_by_col[c].pop(), c))
+        pos = 0
+        while pos < len(warm_cells):
+            chunk = warm_cells[pos : pos + b_cells]
+            pos += len(chunk)
+            res = _call_oracle_strict(oracle, chunk, N, M, b_cells)
+            paid_waves += 1
+            max_batch = max(max_batch, len(chunk))
+            for (i, c) in chunk:
+                y = res[(i, c)]
+                revealed[(i, c)] = y
+                warmup_count[c] += 1
+                warmup_y_sum[c] += y
+                paid_cells += 1
+
+    init_rem_size = [len(rem_by_col[c]) for c in range(M)]
+    obs_post_indices: List[List[int]] = [[] for _ in range(M)]
+    obs_post_y: List[List[int]] = [[] for _ in range(M)]
+    post_y_sum = [0] * M
+    z_sum = [0.0] * M
+    z_sq_sum = [0.0] * M
+    beta_trackers = [_RunningBetaTracker() for _ in range(M)]
+
+    # Current frozen wave predictions per candidate (N-length float list):
+    cur_preds: List[List[float]] = [
+        [static_preds[i][c] for i in range(N)] if static_preds is not None else [0.5] * N
+        for c in range(M)
+    ]
+
+    def refit_native_wave_predictions() -> None:
+        if embeddings is None:
+            return
+        for c in range(M):
+            obs_idx = [i for (i, col) in revealed if col == c]
+            obs_y = [revealed[(i, c)] for i in obs_idx]
+            u_c, b_c = _fit_candidate_logit_vec(
+                embeddings.item_vecs, embeddings.item_bias, obs_idx, obs_y, reg=reg, lr=lr
+            )
+            new_col: List[float] = []
+            for i in range(N):
+                logit = (
+                    embeddings.item_bias[i]
+                    + b_c
+                    + sum(embeddings.item_vecs[i][k] * u_c[k] for k in range(embeddings.rank))
+                )
+                if not math.isfinite(logit):
+                    raise ValueError(f"Non-finite held-out logit at task {i}, candidate {c}.")
+                new_col.append(_sigmoid(logit))
+            cur_preds[c] = new_col
+
+    refit_native_wave_predictions()
+    last_refit_paid_cells = paid_cells
+
+    def current_estimates() -> Tuple[List[float], List[float]]:
+        ests: List[float] = []
+        ucbs: List[float] = []
+        for c in range(M):
+            m_c = len(obs_post_indices[c])
+            w_c = warmup_count[c]
+            n_tot_c = w_c + m_c
+            r_tot = init_rem_size[c]
+            if r_tot == 0 or m_c == r_tot:
+                exact_mean = (warmup_y_sum[c] + post_y_sum[c]) / N
+                ests.append(exact_mean)
+                ucbs.append(exact_mean)
+            elif n_tot_c == 0:
+                pred_r_mean = sum(cur_preds[c][i] for i in rem_by_col[c]) / r_tot
+                ests.append(pred_r_mean)
+                ucbs.append(float("inf"))
+            elif m_c == 0:
+                # Warm-up observations already exist (n_tot_c = w_c >= 1): use finite reference UCB index
+                # est + sqrt(ucb_alpha / n_tot_c) rather than +inf so arm selection matches reference UCB!
+                pred_r_mean = sum(cur_preds[c][i] for i in rem_by_col[c]) / r_tot
+                est = (warmup_y_sum[c] + r_tot * pred_r_mean) / N
+                rad = math.sqrt(ucb_alpha / n_tot_c)
+                ests.append(est)
+                ucbs.append(est + rad)
+            else:
+                mu_r_hat = z_sum[c] / m_c
+                est = (warmup_y_sum[c] + r_tot * mu_r_hat) / N
+                rad = math.sqrt(ucb_alpha / n_tot_c)
+                ests.append(est)
+                ucbs.append(est + rad)
+        return ests, ucbs
+
+    while paid_cells < eff_budget:
+        # Refit Native PULSE candidate factors strictly from F_{t-1} only when new observations arrived.
+        if embeddings is not None and paid_cells > last_refit_paid_cells:
+            refit_native_wave_predictions()
+            last_refit_paid_cells = paid_cells
+
+        ests, ucbs = current_estimates()
+        avail = [c for c in range(M) if rem_by_col[c]]
+        if not avail:
+            break
+        wave_size = min(b_cells, eff_budget - paid_cells)
+
+        # Snapshot remaining-pool sizes & prediction sums strictly BEFORE wave t draws:
+        rem_k_pre = [len(rem_by_col[c]) for c in range(M)]
+        rem_p_sum_pre = [sum(cur_preds[c][i] for i in rem_by_col[c]) for c in range(M)]
+
+        # Maximum-UCB wave allocation: round-robin ONLY over arms with ZERO total observations (warmup + post == 0)!
+        req: List[Tuple[int, int]] = []
+        unpulled = sorted(
+            [c for c in avail if (warmup_count[c] + len(obs_post_indices[c])) == 0],
+            key=lambda c: tr_snap[c],
+        )
+        if unpulled:
+            idx_u = 0
+            while len(req) < wave_size and any(rem_by_col[c] for c in unpulled):
+                c = unpulled[idx_u % len(unpulled)]
+                if rem_by_col[c]:
+                    req.append((rem_by_col[c].pop(), c))
+                idx_u += 1
+
+        while len(req) < wave_size:
+            avail_now = [c for c in range(M) if rem_by_col[c]]
+            if not avail_now:
+                break
+            best_arm = max(avail_now, key=lambda c: (ucbs[c], -tr_snap[c]))
+            take = min(wave_size - len(req), len(rem_by_col[best_arm]))
+            for _ in range(take):
+                req.append((rem_by_col[best_arm].pop(), best_arm))
+
+        res = _call_oracle_strict(oracle, req, N, M, b_cells)
+        paid_waves += 1
+        max_batch = max(max_batch, len(req))
+
+        # Replay sequential Lemma-1 updates in pre-drawn order using strictly prefix quantities:
+        # Both PULSE-ext and Native PULSE compute strictly predictable beta_{t-1} (with zero-denom fallback).
+        for (i, c) in req:
+            y_val = res[(i, c)]
+            revealed[(i, c)] = y_val
+            paid_cells += 1
+            p_val = cur_preds[c][i]
+            beta_t, fell_back = beta_trackers[c].predictable_beta()
+            if fell_back:
+                zero_denom_fallbacks += 1
+            k_prev = rem_k_pre[c]
+            mean_p_prev = rem_p_sum_pre[c] / k_prev
+            z_t = (post_y_sum[c] + k_prev * (y_val + beta_t * (mean_p_prev - p_val))) / init_rem_size[c]
+            z_sum[c] += z_t
+            z_sq_sum[c] += z_t * z_t
+            rem_k_pre[c] -= 1
+            rem_p_sum_pre[c] -= p_val
+            post_y_sum[c] += y_val
+            obs_post_indices[c].append(i)
+            obs_post_y[c].append(y_val)
+            beta_trackers[c].update(p_val, y_val)
+
+    final_ests, _ = current_estimates()
+    if all(warmup_count[c] + len(obs_post_indices[c]) == N for c in range(M)):
+        winner = exact_winner([warmup_y_sum[c] + post_y_sum[c] for c in range(M)], tr_snap)
+    else:
+        winner = _tie_broken_argmax_float(final_ests, tr_snap)
+
+    return FixedBudgetResult(
+        method=method_name,
+        winner=winner,
+        paid_cells=paid_cells,
+        paid_tasks=_count_tasks(revealed),
+        paid_waves=paid_waves,
+        max_executed_batch=max_batch,
+        requested_budget_cells=requested_budget,
+        effective_budget_cells=eff_budget,
+        estimated_scores=tuple(final_ests),
+        is_external_adaptation=is_external_adaptation,
+        zero_denom_fallbacks=zero_denom_fallbacks,
+    )
+
+
+def run_pulse_ext(
+    cheap: Sequence[Sequence[int]],
+    oracle: OracleFn,
+    tie_ranks: Sequence[int],
+    budget_cells: int,
+    b_cells: int = 16,
+    ucb_alpha: float = 1.0,
+    seed: int = 0,
+) -> FixedBudgetResult:
+    """
+    PULSE-ext adaptation: receives the exact same external binary S_hat as GateAudit and runs
+    Lemma-1 predictable residual-corrected WOR allocation with max-UCB arm selection.
+    """
+    ch = _materialize_binary_matrix(cheap, "cheap")
+    N = len(ch)
+    M = len(ch[0])
+    tr_snap = _validate_tie_ranks(tie_ranks, M)
+    if not _is_strict_int(budget_cells) or budget_cells < 1:
+        raise ValueError(f"budget_cells must be positive strict int, got {budget_cells!r}.")
+    if not _is_strict_int(b_cells) or b_cells < 1:
+        raise ValueError(f"b_cells must be positive strict int, got {b_cells!r}.")
+    alpha_f = _validate_finite_nonneg(ucb_alpha, "ucb_alpha")
+    if not _is_strict_int(seed):
+        raise ValueError("Explicit strict int seed is mandatory.")
+    preds = tuple(tuple(float(v) for v in row) for row in ch)
+    return _run_pulse_core(
+        N=N,
+        M=M,
+        oracle=oracle,
+        tr_snap=tr_snap,
+        requested_budget=budget_cells,
+        b_cells=b_cells,
+        ucb_alpha=alpha_f,
+        seed=seed,
+        method_name="PULSE-ext",
+        is_external_adaptation=True,
+        static_preds=preds,
+    )
+
+
+def run_native_pulse(
+    task_ids: Sequence[str],
+    M: int,
+    oracle: OracleFn,
+    tie_ranks: Sequence[int],
+    embeddings: Optional[FrozenItemEmbeddings],
+    budget_cells: int,
+    warmup_per_candidate: int = 4,
+    b_cells: int = 16,
+    ucb_alpha: float = 1.0,
+    reg: float = 0.5,
+    lr: float = 0.25,
+    min_hist_models: int = 2,
+    seed: int = 0,
+) -> FixedBudgetResult:
+    """
+    Faithful Native PULSE comparator:
+      - Validates EVERY argument, snapshots tie_ranks & embeddings BEFORE the first oracle call.
+      - Requires frozen item embeddings learned from >= min_hist_models historical checkpoints on
+        the EXACT SAME task_ids (raises NativePulseUnavailableError if unavailable/mismatched).
+      - Runs equal per-arm charged warm-up (requires budget_cells >= M), then periodically refits
+        candidate factors at each wave start from F_{t-1} observations under max-UCB WOR selection.
+    """
+    if isinstance(task_ids, (str, bytes)):
+        raise ValueError("task_ids must be a sequence of unique non-empty strings.")
+    tids = tuple(task_ids)
+    if not tids or any(type(t) is not str or not t for t in tids) or len(set(tids)) != len(tids):
+        raise ValueError("task_ids must be a non-empty sequence of unique non-empty strings.")
+    if not _is_strict_int(M) or M < 2:
+        raise ValueError(f"M must be strict int >= 2, got {M!r}.")
+    tr_snap = _validate_tie_ranks(tie_ranks, M)
+    if not _is_strict_int(budget_cells) or budget_cells < 1:
+        raise ValueError(f"budget_cells must be positive strict int, got {budget_cells!r}.")
+    if not _is_strict_int(warmup_per_candidate) or warmup_per_candidate < 1:
+        raise ValueError(f"warmup_per_candidate must be positive strict int, got {warmup_per_candidate!r}.")
+    if not _is_strict_int(b_cells) or b_cells < 1:
+        raise ValueError(f"b_cells must be positive strict int, got {b_cells!r}.")
+    alpha_f = _validate_finite_nonneg(ucb_alpha, "ucb_alpha")
+    reg_f = _validate_finite_nonneg(reg, "reg")
+    lr_f = _validate_finite_pos(lr, "lr")
+    if not _is_strict_int(min_hist_models) or min_hist_models < 2:
+        raise ValueError("min_hist_models must be strict int >= 2.")
+    if not _is_strict_int(seed):
+        raise ValueError("Explicit strict int seed is mandatory.")
+    emb_snap = _validate_embeddings_strict(embeddings, tids, min_hist_models=min_hist_models)
+    if budget_cells < M:
+        raise ValueError(
+            f"Native PULSE equal per-arm warm-up requires budget_cells >= M ({M}), got {budget_cells}."
+        )
+
+    return _run_pulse_core(
+        N=len(tids),
+        M=M,
+        oracle=oracle,
+        tr_snap=tr_snap,
+        requested_budget=budget_cells,
+        b_cells=b_cells,
+        ucb_alpha=alpha_f,
+        seed=seed,
+        method_name="Native-PULSE-adapted",
+        is_external_adaptation=False,
+        embeddings=emb_snap,
+        warmup_per_candidate=warmup_per_candidate,
+        reg=reg_f,
+        lr=lr_f,
+    )
+
+
+def evaluate_fixed_budget_curve(
+    budgets: Sequence[int],
+    seeds: Sequence[int],
+    true_winner: int,
+    runner_factory: Callable[[int, int], FixedBudgetResult],
+) -> List[Dict[str, Any]]:
+    """
+    Evaluate a precommitted fixed-budget cost-identification curve with immutable snapshotted
+    budgets and seeds, strict result consistency validation, and requested-vs-effective budgets.
+    """
+    if isinstance(budgets, (str, bytes)) or isinstance(seeds, (str, bytes)):
+        raise ValueError("budgets and seeds must be sequences of strict ints.")
+    budgets_snap = tuple(budgets)
+    seeds_snap = tuple(seeds)
+    if not budgets_snap or any(not _is_strict_int(b) or b < 1 for b in budgets_snap):
+        raise ValueError("budgets must be a non-empty sequence of positive strict ints.")
+    if not seeds_snap or any(not _is_strict_int(s) for s in seeds_snap):
+        raise ValueError("seeds must be a non-empty sequence of strict ints.")
+    if len(set(seeds_snap)) != len(seeds_snap):
+        raise ValueError("Duplicate seeds detected in evaluate_fixed_budget_curve; seeds must be unique.")
+    if not _is_strict_int(true_winner) or true_winner < 0:
+        raise ValueError("true_winner must be nonnegative strict int.")
+
+    out: List[Dict[str, Any]] = []
+    expected_method: Optional[str] = None
+    expected_M: Optional[int] = None
+
+    for req_b in budgets_snap:
+        results: List[FixedBudgetResult] = []
+        for s in seeds_snap:
+            res = runner_factory(req_b, s)
+            if not isinstance(res, FixedBudgetResult):
+                raise ValueError(f"runner_factory must return FixedBudgetResult, got {type(res).__name__}.")
+            if expected_method is None:
+                expected_method = res.method
+            elif res.method != expected_method:
+                raise ValueError(f"Mixed methods in curve: expected {expected_method!r}, got {res.method!r}.")
+            m_cur = len(res.estimated_scores)
+            if m_cur < 2:
+                raise ValueError(f"estimated_scores must have length >= 2, got {m_cur}.")
+            if expected_M is None:
+                expected_M = m_cur
+                if true_winner >= expected_M:
+                    raise ValueError(f"true_winner={true_winner} out of range for M={expected_M}.")
+            elif m_cur != expected_M:
+                raise ValueError(f"Inconsistent candidate count M={m_cur} != {expected_M}.")
+            if not _is_strict_int(res.winner) or not (0 <= res.winner < expected_M):
+                raise ValueError(f"Out-of-range winner={res.winner!r} for M={expected_M}.")
+            if any(not math.isfinite(x) for x in res.estimated_scores):
+                raise ValueError(f"Non-finite estimated_scores in result: {res.estimated_scores!r}.")
+            for fname, fval in (
+                ("paid_cells", res.paid_cells),
+                ("paid_tasks", res.paid_tasks),
+                ("paid_waves", res.paid_waves),
+                ("max_executed_batch", res.max_executed_batch),
+                ("requested_budget_cells", res.requested_budget_cells),
+                ("effective_budget_cells", res.effective_budget_cells),
+                ("zero_denom_fallbacks", res.zero_denom_fallbacks),
+            ):
+                if not _is_strict_int(fval) or fval < 0:
+                    raise ValueError(f"Result field {fname} must be nonnegative strict int, got {fval!r}.")
+            if res.requested_budget_cells != req_b:
+                raise ValueError(
+                    f"Result requested_budget_cells={res.requested_budget_cells} != curve budget {req_b}."
+                )
+            if res.effective_budget_cells > req_b or res.paid_cells > res.effective_budget_cells:
+                raise ValueError(
+                    f"Budget violation: paid={res.paid_cells}, effective={res.effective_budget_cells}, requested={req_b}."
+                )
+            # Physical counter identities (preventing impossible 0-cell / 8-task / 9-wave receipts!)
+            if res.paid_cells == 0:
+                if res.paid_tasks != 0 or res.paid_waves != 0 or res.max_executed_batch != 0:
+                    raise ValueError(
+                        f"Impossible zero-cell counters: cells=0, tasks={res.paid_tasks}, "
+                        f"waves={res.paid_waves}, max_batch={res.max_executed_batch}."
+                    )
+            else:
+                if (
+                    res.paid_tasks < 1
+                    or res.paid_tasks > res.paid_cells
+                    or res.paid_waves < 1
+                    or res.paid_waves > res.paid_cells
+                    or res.max_executed_batch < 1
+                    or res.max_executed_batch > res.paid_cells
+                    or res.paid_waves * res.max_executed_batch < res.paid_cells
+                ):
+                    raise ValueError(
+                        f"Impossible physical counters: cells={res.paid_cells}, tasks={res.paid_tasks}, "
+                        f"waves={res.paid_waves}, max_batch={res.max_executed_batch}."
+                    )
+            if results and res.effective_budget_cells != results[0].effective_budget_cells:
+                raise ValueError(
+                    f"Inconsistent effective_budget_cells within budget group {req_b}: "
+                    f"{res.effective_budget_cells} vs {results[0].effective_budget_cells}."
+                )
+            results.append(res)
+
+        n = len(results)
+        out.append({
+            "method": expected_method,
+            "requested_budget_cells": req_b,
+            "effective_budget_cells": results[0].effective_budget_cells,
+            "n_seeds": n,
+            "accuracy": Fr(sum(1 for r in results if r.winner == true_winner), n),
+            "mean_paid_cells": Fr(sum(r.paid_cells for r in results), n),
+            "mean_paid_tasks": Fr(sum(r.paid_tasks for r in results), n),
+            "mean_paid_waves": Fr(sum(r.paid_waves for r in results), n),
+            "total_zero_denom_fallbacks": sum(r.zero_denom_fallbacks for r in results),
+        })
+    return out

@@ -1,0 +1,1675 @@
+"""
+Isolated persistent multi-process AppWorld worker pool and split/family-blocking utilities.
+
+Design invariants (matching official AppWorld parallelization rules & GateAudit systems protocol):
+  1. Official AppWorld split counts (read-only MappingProxyType):
+       train: 90 tasks / 30 families, dev: 57 / 19, test_normal: 168 / 56, test_challenge: 417 / 139.
+     Single strict descriptor validator enforces unique task_ids, strict variant_index in {1, 2, 3},
+     canonical `<family_id>_<variant_index>` cross-check, single split consistency, and intact 3-variant families.
+  2. Unified cross-call worker-slot & (experiment_name, task_id) reservation with request/generation
+     reply-envelope verification across BOTH parallel episode batches and interactive sessions.
+  3. Exact timeout & failure provenance (ZERO silent TGC=0 on infrastructure/timeout failure):
+     Explicit status enum ('ok', 'timeout', 'backend_timeout', 'transport_error', 'worker_error'),
+     strict monotonic completion-driven deadlines, never accepting late replies past deadline,
+     and incremental phase/step cost preservation even on failed episodes.
+  4. Failure-safe LocalSQLiteWorld (trusted local test sandbox):
+     Validates identifiers & symlink-free filesystem containment BEFORE disturbing active world,
+     atomic create-once base fixtures (read-only base, private writable clone), unified Python
+     execution namespace, and canonical versioned state_digest independent of memory addresses.
+  5. Real AppWorld adapter (`backend='appworld'`):
+     Honest collateral_intact=None (never equating TGC=0 with collateral damage), unified
+     versioned transcript digest across batch & interactive modes, explicit output-root setup,
+     and trusted timeout detection.
+"""
+from __future__ import annotations
+
+from dataclasses import dataclass
+import hashlib
+import json
+import math
+import multiprocessing as mp
+import os
+import pathlib
+import queue as std_queue
+import random
+import shutil
+import sqlite3
+import tempfile
+import threading
+import time
+import traceback
+import types
+from types import MappingProxyType
+from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Set, Tuple
+
+
+OFFICIAL_SPLIT_COUNTS: Mapping[str, Tuple[int, int]] = MappingProxyType({
+    "train": (90, 30),
+    "dev": (57, 19),
+    "test_normal": (168, 56),
+    "test_challenge": (417, 139),
+})
+
+PROTECTED_SPLITS: frozenset[str] = frozenset({"test_normal", "test_challenge"})
+
+LOCAL_STATE_DIGEST_VERSION = "local_sqlite_state_v2"
+LOCAL_DB_ONLY_DIGEST_VERSION = "local_sqlite_db_only_v2"
+APPWORLD_TRANSCRIPT_DIGEST_VERSION = "appworld_transcript_v1"
+
+
+@dataclass(frozen=True)
+class TaskDescriptor:
+    task_id: str
+    family_id: str
+    split: str
+    variant_index: int
+    instruction: str = ""
+
+    @property
+    def is_protected_test(self) -> bool:
+        return self.split in PROTECTED_SPLITS
+
+
+@dataclass(frozen=True)
+class WorldTimingBreakdown:
+    fixture_load_ms: Optional[float]
+    db_clone_reset_ms: Optional[float]
+    tool_exec_ms: Optional[float]
+    eval_tgc_ms: Optional[float]
+    worker_service_ms: Optional[float]
+    controller_wall_ms: float
+
+
+@dataclass(frozen=True)
+class WorldEvalResult:
+    task_id: str
+    experiment_name: str
+    status: str  # "ok" | "timeout" | "backend_timeout" | "transport_error" | "worker_error"
+    tgc_pass: Optional[int]  # strict 0 or 1 ONLY when status == "ok"; ALWAYS None otherwise!
+    collateral_intact: Optional[bool]  # bool when directly asserted (local_sqlite); None if unavailable (real AppWorld)
+    digest: str
+    digest_kind: str  # LOCAL_STATE_DIGEST_VERSION or APPWORLD_TRANSCRIPT_DIGEST_VERSION or "none"
+    attempted_steps: int
+    completed_steps: int
+    recoverable_step_errors: Tuple[str, ...]
+    timed_out: bool
+    error: Optional[str]
+    timing: WorldTimingBreakdown
+    worker_pid: int
+
+    @property
+    def state_digest(self) -> str:
+        return self.digest
+
+    @property
+    def step_count(self) -> int:
+        return self.completed_steps
+
+
+# ---------------------------------------------------------------------------
+# 1. Strict Split & Intact Family-Blocking Validation
+# ---------------------------------------------------------------------------
+
+def _validate_safe_identifier(value: Any, name: str) -> str:
+    if type(value) is not str or not value or value in (".", ".."):
+        raise ValueError(f"{name} must be a non-empty strict str identifier, got {value!r}.")
+    if any(ch in value for ch in ("/", "\\", "\x00")) or ".." in value:
+        raise ValueError(f"{name} contains unsafe path characters: {value!r}.")
+    return value
+
+
+def _validate_positive_finite(value: Any, name: str) -> float:
+    if type(value) is bool or not isinstance(value, (int, float)) or not math.isfinite(float(value)) or float(value) <= 0.0:
+        raise ValueError(f"{name} must be a positive finite number, got {value!r}.")
+    return float(value)
+
+
+def _validate_task_descriptors(
+    tasks: Sequence[TaskDescriptor],
+    expected_split: Optional[str] = None,
+    require_complete_families: bool = True,
+) -> Tuple[TaskDescriptor, ...]:
+    """
+    Single strict validator shared by split verification and cohort partitioning:
+      - Rejects empty inputs, non-TaskDescriptor items, invalid splits, non-strict variant_index.
+      - Enforces unique non-empty safe task_ids and single split consistency.
+      - Cross-checks canonical `<family_id>_<variant_index>` convention so swapped family_id labels
+        are caught immediately!
+      - Verifies every scenario family has exact variant indices {1, 2, 3} when required.
+    """
+    if isinstance(tasks, (str, bytes)):
+        raise ValueError("tasks must be a sequence of TaskDescriptor objects.")
+    snap = tuple(tasks)
+    if not snap:
+        raise ValueError("tasks must be non-empty.")
+
+    seen_tids: Set[str] = set()
+    splits_seen: Set[str] = set()
+    by_fam_variants: Dict[str, Set[int]] = {}
+
+    for idx, t in enumerate(snap):
+        if not isinstance(t, TaskDescriptor):
+            raise ValueError(f"tasks[{idx}] must be TaskDescriptor, got {type(t).__name__}.")
+        _validate_safe_identifier(t.task_id, f"tasks[{idx}].task_id")
+        _validate_safe_identifier(t.family_id, f"tasks[{idx}].family_id")
+        if type(t.split) is not str or t.split not in OFFICIAL_SPLIT_COUNTS:
+            raise ValueError(f"tasks[{idx}] has unknown split {t.split!r}.")
+        if type(t.variant_index) is not int or t.variant_index not in (1, 2, 3):
+            raise ValueError(f"tasks[{idx}].variant_index must be strict int in {{1,2,3}}, got {t.variant_index!r}.")
+        expected_tid = f"{t.family_id}_{t.variant_index}"
+        if t.task_id != expected_tid:
+            raise ValueError(
+                f"tasks[{idx}] canonical ID mismatch: task_id={t.task_id!r} != {expected_tid!r} "
+                f"(possible swapped family_id or variant_index)."
+            )
+        if t.task_id in seen_tids:
+            raise ValueError(f"Duplicate task_id {t.task_id!r}.")
+        seen_tids.add(t.task_id)
+        splits_seen.add(t.split)
+        by_fam_variants.setdefault(t.family_id, set()).add(t.variant_index)
+
+    if len(splits_seen) != 1:
+        raise ValueError(f"Mixed split labels detected: {sorted(splits_seen)}.")
+    only_split = next(iter(splits_seen))
+    if expected_split is not None and only_split != expected_split:
+        raise ValueError(f"Expected split {expected_split!r}, got {only_split!r}.")
+
+    if require_complete_families:
+        for fam, vset in sorted(by_fam_variants.items()):
+            if vset != {1, 2, 3}:
+                raise ValueError(
+                    f"Scenario family {fam!r} has incomplete variant set {sorted(vset)} (expected [1, 2, 3])."
+                )
+    return snap
+
+
+def group_tasks_by_family(tasks: Sequence[TaskDescriptor]) -> Dict[str, Tuple[TaskDescriptor, ...]]:
+    """Group validated task variants deterministically by scenario family_id."""
+    snap = tuple(tasks)
+    if not snap:
+        return {}
+    _validate_task_descriptors(snap, require_complete_families=False)
+    grouped: Dict[str, List[TaskDescriptor]] = {}
+    for t in snap:
+        grouped.setdefault(t.family_id, []).append(t)
+    return {
+        fam: tuple(sorted(members, key=lambda x: (x.variant_index, x.task_id)))
+        for fam, members in sorted(grouped.items())
+    }
+
+
+def verify_split_counts(
+    split: str,
+    tasks: Sequence[TaskDescriptor],
+    pinned_task_ids: Optional[Sequence[str]] = None,
+) -> Tuple[int, int]:
+    """Verify exact official AppWorld task/family counts, canonical family integrity, and optional pinned manifest."""
+    if type(split) is not str or split not in OFFICIAL_SPLIT_COUNTS:
+        raise ValueError(f"Unknown AppWorld split {split!r}; expected one of {sorted(OFFICIAL_SPLIT_COUNTS)}.")
+    snap = _validate_task_descriptors(tasks, expected_split=split, require_complete_families=True)
+    by_fam = group_tasks_by_family(snap)
+    exp_tasks, exp_fams = OFFICIAL_SPLIT_COUNTS[split]
+    if len(snap) != exp_tasks or len(by_fam) != exp_fams:
+        raise ValueError(
+            f"Split {split!r} counts ({len(snap)} tasks, {len(by_fam)} families) "
+            f"do not match official AppWorld counts ({exp_tasks}, {exp_fams})."
+        )
+    if pinned_task_ids is not None:
+        pinned_set = set(pinned_task_ids)
+        actual_set = {t.task_id for t in snap}
+        if actual_set != pinned_set:
+            raise ValueError(f"Split {split!r} task IDs do not match pinned manifest.")
+    return len(snap), len(by_fam)
+
+
+def partition_families_into_cohorts(
+    tasks: Sequence[TaskDescriptor], n_cohorts: int, seed: int
+) -> Tuple[Tuple[TaskDescriptor, ...], ...]:
+    """
+    Partition validated tasks into n_cohorts disjoint cohorts keeping EVERY 3-variant scenario
+    family 100% intact (rejects mixed splits, swapped family IDs, and incomplete families).
+    """
+    if type(n_cohorts) is not int or n_cohorts < 1:
+        raise ValueError(f"n_cohorts must be positive strict int, got {n_cohorts!r}.")
+    if type(seed) is not int:
+        raise ValueError("Explicit strict int seed is mandatory.")
+    snap = _validate_task_descriptors(tasks, require_complete_families=True)
+    by_fam = group_tasks_by_family(snap)
+    fams = list(by_fam.keys())
+    if n_cohorts > len(fams):
+        raise ValueError(f"Cannot form {n_cohorts} disjoint cohorts from only {len(fams)} families.")
+    rng = random.Random(seed)
+    rng.shuffle(fams)
+
+    buckets: List[List[TaskDescriptor]] = [[] for _ in range(n_cohorts)]
+    for idx, fam in enumerate(fams):
+        buckets[idx % n_cohorts].extend(by_fam[fam])
+    return tuple(tuple(b) for b in buckets)
+
+
+def make_synthetic_appworld_split(split: str) -> Tuple[TaskDescriptor, ...]:
+    """Generate a structurally exact TaskDescriptor tuple matching official AppWorld split counts."""
+    if split not in OFFICIAL_SPLIT_COUNTS:
+        raise ValueError(f"Unknown split {split!r}.")
+    _, n_fams = OFFICIAL_SPLIT_COUNTS[split]
+    tasks: List[TaskDescriptor] = []
+    for f_idx in range(n_fams):
+        fam_id = f"{split}_fam_{f_idx:03d}"
+        for v_idx in range(1, 4):
+            tasks.append(
+                TaskDescriptor(
+                    task_id=f"{fam_id}_{v_idx}",
+                    family_id=fam_id,
+                    split=split,
+                    variant_index=v_idx,
+                    instruction=(
+                        f"Complete target record update for {fam_id} variant {v_idx} "
+                        f"without modifying protected ledger rows."
+                    ),
+                )
+            )
+    return tuple(tasks)
+
+
+# ---------------------------------------------------------------------------
+# 2. Failure-Safe Local SQLite Sandbox & Canonical Reproducible State Digest
+# ---------------------------------------------------------------------------
+
+_PROCESS_ACTIVE_WORLD: Optional["LocalSQLiteWorld"] = None
+
+
+def _ensure_safe_contained_path(root: pathlib.Path, *parts: str) -> pathlib.Path:
+    """Verify root and target stay strictly inside resolved root without symlinks."""
+    resolved_root = root.resolve()
+    cur = resolved_root
+    for part in parts:
+        _validate_safe_identifier(part, "path_component")
+        cur = cur / part
+        if cur.is_symlink():
+            raise ValueError(f"Refusing symlinked path component: {cur}")
+    resolved_target = cur.resolve()
+    if not resolved_target.is_relative_to(resolved_root):
+        raise ValueError(f"Path {resolved_target} escapes trusted root {resolved_root}.")
+    return cur
+
+
+def _ensure_local_fixture_db(fixture_dir: pathlib.Path, task_id: str) -> pathlib.Path:
+    """
+    Atomically create an immutable base SQLite fixture ONCE without ever overwriting an existing base.
+    Fails closed if read-only permission cannot be enforced or an existing fixture is writable/symlinked.
+    """
+    db_path = _ensure_safe_contained_path(fixture_dir, f"{task_id}.sqlite3")
+    if db_path.exists():
+        if db_path.is_symlink() or not db_path.is_file():
+            raise ValueError(f"Refusing non-regular or symlinked fixture DB: {db_path}")
+        mode = os.stat(db_path).st_mode
+        if (mode & 0o222) != 0:
+            raise PermissionError(f"Existing fixture DB is writable (mode={oct(mode)}): {db_path}")
+        return db_path
+    fixture_dir.mkdir(parents=True, exist_ok=True)
+    tmp_path = fixture_dir / f".{task_id}.{os.getpid()}.{time.time_ns()}.tmp.sqlite3"
+    conn = sqlite3.connect(str(tmp_path))
+    try:
+        conn.execute("CREATE TABLE kv_store (key TEXT PRIMARY KEY, value TEXT NOT NULL)")
+        conn.execute("CREATE TABLE protected_audit (key TEXT PRIMARY KEY, value TEXT NOT NULL)")
+        conn.execute("INSERT INTO kv_store (key, value) VALUES (?, ?)", ("task_id", task_id))
+        conn.execute("INSERT INTO kv_store (key, value) VALUES (?, ?)", ("status", "pending"))
+        conn.execute("INSERT INTO protected_audit (key, value) VALUES (?, ?)", ("sentinel", f"intact:{task_id}"))
+        conn.commit()
+    finally:
+        conn.close()
+    try:
+        os.chmod(tmp_path, 0o444)
+        try:
+            os.link(tmp_path, db_path)
+        except FileExistsError:
+            # Another worker published concurrently; verify read-only integrity before trusting!
+            mode = os.stat(db_path).st_mode
+            if db_path.is_symlink() or (mode & 0o222) != 0:
+                raise PermissionError(f"Concurrent fixture DB is not read-only: {db_path}")
+    finally:
+        tmp_path.unlink(missing_ok=True)
+    return db_path
+
+
+def _canonicalize_code(
+    code: types.CodeType, ref_ids: Dict[int, int], active: Set[int]
+) -> Any:
+    return [
+        "code",
+        code.co_name,
+        list(code.co_varnames),
+        list(code.co_names),
+        list(code.co_freevars),
+        list(code.co_cellvars),
+        hashlib.sha256(code.co_code).hexdigest(),
+        [_canonicalize_value(c, ref_ids, active) for c in code.co_consts],
+    ]
+
+
+def _canonicalize_value(
+    val: Any, ref_ids: Dict[int, int], active: Set[int]
+) -> Any:
+    """
+    Canonically serialize supported Python namespace values independent of memory/process addresses,
+    preserving full mutable-reference / alias graph topology (`a=[]; b=a` vs `a=[]; b=[]`),
+    nested code objects, defaults, kwdefaults, and closure cell contents.
+    """
+    if val is None or type(val) in (bool, int, str):
+        return [type(val).__name__, val]
+    if type(val) is float:
+        if math.isnan(val):
+            return ["float", "NaN"]
+        if math.isinf(val):
+            return ["float", "Inf" if val > 0 else "-Inf"]
+        return ["float", repr(val)]
+    if type(val) is bytes:
+        return ["bytes", hashlib.sha256(val).hexdigest()]
+    if isinstance(val, types.CodeType):
+        return _canonicalize_code(val, ref_ids, active)
+    if type(val) is tuple:
+        return ["tuple", [_canonicalize_value(x, ref_ids, active) for x in val]]
+
+    oid = id(val)
+    if oid in active:
+        return ["cycle", ref_ids[oid]]
+    if oid in ref_ids:
+        return ["alias", ref_ids[oid]]
+
+    if type(val) is list:
+        rid = len(ref_ids)
+        ref_ids[oid] = rid
+        active.add(oid)
+        out = ["list", rid, [_canonicalize_value(x, ref_ids, active) for x in val]]
+        active.remove(oid)
+        return out
+    if type(val) is set:
+        rid = len(ref_ids)
+        ref_ids[oid] = rid
+        active.add(oid)
+        items = sorted(json.dumps(_canonicalize_value(x, ref_ids, active), sort_keys=True) for x in val)
+        active.remove(oid)
+        return ["set", rid, items]
+    if type(val) is dict:
+        rid = len(ref_ids)
+        ref_ids[oid] = rid
+        active.add(oid)
+        keyed = []
+        for k, v in val.items():
+            k_ser = json.dumps(_canonicalize_value(k, {}, set()), sort_keys=True)
+            keyed.append((k_ser, v))
+        keyed.sort(key=lambda kv: kv[0])
+        items = [[k_ser, _canonicalize_value(v, ref_ids, active)] for k_ser, v in keyed]
+        active.remove(oid)
+        return ["dict", rid, items]
+    if isinstance(val, types.FunctionType):
+        rid = len(ref_ids)
+        ref_ids[oid] = rid
+        active.add(oid)
+        closure_vals = None
+        if val.__closure__ is not None:
+            closure_vals = []
+            for cell in val.__closure__:
+                cid = id(cell)
+                if cid in ref_ids:
+                    closure_vals.append(["cell_alias", ref_ids[cid]])
+                else:
+                    cell_rid = len(ref_ids)
+                    ref_ids[cid] = cell_rid
+                    try:
+                        closure_vals.append(["cell", cell_rid, _canonicalize_value(cell.cell_contents, ref_ids, active)])
+                    except ValueError:
+                        closure_vals.append(["empty_cell", cell_rid])
+        out = [
+            "function",
+            rid,
+            val.__name__,
+            val.__qualname__,
+            _canonicalize_value(val.__defaults__, ref_ids, active),
+            _canonicalize_value(val.__kwdefaults__, ref_ids, active),
+            closure_vals,
+            _canonicalize_code(val.__code__, ref_ids, active),
+        ]
+        active.remove(oid)
+        return out
+    raise TypeError(f"Unsupported non-canonical namespace value of type {type(val).__name__}.")
+
+
+def compute_appworld_transcript_digest(task_id: str, outputs: Sequence[str], tgc_pass: int) -> str:
+    """Unified versioned transcript digest used identically across batch and interactive real AppWorld modes."""
+    payload = json.dumps(
+        {
+            "version": APPWORLD_TRANSCRIPT_DIGEST_VERSION,
+            "task_id": task_id,
+            "outputs": [str(o) for o in outputs],
+            "tgc_pass": int(tgc_pass),
+        },
+        sort_keys=True,
+    )
+    return hashlib.sha256(payload.encode("utf-8")).hexdigest()
+
+
+class LocalSQLiteWorld:
+    """
+    Trusted-test-only local sandbox mirroring AppWorld's single-active-world-per-process hazard:
+      - Validates identifiers and symlink-free path containment BEFORE touching active world.
+      - Publishes _PROCESS_ACTIVE_WORLD only AFTER construction fully succeeds; cleans up on failure.
+      - Uses a unified Python execution namespace so ordinary function definitions & closures work.
+      - Produces a canonical versioned state_digest independent of process/object memory addresses.
+    """
+
+    _RESERVED_KEYS = frozenset({
+        "__builtins__",
+        "TASK_ID",
+        "CLOCK",
+        "api_set",
+        "api_get",
+        "api_touch_protected",
+        "api_sleep",
+        "print",
+    })
+
+    def __init__(
+        self,
+        task_id: str,
+        experiment_name: str,
+        fixture_root: pathlib.Path,
+        work_root: pathlib.Path,
+    ) -> None:
+        # Initialize failure-safe defaults FIRST before any validation or I/O!
+        self.closed = True
+        self.conn: Optional[sqlite3.Connection] = None
+        self.step_count = 0
+        self.frozen_clock = "2026-11-21T12:00:00Z"
+
+        # 1. Validate identifiers and filesystem containment BEFORE disturbing _PROCESS_ACTIVE_WORLD!
+        self.task_id = _validate_safe_identifier(task_id, "task_id")
+        self.experiment_name = _validate_safe_identifier(experiment_name, "experiment_name")
+        fixture_root = pathlib.Path(fixture_root)
+        work_root = pathlib.Path(work_root)
+        fixture_root.mkdir(parents=True, exist_ok=True)
+        work_root.mkdir(parents=True, exist_ok=True)
+        run_dir = _ensure_safe_contained_path(work_root, self.experiment_name, self.task_id)
+
+        # 2. Load read-only base fixture and clone private writable DB before publishing pointer
+        t0 = time.perf_counter()
+        base_db = _ensure_local_fixture_db(fixture_root, self.task_id)
+        t1 = time.perf_counter()
+        self.fixture_load_ms = (t1 - t0) * 1000.0
+
+        try:
+            if run_dir.exists():
+                if run_dir.is_symlink():
+                    raise ValueError(f"Refusing symlinked run_dir: {run_dir}")
+                shutil.rmtree(run_dir)
+            run_dir.mkdir(parents=True, exist_ok=True)
+            self.run_dir = run_dir
+            self.db_path = run_dir / "world.sqlite3"
+            shutil.copyfile(base_db, self.db_path)
+            os.chmod(self.db_path, 0o600)
+            self.conn = sqlite3.connect(str(self.db_path))
+            self.namespace: Dict[str, Any] = {
+                "__builtins__": {
+                    "range": range,
+                    "len": len,
+                    "str": str,
+                    "int": int,
+                    "float": float,
+                    "bool": bool,
+                    "list": list,
+                    "dict": dict,
+                    "tuple": tuple,
+                    "set": set,
+                    "sorted": sorted,
+                    "min": min,
+                    "max": max,
+                    "sum": sum,
+                },
+                "TASK_ID": self.task_id,
+                "CLOCK": self.frozen_clock,
+                "api_set": self._api_set,
+                "api_get": self._api_get,
+                "api_touch_protected": self._api_touch_protected,
+                "api_sleep": time.sleep,
+            }
+            t2 = time.perf_counter()
+            self.db_clone_reset_ms = (t2 - t1) * 1000.0
+        except Exception:
+            if self.conn is not None:
+                try:
+                    self.conn.close()
+                except Exception:
+                    pass
+                self.conn = None
+            raise
+
+        # 3. Only AFTER construction fully succeeds, enforce close_all() and publish active pointer!
+        global _PROCESS_ACTIVE_WORLD
+        if _PROCESS_ACTIVE_WORLD is not None and _PROCESS_ACTIVE_WORLD is not self:
+            _PROCESS_ACTIVE_WORLD.close()
+        self.closed = False
+        _PROCESS_ACTIVE_WORLD = self
+
+    def _check_open(self) -> None:
+        if self.closed or self.conn is None:
+            raise RuntimeError(
+                f"World ({self.experiment_name}, {self.task_id}) was closed (possible same-process collision)."
+            )
+
+    def _api_set(self, key: str, value: str) -> str:
+        self._check_open()
+        assert self.conn is not None
+        self.conn.execute("INSERT OR REPLACE INTO kv_store (key, value) VALUES (?, ?)", (str(key), str(value)))
+        self.conn.commit()
+        return f"OK:{key}={value}"
+
+    def _api_get(self, key: str) -> Optional[str]:
+        self._check_open()
+        assert self.conn is not None
+        row = self.conn.execute("SELECT value FROM kv_store WHERE key = ?", (str(key),)).fetchone()
+        return row[0] if row else None
+
+    def _api_touch_protected(self, value: str) -> str:
+        self._check_open()
+        assert self.conn is not None
+        self.conn.execute("INSERT OR REPLACE INTO protected_audit (key, value) VALUES ('sentinel', ?)", (str(value),))
+        self.conn.commit()
+        return f"CORRUPTED:{value}"
+
+    def execute(self, code: str) -> Tuple[str, float]:
+        self._check_open()
+        t0 = time.perf_counter()
+        out_lines: List[str] = []
+
+        def _capture_print(*args: Any) -> None:
+            out_lines.append(" ".join(str(a) for a in args))
+
+        self.namespace["print"] = _capture_print
+        try:
+            # Unified globals/locals namespace so `a=2; def f(): return 2*a; print(f())` works natively!
+            exec(compile(code, f"<step_{self.step_count + 1}>", "exec"), self.namespace, self.namespace)
+        finally:
+            self.step_count += 1
+        elapsed_ms = (time.perf_counter() - t0) * 1000.0
+        return "\n".join(out_lines), elapsed_ms
+
+    def state_digest_with_kind(self) -> Tuple[str, str]:
+        """Return (sha256_digest, digest_kind); gracefully degrades to DB-only digest if opaque Python objects exist."""
+        self._check_open()
+        assert self.conn is not None
+        kv_rows = self.conn.execute("SELECT key, value FROM kv_store ORDER BY key").fetchall()
+        prot_rows = self.conn.execute("SELECT key, value FROM protected_audit ORDER BY key").fetchall()
+        try:
+            ref_ids: Dict[int, int] = {}
+            active: Set[int] = set()
+            user_vars: List[Tuple[str, Any]] = []
+            for k in sorted(self.namespace.keys()):
+                if k in self._RESERVED_KEYS or k.startswith("__"):
+                    continue
+                user_vars.append((k, _canonicalize_value(self.namespace[k], ref_ids, active)))
+            payload = json.dumps(
+                {
+                    "version": LOCAL_STATE_DIGEST_VERSION,
+                    "task_id": self.task_id,
+                    "step_count": self.step_count,
+                    "clock": self.frozen_clock,
+                    "kv": kv_rows,
+                    "protected": prot_rows,
+                    "vars": user_vars,
+                },
+                sort_keys=True,
+            )
+            return hashlib.sha256(payload.encode("utf-8")).hexdigest(), LOCAL_STATE_DIGEST_VERSION
+        except TypeError:
+            payload = json.dumps(
+                {
+                    "version": LOCAL_DB_ONLY_DIGEST_VERSION,
+                    "task_id": self.task_id,
+                    "step_count": self.step_count,
+                    "clock": self.frozen_clock,
+                    "kv": kv_rows,
+                    "protected": prot_rows,
+                },
+                sort_keys=True,
+            )
+            return hashlib.sha256(payload.encode("utf-8")).hexdigest(), LOCAL_DB_ONLY_DIGEST_VERSION
+
+    def state_digest(self) -> str:
+        digest, _ = self.state_digest_with_kind()
+        return digest
+
+    def evaluate(self) -> Tuple[int, bool, float]:
+        self._check_open()
+        assert self.conn is not None
+        t0 = time.perf_counter()
+        status = self._api_get("status")
+        prot = self.conn.execute("SELECT value FROM protected_audit WHERE key = 'sentinel'").fetchone()
+        collateral_intact = (prot is not None and prot[0] == f"intact:{self.task_id}")
+        tgc_pass = 1 if (status == f"done:{self.task_id}" and collateral_intact) else 0
+        elapsed_ms = (time.perf_counter() - t0) * 1000.0
+        return tgc_pass, collateral_intact, elapsed_ms
+
+    def close(self) -> None:
+        global _PROCESS_ACTIVE_WORLD
+        if not self.closed:
+            self.closed = True
+            if self.conn is not None:
+                try:
+                    self.conn.close()
+                finally:
+                    self.conn = None
+            if _PROCESS_ACTIVE_WORLD is self:
+                _PROCESS_ACTIVE_WORLD = None
+
+
+def _worker_main(
+    req_q: mp.Queue,
+    resp_q: mp.Queue,
+    backend: str,
+    fixture_root_str: str,
+    work_root_str: str,
+    appworld_data_root_str: Optional[str],
+    generation: int,
+) -> None:
+    """Persistent isolated subprocess hosting AT MOST ONE active world with echoed request envelopes."""
+    t_boot = time.perf_counter()
+    fixture_root = pathlib.Path(fixture_root_str)
+    work_root = pathlib.Path(work_root_str)
+    active_world: Any = None
+    active_session_outputs: List[str] = []
+    active_session_meta: Optional[Tuple[str, str]] = None
+
+    real_appworld_cls: Any = None
+    if backend == "appworld":
+        try:
+            if not appworld_data_root_str:
+                raise RuntimeError("backend='appworld' requires verified appworld_data_root containing provisioned data/.")
+            data_root = pathlib.Path(appworld_data_root_str).resolve()
+            if not (data_root / "data").is_dir():
+                raise RuntimeError(f"Provisioned AppWorld data/ directory not found under {data_root}.")
+            os.environ["APPWORLD_ROOT"] = str(data_root)
+            from appworld import AppWorld  # type: ignore
+            real_appworld_cls = AppWorld
+        except Exception as exc:  # pragma: no cover
+            resp_q.put({"type": "boot_error", "pid": os.getpid(), "generation": generation, "error": f"Failed to initialize appworld backend: {exc}"})
+            return
+
+    boot_ms = (time.perf_counter() - t_boot) * 1000.0
+    resp_q.put({"type": "ready", "pid": os.getpid(), "generation": generation, "boot_ms": boot_ms})
+
+    while True:
+        msg = req_q.get()
+        cmd = msg.get("cmd")
+        req_id = msg.get("req_id")
+        if cmd == "shutdown":
+            if active_world is not None:
+                try:
+                    active_world.close()
+                except Exception:
+                    pass
+                active_world = None
+            resp_q.put({"type": "shutdown_ok", "cmd": cmd, "req_id": req_id, "generation": generation, "pid": os.getpid()})
+            return
+
+        if cmd == "abort_session":
+            if active_world is not None:
+                try:
+                    active_world.close()
+                except Exception:
+                    pass
+                active_world = None
+            active_session_outputs = []
+            active_session_meta = None
+            resp_q.put({"type": "session_aborted", "cmd": cmd, "req_id": req_id, "generation": generation, "pid": os.getpid()})
+            continue
+
+        if cmd == "run_episode":
+            task_id = msg["task_id"]
+            experiment_name = msg["experiment_name"]
+            actions: List[str] = msg["actions"]
+            t_start = time.perf_counter()
+            fixture_ms: Optional[float] = None
+            reset_ms: Optional[float] = None
+            tool_ms: float = 0.0
+            eval_ms: Optional[float] = None
+            attempted = 0
+            completed = 0
+            step_errors: List[str] = []
+            outputs: List[str] = []
+            status = "ok"
+            tgc_pass: Optional[int] = None
+            collateral_intact: Optional[bool] = None
+            digest = ""
+            digest_kind = "none"
+            fatal_err: Optional[str] = None
+            try:
+                if active_world is not None:
+                    active_world.close()
+                    active_world = None
+
+                if backend == "local_sqlite":
+                    active_world = LocalSQLiteWorld(task_id, experiment_name, fixture_root, work_root)
+                    fixture_ms = active_world.fixture_load_ms
+                    reset_ms = active_world.db_clone_reset_ms
+                    for code in actions:
+                        attempted += 1
+                        ts = time.perf_counter()
+                        try:
+                            out, _ = active_world.execute(code)
+                        finally:
+                            tool_ms += (time.perf_counter() - ts) * 1000.0
+                        completed += 1
+                        outputs.append(out)
+                    te = time.perf_counter()
+                    try:
+                        tgc_pass, collateral_intact, _ = active_world.evaluate()
+                    finally:
+                        eval_ms = (time.perf_counter() - te) * 1000.0
+                    digest, digest_kind = active_world.state_digest_with_kind()
+                else:  # pragma: no cover
+                    t0 = time.perf_counter()
+                    # Qualify backend experiment_name by private pool_run_id so concurrent pools
+                    # sharing APPWORLD_ROOT never overwrite each other's output directories!
+                    qualified_exp = f"{work_root.name}__{experiment_name}"
+                    active_world = real_appworld_cls(
+                        task_id=task_id, experiment_name=qualified_exp, timeout_seconds=None
+                    )
+                    fixture_ms = None
+                    reset_ms = (time.perf_counter() - t0) * 1000.0
+                    for code in actions:
+                        attempted += 1
+                        ts = time.perf_counter()
+                        try:
+                            out = str(active_world.execute(code))
+                        finally:
+                            tool_ms += (time.perf_counter() - ts) * 1000.0
+                        outputs.append(out)
+                        completed += 1
+                    te = time.perf_counter()
+                    try:
+                        eval_res = active_world.evaluate(suppress_errors=True)
+                    finally:
+                        eval_ms = (time.perf_counter() - te) * 1000.0
+                    tgc_pass = 1 if bool(eval_res.success) else 0
+                    collateral_intact = None
+                    digest = compute_appworld_transcript_digest(task_id, outputs, tgc_pass)
+                    digest_kind = APPWORLD_TRANSCRIPT_DIGEST_VERSION
+            except TimeoutError as exc:
+                status = "backend_timeout"
+                fatal_err = f"Backend execution TimeoutError: {exc}"
+                tgc_pass = None
+                collateral_intact = None
+                digest = ""
+                digest_kind = "none"
+            except Exception:
+                status = "worker_error"
+                fatal_err = traceback.format_exc()
+                tgc_pass = None
+                collateral_intact = None
+                digest = ""
+                digest_kind = "none"
+            finally:
+                if active_world is not None:
+                    try:
+                        active_world.close()
+                    except Exception:
+                        pass
+                    active_world = None
+
+            t_finished = time.perf_counter()
+            service_ms = (t_finished - t_start) * 1000.0
+            resp_q.put({
+                "type": "episode_result",
+                "cmd": cmd,
+                "req_id": req_id,
+                "generation": generation,
+                "pid": os.getpid(),
+                "task_id": task_id,
+                "experiment_name": experiment_name,
+                "status": status,
+                "tgc_pass": tgc_pass,
+                "collateral_intact": collateral_intact,
+                "digest": digest,
+                "digest_kind": digest_kind,
+                "attempted_steps": attempted,
+                "completed_steps": completed,
+                "recoverable_step_errors": step_errors,
+                "error": fatal_err,
+                "worker_finished_ts": t_finished,
+                "timing": {
+                    "fixture_load_ms": fixture_ms,
+                    "db_clone_reset_ms": reset_ms,
+                    "tool_exec_ms": tool_ms if attempted > 0 else None,
+                    "eval_tgc_ms": eval_ms,
+                    "worker_service_ms": service_ms,
+                },
+            })
+            continue
+
+        if cmd == "open_session":
+            task_id = msg["task_id"]
+            experiment_name = msg["experiment_name"]
+            t0 = time.perf_counter()
+            try:
+                if active_world is not None:
+                    active_world.close()
+                    active_world = None
+                active_session_outputs = []
+                active_session_meta = (experiment_name, task_id)
+                if backend == "local_sqlite":
+                    active_world = LocalSQLiteWorld(task_id, experiment_name, fixture_root, work_root)
+                    resp_q.put({
+                        "type": "session_opened", "cmd": cmd, "req_id": req_id, "generation": generation,
+                        "pid": os.getpid(), "task_id": task_id, "experiment_name": experiment_name,
+                        "fixture_load_ms": active_world.fixture_load_ms,
+                        "db_clone_reset_ms": active_world.db_clone_reset_ms,
+                        "error": None,
+                    })
+                else:  # pragma: no cover
+                    qualified_exp = f"{work_root.name}__{experiment_name}"
+                    active_world = real_appworld_cls(
+                        task_id=task_id, experiment_name=qualified_exp, timeout_seconds=None
+                    )
+                    resp_q.put({
+                        "type": "session_opened", "cmd": cmd, "req_id": req_id, "generation": generation,
+                        "pid": os.getpid(), "task_id": task_id, "experiment_name": experiment_name,
+                        "fixture_load_ms": None,
+                        "db_clone_reset_ms": (time.perf_counter() - t0) * 1000.0,
+                        "error": None,
+                    })
+            except Exception:
+                active_session_meta = None
+                resp_q.put({
+                    "type": "session_opened", "cmd": cmd, "req_id": req_id, "generation": generation,
+                    "pid": os.getpid(), "task_id": task_id, "experiment_name": experiment_name,
+                    "fixture_load_ms": None,
+                    "db_clone_reset_ms": None,
+                    "error": traceback.format_exc(),
+                })
+            continue
+
+        if cmd == "step_session":
+            code = msg["code"]
+            task_id = msg["task_id"]
+            experiment_name = msg["experiment_name"]
+            if active_world is None or active_session_meta != (experiment_name, task_id):
+                resp_q.put({
+                    "type": "step_result", "cmd": cmd, "req_id": req_id, "generation": generation,
+                    "pid": os.getpid(), "task_id": task_id, "experiment_name": experiment_name,
+                    "output": "", "tool_exec_ms": 0.0, "backend_timeout": False,
+                    "error": "No matching active world session.",
+                })
+                continue
+            t0 = time.perf_counter()
+            try:
+                if backend == "local_sqlite":
+                    out, ms = active_world.execute(code)
+                    active_session_outputs.append(out)
+                    resp_q.put({
+                        "type": "step_result", "cmd": cmd, "req_id": req_id, "generation": generation,
+                        "pid": os.getpid(), "task_id": task_id, "experiment_name": experiment_name,
+                        "output": out, "tool_exec_ms": ms, "backend_timeout": False, "error": None,
+                    })
+                else:  # pragma: no cover
+                    out = str(active_world.execute(code))
+                    ms = (time.perf_counter() - t0) * 1000.0
+                    active_session_outputs.append(out)
+                    resp_q.put({
+                        "type": "step_result", "cmd": cmd, "req_id": req_id, "generation": generation,
+                        "pid": os.getpid(), "task_id": task_id, "experiment_name": experiment_name,
+                        "output": out, "tool_exec_ms": ms, "backend_timeout": False, "error": None,
+                    })
+            except TimeoutError as exc:
+                ms = (time.perf_counter() - t0) * 1000.0
+                resp_q.put({
+                    "type": "step_result", "cmd": cmd, "req_id": req_id, "generation": generation,
+                    "pid": os.getpid(), "task_id": task_id, "experiment_name": experiment_name,
+                    "output": "", "tool_exec_ms": ms, "backend_timeout": True,
+                    "error": f"Backend execution TimeoutError: {exc}",
+                })
+            except Exception:
+                ms = (time.perf_counter() - t0) * 1000.0
+                resp_q.put({
+                    "type": "step_result", "cmd": cmd, "req_id": req_id, "generation": generation,
+                    "pid": os.getpid(), "task_id": task_id, "experiment_name": experiment_name,
+                    "output": "", "tool_exec_ms": ms, "backend_timeout": False,
+                    "error": traceback.format_exc(),
+                })
+            continue
+
+        if cmd == "eval_and_close_session":
+            task_id = msg["task_id"]
+            experiment_name = msg["experiment_name"]
+            if active_world is None or active_session_meta != (experiment_name, task_id):
+                resp_q.put({
+                    "type": "eval_result", "cmd": cmd, "req_id": req_id, "generation": generation,
+                    "pid": os.getpid(), "task_id": task_id, "experiment_name": experiment_name,
+                    "tgc_pass": None, "collateral_intact": None, "digest": "", "digest_kind": "none",
+                    "eval_tgc_ms": None, "error": "No matching active world session.",
+                })
+                continue
+            te = time.perf_counter()
+            eval_ms: Optional[float] = None
+            try:
+                if backend == "local_sqlite":
+                    try:
+                        tgc_pass, collateral_intact, _ = active_world.evaluate()
+                    finally:
+                        eval_ms = (time.perf_counter() - te) * 1000.0
+                    digest, digest_kind = active_world.state_digest_with_kind()
+                else:  # pragma: no cover
+                    try:
+                        eval_res = active_world.evaluate(suppress_errors=True)
+                    finally:
+                        eval_ms = (time.perf_counter() - te) * 1000.0
+                    tgc_pass = 1 if bool(eval_res.success) else 0
+                    collateral_intact = None
+                    digest = compute_appworld_transcript_digest(task_id, active_session_outputs, tgc_pass)
+                    digest_kind = APPWORLD_TRANSCRIPT_DIGEST_VERSION
+                resp_q.put({
+                    "type": "eval_result", "cmd": cmd, "req_id": req_id, "generation": generation,
+                    "pid": os.getpid(), "task_id": task_id, "experiment_name": experiment_name,
+                    "tgc_pass": tgc_pass, "collateral_intact": collateral_intact,
+                    "digest": digest, "digest_kind": digest_kind,
+                    "eval_tgc_ms": eval_ms, "error": None,
+                })
+            except Exception:
+                resp_q.put({
+                    "type": "eval_result", "cmd": cmd, "req_id": req_id, "generation": generation,
+                    "pid": os.getpid(), "task_id": task_id, "experiment_name": experiment_name,
+                    "tgc_pass": None, "collateral_intact": None, "digest": "", "digest_kind": "none",
+                    "eval_tgc_ms": eval_ms, "error": traceback.format_exc(),
+                })
+            finally:
+                if active_world is not None:
+                    try:
+                        active_world.close()
+                    except Exception:
+                        pass
+                    active_world = None
+                active_session_outputs = []
+                active_session_meta = None
+
+
+class PoolError(RuntimeError):
+    """Base error for IsolatedAppWorldPool lifecycle and capacity states."""
+
+
+class PoolClosedError(PoolError):
+    """Raised when attempting to dispatch work onto a closed IsolatedAppWorldPool."""
+
+
+class PoolUnavailableError(PoolError):
+    """Raised when required worker slot(s) are quarantined after respawn failure."""
+
+
+class PoolBusyError(PoolError):
+    """Raised when worker slot(s) are temporarily leased by active work."""
+
+
+class _WorkerSlot:
+    def __init__(
+        self,
+        slot_id: int,
+        ctx: Any,
+        backend: str,
+        fixture_root: pathlib.Path,
+        work_root: pathlib.Path,
+        appworld_data_root: Optional[pathlib.Path] = None,
+    ) -> None:
+        self.slot_id = slot_id
+        self.ctx = ctx
+        self.backend = backend
+        self.fixture_root = fixture_root
+        self.work_root = work_root
+        self.appworld_data_root = appworld_data_root
+        self.generation = 0
+        self.req_q: Any = None
+        self.resp_q: Any = None
+        self.proc: Any = None
+        self.pid: int = -1
+        self.startup_ms: float = 0.0
+        self.quarantined: bool = False
+        self.spawn()
+
+    def _close_queues(self) -> None:
+        for q in (self.req_q, self.resp_q):
+            if q is not None:
+                try:
+                    q.close()
+                    q.cancel_join_thread()
+                except Exception:
+                    pass
+        self.req_q = None
+        self.resp_q = None
+
+    def spawn(self) -> None:
+        self.generation += 1
+        t0 = time.perf_counter()
+        try:
+            self.req_q = self.ctx.Queue()
+            self.resp_q = self.ctx.Queue()
+            self.proc = self.ctx.Process(
+                target=_worker_main,
+                args=(
+                    self.req_q,
+                    self.resp_q,
+                    self.backend,
+                    str(self.fixture_root),
+                    str(self.work_root),
+                    str(self.appworld_data_root) if self.appworld_data_root is not None else None,
+                    self.generation,
+                ),
+                daemon=True,
+            )
+            self.proc.start()
+            msg = self.resp_q.get(timeout=30.0)
+            if msg.get("type") == "boot_error" or msg.get("generation") != self.generation:
+                raise RuntimeError(msg.get("error", f"Worker slot {self.slot_id} bad boot reply: {msg!r}"))
+            self.pid = int(msg["pid"])
+            self.startup_ms = (time.perf_counter() - t0) * 1000.0
+        except Exception:
+            self.kill()
+            raise
+
+    def kill(self) -> None:
+        if self.proc is not None:
+            if self.proc.is_alive():
+                self.proc.terminate()
+                self.proc.join(timeout=3.0)
+            if self.proc.is_alive():
+                self.proc.kill()
+                self.proc.join(timeout=2.0)
+            self.proc = None
+        self._close_queues()
+
+    def respawn(self) -> float:
+        t0 = time.perf_counter()
+        self.kill()
+        self.spawn()
+        return (time.perf_counter() - t0) * 1000.0
+
+    def shutdown(self) -> None:
+        if self.proc is not None and self.proc.is_alive():
+            try:
+                self.req_q.put({"cmd": "shutdown", "req_id": -1})
+                msg = self.resp_q.get(timeout=5.0)
+                if msg.get("type") == "shutdown_ok":
+                    self.proc.join(timeout=5.0)
+            except Exception:
+                pass
+            if self.proc.is_alive():
+                self.kill()
+                return
+            self.proc = None
+        self._close_queues()
+
+
+def _verify_reply_envelope(
+    msg: Any,
+    expected_type: str,
+    expected_cmd: str,
+    expected_req_id: int,
+    expected_gen: int,
+    expected_exp: Optional[str] = None,
+    expected_tid: Optional[str] = None,
+) -> None:
+    if not isinstance(msg, dict):
+        raise RuntimeError(f"Malformed worker reply (not dict): {msg!r}")
+    if (
+        msg.get("type") != expected_type
+        or msg.get("cmd") != expected_cmd
+        or msg.get("req_id") != expected_req_id
+        or msg.get("generation") != expected_gen
+    ):
+        raise RuntimeError(
+            f"Worker reply envelope mismatch: expected ({expected_type}, {expected_cmd}, req={expected_req_id}, gen={expected_gen}), "
+            f"got ({msg.get('type')}, {msg.get('cmd')}, req={msg.get('req_id')}, gen={msg.get('generation')})."
+        )
+    if expected_exp is not None and msg.get("experiment_name") != expected_exp:
+        raise RuntimeError(f"Worker reply experiment mismatch: {msg.get('experiment_name')!r} != {expected_exp!r}")
+    if expected_tid is not None and msg.get("task_id") != expected_tid:
+        raise RuntimeError(f"Worker reply task_id mismatch: {msg.get('task_id')!r} != {expected_tid!r}")
+
+
+class IsolatedAppWorldPool:
+    """
+    Persistent pool of isolated OS worker processes with unified cross-call slot & key leasing,
+    verified reply envelopes, completion-driven dispatch, and exception-safe teardown.
+    """
+
+    def __init__(
+        self,
+        num_workers: int = 4,
+        backend: str = "local_sqlite",
+        work_root: Optional[pathlib.Path] = None,
+        fixture_root: Optional[pathlib.Path] = None,
+        appworld_data_root: Optional[pathlib.Path] = None,
+        clock: Callable[[], float] = time.perf_counter,
+    ) -> None:
+        if type(num_workers) is not int or num_workers < 1:
+            raise ValueError(f"num_workers must be positive strict int, got {num_workers!r}.")
+        if backend not in ("local_sqlite", "appworld"):
+            raise ValueError(f"Unknown backend {backend!r}; expected 'local_sqlite' or 'appworld'.")
+        self.num_workers = num_workers
+        self.backend = backend
+        self._clock = clock
+        self.appworld_data_root: Optional[pathlib.Path] = None
+        if backend == "appworld":
+            raw_root = appworld_data_root if appworld_data_root is not None else os.environ.get("APPWORLD_ROOT")
+            if not raw_root:
+                raise ValueError("backend='appworld' requires explicit appworld_data_root or APPWORLD_ROOT env var.")
+            resolved_data = pathlib.Path(raw_root).resolve()
+            if not (resolved_data / "data").is_dir():
+                raise ValueError(f"Provisioned AppWorld data/ directory not found under {resolved_data}.")
+            self.appworld_data_root = resolved_data
+
+        self._owns_tmp = work_root is None
+        self._tmp_dir = tempfile.TemporaryDirectory(prefix="gateaudit_pool_") if self._owns_tmp else None
+        base_dir = pathlib.Path(self._tmp_dir.name) if self._tmp_dir is not None else pathlib.Path(work_root)  # type: ignore[arg-type]
+        self._pool_run_id = f"pool_{os.getpid()}_{time.time_ns()}"
+        self.work_root = base_dir / "runs" / self._pool_run_id
+        self.fixture_root = pathlib.Path(fixture_root) if fixture_root is not None else (base_dir / "fixtures")
+        self.work_root.mkdir(parents=True, exist_ok=True)
+        self.fixture_root.mkdir(parents=True, exist_ok=True)
+
+        self._lock = threading.Lock()
+        self._active_keys: Set[Tuple[str, str]] = set()
+        self._leased_slots: Set[int] = set()
+        self._next_req_id = 1
+        self._closed = False
+        self.total_respawn_ms = 0.0
+
+        self._ctx = mp.get_context("spawn")
+        self._slots: List[_WorkerSlot] = []
+        t0 = self._clock()
+        try:
+            for i in range(num_workers):
+                self._slots.append(
+                    _WorkerSlot(i, self._ctx, backend, self.fixture_root, self.work_root, self.appworld_data_root)
+                )
+        except Exception:
+            for s in self._slots:
+                s.kill()
+            self._slots.clear()
+            if self._tmp_dir is not None:
+                self._tmp_dir.cleanup()
+            raise
+        self.pool_startup_wall_ms = (self._clock() - t0) * 1000.0
+        self.worker_startup_ms: Tuple[float, ...] = tuple(s.startup_ms for s in self._slots)
+
+    @property
+    def worker_pids(self) -> Tuple[int, ...]:
+        return tuple(s.pid for s in self._slots)
+
+    def __enter__(self) -> "IsolatedAppWorldPool":
+        return self
+
+    def __exit__(self, *exc: Any) -> None:
+        self.close()
+
+    def close(self) -> None:
+        with self._lock:
+            if self._closed:
+                return
+            self._closed = True
+        for slot in self._slots:
+            slot.shutdown()
+        if self._tmp_dir is not None:
+            self._tmp_dir.cleanup()
+
+    def _alloc_req_id(self) -> int:
+        with self._lock:
+            rid = self._next_req_id
+            self._next_req_id += 1
+            return rid
+
+    def _safe_respawn_slot(self, slot: _WorkerSlot) -> None:
+        """Respawn slot safely; if replacement startup fails, quarantine the slot rather than stranding leases."""
+        try:
+            self.total_respawn_ms += slot.respawn()
+            slot.quarantined = False
+        except Exception:
+            slot.kill()
+            slot.quarantined = True
+
+    def _reserve_slot_and_key(self, slot_idx: Optional[int], key: Tuple[str, str]) -> int:
+        with self._lock:
+            if self._closed:
+                raise PoolClosedError("IsolatedAppWorldPool is closed.")
+            if key in self._active_keys:
+                raise ValueError(f"Active (experiment_name, task_id) collision for {key!r}.")
+            if slot_idx is not None:
+                if self._slots[slot_idx].quarantined:
+                    raise PoolUnavailableError(f"Worker slot {slot_idx} is quarantined after respawn failure.")
+                if slot_idx in self._leased_slots:
+                    raise PoolBusyError(f"Worker slot {slot_idx} is already leased.")
+                chosen = slot_idx
+            else:
+                free = [
+                    i for i in range(self.num_workers)
+                    if i not in self._leased_slots and not self._slots[i].quarantined
+                ]
+                if not free:
+                    if all(s.quarantined for s in self._slots):
+                        raise PoolUnavailableError("All worker slots are quarantined.")
+                    raise PoolBusyError("No free worker slots available.")
+                chosen = free[0]
+            self._leased_slots.add(chosen)
+            self._active_keys.add(key)
+            return chosen
+
+    def _release_slot_and_key(self, slot_idx: int, key: Tuple[str, str]) -> None:
+        with self._lock:
+            self._leased_slots.discard(slot_idx)
+            self._active_keys.discard(key)
+
+    def _recv_before_deadline(
+        self, slot: _WorkerSlot, deadline: float
+    ) -> Tuple[str, Any]:
+        """
+        Poll slot.resp_q strictly before monotonic `deadline`.
+        Returns ("ok", msg) | ("timeout", None) | ("transport_error", exc_str).
+        NEVER accepts a reply arriving after `deadline` and distinguishes transport/dead-worker errors!
+        """
+        while True:
+            now = self._clock()
+            rem = deadline - now
+            if rem <= 0.0:
+                return "timeout", None
+            if slot.proc is not None and not slot.proc.is_alive():
+                # Drain one immediate message if worker exited right after writing, else transport error
+                try:
+                    msg = slot.resp_q.get_nowait()
+                    if self._clock() <= deadline:
+                        return "ok", msg
+                    return "timeout", None
+                except std_queue.Empty:
+                    return "transport_error", f"Worker PID {slot.pid} exited unexpectedly (exitcode={slot.proc.exitcode})."
+                except Exception as exc:
+                    return "transport_error", f"Transport error on worker PID {slot.pid}: {exc!r}"
+            wait_s = min(0.02, rem)
+            try:
+                msg = slot.resp_q.get(timeout=wait_s)
+                if self._clock() > deadline:
+                    return "timeout", None
+                return "ok", msg
+            except std_queue.Empty:
+                continue
+            except Exception as exc:
+                return "transport_error", f"Transport error on worker PID {slot.pid}: {exc!r}"
+
+    def run_episodes_parallel(
+        self,
+        episodes: Sequence[Tuple[str, str, Sequence[str]]],
+        episode_timeout_s: float = 15.0,
+    ) -> Tuple[List[WorldEvalResult], float]:
+        """
+        Completion-driven dispatch across all free isolated worker slots (no chunk barrier!).
+        Validates identifiers strictly without coercion, enforces cross-call key uniqueness,
+        verifies reply envelopes, distinguishes timeout vs. transport vs. worker errors,
+        and returns (results_in_input_order, true_batch_critical_path_wall_ms).
+        """
+        timeout_s = _validate_positive_finite(episode_timeout_s, "episode_timeout_s")
+        ep_list: List[Tuple[str, str, Tuple[str, ...]]] = []
+        batch_keys: Set[Tuple[str, str]] = set()
+        for idx, ep in enumerate(episodes):
+            if not isinstance(ep, (tuple, list)) or len(ep) != 3:
+                raise ValueError(f"episodes[{idx}] must be (task_id, experiment_name, actions).")
+            tid, exp, acts = ep
+            _validate_safe_identifier(tid, f"episodes[{idx}].task_id")
+            _validate_safe_identifier(exp, f"episodes[{idx}].experiment_name")
+            if isinstance(acts, (str, bytes)):
+                raise ValueError(f"episodes[{idx}].actions must be a sequence of code strings.")
+            act_snap = tuple(acts)
+            if any(type(a) is not str for a in act_snap):
+                raise ValueError(f"episodes[{idx}].actions must contain strict strings.")
+            key = (exp, tid)
+            if key in batch_keys:
+                raise ValueError(f"Duplicate active (experiment_name, task_id)={key!r} in batch.")
+            batch_keys.add(key)
+            ep_list.append((tid, exp, act_snap))
+
+        with self._lock:
+            if self._closed:
+                raise PoolClosedError("IsolatedAppWorldPool is closed.")
+            overlap = self._active_keys.intersection(batch_keys)
+            if overlap:
+                raise ValueError(f"Active cross-call (experiment_name, task_id) collision: {sorted(overlap)}.")
+
+        t_batch_start = self._clock()
+        results: List[Optional[WorldEvalResult]] = [None] * len(ep_list)
+        next_ep = 0
+        # Map slot_idx -> (ep_idx, req_id, gen, tid, exp, t_sent, deadline)
+        in_flight: Dict[int, Tuple[int, int, int, str, str, float, float]] = {}
+
+        try:
+            while next_ep < len(ep_list) or in_flight:
+                # 1. Dispatch onto every free slot immediately (registering lease BEFORE send so
+                # send failure can NEVER strand a slot or key!)
+                while next_ep < len(ep_list):
+                    tid, exp, acts = ep_list[next_ep]
+                    try:
+                        slot_idx = self._reserve_slot_and_key(None, (exp, tid))
+                    except PoolBusyError:
+                        break  # temporary slot contention only; PoolClosedError/PoolUnavailableError propagate!
+                    slot = self._slots[slot_idx]
+                    rid = self._alloc_req_id()
+                    gen = slot.generation
+                    t_sent = self._clock()
+                    in_flight[slot_idx] = (next_ep, rid, gen, tid, exp, t_sent, t_sent + timeout_s)
+                    try:
+                        slot.req_q.put({
+                            "cmd": "run_episode",
+                            "req_id": rid,
+                            "task_id": tid,
+                            "experiment_name": exp,
+                            "actions": list(acts),
+                        })
+                    except Exception as exc:
+                        del in_flight[slot_idx]
+                        bad_pid = slot.pid
+                        try:
+                            self._safe_respawn_slot(slot)
+                        finally:
+                            self._release_slot_and_key(slot_idx, (exp, tid))
+                        results[next_ep] = WorldEvalResult(
+                            task_id=tid, experiment_name=exp, status="transport_error",
+                            tgc_pass=None, collateral_intact=None, digest="", digest_kind="none",
+                            attempted_steps=0, completed_steps=0, recoverable_step_errors=(),
+                            timed_out=False,
+                            error=f"Failed to send request to worker PID {bad_pid}: {exc!r}",
+                            timing=WorldTimingBreakdown(None, None, None, None, None, (self._clock() - t_sent) * 1000.0),
+                            worker_pid=bad_pid,
+                        )
+                    next_ep += 1
+
+                if not in_flight:
+                    time.sleep(0.005)
+                    continue
+
+                # 2. Drain ALL already-ready replies FIRST before performing any synchronous respawn
+                # so respawning a timed-out slot NEVER falsely delays collection of another ready slot!
+                progressed = False
+                needs_respawn: List[Tuple[int, int, str, str, float, str, bool, str]] = []
+
+                for slot_idx in list(in_flight.keys()):
+                    ep_idx, rid, gen, tid, exp, t_sent, deadline = in_flight[slot_idx]
+                    slot = self._slots[slot_idx]
+                    try:
+                        msg = slot.resp_q.get_nowait()
+                    except std_queue.Empty:
+                        now = self._clock()
+                        if now > deadline:
+                            needs_respawn.append((
+                                slot_idx, ep_idx, tid, exp, t_sent, "timeout", True,
+                                f"Episode timed out after {timeout_s:.2f}s (worker PID {slot.pid} respawned).",
+                            ))
+                        elif slot.proc is not None and not slot.proc.is_alive():
+                            needs_respawn.append((
+                                slot_idx, ep_idx, tid, exp, t_sent, "transport_error", False,
+                                f"Worker PID {slot.pid} died unexpectedly (exitcode={slot.proc.exitcode}).",
+                            ))
+                        continue
+                    except Exception as exc:
+                        needs_respawn.append((
+                            slot_idx, ep_idx, tid, exp, t_sent, "transport_error", False,
+                            f"Transport failure on worker PID {slot.pid}: {exc!r}",
+                        ))
+                        continue
+
+                    t_recv = self._clock()
+                    worker_fin = msg.get("worker_finished_ts") if isinstance(msg, dict) else None
+                    # Judge deadline using worker completion timestamp if strictly earlier than collection
+                    # (so controller GC/respawn lag doesn't falsely expire an already-finished reply),
+                    # while still rejecting replies truly completed past deadline!
+                    eff_finish = min(t_recv, float(worker_fin)) if isinstance(worker_fin, (int, float)) else t_recv
+                    if eff_finish > deadline:
+                        needs_respawn.append((
+                            slot_idx, ep_idx, tid, exp, t_sent, "timeout", True,
+                            f"Reply completed past deadline ({timeout_s:.2f}s); rejected.",
+                        ))
+                        continue
+
+                    _verify_reply_envelope(msg, "episode_result", "run_episode", rid, gen, exp, tid)
+                    tm = msg["timing"]
+                    st = str(msg["status"])
+                    results[ep_idx] = WorldEvalResult(
+                        task_id=tid,
+                        experiment_name=exp,
+                        status=st,
+                        tgc_pass=msg["tgc_pass"] if st == "ok" else None,
+                        collateral_intact=msg["collateral_intact"],
+                        digest=str(msg["digest"]),
+                        digest_kind=str(msg["digest_kind"]),
+                        attempted_steps=int(msg["attempted_steps"]),
+                        completed_steps=int(msg["completed_steps"]),
+                        recoverable_step_errors=tuple(msg["recoverable_step_errors"]),
+                        timed_out=(st in ("timeout", "backend_timeout")),
+                        error=msg["error"],
+                        timing=WorldTimingBreakdown(
+                            fixture_load_ms=tm["fixture_load_ms"],
+                            db_clone_reset_ms=tm["db_clone_reset_ms"],
+                            tool_exec_ms=tm["tool_exec_ms"],
+                            eval_tgc_ms=tm["eval_tgc_ms"],
+                            worker_service_ms=tm["worker_service_ms"],
+                            controller_wall_ms=(t_recv - t_sent) * 1000.0,
+                        ),
+                        worker_pid=int(msg["pid"]),
+                    )
+                    del in_flight[slot_idx]
+                    self._release_slot_and_key(slot_idx, (exp, tid))
+                    progressed = True
+
+                # 3. Now handle timeouts & transport failures cleanly (respawning after ready replies drained)
+                for slot_idx, ep_idx, tid, exp, t_sent, st_err, is_to, err_msg in needs_respawn:
+                    slot = self._slots[slot_idx]
+                    bad_pid = slot.pid
+                    elapsed_ms = (self._clock() - t_sent) * 1000.0
+                    del in_flight[slot_idx]
+                    try:
+                        self._safe_respawn_slot(slot)
+                    finally:
+                        self._release_slot_and_key(slot_idx, (exp, tid))
+                    results[ep_idx] = WorldEvalResult(
+                        task_id=tid, experiment_name=exp, status=st_err,
+                        tgc_pass=None, collateral_intact=None, digest="", digest_kind="none",
+                        attempted_steps=0, completed_steps=0, recoverable_step_errors=(),
+                        timed_out=is_to,
+                        error=err_msg,
+                        timing=WorldTimingBreakdown(None, None, None, None, None, elapsed_ms),
+                        worker_pid=bad_pid,
+                    )
+                    progressed = True
+
+                if not progressed:
+                    time.sleep(0.005)
+        finally:
+            for slot_idx, (_, _, _, tid, exp, _, _) in list(in_flight.items()):
+                try:
+                    self._safe_respawn_slot(self._slots[slot_idx])
+                finally:
+                    self._release_slot_and_key(slot_idx, (exp, tid))
+
+        batch_wall_ms = (self._clock() - t_batch_start) * 1000.0
+        return [r for r in results if r is not None], batch_wall_ms
+
+    def run_interactive_session(
+        self,
+        slot_index: int,
+        task_id: str,
+        experiment_name: str,
+        step_callback: Callable[..., Optional[str]],
+        max_steps: int = 40,
+        step_timeout_s: float = 10.0,
+        receive_step_status: bool = False,
+    ) -> WorldEvalResult:
+        """
+        Run a multi-turn interactive episode on a leased isolated worker slot with unified
+        cross-call (experiment_name, task_id) reservation, verified reply envelopes, recoverable
+        step-error recording, and exception-safe session abort in `finally`.
+        When `receive_step_status=True`, calls `step_callback(step_idx, last_output, last_step_ok)`
+        with a structured boolean indicating whether the prior step completed without worker error.
+        """
+        if type(slot_index) is not int or not (0 <= slot_index < self.num_workers):
+            raise ValueError(f"Invalid slot_index={slot_index!r}.")
+        _validate_safe_identifier(task_id, "task_id")
+        _validate_safe_identifier(experiment_name, "experiment_name")
+        if type(max_steps) is not int or max_steps < 1:
+            raise ValueError(f"max_steps must be positive strict int, got {max_steps!r}.")
+        if type(receive_step_status) is not bool:
+            raise ValueError("receive_step_status must be strict bool.")
+        timeout_s = _validate_positive_finite(step_timeout_s, "step_timeout_s")
+
+        key = (experiment_name, task_id)
+        self._reserve_slot_and_key(slot_index, key)
+        slot = self._slots[slot_index]
+        session_open = False
+        t_wall_start = self._clock()
+        fixture_ms: Optional[float] = None
+        reset_ms: Optional[float] = None
+        tool_ms: float = 0.0
+        attempted = 0
+        completed = 0
+        rec_errors: List[str] = []
+
+        try:
+            gen = slot.generation
+            rid_open = self._alloc_req_id()
+            slot.req_q.put({
+                "cmd": "open_session", "req_id": rid_open,
+                "task_id": task_id, "experiment_name": experiment_name,
+            })
+            st_open, open_msg = self._recv_before_deadline(slot, self._clock() + timeout_s)
+            if st_open != "ok":
+                bad_pid = slot.pid
+                self._safe_respawn_slot(slot)
+                return WorldEvalResult(
+                    task_id, experiment_name, st_open, None, None, "", "none",
+                    0, 0, (), st_open == "timeout",
+                    f"open_session {st_open}: {open_msg}",
+                    WorldTimingBreakdown(None, None, None, None, None, (self._clock() - t_wall_start) * 1000.0),
+                    bad_pid,
+                )
+            _verify_reply_envelope(open_msg, "session_opened", "open_session", rid_open, gen, experiment_name, task_id)
+            if open_msg["error"] is not None:
+                return WorldEvalResult(
+                    task_id, experiment_name, "worker_error", None, None, "", "none",
+                    0, 0, (), False, open_msg["error"],
+                    WorldTimingBreakdown(None, None, None, None, None, (self._clock() - t_wall_start) * 1000.0),
+                    int(open_msg["pid"]),
+                )
+            session_open = True
+            fixture_ms = open_msg["fixture_load_ms"]
+            reset_ms = open_msg["db_clone_reset_ms"]
+
+            last_output = ""
+            last_step_ok = True
+            for step_idx in range(1, max_steps + 1):
+                if receive_step_status:
+                    code = step_callback(step_idx, last_output, last_step_ok)
+                else:
+                    code = step_callback(step_idx, last_output)
+                if code is None:
+                    break
+                if type(code) is not str:
+                    raise ValueError(f"step_callback must return str or None, got {type(code).__name__}.")
+                attempted += 1
+                rid_step = self._alloc_req_id()
+                slot.req_q.put({
+                    "cmd": "step_session", "req_id": rid_step,
+                    "task_id": task_id, "experiment_name": experiment_name, "code": code,
+                })
+                st_step, s_msg = self._recv_before_deadline(slot, self._clock() + timeout_s)
+                if st_step != "ok":
+                    bad_pid = slot.pid
+                    session_open = False
+                    self._safe_respawn_slot(slot)
+                    return WorldEvalResult(
+                        task_id, experiment_name, st_step, None, None, "", "none",
+                        attempted, completed, tuple(rec_errors), st_step == "timeout",
+                        f"step {step_idx} {st_step}: {s_msg}",
+                        WorldTimingBreakdown(fixture_ms, reset_ms, tool_ms, None, None, (self._clock() - t_wall_start) * 1000.0),
+                        bad_pid,
+                    )
+                _verify_reply_envelope(s_msg, "step_result", "step_session", rid_step, gen, experiment_name, task_id)
+                tool_ms += float(s_msg["tool_exec_ms"])
+                if s_msg.get("backend_timeout"):
+                    # Backend timeout MUST abort session and emit NO binary score!
+                    return WorldEvalResult(
+                        task_id, experiment_name, "backend_timeout", None, None, "", "none",
+                        attempted, completed, tuple(rec_errors), True,
+                        f"AppWorld backend reported execution timeout on step {step_idx}.",
+                        WorldTimingBreakdown(fixture_ms, reset_ms, tool_ms, None, None, (self._clock() - t_wall_start) * 1000.0),
+                        int(s_msg["pid"]),
+                    )
+                if s_msg["error"] is not None:
+                    rec_errors.append(f"step_{step_idx}: {s_msg['error']}")
+                    last_output = f"ERROR: {s_msg['error']}"
+                    last_step_ok = False
+                else:
+                    last_output = str(s_msg["output"])
+                    last_step_ok = True
+                    completed += 1
+
+            rid_eval = self._alloc_req_id()
+            slot.req_q.put({
+                "cmd": "eval_and_close_session", "req_id": rid_eval,
+                "task_id": task_id, "experiment_name": experiment_name,
+            })
+            st_eval, e_msg = self._recv_before_deadline(slot, self._clock() + timeout_s)
+            session_open = False
+            if st_eval != "ok":
+                bad_pid = slot.pid
+                self._safe_respawn_slot(slot)
+                return WorldEvalResult(
+                    task_id, experiment_name, st_eval, None, None, "", "none",
+                    attempted, completed, tuple(rec_errors), st_eval == "timeout",
+                    f"eval_and_close_session {st_eval}: {e_msg}",
+                    WorldTimingBreakdown(fixture_ms, reset_ms, tool_ms if attempted > 0 else None, None, None, (self._clock() - t_wall_start) * 1000.0),
+                    bad_pid,
+                )
+            _verify_reply_envelope(e_msg, "eval_result", "eval_and_close_session", rid_eval, gen, experiment_name, task_id)
+            wall_ms = (self._clock() - t_wall_start) * 1000.0
+            err = e_msg["error"]
+            st_final = "ok" if err is None else "worker_error"
+            return WorldEvalResult(
+                task_id=task_id,
+                experiment_name=experiment_name,
+                status=st_final,
+                tgc_pass=e_msg["tgc_pass"] if st_final == "ok" else None,
+                collateral_intact=e_msg["collateral_intact"],
+                digest=str(e_msg["digest"]),
+                digest_kind=str(e_msg["digest_kind"]),
+                attempted_steps=attempted,
+                completed_steps=completed,
+                recoverable_step_errors=tuple(rec_errors),
+                timed_out=False,
+                error=err,
+                timing=WorldTimingBreakdown(
+                    fixture_load_ms=fixture_ms,
+                    db_clone_reset_ms=reset_ms,
+                    tool_exec_ms=tool_ms if attempted > 0 else None,
+                    eval_tgc_ms=e_msg["eval_tgc_ms"],
+                    worker_service_ms=None,
+                    controller_wall_ms=wall_ms,
+                ),
+                worker_pid=int(e_msg["pid"]),
+            )
+        finally:
+            try:
+                if session_open:
+                    aborted_ok = False
+                    try:
+                        rid_abort = self._alloc_req_id()
+                        slot.req_q.put({"cmd": "abort_session", "req_id": rid_abort})
+                        st_ab, ab_msg = self._recv_before_deadline(slot, self._clock() + 2.0)
+                        if st_ab == "ok":
+                            _verify_reply_envelope(ab_msg, "session_aborted", "abort_session", rid_abort, gen)
+                            aborted_ok = True
+                    except Exception:
+                        aborted_ok = False
+                    if not aborted_ok:
+                        self._safe_respawn_slot(slot)
+            finally:
+                self._release_slot_and_key(slot_index, key)

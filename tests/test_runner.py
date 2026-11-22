@@ -1,0 +1,482 @@
+from dataclasses import dataclass, replace
+from fractions import Fraction as Fr
+import json
+import pytest
+
+from gateaudit.appworld_pool import make_synthetic_appworld_split, partition_families_into_cohorts
+from gateaudit.harnesses import compute_harness_roster_sha256, make_default_full_harnesses
+from gateaudit.runner import (
+    BackendCapabilityError,
+    CacheResidencySnapshot,
+    FullExecutionReceipt,
+    ProtectedSplitComplianceError,
+    RegimeBConfig,
+    SealedCohortRecord,
+    SimulatedServingBackend,
+    run_same_matrix_residency_intervention,
+    run_sealed_cohort_policy,
+    verify_record_route_commit,
+    verify_serialized_record_route_commit,
+    write_sealed_ledger_jsonl,
+)
+from gateaudit.selector import (
+    ProspectiveSelectorModel,
+    ServingCostModel,
+    fit_transition_model_from_dev,
+)
+
+
+ROSTER_SHA = compute_harness_roster_sha256(make_default_full_harnesses())
+ALT_ROSTER_SHA = compute_harness_roster_sha256(make_default_full_harnesses(max_steps=30))
+
+
+def _make_clean_pair(N: int):
+    rates = [0.76, 0.48, 0.42, 0.36]
+    ch = [[1 if ((i * 37 + c * 11) % N) < round(rates[c] * N) else 0 for c in range(4)] for i in range(N)]
+    return ch, [r[:] for r in ch]
+
+
+def test_m7_1_sealed_export_boundary_opaque_alias_blind_release_and_subclass_rejection(tmp_path):
+    test_tasks = make_synthetic_appworld_split("test_normal")
+    cohorts = partition_families_into_cohorts(test_tasks, n_cohorts=8, seed=42)
+    c0 = cohorts[0]  # 21 tasks / 7 intact families
+    assert all(t.is_protected_test for t in c0)
+
+    dev_ch, dev_fu = _make_clean_pair(57)
+    tm = fit_transition_model_from_dev(dev_ch, dev_fu, prior_strength=0.5)
+    cm = ServingCostModel(
+        p1_proxy_ms_per_task=400.0, cold_task_setup_ms=4000.0, private_reset_ms=200.0,
+        marginal_cell_ms=2500.0, wave_barrier_ms=100.0, fork_discount_factor=0.95,
+        expected_post_p1_residency=0.5,
+    )
+    model = ProspectiveSelectorModel(tm, cm)
+    c_ch, c_fu = _make_clean_pair(len(c0))
+    backend = SimulatedServingBackend(c_ch, c_fu, cm, initial_residency=0, post_p1_residency=0.5)
+
+    # 1. Refuse trajectory export on protected test_normal BEFORE spending any compute!
+    with pytest.raises(ProtectedSplitComplianceError):
+        run_sealed_cohort_policy(
+            "tn_c0", c0, 4, [3, 0, 1, 2], "A_same_oracle_deterministic", "prospective",
+            backend, model=model, harness_roster_sha256=ROSTER_SHA, export_trajectories=True,
+        )
+    assert len(backend.logged_batches) == 0
+
+    # 2. Refuse task_id or family_id smuggled into cohort_id!
+    with pytest.raises(ProtectedSplitComplianceError):
+        run_sealed_cohort_policy(
+            c0[0].task_id, c0, 4, [3, 0, 1, 2], "A_same_oracle_deterministic", "fixed_full_no_proxy",
+            backend, harness_roster_sha256=ROSTER_SHA,
+        )
+
+    # 3. Refuse placeholder harness_roster_sha256!
+    with pytest.raises(ValueError, match="64-hex"):
+        run_sealed_cohort_policy(
+            "tn_c0", c0, 4, [3, 0, 1, 2], "A_same_oracle_deterministic", "fixed_full_no_proxy",
+            backend, harness_roster_sha256="unspecified_roster",
+        )
+
+    # 4. Refuse immediate reference eval on protected split when blind_release_mode=True!
+    with pytest.raises(ProtectedSplitComplianceError):
+        run_sealed_cohort_policy(
+            "tn_c0", c0, 4, [3, 0, 1, 2], "A_same_oracle_deterministic", "fixed_full_no_proxy",
+            backend, harness_roster_sha256=ROSTER_SHA, blind_release_mode=True, evaluate_reference=True,
+        )
+
+    # 5. Blinded run succeeds, withholds reference feedback, and verifies BOTH in-memory AND after JSON round-trip!
+    seen_commits = []
+
+    def seed_provider(committed):
+        seen_commits.append(committed)
+        assert len(committed.route_commit_sha256) == 64
+        return 55555
+
+    rec = run_sealed_cohort_policy(
+        "tn_c0", c0, 4, [3, 0, 1, 2], "A_same_oracle_deterministic", "prospective",
+        backend, model=model, harness_roster_sha256=ROSTER_SHA, audit_seed_provider=seed_provider,
+        n_stage0_outer=6, n_stage0_inner_select=6, n_stage0_inner_eval=2, n_stage1_mc=6,
+    )
+    assert rec.is_protected_test is True
+    assert rec.winner_cohort_tgc is None and rec.oracle_correct_vs_cohort_winner is None
+    assert rec.timing_provenance == "simulated_model"
+    assert rec.total_critical_path_ms == rec.p1_reported_ms + rec.execution_reported_ms
+    assert rec.controller_wall_ms >= 0.0
+    assert verify_record_route_commit(rec) is True
+
+    # 6. Subclass rejection & derived is_protected_test vs split consistency!
+    @dataclass(frozen=True)
+    class LeakyRecord(SealedCohortRecord):
+        secret_leak: str = "task_dump"
+
+    with pytest.raises(TypeError):
+        LeakyRecord(**rec.__dict__, secret_leak="oops")  # type: ignore[arg-type]
+
+    dev_c = make_synthetic_appworld_split("dev")[:3]
+    dev_be = SimulatedServingBackend([[1, 0]] * 3, [[1, 0]] * 3, cm)
+    dev_rec = run_sealed_cohort_policy(
+        "dev_ok", dev_c, 2, [0, 1], "A_same_oracle_deterministic", "fixed_full_no_proxy",
+        dev_be, harness_roster_sha256=ROSTER_SHA,
+    )
+    with pytest.raises(ValueError, match="conflicts with split"):
+        replace(dev_rec, is_protected_test=True)
+
+    # 7. Bad non-scalar winner_cohort_tgc from rogue backend MUST be rejected!
+    bad_tgc_be = SimulatedServingBackend([[1, 0]] * 3, [[1, 0]] * 3, cm)
+    bad_tgc_be.aggregate_winner_tgc_and_exact_match = lambda tasks, tr, w: ([1, 0, 1], True)  # type: ignore[method-assign,return-value]
+    with pytest.raises(ValueError):
+        run_sealed_cohort_policy(
+            "dev_bad_tgc", dev_c, 2, [0, 1], "A_same_oracle_deterministic", "fixed_full_no_proxy",
+            bad_tgc_be, harness_roster_sha256=ROSTER_SHA, evaluate_reference=True,
+        )
+
+    # 8. JSON round-trip verification (including integer 0 residency -> float 0.0 canonicalization!)
+    out_file = tmp_path / "sealed.jsonl"
+    assert write_sealed_ledger_jsonl(out_file, [rec]) == 1
+    raw = out_file.read_text(encoding="utf-8")
+    assert c0[0].task_id not in raw
+    parsed = json.loads(raw.strip())
+    assert parsed["cohort_id"] == "tn_c0" and parsed["final_action"] == rec.final_action
+    assert verify_serialized_record_route_commit(parsed) is True
+
+
+def test_m7_2_m7_3_short_p1_matrix_preflight_and_authentic_full_wave_accounting():
+    dev_c = make_synthetic_appworld_split("dev")[:3]
+    cm = ServingCostModel(10.0, 100.0, 0.0, 50.0, 0.0)
+
+    class ShortP1Backend(SimulatedServingBackend):
+        def __init__(self):
+            super().__init__([(1, 0), (0, 1), (0, 1)], [(1, 0), (0, 1), (0, 1)], cm)
+            self.begin_calls = 0
+            self.p1_calls = 0
+
+        def begin_cohort_run(self, cohort_id, tasks):
+            self.begin_calls += 1
+            super().begin_cohort_run(cohort_id, tasks)
+
+        def run_p1_proxy(self, tasks):
+            self.p1_calls += 1
+            return ((1, 0),), 10.0, self.observe_cache("post_p1")
+
+    short_be = ShortP1Backend()
+    with pytest.raises(ValueError):
+        run_sealed_cohort_policy(
+            "dev_short", dev_c, 2, [0, 1], "A_same_oracle_deterministic", "fixed_lazy_row",
+            short_be, harness_roster_sha256=ROSTER_SHA, b_cells=2,
+        )
+
+    # Preflight rejects bad delta, noncallable provider, undersized b_cells, AND bogus optional model BEFORE begin_cohort_run!
+    preflight_be = ShortP1Backend()
+    for kwargs in (
+        {"delta": 1.5, "b_cells": 2},
+        {"audit_seed_provider": "not_callable", "b_cells": 2},  # type: ignore[dict-item]
+        {"b_cells": 1},
+        {"model": object(), "b_cells": 2},  # type: ignore[dict-item]
+    ):
+        with pytest.raises(ValueError):
+            run_sealed_cohort_policy(
+                "dev_pre", dev_c, 2, [0, 1], "A_same_oracle_deterministic", "fixed_lazy_row",
+                preflight_be, harness_roster_sha256=ROSTER_SHA, **kwargs,
+            )
+    assert preflight_be.begin_calls == 0 and preflight_be.p1_calls == 0
+
+    # M7-3: 3 tasks x 2 candidates capped at b_cells=2 -> 3 waves of size 2
+    be_full = SimulatedServingBackend([(1, 0), (0, 1), (0, 1)], [(1, 0), (0, 1), (0, 1)], cm)
+    rec_full = run_sealed_cohort_policy(
+        "dev_full", dev_c, 2, [0, 1], "A_same_oracle_deterministic", "fixed_full_no_proxy",
+        be_full, harness_roster_sha256=ROSTER_SHA, b_cells=2, evaluate_reference=True,
+    )
+    assert rec_full.paid_cells == 6 and rec_full.paid_waves == 3 and rec_full.max_executed_batch == 2
+    assert rec_full.globally_determined is True and rec_full.winner == 1
+
+    # Rogue backend returning wave_sizes=(6,) OR full_census_verified=False MUST be rejected!
+    class RogueWaveBackend(SimulatedServingBackend):
+        def __init__(self, waves, verified):
+            super().__init__([(1, 0)] * 3, [(1, 0)] * 3, cm)
+            self._waves = waves
+            self._ver = verified
+
+        def run_full_forked_cohort(self, tasks, tie_ranks, b_cells):
+            r = super().run_full_forked_cohort(tasks, tie_ranks, b_cells)
+            return FullExecutionReceipt(
+                winner=r.winner, wave_sizes=self._waves, paid_tasks=3, reported_elapsed_ms=r.reported_elapsed_ms,
+                post_exec_cache=r.post_exec_cache, outcome_digest_sha256=r.outcome_digest_sha256,
+                full_census_verified=self._ver,
+            )
+
+    with pytest.raises(ValueError):
+        run_sealed_cohort_policy(
+            "dev_rogue_w", dev_c, 2, [0, 1], "A_same_oracle_deterministic", "fixed_full_no_proxy",
+            RogueWaveBackend((6,), True), harness_roster_sha256=ROSTER_SHA, b_cells=2,
+        )
+    with pytest.raises(ValueError, match="full_census_verified"):
+        run_sealed_cohort_policy(
+            "dev_rogue_v", dev_c, 2, [0, 1], "A_same_oracle_deterministic", "fixed_full_no_proxy",
+            RogueWaveBackend((2, 2, 2), False), harness_roster_sha256=ROSTER_SHA, b_cells=2,
+        )
+
+
+def test_m7_4_m7_5_m7_6_calibrated_residency_per_run_reset_manifest_and_strict_seed():
+    dev_c = make_synthetic_appworld_split("dev")[:3]
+    fids = [t.family_id for t in dev_c]
+    tm = fit_transition_model_from_dev([(1, 0)] * 3, [(1, 0)] * 3, dev_family_ids=fids)
+    cm = ServingCostModel(
+        p1_proxy_ms_per_task=25.0, cold_task_setup_ms=100.0, private_reset_ms=0.0,
+        marginal_cell_ms=0.0, wave_barrier_ms=0.0, expected_post_p1_residency=0.0,
+    )
+    model = ProspectiveSelectorModel(tm, cm)
+    be = SimulatedServingBackend([(1, 0)] * 3, [(1, 0)] * 3, cm, initial_residency=0.0, post_p1_residency=0.0)
+    rec = run_sealed_cohort_policy(
+        "dev_res0", dev_c, 2, [0, 1], "A_same_oracle_deterministic", "prospective",
+        be, model=model, harness_roster_sha256=ROSTER_SHA, b_cells=6,
+        n_stage0_outer=6, n_stage0_inner_eval=2, n_stage1_mc=6,
+    )
+    assert rec.stage0_action == "full_forked_no_proxy"
+    assert rec.predicted_post_p1_residency == 0.0
+    assert rec.n_stage0_inner_select == rec.n_stage1_mc == 6
+
+    # M7-5: Reusing simulator across two identical calls prices opens identically!
+    cm2 = ServingCostModel(10.0, 100.0, 30.0, 20.0, 0.0)
+    be_reuse = SimulatedServingBackend([(1, 0)] * 3, [(1, 0)] * 3, cm2, initial_residency=0.0, post_p1_residency=0.0)
+    r1 = run_sealed_cohort_policy(
+        "dev_r1", dev_c, 2, [0, 1], "A_same_oracle_deterministic", "fixed_lazy_row",
+        be_reuse, harness_roster_sha256=ROSTER_SHA, b_cells=2, audit_seed_provider=lambda _c: 77,
+    )
+    r2 = run_sealed_cohort_policy(
+        "dev_r2", dev_c, 2, [0, 1], "A_same_oracle_deterministic", "fixed_lazy_row",
+        be_reuse, harness_roster_sha256=ROSTER_SHA, b_cells=2, audit_seed_provider=lambda _c: 77,
+    )
+    assert r1.execution_reported_ms == r2.execution_reported_ms and r1.execution_reported_ms > 0.0
+
+    # M7-6: Changing task order, tie_ranks, delta, eta, b_cells, or harness_roster_sha256 changes commit hash!
+    base = run_sealed_cohort_policy(
+        "dev_m", dev_c, 2, [0, 1], "A_same_oracle_deterministic", "fixed_row_poll",
+        be_reuse, harness_roster_sha256=ROSTER_SHA, b_cells=2, delta=Fr(1, 20), eta=Fr(3, 4),
+        audit_seed_provider=lambda _c: 99,
+    )
+    assert verify_record_route_commit(base) is True
+    variants = [
+        run_sealed_cohort_policy("dev_m", list(reversed(dev_c)), 2, [0, 1], "A_same_oracle_deterministic", "fixed_row_poll", be_reuse, harness_roster_sha256=ROSTER_SHA, b_cells=2, delta=Fr(1, 20), eta=Fr(3, 4), audit_seed_provider=lambda _c: 99),
+        run_sealed_cohort_policy("dev_m", dev_c, 2, [1, 0], "A_same_oracle_deterministic", "fixed_row_poll", be_reuse, harness_roster_sha256=ROSTER_SHA, b_cells=2, delta=Fr(1, 20), eta=Fr(3, 4), audit_seed_provider=lambda _c: 99),
+        run_sealed_cohort_policy("dev_m", dev_c, 2, [0, 1], "A_same_oracle_deterministic", "fixed_row_poll", be_reuse, harness_roster_sha256=ROSTER_SHA, b_cells=2, delta=Fr(1, 10), eta=Fr(3, 4), audit_seed_provider=lambda _c: 99),
+        run_sealed_cohort_policy("dev_m", dev_c, 2, [0, 1], "A_same_oracle_deterministic", "fixed_row_poll", be_reuse, harness_roster_sha256=ROSTER_SHA, b_cells=2, delta=Fr(1, 20), eta=Fr(1, 2), audit_seed_provider=lambda _c: 99),
+        run_sealed_cohort_policy("dev_m", dev_c, 2, [0, 1], "A_same_oracle_deterministic", "fixed_row_poll", be_reuse, harness_roster_sha256=ROSTER_SHA, b_cells=4, delta=Fr(1, 20), eta=Fr(3, 4), audit_seed_provider=lambda _c: 99),
+        run_sealed_cohort_policy("dev_m", dev_c, 2, [0, 1], "A_same_oracle_deterministic", "fixed_row_poll", be_reuse, harness_roster_sha256=ALT_ROSTER_SHA, b_cells=2, delta=Fr(1, 20), eta=Fr(3, 4), audit_seed_provider=lambda _c: 99),
+    ]
+    for v in variants:
+        assert v.route_commit_sha256 != base.route_commit_sha256
+        assert verify_record_route_commit(v) is True
+
+    # S1-R8 M7-6 regression: Integer residency 0 on CacheResidencySnapshot round-trips identically through JSON!
+    snap_int = CacheResidencySnapshot("pre_p1", 0, 0, 0, 0)  # type: ignore[arg-type]
+    assert type(snap_int.estimated_task_residency) is float and snap_int.estimated_task_residency == 0.0
+
+    for bad_seed in (True, 2.7, "17", -1):
+        with pytest.raises(ValueError):
+            run_sealed_cohort_policy(
+                "dev_s", dev_c, 2, [0, 1], "A_same_oracle_deterministic", "fixed_row_poll",
+                be_reuse, harness_roster_sha256=ROSTER_SHA, b_cells=2,
+                audit_seed_provider=lambda _c, s=bad_seed: s,  # type: ignore[misc,return-value]
+            )
+
+
+def test_m7_7_m7_8_residency_intervention_full_matrix_vs_observed_path_and_regime_b():
+    dev_tasks = make_synthetic_appworld_split("dev")
+    cohort = dev_tasks[:48]
+    ch, fu = _make_clean_pair(48)
+    cm = ServingCostModel(
+        p1_proxy_ms_per_task=300.0, cold_task_setup_ms=15000.0, private_reset_ms=200.0,
+        marginal_cell_ms=1000.0, wave_barrier_ms=100.0,
+    )
+    backend = SimulatedServingBackend(ch, fu, cm, initial_residency=0.0, post_p1_residency=0.0)
+
+    res_row = run_same_matrix_residency_intervention(
+        "dev_res", cohort, 4, [3, 0, 1, 2], "fixed_lazy_row", backend,
+        harness_roster_sha256=ROSTER_SHA, warm_residency=0.95, cold_residency=0.0,
+        audit_seed=4242, order_seed=11, evaluate_reference=True,
+    )
+    res_atm = run_same_matrix_residency_intervention(
+        "dev_res", cohort, 4, [3, 0, 1, 2], "fixed_atomic_cell", backend,
+        harness_roster_sha256=ROSTER_SHA, warm_residency=0.95, cold_residency=0.0,
+        audit_seed=4242, order_seed=11, evaluate_reference=True,
+    )
+    assert res_row.invariance_scope == "full_oracle_matrix" and res_row.full_matrix_invariance_verified is True
+    assert res_atm.invariance_scope == "full_oracle_matrix" and res_atm.full_matrix_invariance_verified is True
+    assert res_atm.warm_record.total_critical_path_ms < res_row.warm_record.total_critical_path_ms
+    assert res_row.cold_record.total_critical_path_ms < res_atm.cold_record.total_critical_path_ms
+
+    # Equal treatments rejected
+    with pytest.raises(ValueError):
+        run_same_matrix_residency_intervention(
+            "dev_eq", cohort[:3], 4, [3, 0, 1, 2], "fixed_lazy_row", backend,
+            harness_roster_sha256=ROSTER_SHA, warm_residency=0.5, cold_residency=0.5,
+        )
+
+    # S1-R8 M7-7 Witness 1: Unqueried losing-bit flip on a 3-row lazy audit MUST fail full-matrix invariance!
+    class UnqueriedFlipBackend(SimulatedServingBackend):
+        def apply_residency_treatment(self, target_residency, lock_post_p1_residency=True):
+            snap, tok = super().apply_residency_treatment(target_residency, lock_post_p1_residency)
+            # Flip ONLY row 2's losing candidate bit (1->0) between warm & cold!
+            self._full = ((1, 0), (1, 0), (1, 1)) if target_residency > 0.5 else ((1, 0), (1, 0), (1, 0))
+            return snap, tok
+
+    flip_be = UnqueriedFlipBackend([(1, 0), (1, 0), (1, 0)], [(1, 0), (1, 0), (1, 1)], cm)
+    res_flip = run_same_matrix_residency_intervention(
+        "dev_flip", cohort[:3], 2, [0, 1], "fixed_lazy_row", flip_be,
+        harness_roster_sha256=ROSTER_SHA, warm_residency=0.95, cold_residency=0.0,
+        b_cells=2, audit_seed=42, evaluate_reference=True,
+    )
+    assert res_flip.full_matrix_invariance_verified is False
+    assert res_flip.invariance_verified is False
+    assert res_flip.warm_to_cold_delta_ms is None
+
+    # S1-R8 M7-7 Witness 2: Backend without oracle_matrix_commitment_sha256 is explicitly scoped as observed_path_only!
+    class NoOracleCommitBackend(SimulatedServingBackend):
+        def oracle_matrix_commitment_sha256(self, tasks):
+            return None
+
+    no_oc_be = NoOracleCommitBackend([(1, 0)] * 3, [(1, 0)] * 3, cm)
+    res_obs = run_same_matrix_residency_intervention(
+        "dev_obs", cohort[:3], 2, [0, 1], "fixed_lazy_row", no_oc_be,
+        harness_roster_sha256=ROSTER_SHA, warm_residency=0.95, cold_residency=0.0, b_cells=2,
+    )
+    assert res_obs.invariance_scope == "observed_path_only"
+    assert res_obs.observed_path_invariance_verified is True
+    assert res_obs.full_matrix_invariance_verified is False
+    assert res_obs.invariance_verified is False
+
+    # S1-R8 M7-7 Witness 3: Backend that mutates/clears its batch list in-place does NOT erase outcome digest!
+    class MutatingBatchBackend(SimulatedServingBackend):
+        def execute_cell_batch(self, tasks, batch):
+            out, ms = super().execute_cell_batch(tasks, list(batch))
+            batch.clear()  # Mutate caller's list!
+            return out, ms
+
+    mut_be = MutatingBatchBackend([(1, 0)] * 3, [(1, 0)] * 3, cm)
+    rec_mut = run_sealed_cohort_policy(
+        "dev_mutb", cohort[:3], 2, [0, 1], "A_same_oracle_deterministic", "fixed_lazy_row",
+        mut_be, harness_roster_sha256=ROSTER_SHA, b_cells=2, audit_seed_provider=lambda _c: 11,
+    )
+    ref_be = SimulatedServingBackend([(1, 0)] * 3, [(1, 0)] * 3, cm)
+    rec_ref = run_sealed_cohort_policy(
+        "dev_mutb", cohort[:3], 2, [0, 1], "A_same_oracle_deterministic", "fixed_lazy_row",
+        ref_be, harness_roster_sha256=ROSTER_SHA, b_cells=2, audit_seed_provider=lambda _c: 11,
+    )
+    assert rec_mut.outcome_digest_sha256 == rec_ref.outcome_digest_sha256
+
+    # M7-8: Fail-closed Regime B capability + locked margin <= 0.01 + 64-hex manifest!
+    with pytest.raises(BackendCapabilityError):
+        run_sealed_cohort_policy(
+            "dev_b_fail", cohort[:3], 2, [0, 1], "B_deployment_normal", "fixed_full_no_proxy",
+            SimulatedServingBackend([(1, 0)] * 3, [(1, 0)] * 3, cm), harness_roster_sha256=ROSTER_SHA,
+        )
+    with pytest.raises(ValueError, match="0.01"):
+        RegimeBConfig(utility_noninferiority_margin=0.05, serving_engine_manifest_sha256="b" * 64)
+    with pytest.raises(ValueError, match="64-hex"):
+        RegimeBConfig(utility_noninferiority_margin=0.01, serving_engine_manifest_sha256="not_a_sha")
+
+    be_b = SimulatedServingBackend([(1, 0)] * 3, [(1, 0)] * 3, cm, allow_simulated_regime_b=True)
+    rec_b = run_sealed_cohort_policy(
+        "dev_b_ok", cohort[:3], 2, [0, 1], "A_same_oracle_deterministic", "fixed_full_no_proxy", be_b,
+        harness_roster_sha256=ROSTER_SHA,
+    )
+    assert rec_b.regime == "A_same_oracle_deterministic"
+    rec_b = run_sealed_cohort_policy(
+        "dev_b_ok", cohort[:3], 2, [0, 1], "B_deployment_normal", "fixed_full_no_proxy", be_b,
+        harness_roster_sha256=ROSTER_SHA,
+        regime_b_config=RegimeBConfig(utility_noninferiority_margin=0.01, serving_engine_manifest_sha256="b" * 64),
+    )
+    assert rec_b.regime == "B_deployment_normal" and rec_b.regime_b_manifest_sha256 is not None
+    assert verify_record_route_commit(rec_b) is True
+
+
+def test_s1_r9_runner_entropy_protected_challenge_phase2_auth_hex_and_full_census_check():
+    """
+    S1-R9 M7 regressions:
+      1. Production run without audit_seed_provider uses os_system_random_per_draw even at delta=1e-12.
+      2. split=='test_challenge' rejected immediately before spending compute.
+      3. test_normal evaluate_reference=True requires BOTH blind_release_mode=False AND Phase2ReleaseAuthorization.
+      4. Non-hex 64-char outcome_digest_sha256 rejected strictly.
+      5. Full-census run contradicting evaluate_reference raises ValueError.
+      6. Mid-run mutation of backend_revision cannot break verify_record_route_commit.
+    """
+    from gateaudit.runner import Phase2ReleaseAuthorization
+
+    cm = ServingCostModel(10.0, 100.0, 0.0, 50.0, 0.0)
+    dev_c = make_synthetic_appworld_split("dev")[:6]
+    ch6 = [(1, 0)] * 6
+    be_prod = SimulatedServingBackend(ch6, ch6, cm)
+
+    # 1. Production run without audit_seed_provider -> os_system_random_per_draw at delta=1e-12
+    rec_prod = run_sealed_cohort_policy(
+        "dev_prod", dev_c, 2, [0, 1], "A_same_oracle_deterministic", "fixed_lazy_row",
+        be_prod, harness_roster_sha256=ROSTER_SHA, delta=Fr(1, 10**12), b_cells=2,
+    )
+    assert rec_prod.audit_seed_source == "os_system_random_per_draw"
+    assert rec_prod.winner == 0 and verify_record_route_commit(rec_prod) is True
+
+    # 2. test_challenge strictly rejected BEFORE spending compute!
+    chal = make_synthetic_appworld_split("test_challenge")[:3]
+    be_chal = SimulatedServingBackend([(1, 0)] * 3, [(1, 0)] * 3, cm)
+    with pytest.raises(ProtectedSplitComplianceError, match="test_challenge"):
+        run_sealed_cohort_policy(
+            "tc_0", chal, 2, [0, 1], "A_same_oracle_deterministic", "fixed_full_no_proxy",
+            be_chal, harness_roster_sha256=ROSTER_SHA,
+        )
+    assert len(be_chal.logged_batches) == 0
+
+    # 3. test_normal evaluate_reference=True requires explicit Phase2ReleaseAuthorization!
+    tn = make_synthetic_appworld_split("test_normal")[:3]
+    be_tn = SimulatedServingBackend([(1, 0)] * 3, [(1, 0)] * 3, cm)
+    with pytest.raises(ProtectedSplitComplianceError, match="Phase2ReleaseAuthorization"):
+        run_sealed_cohort_policy(
+            "tn_no_auth", tn, 2, [0, 1], "A_same_oracle_deterministic", "fixed_full_no_proxy",
+            be_tn, harness_roster_sha256=ROSTER_SHA, blind_release_mode=False, evaluate_reference=True,
+        )
+    auth = Phase2ReleaseAuthorization(
+        approved_split="test_normal", phase1_dev_gate_passed=True,
+        export_trajectories=False, manifest_sha256="c" * 64,
+    )
+    rec_tn_auth = run_sealed_cohort_policy(
+        "tn_auth_ok", tn, 2, [0, 1], "A_same_oracle_deterministic", "fixed_full_no_proxy",
+        be_tn, harness_roster_sha256=ROSTER_SHA, blind_release_mode=False, evaluate_reference=True,
+        release_authorization=auth,
+    )
+    assert rec_tn_auth.winner_cohort_tgc == 1.0 and rec_tn_auth.oracle_correct_vs_cohort_winner is True
+
+    # 4. Non-hex 64-char outcome_digest_sha256 rejected in FullExecutionReceipt and SealedCohortRecord!
+    with pytest.raises(ValueError, match="64-hex"):
+        FullExecutionReceipt(
+            winner=0, wave_sizes=(2, 2, 2), paid_tasks=3, reported_elapsed_ms=10.0,
+            post_exec_cache=CacheResidencySnapshot("post_exec", 0.0, 0, 3, 3),
+            outcome_digest_sha256="g" * 64, full_census_verified=True,
+        )
+    with pytest.raises(ValueError, match="64-hex"):
+        replace(rec_prod, outcome_digest_sha256="z" * 64)
+
+    # 5. Full-census winner contradicting reference check MUST fail loudly!
+    class LyingWinnerBackend(SimulatedServingBackend):
+        def run_full_forked_cohort(self, tasks, tie_ranks, b_cells):
+            r = super().run_full_forked_cohort(tasks, tie_ranks, b_cells)
+            return replace(r, winner=1 - r.winner)
+
+    with pytest.raises(ValueError, match="contradicting the reference oracle"):
+        run_sealed_cohort_policy(
+            "dev_lying", dev_c[:3], 2, [0, 1], "A_same_oracle_deterministic", "fixed_full_no_proxy",
+            LyingWinnerBackend([(1, 0)] * 3, [(1, 0)] * 3, cm), harness_roster_sha256=ROSTER_SHA,
+            evaluate_reference=True,
+        )
+
+    # 6. Mid-run mutation of backend_revision cannot break frozen commit consistency!
+    class MutatingRevBackend(SimulatedServingBackend):
+        def __init__(self):
+            super().__init__([(1, 0)] * 3, [(1, 0)] * 3, cm, backend_revision="rev_initial")
+
+        def run_full_forked_cohort(self, tasks, tie_ranks, b_cells):
+            self.backend_revision = "rev_mutated_midrun"
+            return super().run_full_forked_cohort(tasks, tie_ranks, b_cells)
+
+    rec_mut_rev = run_sealed_cohort_policy(
+        "dev_mrev", dev_c[:3], 2, [0, 1], "A_same_oracle_deterministic", "fixed_full_no_proxy",
+        MutatingRevBackend(), harness_roster_sha256=ROSTER_SHA,
+    )
+    assert rec_mut_rev.backend_revision == "rev_initial"
+    assert verify_record_route_commit(rec_mut_rev) is True

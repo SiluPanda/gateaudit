@@ -1,0 +1,1646 @@
+"""
+Critical-path timing instrumentation, post-P1 cache-state tracking, commit-before-audit seed
+provenance, same-matrix residency intervention, and AppWorld-compliant sealed blinded runner.
+
+Compliance & scientific guarantees:
+  1. True sealed export boundary: validates opaque `cohort_id` aliases (rejecting task/family IDs),
+     refuses `export_trajectories=True` on protected splits BEFORE spending compute, enforces
+     `blind_release_mode` withholding per-cohort reference diagnostics on protected splits until
+     frozen aggregation, rejects record subclasses, and serializes strictly through a hardcoded
+     field allowlist (never `dataclasses.asdict()`).
+  2. Strict preflight & immediate P1 validation: validates ALL parameters, backend regime
+     capabilities, and seed providers BEFORE spending compute; validates every P1 proxy matrix
+     immediately against exact `(N, M)` and reuses that immutable matrix across Stage 1 and audit.
+  3. Authentic wave accounting & single-domain timing provenance: passes `b_cells` to full-cohort
+     execution and validates returned `FullExecutionReceipt` wave sizes; brackets the entire policy
+     run in an outer monotonic wall clock (`controller_wall_ms`), keeps simulated vs. measured
+     clocks strictly separated (`timing_provenance`), and isolates optional reference evaluation.
+  4. Complete pre-audit route commitment & strict seed provenance: binds the complete versioned
+     execution manifest (task-manifest hash, parameters, model fingerprint, P1 hash, actions, seeds)
+     into `route_commit_sha256` BEFORE drawing fresh OS entropy or calling a strict-`int` provider.
+  5. Full-verdict same-matrix causal residency control: applies treatments via public backend
+     capabilities (zero private mutation), verifies meaningful warm>cold residency contrast, exact
+     P1/outcome digests, ordered batch coordinates AND returned values, and full logical verdicts!
+"""
+from __future__ import annotations
+
+from dataclasses import dataclass
+from fractions import Fraction as Fr
+import hashlib
+import json
+import math
+import os
+import pathlib
+import random
+import re
+import tempfile
+import time
+from typing import Any, Callable, Dict, FrozenSet, List, Mapping, Optional, Sequence, Tuple
+
+from gateaudit.appworld_pool import PROTECTED_SPLITS, TaskDescriptor, _validate_task_descriptors
+from gateaudit.certifier import (
+    AuditResult,
+    _is_strict_binary,
+    _is_strict_int,
+    _materialize_binary_matrix,
+    _to_strict_unit_fraction,
+    exact_winner,
+    run_atomic_cell_cpps,
+    run_full_cell_polling,
+    run_full_row_polling,
+    run_row_cpps,
+)
+from gateaudit.selector import (
+    ProspectiveSelectorModel,
+    Stage0Decision,
+    Stage1Decision,
+    full_cohort_wave_sizes,
+    select_stage0_pre_proxy,
+    select_stage1_post_proxy,
+)
+
+
+VALID_REGIMES: FrozenSet[str] = frozenset({"A_same_oracle_deterministic", "B_deployment_normal"})
+VALID_POLICY_ARMS: FrozenSet[str] = frozenset({
+    "prospective",
+    "fixed_full_no_proxy",
+    "fixed_lazy_row",
+    "fixed_atomic_cell",
+    "fixed_row_poll",
+    "fixed_cell_poll",
+})
+VALID_TIMING_PROVENANCE: FrozenSet[str] = frozenset({"simulated_model", "measured_wall"})
+VALID_CACHE_COUNTER_SCOPES: FrozenSet[str] = frozenset({"per_cohort", "per_request", "cumulative"})
+VALID_AUDIT_SEED_SOURCES: FrozenSet[str] = frozenset({
+    "os_system_random_per_draw",
+    "paired_provider",
+    "not_applicable",
+})
+
+_OPAQUE_COHORT_RE = re.compile(r"^[A-Za-z][A-Za-z0-9_-]{0,63}$")
+_SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
+MAX_PREREGISTERED_REGIME_B_MARGIN = 0.01
+
+
+class ProtectedSplitComplianceError(PermissionError):
+    """Raised if an operation violates AppWorld protected-split blinding or export restrictions."""
+
+
+class BackendCapabilityError(RuntimeError):
+    """Raised when a backend cannot satisfy the requested regime or intervention contract."""
+
+
+def _validate_finite_nonneg(val: Any, name: str) -> float:
+    if type(val) is bool or not isinstance(val, (int, float)) or not math.isfinite(float(val)) or float(val) < 0.0:
+        raise ValueError(f"{name} must be finite nonnegative float, got {val!r}.")
+    return float(val)
+
+
+def _validate_unit_float(val: Any, name: str) -> float:
+    f = _validate_finite_nonneg(val, name)
+    if f > 1.0:
+        raise ValueError(f"{name} must lie in [0, 1], got {val!r}.")
+    return f
+
+
+def _validate_cohort_alias(cohort_id: Any, tasks: Tuple[TaskDescriptor, ...]) -> str:
+    if type(cohort_id) is not str or not _OPAQUE_COHORT_RE.match(cohort_id):
+        raise ValueError(
+            f"cohort_id must be an opaque alias matching ^[A-Za-z][A-Za-z0-9_-]{{0,63}}$, got {cohort_id!r}."
+        )
+    for t in tasks:
+        if t.task_id in cohort_id or t.family_id in cohort_id:
+            raise ProtectedSplitComplianceError(
+                f"cohort_id {cohort_id!r} must be an opaque alias and MUST NOT contain task_id or family_id."
+            )
+    return cohort_id
+
+
+def _hash_task_manifest(tasks: Tuple[TaskDescriptor, ...]) -> str:
+    payload = [[t.split, t.task_id, t.family_id, t.variant_index] for t in tasks]
+    return hashlib.sha256(json.dumps(payload, separators=(",", ":")).encode("utf-8")).hexdigest()
+
+
+def _hash_binary_matrix(mat: Tuple[Tuple[int, ...], ...]) -> str:
+    return hashlib.sha256(json.dumps(mat, separators=(",", ":")).encode("utf-8")).hexdigest()
+
+
+def _hash_revealed_outcomes(ordered_batches: Sequence[Tuple[Tuple[Tuple[int, int], int], ...]]) -> str:
+    payload = [[[i, c, v] for ((i, c), v) in batch] for batch in ordered_batches]
+    return hashlib.sha256(json.dumps(payload, separators=(",", ":")).encode("utf-8")).hexdigest()
+
+
+@dataclass(frozen=True)
+class Phase2ReleaseAuthorization:
+    """
+    Explicit frozen Phase-2 release authorization required before enabling reference evaluation
+    on protected `test_normal`. A bare caller boolean (`blind_release_mode=False`) is NOT sufficient!
+    """
+    approved_split: str
+    phase1_dev_gate_passed: bool
+    export_trajectories: bool
+    manifest_sha256: str
+
+    def __post_init__(self) -> None:
+        if type(self) is not Phase2ReleaseAuthorization:
+            raise TypeError("Phase2ReleaseAuthorization subclasses are not permitted.")
+        if self.approved_split != "test_normal":
+            raise ProtectedSplitComplianceError(
+                f"Phase2ReleaseAuthorization only permits 'test_normal', got {self.approved_split!r}."
+            )
+        if self.phase1_dev_gate_passed is not True:
+            raise ProtectedSplitComplianceError("Phase2ReleaseAuthorization requires phase1_dev_gate_passed=True.")
+        if self.export_trajectories is not False:
+            raise ProtectedSplitComplianceError("Phase2ReleaseAuthorization requires export_trajectories=False.")
+        if type(self.manifest_sha256) is not str or not _SHA256_RE.match(self.manifest_sha256):
+            raise ProtectedSplitComplianceError("Phase2ReleaseAuthorization requires a valid 64-hex manifest_sha256.")
+
+
+@dataclass(frozen=True)
+class RegimeBConfig:
+    """Explicit preregistered deployment contract required for Regime B (`B_deployment_normal`)."""
+    utility_noninferiority_margin: float = 0.01
+    min_repetitions_per_cohort: int = 1
+    serving_engine_manifest_sha256: str = ""
+
+    def __post_init__(self) -> None:
+        m = _validate_unit_float(self.utility_noninferiority_margin, "utility_noninferiority_margin")
+        if m <= 0.0 or m > MAX_PREREGISTERED_REGIME_B_MARGIN:
+            raise ValueError(
+                f"utility_noninferiority_margin must lie in (0, {MAX_PREREGISTERED_REGIME_B_MARGIN}] "
+                f"per preregistered §4.5, got {self.utility_noninferiority_margin!r}."
+            )
+        object.__setattr__(self, "utility_noninferiority_margin", float(m))
+        if not _is_strict_int(self.min_repetitions_per_cohort) or self.min_repetitions_per_cohort < 1:
+            raise ValueError("min_repetitions_per_cohort must be positive strict int.")
+        if type(self.serving_engine_manifest_sha256) is not str or not _SHA256_RE.match(self.serving_engine_manifest_sha256):
+            raise ValueError("RegimeBConfig requires a valid 64-hex SHA-256 serving_engine_manifest_sha256.")
+
+
+@dataclass(frozen=True)
+class CacheResidencySnapshot:
+    phase: str  # "pre_p1" | "post_p1" | "post_exec"
+    estimated_task_residency: float  # [0, 1] (canonicalized to float for lossless JSON round-trip!)
+    global_prefix_hit_tokens: int
+    task_specific_hit_tokens: int
+    task_specific_miss_tokens: int
+    cache_counter_scope: str = "per_cohort"  # "per_cohort" | "per_request" | "cumulative"
+
+    def __post_init__(self) -> None:
+        if type(self) is not CacheResidencySnapshot:
+            raise TypeError("CacheResidencySnapshot subclasses are not permitted.")
+        if self.phase not in ("pre_p1", "post_p1", "post_exec"):
+            raise ValueError(f"Unknown cache snapshot phase {self.phase!r}.")
+        f_res = _validate_unit_float(self.estimated_task_residency, "estimated_task_residency")
+        object.__setattr__(self, "estimated_task_residency", float(f_res))
+        for fn in ("global_prefix_hit_tokens", "task_specific_hit_tokens", "task_specific_miss_tokens"):
+            v = getattr(self, fn)
+            if not _is_strict_int(v) or v < 0:
+                raise ValueError(f"{fn} must be nonnegative strict int, got {v!r}.")
+        if self.cache_counter_scope not in VALID_CACHE_COUNTER_SCOPES:
+            raise ValueError(f"Invalid cache_counter_scope {self.cache_counter_scope!r}.")
+
+
+@dataclass(frozen=True)
+class FullExecutionReceipt:
+    """Authenticated receipt returned by a backend's full-cohort execution."""
+    winner: int
+    wave_sizes: Tuple[int, ...]
+    paid_tasks: int
+    reported_elapsed_ms: float
+    post_exec_cache: CacheResidencySnapshot
+    outcome_digest_sha256: str
+    full_census_verified: bool
+
+    def __post_init__(self) -> None:
+        if not _is_strict_int(self.winner) or self.winner < 0:
+            raise ValueError(f"winner must be nonnegative strict int, got {self.winner!r}.")
+        if isinstance(self.wave_sizes, (str, bytes)) or not isinstance(self.wave_sizes, tuple) or not self.wave_sizes:
+            raise ValueError("wave_sizes must be a non-empty tuple of positive strict ints.")
+        if any(not _is_strict_int(sz) or sz < 1 for sz in self.wave_sizes):
+            raise ValueError(f"wave_sizes must contain positive strict ints, got {self.wave_sizes!r}.")
+        if not _is_strict_int(self.paid_tasks) or self.paid_tasks < 1:
+            raise ValueError(f"paid_tasks must be positive strict int, got {self.paid_tasks!r}.")
+        _validate_finite_nonneg(self.reported_elapsed_ms, "reported_elapsed_ms")
+        if type(self.post_exec_cache) is not CacheResidencySnapshot or self.post_exec_cache.phase != "post_exec":
+            raise ValueError("post_exec_cache must be CacheResidencySnapshot with phase='post_exec'.")
+        if type(self.outcome_digest_sha256) is not str or not _SHA256_RE.match(self.outcome_digest_sha256):
+            raise ValueError("outcome_digest_sha256 must be a strict 64-hex SHA-256 digest.")
+        if type(self.full_census_verified) is not bool:
+            raise ValueError("full_census_verified must be strict bool.")
+
+
+@dataclass(frozen=True)
+class CommittedRouteRecord:
+    """Complete immutable execution manifest committed & hashed strictly BEFORE audit seed generation."""
+    manifest_version: str
+    cohort_id: str
+    split: str
+    ordered_task_manifest_sha256: str
+    harness_roster_sha256: str
+    n_tasks: int
+    n_candidates: int
+    tie_ranks: Tuple[int, ...]
+    regime: str
+    regime_b_manifest_sha256: Optional[str]
+    policy_arm: str
+    delta_rational: str
+    eta_rational: str
+    b_cells: int
+    use_family_blocks: bool
+    n_stage0_outer: int
+    n_stage0_inner_select: int
+    n_stage0_inner_eval: int
+    n_stage1_mc: int
+    predicted_post_p1_residency: Optional[float]
+    pre_p1_residency: float
+    post_p1_residency: Optional[float]
+    p1_matrix_sha256: Optional[str]
+    stage0_action: str
+    final_action: str
+    selector_seed_stage0: int
+    selector_seed_stage1: Optional[int]
+    model_fingerprint_sha256: str
+    backend_revision: str
+    timing_provenance: str
+    route_commit_sha256: str
+
+
+@dataclass(frozen=True)
+class SealedCohortRecord:
+    """
+    AppWorld-compliant aggregate cohort record: contains ZERO plaintext task trajectories,
+    ZERO task-level pass/fail rows, and ZERO raw prompts — ONLY validated aggregate counts,
+    hashes, self-verifiable route-manifest commitments, seed manifests, single-domain timing
+    provenance, and (when permitted) cohort utility.
+    """
+    cohort_id: str
+    split: str
+    is_protected_test: bool
+    regime: str
+    regime_b_manifest_sha256: Optional[str]
+    policy_arm: str
+    stage0_action: str
+    final_action: str
+    n_tasks: int
+    n_families: int
+    n_candidates: int
+    tie_ranks: Tuple[int, ...]
+    delta_rational: str
+    eta_rational: str
+    b_cells: int
+    use_family_blocks: bool
+    n_stage0_outer: int
+    n_stage0_inner_select: int
+    n_stage0_inner_eval: int
+    n_stage1_mc: int
+    ordered_task_manifest_sha256: str
+    harness_roster_sha256: str
+    model_fingerprint_sha256: str
+    p1_matrix_sha256: Optional[str]
+    outcome_digest_sha256: str
+    route_commit_sha256: str
+    selector_seed_stage0: int
+    selector_seed_stage1: Optional[int]
+    audit_seed: Optional[int]
+    audit_seed_source: str  # "os_urandom" | "paired_provider" | "not_applicable"
+    winner: int
+    winner_cohort_tgc: Optional[float]  # Withheld (None) on blinded protected runs
+    oracle_correct_vs_cohort_winner: Optional[bool]  # Withheld (None) on blinded protected runs
+    paid_cells: int
+    paid_tasks: int
+    paid_waves: int
+    max_executed_batch: int
+    early_certificate: bool
+    used_completion: bool
+    globally_determined: bool
+    determined_among_survivors: bool
+    used_statistical_elimination: bool
+    predicted_post_p1_residency: Optional[float]
+    # Strictly separated timing provenance (NEVER mixing simulated ms with host CPU ms!)
+    timing_provenance: str  # "simulated_model" | "measured_wall"
+    backend_revision: str
+    stage0_wall_ms: float
+    stage1_wall_ms: float
+    p1_reported_ms: float
+    execution_reported_ms: float
+    controller_wall_ms: float  # True outer monotonic bracket covering full policy execution
+    reference_eval_wall_ms: Optional[float]  # Measured separately AFTER policy completion if evaluated
+    total_critical_path_ms: float  # Single-domain primary endpoint: controller_wall_ms (measured) or p1+exec (simulated)
+    pre_p1_cache: CacheResidencySnapshot
+    post_p1_cache: Optional[CacheResidencySnapshot]
+    post_exec_cache: CacheResidencySnapshot
+
+    def __post_init__(self) -> None:
+        if type(self) is not SealedCohortRecord:
+            raise TypeError("SealedCohortRecord subclasses are not permitted.")
+        if type(self.cohort_id) is not str or not _OPAQUE_COHORT_RE.match(self.cohort_id):
+            raise ValueError(f"Invalid opaque cohort_id {self.cohort_id!r}.")
+        if type(self.split) is not str or not self.split:
+            raise ValueError("split must be non-empty strict str.")
+        if type(self.is_protected_test) is not bool:
+            raise ValueError("is_protected_test must be strict bool.")
+        expected_prot = self.split in PROTECTED_SPLITS
+        if self.is_protected_test != expected_prot:
+            raise ValueError(
+                f"is_protected_test={self.is_protected_test} conflicts with split={self.split!r} "
+                f"(expected {expected_prot})."
+            )
+        if self.regime not in VALID_REGIMES:
+            raise ValueError(f"Invalid regime {self.regime!r}.")
+        if self.regime_b_manifest_sha256 is not None and (
+            type(self.regime_b_manifest_sha256) is not str or not _SHA256_RE.match(self.regime_b_manifest_sha256)
+        ):
+            raise ValueError("regime_b_manifest_sha256 must be None or 64-hex sha256 str.")
+        if self.policy_arm not in VALID_POLICY_ARMS:
+            raise ValueError(f"Invalid policy_arm {self.policy_arm!r}.")
+        for sname in (
+            "stage0_action", "final_action", "delta_rational", "eta_rational",
+            "model_fingerprint_sha256", "backend_revision",
+        ):
+            v = getattr(self, sname)
+            if type(v) is not str or not v:
+                raise ValueError(f"{sname} must be non-empty strict str.")
+        for hname in (
+            "ordered_task_manifest_sha256",
+            "harness_roster_sha256",
+            "outcome_digest_sha256",
+            "route_commit_sha256",
+        ):
+            hv = getattr(self, hname)
+            if type(hv) is not str or not _SHA256_RE.match(hv):
+                raise ValueError(f"{hname} must be a strict 64-hex SHA-256 digest.")
+        if self.p1_matrix_sha256 is not None and (
+            type(self.p1_matrix_sha256) is not str or not _SHA256_RE.match(self.p1_matrix_sha256)
+        ):
+            raise ValueError("p1_matrix_sha256 must be None or a strict 64-hex SHA-256 digest.")
+        if self.audit_seed_source not in VALID_AUDIT_SEED_SOURCES:
+            raise ValueError(f"Invalid audit_seed_source {self.audit_seed_source!r}.")
+        if self.timing_provenance not in VALID_TIMING_PROVENANCE:
+            raise ValueError(f"Invalid timing_provenance {self.timing_provenance!r}.")
+        for iname in (
+            "n_tasks", "n_families", "n_candidates", "b_cells",
+            "n_stage0_outer", "n_stage0_inner_select", "n_stage0_inner_eval", "n_stage1_mc",
+            "paid_cells", "paid_tasks", "paid_waves", "max_executed_batch",
+        ):
+            v = getattr(self, iname)
+            if not _is_strict_int(v) or v < 0:
+                raise ValueError(f"{iname} must be nonnegative strict int, got {v!r}.")
+        if type(self.tie_ranks) is not tuple or len(self.tie_ranks) != self.n_candidates or set(self.tie_ranks) != set(range(self.n_candidates)) or any(not _is_strict_int(x) for x in self.tie_ranks):
+            raise ValueError("tie_ranks must be a tuple permutation of 0..n_candidates-1.")
+        if not _is_strict_int(self.winner) or not (0 <= self.winner < self.n_candidates):
+            raise ValueError(f"winner {self.winner!r} out of range 0..{self.n_candidates - 1}.")
+        if not _is_strict_int(self.selector_seed_stage0):
+            raise ValueError("selector_seed_stage0 must be strict int.")
+        if self.selector_seed_stage1 is not None and not _is_strict_int(self.selector_seed_stage1):
+            raise ValueError("selector_seed_stage1 must be None or strict int.")
+        if self.audit_seed is not None and (not _is_strict_int(self.audit_seed) or self.audit_seed < 0):
+            raise ValueError("audit_seed must be None or nonnegative strict int.")
+        if self.winner_cohort_tgc is not None:
+            _validate_unit_float(self.winner_cohort_tgc, "winner_cohort_tgc")
+        if self.oracle_correct_vs_cohort_winner is not None and type(self.oracle_correct_vs_cohort_winner) is not bool:
+            raise ValueError("oracle_correct_vs_cohort_winner must be None or strict bool.")
+        for bname in (
+            "use_family_blocks",
+            "early_certificate",
+            "used_completion",
+            "globally_determined",
+            "determined_among_survivors",
+            "used_statistical_elimination",
+        ):
+            if type(getattr(self, bname)) is not bool:
+                raise ValueError(f"{bname} must be strict bool.")
+        if self.predicted_post_p1_residency is not None:
+            f_pred = _validate_unit_float(self.predicted_post_p1_residency, "predicted_post_p1_residency")
+            object.__setattr__(self, "predicted_post_p1_residency", float(f_pred))
+        for fname in (
+            "stage0_wall_ms", "stage1_wall_ms", "p1_reported_ms",
+            "execution_reported_ms", "controller_wall_ms", "total_critical_path_ms",
+        ):
+            _validate_finite_nonneg(getattr(self, fname), fname)
+        if self.reference_eval_wall_ms is not None:
+            _validate_finite_nonneg(self.reference_eval_wall_ms, "reference_eval_wall_ms")
+        if type(self.pre_p1_cache) is not CacheResidencySnapshot or self.pre_p1_cache.phase != "pre_p1":
+            raise ValueError("pre_p1_cache must be exact CacheResidencySnapshot(phase='pre_p1').")
+        if self.post_p1_cache is not None and (
+            type(self.post_p1_cache) is not CacheResidencySnapshot or self.post_p1_cache.phase != "post_p1"
+        ):
+            raise ValueError("post_p1_cache must be None or exact CacheResidencySnapshot(phase='post_p1').")
+        if type(self.post_exec_cache) is not CacheResidencySnapshot or self.post_exec_cache.phase != "post_exec":
+            raise ValueError("post_exec_cache must be exact CacheResidencySnapshot(phase='post_exec').")
+
+
+class CohortExecutionBackend:
+    """
+    Abstract cohort execution backend with explicit regime capability, timing provenance,
+    per-run reset hook, authenticated full-cohort receipt, and public residency treatment interface.
+    """
+    supported_regimes: FrozenSet[str] = frozenset()
+    timing_provenance: str = "measured_wall"
+    backend_revision: str = "unspecified"
+    cache_counter_scope: str = "per_cohort"
+
+    def begin_cohort_run(self, cohort_id: str, tasks: Tuple[TaskDescriptor, ...]) -> None:
+        """Reset per-run private DB / batch telemetry while preserving persistent KV cache state."""
+        return None
+
+    def observe_cache(self, phase: str) -> CacheResidencySnapshot:
+        raise NotImplementedError
+
+    def run_p1_proxy(
+        self, tasks: Tuple[TaskDescriptor, ...]
+    ) -> Tuple[Tuple[Tuple[int, ...], ...], float, CacheResidencySnapshot]:
+        raise NotImplementedError
+
+    def execute_cell_batch(
+        self, tasks: Tuple[TaskDescriptor, ...], batch: List[Tuple[int, int]]
+    ) -> Tuple[Dict[Tuple[int, int], int], float]:
+        raise NotImplementedError
+
+    def run_full_forked_cohort(
+        self,
+        tasks: Tuple[TaskDescriptor, ...],
+        tie_ranks: Tuple[int, ...],
+        b_cells: int,
+    ) -> FullExecutionReceipt:
+        raise NotImplementedError
+
+    def aggregate_winner_tgc_and_exact_match(
+        self, tasks: Tuple[TaskDescriptor, ...], tie_ranks: Tuple[int, ...], winner: int
+    ) -> Tuple[float, bool]:
+        raise NotImplementedError
+
+    def apply_residency_treatment(
+        self, target_residency: float, lock_post_p1_residency: bool = True
+    ) -> Tuple[CacheResidencySnapshot, Any]:
+        """Public interface to configure controlled KV residency; returns `(snapshot, restore_token)`."""
+        raise BackendCapabilityError(
+            f"{type(self).__name__} does not support controlled same-matrix residency interventions."
+        )
+
+    def restore_residency_state(self, restore_token: Any) -> None:
+        """Restore backend residency settings from the token returned by `apply_residency_treatment`."""
+        raise BackendCapabilityError(
+            f"{type(self).__name__} does not support controlled same-matrix residency interventions."
+        )
+
+    def oracle_matrix_commitment_sha256(self, tasks: Tuple[TaskDescriptor, ...]) -> Optional[str]:
+        """
+        Optional independent cryptographic digest of the full underlying N x M oracle matrix.
+        When provided by a Regime-A backend, allows `run_same_matrix_residency_intervention` to verify
+        full-matrix invariance even on unqueried lazy-audit cells; if None, lazy interventions are
+        explicitly scoped as `observed_path_only`.
+        """
+        return None
+
+
+class SimulatedServingBackend(CohortExecutionBackend):
+    """
+    Deterministic zero-GPU cohort backend for end-to-end sealed-runner & residency-control testing.
+    - Declares `timing_provenance = "simulated_model"` and `supported_regimes = {"A_same_oracle_deterministic"}`
+      by default (refusing Regime B unless explicitly opted into simulated Regime-B testing).
+    - Separates persistent KV cache residency from per-run private DB open tracking (`begin_cohort_run`).
+    - Implements public `apply_residency_treatment` / `restore_residency_state` (zero private mutation!).
+    """
+
+    def __init__(
+        self,
+        cheap_matrix: Sequence[Sequence[int]],
+        full_matrix: Sequence[Sequence[int]],
+        cost_model: Any,
+        initial_residency: float = 0.0,
+        post_p1_residency: float = 0.0,
+        allow_simulated_regime_b: bool = False,
+        backend_revision: str = "sim_serving_v2",
+    ) -> None:
+        self._cheap = _materialize_binary_matrix(cheap_matrix, "cheap_matrix")
+        self._N = len(self._cheap)
+        self._M = len(self._cheap[0])
+        self._full = _materialize_binary_matrix(full_matrix, "full_matrix", expected_N=self._N, expected_M=self._M)
+        self._cost = cost_model
+        self._residency = _validate_unit_float(initial_residency, "initial_residency")
+        self._post_p1_res = _validate_unit_float(post_p1_residency, "post_p1_residency")
+        self._opened_tasks: set[int] = set()
+        self.logged_batches: List[Tuple[Tuple[int, int], ...]] = []
+        self._global_hits = 0
+        self._task_hits = 0
+        self._task_misses = 0
+        self.timing_provenance = "simulated_model"
+        self.backend_revision = str(backend_revision)
+        self.cache_counter_scope = "per_cohort"
+        if allow_simulated_regime_b:
+            self.supported_regimes = frozenset({"A_same_oracle_deterministic", "B_deployment_normal"})
+        else:
+            self.supported_regimes = frozenset({"A_same_oracle_deterministic"})
+
+    def begin_cohort_run(self, cohort_id: str, tasks: Tuple[TaskDescriptor, ...]) -> None:
+        """Reset per-run private DB open tracking & per-cohort counters while preserving KV residency."""
+        self._opened_tasks.clear()
+        self.logged_batches.clear()
+        self._global_hits = 0
+        self._task_hits = 0
+        self._task_misses = 0
+
+    def apply_residency_treatment(
+        self, target_residency: float, lock_post_p1_residency: bool = True
+    ) -> Tuple[CacheResidencySnapshot, Any]:
+        target = _validate_unit_float(target_residency, "target_residency")
+        token = (self._residency, self._post_p1_res)
+        self._residency = target
+        if lock_post_p1_residency:
+            self._post_p1_res = target
+        self._opened_tasks.clear()
+        self.logged_batches.clear()
+        self._global_hits = 0
+        self._task_hits = 0
+        self._task_misses = 0
+        return self.observe_cache("pre_p1"), token
+
+    def restore_residency_state(self, restore_token: Any) -> None:
+        if not isinstance(restore_token, tuple) or len(restore_token) != 2:
+            raise ValueError("Invalid restore_token.")
+        self._residency, self._post_p1_res = restore_token
+        self._opened_tasks.clear()
+        self.logged_batches.clear()
+
+    def observe_cache(self, phase: str) -> CacheResidencySnapshot:
+        return CacheResidencySnapshot(
+            phase=phase,
+            estimated_task_residency=self._residency,
+            global_prefix_hit_tokens=self._global_hits,
+            task_specific_hit_tokens=self._task_hits,
+            task_specific_miss_tokens=self._task_misses,
+            cache_counter_scope=self.cache_counter_scope,
+        )
+
+    def run_p1_proxy(
+        self, tasks: Tuple[TaskDescriptor, ...]
+    ) -> Tuple[Tuple[Tuple[int, ...], ...], float, CacheResidencySnapshot]:
+        if len(tasks) != self._N:
+            raise ValueError(f"Task count {len(tasks)} != backend N={self._N}.")
+        p1_ms = float(self._N * self._cost.p1_proxy_ms_per_task)
+        self._global_hits += self._N * 2800
+        self._task_misses += self._N * 500
+        self._residency = self._post_p1_res
+        return self._cheap, p1_ms, self.observe_cache("post_p1")
+
+    def execute_cell_batch(
+        self, tasks: Tuple[TaskDescriptor, ...], batch: List[Tuple[int, int]]
+    ) -> Tuple[Dict[Tuple[int, int], int], float]:
+        if len(tasks) != self._N:
+            raise ValueError(f"Task count {len(tasks)} != backend N={self._N}.")
+        self.logged_batches.append(tuple(batch))
+        out: Dict[Tuple[int, int], int] = {}
+        new_tasks = 0
+        for (i, c) in batch:
+            out[(i, c)] = self._full[i][c]
+            self._global_hits += 2800
+            if i not in self._opened_tasks:
+                self._opened_tasks.add(i)
+                new_tasks += 1
+                self._task_hits += int(round(500 * self._residency))
+                self._task_misses += int(round(500 * (1.0 - self._residency)))
+            else:
+                self._task_hits += 500
+        wave_ms = self._cost.predict_wave_sequence_wall_ms([len(batch)], paid_tasks=new_tasks, cache_residency=self._residency)
+        return out, wave_ms
+
+    def run_full_forked_cohort(
+        self,
+        tasks: Tuple[TaskDescriptor, ...],
+        tie_ranks: Tuple[int, ...],
+        b_cells: int,
+    ) -> FullExecutionReceipt:
+        if len(tasks) != self._N:
+            raise ValueError(f"Task count {len(tasks)} != backend N={self._N}.")
+        wave_sizes = full_cohort_wave_sizes(self._N, self._M, b_cells)
+        tots = [sum(self._full[i][c] for i in range(self._N)) for c in range(self._M)]
+        w = exact_winner(tots, tie_ranks)
+        wall_ms = self._cost.predict_full_forked_wall_ms(self._N, self._M, b_cells, self._residency)
+        self._global_hits += self._N * self._M * 2800
+        self._task_hits += int(round(self._N * 500 * self._residency))
+        self._task_misses += int(round(self._N * 500 * (1.0 - self._residency)))
+        return FullExecutionReceipt(
+            winner=w,
+            wave_sizes=wave_sizes,
+            paid_tasks=self._N,
+            reported_elapsed_ms=wall_ms,
+            post_exec_cache=self.observe_cache("post_exec"),
+            outcome_digest_sha256=_hash_binary_matrix(self._full),
+            full_census_verified=True,
+        )
+
+    def aggregate_winner_tgc_and_exact_match(
+        self, tasks: Tuple[TaskDescriptor, ...], tie_ranks: Tuple[int, ...], winner: int
+    ) -> Tuple[float, bool]:
+        if len(tasks) != self._N:
+            raise ValueError(f"Task count {len(tasks)} != backend N={self._N}.")
+        tots = [sum(self._full[i][c] for i in range(self._N)) for c in range(self._M)]
+        true_w = exact_winner(tots, tie_ranks)
+        return tots[winner] / self._N, (winner == true_w)
+
+    def oracle_matrix_commitment_sha256(self, tasks: Tuple[TaskDescriptor, ...]) -> Optional[str]:
+        if len(tasks) != self._N:
+            raise ValueError(f"Task count {len(tasks)} != backend N={self._N}.")
+        return _hash_binary_matrix(self._full)
+
+
+def _compute_route_commit_hash(manifest_dict: Mapping[str, Any]) -> str:
+    payload = json.dumps(dict(manifest_dict), sort_keys=True, allow_nan=False)
+    return hashlib.sha256(payload.encode("utf-8")).hexdigest()
+
+
+def _build_committed_route(
+    *,
+    cohort_id: str,
+    split: str,
+    ordered_task_manifest_sha256: str,
+    harness_roster_sha256: str,
+    n_tasks: int,
+    n_candidates: int,
+    tie_ranks: Tuple[int, ...],
+    regime: str,
+    regime_b_manifest_sha256: Optional[str],
+    policy_arm: str,
+    delta_fr: Fr,
+    eta_fr: Fr,
+    b_cells: int,
+    use_family_blocks: bool,
+    n_stage0_outer: int,
+    n_stage0_inner_select: int,
+    n_stage0_inner_eval: int,
+    n_stage1_mc: int,
+    predicted_post_p1_residency: Optional[float],
+    pre_p1_residency: float,
+    post_p1_residency: Optional[float],
+    p1_matrix_sha256: Optional[str],
+    stage0_action: str,
+    final_action: str,
+    selector_seed_stage0: int,
+    selector_seed_stage1: Optional[int],
+    model_fingerprint_sha256: str,
+    backend_revision: str,
+    timing_provenance: str,
+) -> CommittedRouteRecord:
+    manifest_version = "gateaudit_route_manifest_v2"
+    delta_str = f"{delta_fr.numerator}/{delta_fr.denominator}"
+    eta_str = f"{eta_fr.numerator}/{eta_fr.denominator}"
+    pred_f = float(predicted_post_p1_residency) if predicted_post_p1_residency is not None else None
+    pre_f = float(pre_p1_residency)
+    post_f = float(post_p1_residency) if post_p1_residency is not None else None
+    manifest = {
+        "manifest_version": manifest_version,
+        "cohort_id": cohort_id,
+        "split": split,
+        "ordered_task_manifest_sha256": ordered_task_manifest_sha256,
+        "harness_roster_sha256": harness_roster_sha256,
+        "n_tasks": n_tasks,
+        "n_candidates": n_candidates,
+        "tie_ranks": list(tie_ranks),
+        "regime": regime,
+        "regime_b_manifest_sha256": regime_b_manifest_sha256,
+        "policy_arm": policy_arm,
+        "delta_rational": delta_str,
+        "eta_rational": eta_str,
+        "b_cells": b_cells,
+        "use_family_blocks": use_family_blocks,
+        "n_stage0_outer": n_stage0_outer,
+        "n_stage0_inner_select": n_stage0_inner_select,
+        "n_stage0_inner_eval": n_stage0_inner_eval,
+        "n_stage1_mc": n_stage1_mc,
+        "predicted_post_p1_residency": pred_f,
+        "pre_p1_residency": pre_f,
+        "post_p1_residency": post_f,
+        "p1_matrix_sha256": p1_matrix_sha256,
+        "stage0_action": stage0_action,
+        "final_action": final_action,
+        "selector_seed_stage0": selector_seed_stage0,
+        "selector_seed_stage1": selector_seed_stage1,
+        "model_fingerprint_sha256": model_fingerprint_sha256,
+        "backend_revision": backend_revision,
+        "timing_provenance": timing_provenance,
+    }
+    commit_hash = _compute_route_commit_hash(manifest)
+    return CommittedRouteRecord(
+        manifest_version=manifest_version,
+        cohort_id=cohort_id,
+        split=split,
+        ordered_task_manifest_sha256=ordered_task_manifest_sha256,
+        harness_roster_sha256=harness_roster_sha256,
+        n_tasks=n_tasks,
+        n_candidates=n_candidates,
+        tie_ranks=tie_ranks,
+        regime=regime,
+        regime_b_manifest_sha256=regime_b_manifest_sha256,
+        policy_arm=policy_arm,
+        delta_rational=delta_str,
+        eta_rational=eta_str,
+        b_cells=b_cells,
+        use_family_blocks=use_family_blocks,
+        n_stage0_outer=n_stage0_outer,
+        n_stage0_inner_select=n_stage0_inner_select,
+        n_stage0_inner_eval=n_stage0_inner_eval,
+        n_stage1_mc=n_stage1_mc,
+        predicted_post_p1_residency=pred_f,
+        pre_p1_residency=pre_f,
+        post_p1_residency=post_f,
+        p1_matrix_sha256=p1_matrix_sha256,
+        stage0_action=stage0_action,
+        final_action=final_action,
+        selector_seed_stage0=selector_seed_stage0,
+        selector_seed_stage1=selector_seed_stage1,
+        model_fingerprint_sha256=model_fingerprint_sha256,
+        backend_revision=backend_revision,
+        timing_provenance=timing_provenance,
+        route_commit_sha256=commit_hash,
+    )
+
+
+def verify_serialized_record_route_commit(raw: Mapping[str, Any]) -> bool:
+    """Verify `route_commit_sha256` directly on a JSON-deserialized sealed ledger dict."""
+    pre_snap = raw.get("pre_p1_cache")
+    if not isinstance(pre_snap, Mapping):
+        return False
+    post_snap = raw.get("post_p1_cache")
+    if post_snap is not None and not isinstance(post_snap, Mapping):
+        return False
+    pred_raw = raw.get("predicted_post_p1_residency")
+    manifest = {
+        "manifest_version": "gateaudit_route_manifest_v2",
+        "cohort_id": raw["cohort_id"],
+        "split": raw["split"],
+        "ordered_task_manifest_sha256": raw["ordered_task_manifest_sha256"],
+        "harness_roster_sha256": raw["harness_roster_sha256"],
+        "n_tasks": raw["n_tasks"],
+        "n_candidates": raw["n_candidates"],
+        "tie_ranks": list(raw["tie_ranks"]),
+        "regime": raw["regime"],
+        "regime_b_manifest_sha256": raw["regime_b_manifest_sha256"],
+        "policy_arm": raw["policy_arm"],
+        "delta_rational": raw["delta_rational"],
+        "eta_rational": raw["eta_rational"],
+        "b_cells": raw["b_cells"],
+        "use_family_blocks": raw["use_family_blocks"],
+        "n_stage0_outer": raw["n_stage0_outer"],
+        "n_stage0_inner_select": raw["n_stage0_inner_select"],
+        "n_stage0_inner_eval": raw["n_stage0_inner_eval"],
+        "n_stage1_mc": raw["n_stage1_mc"],
+        "predicted_post_p1_residency": float(pred_raw) if pred_raw is not None else None,
+        "pre_p1_residency": float(pre_snap["estimated_task_residency"]),
+        "post_p1_residency": float(post_snap["estimated_task_residency"]) if post_snap is not None else None,
+        "p1_matrix_sha256": raw["p1_matrix_sha256"],
+        "stage0_action": raw["stage0_action"],
+        "final_action": raw["final_action"],
+        "selector_seed_stage0": raw["selector_seed_stage0"],
+        "selector_seed_stage1": raw["selector_seed_stage1"],
+        "model_fingerprint_sha256": raw["model_fingerprint_sha256"],
+        "backend_revision": raw["backend_revision"],
+        "timing_provenance": raw["timing_provenance"],
+    }
+    return _compute_route_commit_hash(manifest) == raw["route_commit_sha256"]
+
+
+def verify_record_route_commit(rec: SealedCohortRecord) -> bool:
+    """Independently recompute and verify `rec.route_commit_sha256` solely from exported record fields."""
+    if type(rec) is not SealedCohortRecord:
+        raise TypeError(f"Expected exact SealedCohortRecord, got {type(rec).__name__}.")
+    return verify_serialized_record_route_commit(_serialize_sealed_record_allowlist(rec))
+
+
+def _run_sealed_cohort_policy_internal(
+    *,
+    cohort_id: str,
+    tasks: Sequence[TaskDescriptor],
+    M: int,
+    tie_ranks: Sequence[int],
+    regime: str,
+    policy_arm: str,
+    backend: CohortExecutionBackend,
+    model: Optional[ProspectiveSelectorModel] = None,
+    regime_b_config: Optional[RegimeBConfig] = None,
+    harness_roster_sha256: str = "",
+    delta: Any = Fr(1, 20),
+    b_cells: int = 16,
+    eta: Any = Fr(17, 20),
+    selector_seed_stage0: int = 9001,
+    selector_seed_stage1: int = 9002,
+    audit_seed_provider: Optional[Callable[[CommittedRouteRecord], int]] = None,
+    pre_audit_journal_callback: Optional[Callable[[CommittedRouteRecord], None]] = None,
+    export_trajectories: bool = False,
+    blind_release_mode: bool = True,
+    evaluate_reference: bool = False,
+    release_authorization: Optional[Phase2ReleaseAuthorization] = None,
+    n_stage0_outer: int = 12,
+    n_stage0_inner_select: Optional[int] = None,
+    n_stage0_inner_eval: int = 4,
+    n_stage1_mc: int = 16,
+    use_family_blocks: bool = True,
+) -> Tuple[SealedCohortRecord, Tuple[Tuple[Tuple[Tuple[int, int], int], ...], ...]]:
+    # --- 0. STRICT PREFLIGHT VALIDATION BEFORE SPENDING ANY COMPUTE! ---
+    if regime not in VALID_REGIMES:
+        raise ValueError(f"Unknown regime {regime!r}; expected one of {sorted(VALID_REGIMES)}.")
+    if policy_arm not in VALID_POLICY_ARMS:
+        raise ValueError(f"Unknown policy_arm {policy_arm!r}.")
+    if not isinstance(backend, CohortExecutionBackend):
+        raise ValueError(f"backend must be a CohortExecutionBackend, got {type(backend).__name__}.")
+    if regime not in backend.supported_regimes:
+        raise BackendCapabilityError(
+            f"Backend {type(backend).__name__} does not support regime {regime!r} "
+            f"(supported={sorted(backend.supported_regimes)})."
+        )
+    # Freeze backend metadata ONCE in preflight so mid-run mutations cannot corrupt route verification!
+    snap_timing_prov = backend.timing_provenance
+    snap_backend_rev = backend.backend_revision
+    if snap_timing_prov not in VALID_TIMING_PROVENANCE:
+        raise ValueError(f"Invalid backend.timing_provenance {snap_timing_prov!r}.")
+    if type(snap_backend_rev) is not str or not snap_backend_rev:
+        raise ValueError("backend.backend_revision must be non-empty strict str.")
+    if type(harness_roster_sha256) is not str or not _SHA256_RE.match(harness_roster_sha256):
+        raise ValueError(
+            "harness_roster_sha256 must be a real 64-hex SHA-256 commitment "
+            "(compute via compute_harness_roster_sha256); placeholder strings are rejected."
+        )
+    regime_b_manifest_hash: Optional[str] = None
+    if regime == "B_deployment_normal":
+        if not isinstance(regime_b_config, RegimeBConfig):
+            raise ValueError("Regime 'B_deployment_normal' requires an explicit RegimeBConfig.")
+        regime_b_manifest_hash = hashlib.sha256(
+            json.dumps(
+                {
+                    "utility_noninferiority_margin": regime_b_config.utility_noninferiority_margin,
+                    "min_repetitions_per_cohort": regime_b_config.min_repetitions_per_cohort,
+                    "serving_engine_manifest_sha256": regime_b_config.serving_engine_manifest_sha256,
+                },
+                sort_keys=True,
+                allow_nan=False,
+            ).encode("utf-8")
+        ).hexdigest()
+
+    for bname, bval in (
+        ("export_trajectories", export_trajectories),
+        ("blind_release_mode", blind_release_mode),
+        ("evaluate_reference", evaluate_reference),
+        ("use_family_blocks", use_family_blocks),
+    ):
+        if type(bval) is not bool:
+            raise ValueError(f"{bname} must be strict bool.")
+
+    task_snap = _validate_task_descriptors(tasks, require_complete_families=True)
+    clean_cohort_id = _validate_cohort_alias(cohort_id, task_snap)
+    split_name = task_snap[0].split
+    if split_name == "test_challenge":
+        raise ProtectedSplitComplianceError(
+            "Split 'test_challenge' (417 tasks) is explicitly DEFERRED in docs/paper_spec_decaudit.md."
+        )
+    is_protected = split_name in PROTECTED_SPLITS
+
+    if is_protected and export_trajectories:
+        raise ProtectedSplitComplianceError(
+            f"Refusing export_trajectories=True on protected AppWorld split {split_name!r} "
+            f"(AppWorld maintainer rules prohibit releasing/inspecting plaintext test trajectories)."
+        )
+    if is_protected and evaluate_reference:
+        if blind_release_mode:
+            raise ProtectedSplitComplianceError(
+                f"Refusing immediate per-cohort reference evaluation on protected split {split_name!r} "
+                f"while blind_release_mode=True (withhold test feedback until final frozen aggregation)."
+            )
+        if type(release_authorization) is not Phase2ReleaseAuthorization or release_authorization.approved_split != split_name:
+            raise ProtectedSplitComplianceError(
+                f"Refusing reference evaluation on protected split {split_name!r} without a verified "
+                f"Phase2ReleaseAuthorization (a bare blind_release_mode=False flag is insufficient)."
+            )
+
+    if not _is_strict_int(M) or M < 2:
+        raise ValueError(f"M must be strict int >= 2, got {M!r}.")
+    if isinstance(tie_ranks, (str, bytes)):
+        raise ValueError("tie_ranks must be a sequence of strict ints.")
+    tr_snap = tuple(tie_ranks)
+    if len(tr_snap) != M or any(not _is_strict_int(x) for x in tr_snap) or set(tr_snap) != set(range(M)):
+        raise ValueError(f"tie_ranks must be strict permutation of 0..{M-1}.")
+
+    d_fr = _to_strict_unit_fraction(delta, "delta")
+    e_fr = _to_strict_unit_fraction(eta, "eta")
+    row_needs_M = policy_arm in ("prospective", "fixed_lazy_row", "fixed_row_poll")
+    min_b = M if row_needs_M else 1
+    if not _is_strict_int(b_cells) or b_cells < min_b:
+        raise ValueError(f"b_cells must be strict int >= {min_b} for policy_arm={policy_arm!r}, got {b_cells!r}.")
+    if not _is_strict_int(selector_seed_stage0) or not _is_strict_int(selector_seed_stage1):
+        raise ValueError("selector_seed_stage0 and selector_seed_stage1 must be strict ints.")
+    if not _is_strict_int(n_stage1_mc) or n_stage1_mc < 1:
+        raise ValueError(f"n_stage1_mc must be positive strict int, got {n_stage1_mc!r}.")
+    eff_inner_select = n_stage1_mc if n_stage0_inner_select is None else n_stage0_inner_select
+    for nm, val in (
+        ("n_stage0_outer", n_stage0_outer),
+        ("n_stage0_inner_select", eff_inner_select),
+        ("n_stage0_inner_eval", n_stage0_inner_eval),
+    ):
+        if not _is_strict_int(val) or val < 1:
+            raise ValueError(f"{nm} must be positive strict int, got {val!r}.")
+    if audit_seed_provider is not None and not callable(audit_seed_provider):
+        raise ValueError("audit_seed_provider must be callable or None.")
+    if pre_audit_journal_callback is not None and not callable(pre_audit_journal_callback):
+        raise ValueError("pre_audit_journal_callback must be callable or None.")
+
+    if model is not None:
+        if not isinstance(model, ProspectiveSelectorModel):
+            raise ValueError(f"model must be ProspectiveSelectorModel or None, got {type(model).__name__}.")
+        if model.transition_model.M != M:
+            raise ValueError(f"Model M={model.transition_model.M} != requested M={M}.")
+    elif policy_arm == "prospective":
+        raise ValueError("policy_arm='prospective' requires a frozen ProspectiveSelectorModel.")
+
+    N = len(task_snap)
+    fids = tuple(t.family_id for t in task_snap)
+    n_fams = len(set(fids))
+    task_manifest_hash = _hash_task_manifest(task_snap)
+
+    # --- 1. OUTER MONOTONIC WALL-CLOCK BRACKET STARTS HERE ---
+    t_policy_start = time.perf_counter()
+    backend.begin_cohort_run(clean_cohort_id, task_snap)
+
+    pre_cache = backend.observe_cache("pre_p1")
+    if type(pre_cache) is not CacheResidencySnapshot or pre_cache.phase != "pre_p1":
+        raise ValueError("backend.observe_cache('pre_p1') must return CacheResidencySnapshot(phase='pre_p1').")
+
+    post_p1_cache: Optional[CacheResidencySnapshot] = None
+    stage0_wall_ms = 0.0
+    stage1_wall_ms = 0.0
+    p1_reported_ms = 0.0
+    exec_reported_ms = 0.0
+    cheap_mat: Optional[Tuple[Tuple[int, ...], ...]] = None
+    p1_matrix_hash: Optional[str] = None
+    predicted_post_p1_res: Optional[float] = None
+
+    stage0_action = "bypassed"
+    final_action = policy_arm
+    s0_seed = selector_seed_stage0
+    s1_seed: Optional[int] = None
+    model_fp = model.model_fingerprint_sha256 if model is not None else "fixed_arm_no_model"
+
+    def _acquire_and_validate_p1() -> Tuple[Tuple[Tuple[int, ...], ...], float, CacheResidencySnapshot, str]:
+        raw_cheap, rep_ms, p1_cache = backend.run_p1_proxy(task_snap)
+        # Immediately validate & materialize exact (N, M) binary matrix BEFORE Stage 1 or audit!
+        ch_mat = _materialize_binary_matrix(raw_cheap, "p1_cheap", expected_N=N, expected_M=M)
+        rep_ms_f = _validate_finite_nonneg(rep_ms, "p1_reported_ms")
+        if type(p1_cache) is not CacheResidencySnapshot or p1_cache.phase != "post_p1":
+            raise ValueError("backend.run_p1_proxy must return CacheResidencySnapshot(phase='post_p1').")
+        return ch_mat, rep_ms_f, p1_cache, _hash_binary_matrix(ch_mat)
+
+    if policy_arm == "prospective":
+        assert model is not None
+        predicted_post_p1_res = model.cost_model.expected_post_p1_residency
+        d0: Stage0Decision = select_stage0_pre_proxy(
+            N=N,
+            M=M,
+            tie_ranks=tr_snap,
+            model=model,
+            initial_residency=pre_cache.estimated_task_residency,
+            expected_post_p1_residency=predicted_post_p1_res,
+            delta=d_fr,
+            b_cells=b_cells,
+            eta=e_fr,
+            n_outer_mc=n_stage0_outer,
+            n_inner_select=eff_inner_select,
+            n_inner_eval=n_stage0_inner_eval,
+            selector_seed=selector_seed_stage0,
+            use_family_blocks=use_family_blocks,
+        )
+        stage0_wall_ms = d0.selector_elapsed_ms
+        stage0_action = d0.action
+        if d0.action == "full_forked_no_proxy":
+            final_action = "full_forked_no_proxy"
+        else:
+            cheap_mat, p1_reported_ms, post_p1_cache, p1_matrix_hash = _acquire_and_validate_p1()
+            s1_seed = selector_seed_stage1
+            d1: Stage1Decision = select_stage1_post_proxy(
+                cheap=cheap_mat,
+                tie_ranks=tr_snap,
+                model=model,
+                post_p1_residency=post_p1_cache.estimated_task_residency,
+                sunk_p1_ms=p1_reported_ms,
+                delta=d_fr,
+                b_cells=b_cells,
+                eta=e_fr,
+                n_mc=n_stage1_mc,
+                selector_seed=selector_seed_stage1,
+                family_ids=fids if use_family_blocks else None,
+            )
+            stage1_wall_ms = d1.selector_elapsed_ms
+            final_action = d1.action
+    elif policy_arm in ("fixed_lazy_row", "fixed_atomic_cell"):
+        cheap_mat, p1_reported_ms, post_p1_cache, p1_matrix_hash = _acquire_and_validate_p1()
+        final_action = "lazy_row" if policy_arm == "fixed_lazy_row" else "atomic_cell"
+    elif policy_arm == "fixed_full_no_proxy":
+        final_action = "full_forked_no_proxy"
+    elif policy_arm == "fixed_row_poll":
+        final_action = "row_poll"
+    elif policy_arm == "fixed_cell_poll":
+        final_action = "cell_poll"
+
+    # --- 2. COMMIT FULL EXECUTION MANIFEST BEFORE DRAWING AUDIT SEED ---
+    committed = _build_committed_route(
+        cohort_id=clean_cohort_id,
+        split=split_name,
+        ordered_task_manifest_sha256=task_manifest_hash,
+        harness_roster_sha256=harness_roster_sha256,
+        n_tasks=N,
+        n_candidates=M,
+        tie_ranks=tr_snap,
+        regime=regime,
+        regime_b_manifest_sha256=regime_b_manifest_hash,
+        policy_arm=policy_arm,
+        delta_fr=d_fr,
+        eta_fr=e_fr,
+        b_cells=b_cells,
+        use_family_blocks=use_family_blocks,
+        n_stage0_outer=n_stage0_outer,
+        n_stage0_inner_select=eff_inner_select,
+        n_stage0_inner_eval=n_stage0_inner_eval,
+        n_stage1_mc=n_stage1_mc,
+        predicted_post_p1_residency=predicted_post_p1_res,
+        pre_p1_residency=pre_cache.estimated_task_residency,
+        post_p1_residency=post_p1_cache.estimated_task_residency if post_p1_cache is not None else None,
+        p1_matrix_sha256=p1_matrix_hash,
+        stage0_action=stage0_action,
+        final_action=final_action,
+        selector_seed_stage0=s0_seed,
+        selector_seed_stage1=s1_seed,
+        model_fingerprint_sha256=model_fp,
+        backend_revision=snap_backend_rev,
+        timing_provenance=snap_timing_prov,
+    )
+    if pre_audit_journal_callback is not None:
+        pre_audit_journal_callback(committed)
+
+    audit_seed: Optional[int] = None
+    audit_seed_source = "not_applicable"
+    if final_action not in ("full_forked_no_proxy", "complete_full"):
+        if audit_seed_provider is not None:
+            raw_seed = audit_seed_provider(committed)
+            if not _is_strict_int(raw_seed) or raw_seed < 0:
+                raise ValueError(
+                    f"audit_seed_provider must return a nonnegative strict int (no bool/float/str coercion), got {raw_seed!r}."
+                )
+            audit_seed = raw_seed
+            audit_seed_source = "paired_provider"
+        else:
+            # Certified production mode: fresh unbiased OS entropy per PPS draw via secrets.SystemRandom()!
+            # Avoids any 32-bit PRNG seed bottleneck for arbitrarily small delta in (0, 1).
+            audit_seed = None
+            audit_seed_source = "os_system_random_per_draw"
+
+    # --- 3. EXECUTE COMMITTED POLICY ARM ---
+    ordered_batch_outcomes: List[Tuple[Tuple[Tuple[int, int], int], ...]] = []
+
+    if final_action in ("full_forked_no_proxy", "complete_full"):
+        receipt = backend.run_full_forked_cohort(task_snap, tr_snap, b_cells=b_cells)
+        if type(receipt) is not FullExecutionReceipt:
+            raise ValueError(f"run_full_forked_cohort must return FullExecutionReceipt, got {type(receipt).__name__}.")
+        if not (0 <= receipt.winner < M):
+            raise ValueError(f"FullExecutionReceipt.winner={receipt.winner} out of range 0..{M-1}.")
+        tot_cells = sum(receipt.wave_sizes)
+        max_b = max(receipt.wave_sizes)
+        if tot_cells != N * M:
+            raise ValueError(f"FullExecutionReceipt wave_sizes sum to {tot_cells} != N*M={N * M}.")
+        if max_b > b_cells:
+            raise ValueError(f"FullExecutionReceipt max wave size {max_b} exceeds committed b_cells={b_cells}.")
+        if receipt.paid_tasks != N:
+            raise ValueError(f"FullExecutionReceipt paid_tasks={receipt.paid_tasks} != N={N}.")
+        if not receipt.full_census_verified:
+            raise ValueError(
+                "FullExecutionReceipt reported full_census_verified=False; refusing to emit a scored full-census record."
+            )
+        winner = receipt.winner
+        p_cells = tot_cells
+        p_tasks = receipt.paid_tasks
+        p_waves = len(receipt.wave_sizes)
+        exec_reported_ms = receipt.reported_elapsed_ms
+        post_exec_cache = receipt.post_exec_cache
+        outcome_digest = receipt.outcome_digest_sha256
+        early_cert = False
+        used_comp = False
+        glob_det = True
+        det_among_surv = True
+        used_stat_elim = False
+    else:
+        exec_ms_acc = [0.0]
+
+        def lazy_oracle(batch: List[Tuple[int, int]]) -> Dict[Tuple[int, int], int]:
+            # Snapshot requested coordinates BEFORE dispatch so a mutating backend cannot erase wave logs!
+            req_snap = tuple(batch)
+            res_map, w_ms = backend.execute_cell_batch(task_snap, list(req_snap))
+            w_ms_f = _validate_finite_nonneg(w_ms, "batch_reported_ms")
+            exec_ms_acc[0] += w_ms_f
+            if not isinstance(res_map, Mapping):
+                raise ValueError("execute_cell_batch must return a Mapping of {(i, c): 0|1}.")
+            # Snapshot exact returned (cell, value) pairs in logical request order for invariance digest
+            snap_pairs: List[Tuple[Tuple[int, int], int]] = []
+            for coord in req_snap:
+                if coord not in res_map:
+                    raise ValueError(f"Backend omitted requested cell {coord!r}.")
+                val = res_map[coord]
+                if not _is_strict_binary(val):
+                    raise ValueError(f"Backend returned non-binary outcome {val!r} for cell {coord!r}.")
+                snap_pairs.append((coord, val))
+            ordered_batch_outcomes.append(tuple(snap_pairs))
+            return dict(res_map)
+
+        if final_action == "lazy_row":
+            assert cheap_mat is not None
+            ares: AuditResult = run_row_cpps(
+                cheap_mat, lazy_oracle, tr_snap, delta=d_fr, b_cells=b_cells, eta=e_fr, seed=audit_seed
+            )
+        elif final_action == "atomic_cell":
+            assert cheap_mat is not None
+            ares = run_atomic_cell_cpps(
+                cheap_mat, lazy_oracle, tr_snap, delta=d_fr, b_cells=b_cells, eta=e_fr, seed=audit_seed
+            )
+        elif final_action == "row_poll":
+            ares = run_full_row_polling(
+                N, M, lazy_oracle, tr_snap, delta=d_fr, b_cells=b_cells, eta=e_fr, seed=audit_seed
+            )
+        elif final_action == "cell_poll":
+            ares = run_full_cell_polling(
+                N, M, lazy_oracle, tr_snap, delta=d_fr, b_cells=b_cells, eta=e_fr, seed=audit_seed
+            )
+        else:  # pragma: no cover
+            raise ValueError(f"Unexpected final_action {final_action!r}.")
+
+        exec_reported_ms = exec_ms_acc[0]
+        post_exec_cache = backend.observe_cache("post_exec")
+        if type(post_exec_cache) is not CacheResidencySnapshot or post_exec_cache.phase != "post_exec":
+            raise ValueError("backend.observe_cache('post_exec') must return CacheResidencySnapshot(phase='post_exec').")
+        winner = ares.winner
+        p_cells = ares.paid_cells
+        p_tasks = ares.paid_tasks
+        p_waves = ares.paid_waves
+        max_b = ares.max_executed_batch
+        early_cert = ares.early_certificate
+        used_comp = ares.used_completion
+        glob_det = ares.globally_determined
+        det_among_surv = ares.determined_among_survivors
+        used_stat_elim = ares.relies_on_statistical_elimination
+        outcome_digest = _hash_revealed_outcomes(ordered_batch_outcomes)
+
+    # Outer monotonic policy wall clock ends STRICTLY BEFORE any optional reference evaluation!
+    controller_wall_ms = (time.perf_counter() - t_policy_start) * 1000.0
+
+    # --- 4. OPTIONAL SEPARATE REFERENCE EVALUATION (SEPARATELY TIMED & VALIDATED) ---
+    agg_tgc: Optional[float] = None
+    exact_match: Optional[bool] = None
+    ref_eval_wall_ms: Optional[float] = None
+    if evaluate_reference:
+        t_ref = time.perf_counter()
+        raw_tgc, raw_exact = backend.aggregate_winner_tgc_and_exact_match(task_snap, tr_snap, winner)
+        ref_eval_wall_ms = (time.perf_counter() - t_ref) * 1000.0
+        agg_tgc = _validate_unit_float(raw_tgc, "winner_cohort_tgc")
+        if type(raw_exact) is not bool:
+            raise ValueError(f"oracle_correct_vs_cohort_winner must be strict bool, got {raw_exact!r}.")
+        exact_match = raw_exact
+        if final_action in ("full_forked_no_proxy", "complete_full") and exact_match is False:
+            raise ValueError(
+                "Full-census execution receipt reported a winner contradicting the reference oracle; "
+                "refusing to emit globally_determined=True."
+            )
+
+    # Single-domain primary endpoint: never mix host CPU ms into simulated model ms!
+    if snap_timing_prov == "measured_wall":
+        total_cp_ms = controller_wall_ms
+    else:
+        total_cp_ms = p1_reported_ms + exec_reported_ms
+
+    rec = SealedCohortRecord(
+        cohort_id=clean_cohort_id,
+        split=split_name,
+        is_protected_test=is_protected,
+        regime=regime,
+        regime_b_manifest_sha256=regime_b_manifest_hash,
+        policy_arm=policy_arm,
+        stage0_action=stage0_action,
+        final_action=final_action,
+        n_tasks=N,
+        n_families=n_fams,
+        n_candidates=M,
+        tie_ranks=tr_snap,
+        delta_rational=committed.delta_rational,
+        eta_rational=committed.eta_rational,
+        b_cells=b_cells,
+        use_family_blocks=use_family_blocks,
+        n_stage0_outer=n_stage0_outer,
+        n_stage0_inner_select=eff_inner_select,
+        n_stage0_inner_eval=n_stage0_inner_eval,
+        n_stage1_mc=n_stage1_mc,
+        ordered_task_manifest_sha256=task_manifest_hash,
+        harness_roster_sha256=harness_roster_sha256,
+        model_fingerprint_sha256=model_fp,
+        p1_matrix_sha256=p1_matrix_hash,
+        outcome_digest_sha256=outcome_digest,
+        route_commit_sha256=committed.route_commit_sha256,
+        selector_seed_stage0=s0_seed,
+        selector_seed_stage1=s1_seed,
+        audit_seed=audit_seed,
+        audit_seed_source=audit_seed_source,
+        winner=winner,
+        winner_cohort_tgc=agg_tgc,
+        oracle_correct_vs_cohort_winner=exact_match,
+        paid_cells=p_cells,
+        paid_tasks=p_tasks,
+        paid_waves=p_waves,
+        max_executed_batch=max_b,
+        early_certificate=early_cert,
+        used_completion=used_comp,
+        globally_determined=glob_det,
+        determined_among_survivors=det_among_surv,
+        used_statistical_elimination=used_stat_elim,
+        predicted_post_p1_residency=predicted_post_p1_res,
+        timing_provenance=snap_timing_prov,
+        backend_revision=snap_backend_rev,
+        stage0_wall_ms=stage0_wall_ms,
+        stage1_wall_ms=stage1_wall_ms,
+        p1_reported_ms=p1_reported_ms,
+        execution_reported_ms=exec_reported_ms,
+        controller_wall_ms=controller_wall_ms,
+        reference_eval_wall_ms=ref_eval_wall_ms,
+        total_critical_path_ms=total_cp_ms,
+        pre_p1_cache=pre_cache,
+        post_p1_cache=post_p1_cache,
+        post_exec_cache=post_exec_cache,
+    )
+    if not verify_record_route_commit(rec):
+        raise RuntimeError("Internal integrity error: emitted SealedCohortRecord failed route-commit self-verification.")
+    return rec, tuple(ordered_batch_outcomes)
+
+
+def run_sealed_cohort_policy(
+    cohort_id: str,
+    tasks: Sequence[TaskDescriptor],
+    M: int,
+    tie_ranks: Sequence[int],
+    regime: str,
+    policy_arm: str,
+    backend: CohortExecutionBackend,
+    model: Optional[ProspectiveSelectorModel] = None,
+    regime_b_config: Optional[RegimeBConfig] = None,
+    harness_roster_sha256: str = "",
+    delta: Any = Fr(1, 20),
+    b_cells: int = 16,
+    eta: Any = Fr(17, 20),
+    selector_seed_stage0: int = 9001,
+    selector_seed_stage1: int = 9002,
+    audit_seed_provider: Optional[Callable[[CommittedRouteRecord], int]] = None,
+    pre_audit_journal_callback: Optional[Callable[[CommittedRouteRecord], None]] = None,
+    export_trajectories: bool = False,
+    blind_release_mode: bool = True,
+    evaluate_reference: bool = False,
+    release_authorization: Optional[Phase2ReleaseAuthorization] = None,
+    n_stage0_outer: int = 12,
+    n_stage0_inner_select: Optional[int] = None,
+    n_stage0_inner_eval: int = 4,
+    n_stage1_mc: int = 16,
+    use_family_blocks: bool = True,
+) -> SealedCohortRecord:
+    """
+    Execute one cohort under a fixed or prospective policy arm with strict AppWorld test-split
+    blinding, preflight validation, commit-before-audit manifest hashing, and single-domain timing.
+    """
+    rec, _ = _run_sealed_cohort_policy_internal(
+        cohort_id=cohort_id,
+        tasks=tasks,
+        M=M,
+        tie_ranks=tie_ranks,
+        regime=regime,
+        policy_arm=policy_arm,
+        backend=backend,
+        model=model,
+        regime_b_config=regime_b_config,
+        harness_roster_sha256=harness_roster_sha256,
+        delta=delta,
+        b_cells=b_cells,
+        eta=eta,
+        selector_seed_stage0=selector_seed_stage0,
+        selector_seed_stage1=selector_seed_stage1,
+        audit_seed_provider=audit_seed_provider,
+        pre_audit_journal_callback=pre_audit_journal_callback,
+        export_trajectories=export_trajectories,
+        blind_release_mode=blind_release_mode,
+        evaluate_reference=evaluate_reference,
+        release_authorization=release_authorization,
+        n_stage0_outer=n_stage0_outer,
+        n_stage0_inner_select=n_stage0_inner_select,
+        n_stage0_inner_eval=n_stage0_inner_eval,
+        n_stage1_mc=n_stage1_mc,
+        use_family_blocks=use_family_blocks,
+    )
+    return rec
+
+
+@dataclass(frozen=True)
+class ResidencyInterventionResult:
+    """
+    Causal same-matrix residency intervention pairing IDENTICAL cohorts, P1 outcomes,
+    ordered cell outcomes, AND all audit verdict flags across randomized warm vs. cold residency.
+    Explicitly distinguishes `invariance_scope='full_oracle_matrix'` (full census OR independent
+    oracle matrix commitment verified on both states) from `'observed_path_only'`!
+    """
+    cohort_id: str
+    policy_arm: str
+    execution_order: Tuple[str, str]
+    audit_seed: int
+    achieved_warm_residency: float
+    achieved_cold_residency: float
+    warm_record: SealedCohortRecord
+    cold_record: SealedCohortRecord
+    invariance_scope: str  # "full_oracle_matrix" | "observed_path_only"
+    oracle_matrix_commitment_sha256: Optional[str]  # verified common full-oracle digest when full_matrix_invariance_verified
+    observed_path_invariance_verified: bool
+    full_matrix_invariance_verified: bool
+    invariance_verified: bool
+    invariance_failures: Tuple[str, ...]
+    warm_to_cold_delta_ms: Optional[float]  # None whenever invariance_verified is False!
+
+
+def run_same_matrix_residency_intervention(
+    cohort_id: str,
+    tasks: Sequence[TaskDescriptor],
+    M: int,
+    tie_ranks: Sequence[int],
+    policy_arm: str,
+    backend: CohortExecutionBackend,
+    *,
+    harness_roster_sha256: str,
+    warm_residency: float = 0.95,
+    cold_residency: float = 0.0,
+    audit_seed: int = 4242,
+    order_seed: int = 77,
+    delta: Any = Fr(1, 20),
+    b_cells: int = 16,
+    eta: Any = Fr(17, 20),
+    evaluate_reference: bool = False,
+    blind_release_mode: bool = True,
+    require_full_matrix_commitment: bool = True,
+) -> ResidencyInterventionResult:
+    """
+    Causally isolate cache occupancy on Regime A by replaying the EXACT SAME snapshotted cohort,
+    policy arm, and fixed audit_seed across randomized warm vs. cold residency states via the
+    backend's public treatment interface, verifying FULL outcome & verdict invariance!
+    When `require_full_matrix_commitment=True` (default), a lazy audit without an independent
+    full-oracle commitment (`oracle_matrix_commitment_sha256`) is labeled `observed_path_only`
+    and sets `full_matrix_invariance_verified=False` and `invariance_verified=False`.
+    """
+    if policy_arm not in ("fixed_lazy_row", "fixed_atomic_cell", "fixed_full_no_proxy"):
+        raise ValueError(f"Same-matrix intervention supports fixed arms, got {policy_arm!r}.")
+    if not _is_strict_int(audit_seed) or audit_seed < 0 or not _is_strict_int(order_seed):
+        raise ValueError("audit_seed (>= 0) and order_seed must be strict ints.")
+    if not isinstance(backend, CohortExecutionBackend):
+        raise ValueError("backend must be a CohortExecutionBackend.")
+    if "A_same_oracle_deterministic" not in backend.supported_regimes:
+        raise BackendCapabilityError("Backend must support Regime A for same-matrix residency intervention.")
+    if type(require_full_matrix_commitment) is not bool:
+        raise ValueError("require_full_matrix_commitment must be strict bool.")
+
+    w_res = _validate_unit_float(warm_residency, "warm_residency")
+    c_res = _validate_unit_float(cold_residency, "cold_residency")
+    if w_res <= c_res:
+        raise ValueError(
+            f"Same-matrix residency intervention requires meaningful contrast warm_residency > cold_residency, "
+            f"got warm={w_res}, cold={c_res}."
+        )
+
+    # Snapshot ordered cohort and tie ranks ONCE before either run!
+    task_snap = _validate_task_descriptors(tasks, require_complete_families=True)
+    clean_cohort_id = _validate_cohort_alias(cohort_id, task_snap)
+    if isinstance(tie_ranks, (str, bytes)):
+        raise ValueError("tie_ranks must be a sequence of strict ints.")
+    tr_snap = tuple(tie_ranks)
+
+    order: Tuple[str, str] = ("warm", "cold") if random.Random(order_seed).random() < 0.5 else ("cold", "warm")
+    records: Dict[str, SealedCohortRecord] = {}
+    batch_outcomes: Dict[str, Tuple[Tuple[Tuple[Tuple[int, int], int], ...], ...]] = {}
+    oracle_commits: Dict[str, Optional[str]] = {}
+    achieved: Dict[str, float] = {}
+
+    for state_name in order:
+        target_res = w_res if state_name == "warm" else c_res
+        treat_snap, restore_token = backend.apply_residency_treatment(target_res, lock_post_p1_residency=True)
+        try:
+            if type(treat_snap) is not CacheResidencySnapshot:
+                raise ValueError("apply_residency_treatment must return a CacheResidencySnapshot.")
+            rec, b_out = _run_sealed_cohort_policy_internal(
+                cohort_id=f"{clean_cohort_id}_{state_name}",
+                tasks=task_snap,
+                M=M,
+                tie_ranks=tr_snap,
+                regime="A_same_oracle_deterministic",
+                policy_arm=policy_arm,
+                backend=backend,
+                harness_roster_sha256=harness_roster_sha256,
+                delta=delta,
+                b_cells=b_cells,
+                eta=eta,
+                audit_seed_provider=lambda _commit: audit_seed,
+                evaluate_reference=evaluate_reference,
+                blind_release_mode=blind_release_mode,
+            )
+            records[state_name] = rec
+            batch_outcomes[state_name] = b_out
+            raw_oc = backend.oracle_matrix_commitment_sha256(task_snap)
+            if raw_oc is not None and (type(raw_oc) is not str or not _SHA256_RE.match(raw_oc)):
+                raise ValueError("oracle_matrix_commitment_sha256 must return None or a 64-hex SHA-256 digest.")
+            oracle_commits[state_name] = raw_oc
+            eff_cache = rec.post_p1_cache if rec.post_p1_cache is not None else rec.pre_p1_cache
+            achieved[state_name] = eff_cache.estimated_task_residency
+        finally:
+            backend.restore_residency_state(restore_token)
+
+    w_rec = records["warm"]
+    c_rec = records["cold"]
+    obs_failures: List[str] = []
+
+    if achieved["warm"] <= achieved["cold"]:
+        obs_failures.append(
+            f"no achieved residency contrast: warm={achieved['warm']:.4f} <= cold={achieved['cold']:.4f}"
+        )
+    if w_rec.p1_matrix_sha256 != c_rec.p1_matrix_sha256:
+        obs_failures.append("P1 proxy matrix digest mismatch across residency states")
+    if w_rec.outcome_digest_sha256 != c_rec.outcome_digest_sha256:
+        obs_failures.append("returned cell outcome / full-matrix digest mismatch across residency states")
+    if batch_outcomes["warm"] != batch_outcomes["cold"]:
+        obs_failures.append("ordered batch coordinates or returned cell values mismatch across residency states")
+    if w_rec.winner != c_rec.winner:
+        obs_failures.append(f"winner mismatch: warm={w_rec.winner} != cold={c_rec.winner}")
+    if w_rec.winner_cohort_tgc != c_rec.winner_cohort_tgc:
+        obs_failures.append(f"winner_cohort_tgc mismatch: warm={w_rec.winner_cohort_tgc} != cold={c_rec.winner_cohort_tgc}")
+    if w_rec.oracle_correct_vs_cohort_winner != c_rec.oracle_correct_vs_cohort_winner:
+        obs_failures.append("oracle_correct_vs_cohort_winner mismatch across residency states")
+    if (w_rec.paid_cells, w_rec.paid_tasks, w_rec.paid_waves, w_rec.max_executed_batch) != (
+        c_rec.paid_cells, c_rec.paid_tasks, c_rec.paid_waves, c_rec.max_executed_batch
+    ):
+        obs_failures.append("paid (cells, tasks, waves, max_batch) mismatch across residency states")
+    if (
+        w_rec.early_certificate,
+        w_rec.used_completion,
+        w_rec.globally_determined,
+        w_rec.determined_among_survivors,
+        w_rec.used_statistical_elimination,
+    ) != (
+        c_rec.early_certificate,
+        c_rec.used_completion,
+        c_rec.globally_determined,
+        c_rec.determined_among_survivors,
+        c_rec.used_statistical_elimination,
+    ):
+        obs_failures.append("audit verdict/survivor/statistical-elimination flags mismatch across residency states")
+
+    obs_ok = len(obs_failures) == 0
+    all_failures = list(obs_failures)
+
+    # Full-matrix commitment check (full census covers all cells; lazy audits require independent oracle digest!)
+    is_full_census = policy_arm == "fixed_full_no_proxy"
+    has_oracle_commits = (oracle_commits["warm"] is not None) and (oracle_commits["cold"] is not None)
+    common_oracle_sha: Optional[str] = None
+    if is_full_census or has_oracle_commits:
+        scope = "full_oracle_matrix"
+        if has_oracle_commits and oracle_commits["warm"] != oracle_commits["cold"]:
+            all_failures.append("independent full-oracle matrix commitment mismatch across residency states (unqueried cell changed)")
+            full_ok = False
+        else:
+            full_ok = obs_ok
+            if full_ok:
+                common_oracle_sha = oracle_commits["warm"] if has_oracle_commits else w_rec.outcome_digest_sha256
+    else:
+        scope = "observed_path_only"
+        full_ok = False
+        if require_full_matrix_commitment:
+            all_failures.append("observed_path_only: backend provided no independent oracle_matrix_commitment_sha256 for unqueried cells")
+
+    inv_ok = full_ok if require_full_matrix_commitment else obs_ok
+    delta_ms = (c_rec.total_critical_path_ms - w_rec.total_critical_path_ms) if inv_ok else None
+
+    return ResidencyInterventionResult(
+        cohort_id=clean_cohort_id,
+        policy_arm=policy_arm,
+        execution_order=order,
+        audit_seed=audit_seed,
+        achieved_warm_residency=achieved["warm"],
+        achieved_cold_residency=achieved["cold"],
+        warm_record=w_rec,
+        cold_record=c_rec,
+        invariance_scope=scope,
+        oracle_matrix_commitment_sha256=common_oracle_sha,
+        observed_path_invariance_verified=obs_ok,
+        full_matrix_invariance_verified=full_ok,
+        invariance_verified=inv_ok,
+        invariance_failures=tuple(all_failures),
+        warm_to_cold_delta_ms=delta_ms,
+    )
+
+
+def _serialize_cache_snapshot_allowlist(snap: CacheResidencySnapshot) -> Dict[str, Any]:
+    if type(snap) is not CacheResidencySnapshot:
+        raise TypeError(f"Expected exact CacheResidencySnapshot, got {type(snap).__name__}.")
+    return {
+        "phase": snap.phase,
+        "estimated_task_residency": float(snap.estimated_task_residency),
+        "global_prefix_hit_tokens": int(snap.global_prefix_hit_tokens),
+        "task_specific_hit_tokens": int(snap.task_specific_hit_tokens),
+        "task_specific_miss_tokens": int(snap.task_specific_miss_tokens),
+        "cache_counter_scope": snap.cache_counter_scope,
+    }
+
+
+def _serialize_sealed_record_allowlist(rec: SealedCohortRecord) -> Dict[str, Any]:
+    """Explicit hardcoded export allowlist (NEVER `asdict()`!) preventing subclass/nested field leakage."""
+    if type(rec) is not SealedCohortRecord:
+        raise TypeError(f"Only exact SealedCohortRecord may be exported, got {type(rec).__name__}.")
+    # Re-validate invariants in case object was constructed via object.__new__
+    rec.__post_init__()
+    return {
+        "cohort_id": rec.cohort_id,
+        "split": rec.split,
+        "is_protected_test": rec.is_protected_test,
+        "regime": rec.regime,
+        "regime_b_manifest_sha256": rec.regime_b_manifest_sha256,
+        "policy_arm": rec.policy_arm,
+        "stage0_action": rec.stage0_action,
+        "final_action": rec.final_action,
+        "n_tasks": rec.n_tasks,
+        "n_families": rec.n_families,
+        "n_candidates": rec.n_candidates,
+        "tie_ranks": list(rec.tie_ranks),
+        "delta_rational": rec.delta_rational,
+        "eta_rational": rec.eta_rational,
+        "b_cells": rec.b_cells,
+        "use_family_blocks": rec.use_family_blocks,
+        "n_stage0_outer": rec.n_stage0_outer,
+        "n_stage0_inner_select": rec.n_stage0_inner_select,
+        "n_stage0_inner_eval": rec.n_stage0_inner_eval,
+        "n_stage1_mc": rec.n_stage1_mc,
+        "ordered_task_manifest_sha256": rec.ordered_task_manifest_sha256,
+        "harness_roster_sha256": rec.harness_roster_sha256,
+        "model_fingerprint_sha256": rec.model_fingerprint_sha256,
+        "p1_matrix_sha256": rec.p1_matrix_sha256,
+        "outcome_digest_sha256": rec.outcome_digest_sha256,
+        "route_commit_sha256": rec.route_commit_sha256,
+        "selector_seed_stage0": rec.selector_seed_stage0,
+        "selector_seed_stage1": rec.selector_seed_stage1,
+        "audit_seed": rec.audit_seed,
+        "audit_seed_source": rec.audit_seed_source,
+        "winner": rec.winner,
+        "winner_cohort_tgc": rec.winner_cohort_tgc,
+        "oracle_correct_vs_cohort_winner": rec.oracle_correct_vs_cohort_winner,
+        "paid_cells": rec.paid_cells,
+        "paid_tasks": rec.paid_tasks,
+        "paid_waves": rec.paid_waves,
+        "max_executed_batch": rec.max_executed_batch,
+        "early_certificate": rec.early_certificate,
+        "used_completion": rec.used_completion,
+        "globally_determined": rec.globally_determined,
+        "determined_among_survivors": rec.determined_among_survivors,
+        "used_statistical_elimination": rec.used_statistical_elimination,
+        "predicted_post_p1_residency": rec.predicted_post_p1_residency,
+        "timing_provenance": rec.timing_provenance,
+        "backend_revision": rec.backend_revision,
+        "stage0_wall_ms": rec.stage0_wall_ms,
+        "stage1_wall_ms": rec.stage1_wall_ms,
+        "p1_reported_ms": rec.p1_reported_ms,
+        "execution_reported_ms": rec.execution_reported_ms,
+        "controller_wall_ms": rec.controller_wall_ms,
+        "reference_eval_wall_ms": rec.reference_eval_wall_ms,
+        "total_critical_path_ms": rec.total_critical_path_ms,
+        "pre_p1_cache": _serialize_cache_snapshot_allowlist(rec.pre_p1_cache),
+        "post_p1_cache": (
+            _serialize_cache_snapshot_allowlist(rec.post_p1_cache)
+            if rec.post_p1_cache is not None
+            else None
+        ),
+        "post_exec_cache": _serialize_cache_snapshot_allowlist(rec.post_exec_cache),
+    }
+
+
+def write_sealed_ledger_jsonl(path: pathlib.Path, records: Sequence[SealedCohortRecord]) -> int:
+    """
+    Atomically write validated exact `SealedCohortRecord` objects via an explicit allowlist
+    (strict JSON, `allow_nan=False`, rejecting subclasses & non-allowlisted fields).
+    """
+    path = pathlib.Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=str(path.parent))
+    tmp_path = pathlib.Path(tmp_name)
+    count = 0
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fp:
+            for rec in records:
+                payload = _serialize_sealed_record_allowlist(rec)
+                if not verify_serialized_record_route_commit(payload):
+                    raise ValueError(
+                        f"Refusing to export SealedCohortRecord for {rec.cohort_id!r}: route_commit_sha256 verification failed."
+                    )
+                fp.write(json.dumps(payload, allow_nan=False) + "\n")
+                count += 1
+        os.replace(tmp_path, path)
+    except Exception:
+        if tmp_path.exists():
+            tmp_path.unlink(missing_ok=True)
+        raise
+    return count

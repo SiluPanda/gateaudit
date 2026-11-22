@@ -1,0 +1,296 @@
+from fractions import Fraction as Fr
+from itertools import permutations
+import math
+import pytest
+
+from gateaudit.baselines import (
+    FixedBudgetResult,
+    FrozenItemEmbeddings,
+    NativePulseUnavailableError,
+    _RunningBetaTracker,
+    _tie_broken_argmax_float,
+    evaluate_fixed_budget_curve,
+    fit_native_pulse_item_embeddings,
+    run_atomic_cell_alpha_adaptive,
+    run_native_pulse,
+    run_pulse_ext,
+    run_row_alpha_adaptive,
+    run_ucbe_fixed_budget,
+)
+from gateaudit.certifier import exact_winner, make_matrix_oracle
+
+
+def test_alpha_adaptive_exact_risk_and_completion_flag():
+    # End-to-end exact draw-tree enumeration on an unequal-weight [1, 2] fixture (delta=2/3)
+    # driving the ACTUAL production run_row_alpha_adaptive runner across both exact PPS orders!
+    from unittest.mock import patch
+    from gateaudit.certifier import pps_draw_ordered_batch
+
+    cheap = [[1, 0], [1, 0]]
+    full = [[1, 0], [0, 1]]  # weights [1, 2] -> true totals [1, 2], true winner = 1
+    ora = make_matrix_oracle(full, 2, 2)
+    tie = [1, 0]
+    delta = Fr(2, 3)
+
+    # Exact PPS probabilities at step 1: U=[2, 4] -> P(row 0 first)=1/3, P(row 1 first)=2/3.
+    total_mass = Fr(0, 1)
+    wrong_mass = Fr(0, 1)
+    for first_row, prob in ((0, Fr(1, 3)), (1, Fr(2, 3))):
+        order_queue = [[first_row], [1 - first_row]]
+
+        def forced_pps(items, weights, k, rng):
+            nxt = order_queue.pop(0)
+            return [x for x in nxt if x in items]
+
+        with patch("gateaudit.baselines.pps_draw_ordered_batch", side_effect=forced_pps):
+            res = run_row_alpha_adaptive(cheap, ora, tie, row_weights=[1, 2], delta=delta, b_cells=2, seed=0)
+        total_mass += prob
+        if res.winner != 1:
+            wrong_mass += prob
+        assert res.winner == 1 and res.globally_determined is True
+    assert total_mass == Fr(1, 1) and wrong_mass == Fr(0, 1) <= delta
+
+    # Regression for S1-R2 B1 completion flag on adaptive atomic runner
+    r = run_atomic_cell_alpha_adaptive(
+        [[0, 0, 0], [0, 0, 0]],
+        make_matrix_oracle([[0, 0, 0], [0, 0, 1]], 2, 3),
+        [0, 1, 2], delta=Fr(9, 10), b_cells=1, seed=0,
+    )
+    assert r.winner == 2 and r.determined_among_survivors is True and r.used_completion is True
+
+
+def test_alpha_adaptive_non_global_winner_feasibility():
+    x = [[0, 0, 1], [0, 1, 0], [1, 0, 0]]
+    cheap = [[0, 1, 0], [0, 1, 0], [1, 0, 0]]
+    m = make_matrix_oracle(x, 3, 3)
+    for s in range(40):
+        for fn in (
+            lambda o: run_row_alpha_adaptive(cheap, o, [0, 1, 2], delta=Fr(1, 4), b_cells=3, seed=s),
+            lambda o: run_atomic_cell_alpha_adaptive(cheap, o, [0, 1, 2], delta=Fr(1, 4), b_cells=4, seed=s),
+        ):
+            seen = {}
+
+            def logged(q):
+                ans = m(q)
+                seen.update(ans)
+                return ans
+
+            r = fn(logged)
+            lb = [sum(seen[(i, c)] for i in range(3) if (i, c) in seen) for c in range(3)]
+            ub = [lb[c] + sum(1 for i in range(3) if (i, c) not in seen) for c in range(3)]
+            w = r.winner
+            for a in range(3):
+                if a != w:
+                    assert not (lb[a] >= ub[w] if a < w else lb[a] > ub[w])
+
+
+def test_m2_1_ucbe_empirical_means_and_singleton_exploration():
+    # Exact S1-R2 witness 1: UCB-E must report true empirical means (0.5, 0.0), NOT PULSE pseudo-mean (0.625, 0)
+    full = [[1, 0], [0, 0], [0, 0], [0, 0]]
+    r = run_ucbe_fixed_budget(4, 2, make_matrix_oracle(full, 4, 2), [0, 1], budget_cells=4, b_cells=4, seed=2)
+    assert r.estimated_scores == (0.5, 0.0)
+
+    # Exact S1-R2 witness 2: singleton waves (b_cells=1) MUST respond to ucb_a exploration!
+    full2 = [[0, 1], [0, 1], [1, 0], [1, 1]]
+    m2 = make_matrix_oracle(full2, 4, 2)
+    seqs = {}
+    for a_val in (0.0, 100.0):
+        arms_pulled = []
+
+        def track(req):
+            arms_pulled.extend(c for (_, c) in req)
+            return m2(req)
+
+        run_ucbe_fixed_budget(4, 2, track, [0, 1], budget_cells=4, b_cells=1, ucb_a=a_val, seed=0)
+        seqs[a_val] = arms_pulled
+    # With high ucb_a, after initial pulls [0, 1], both arms get explored (balanced counts [2, 2])
+    assert seqs[100.0].count(0) == 2 and seqs[100.0].count(1) == 2
+
+
+def test_m2_2_native_pulse_validates_before_spending_and_guards_nan():
+    ids = ("a", "b", "c")
+    hist = [[0, 1, 0, 1]] * 3
+
+    # Divergence / NaN guards in fit_native_pulse_item_embeddings
+    with pytest.raises(ValueError):
+        fit_native_pulse_item_embeddings(ids, hist, rank=1, steps=4, lr=1e308)
+    with pytest.raises(ValueError):
+        fit_native_pulse_item_embeddings(ids, hist, rank=1, reg=float("nan"))
+
+    # Width 0 or 1 must raise NativePulseUnavailableError (not generic ValueError)
+    with pytest.raises(NativePulseUnavailableError):
+        fit_native_pulse_item_embeddings(ids, [[] for _ in range(3)], rank=1, min_hist_models=4)
+    with pytest.raises(NativePulseUnavailableError):
+        fit_native_pulse_item_embeddings(ids, [[0] for _ in range(3)], rank=1, min_hist_models=4)
+
+    emb = fit_native_pulse_item_embeddings(ids, hist, rank=1, steps=20, seed=1)
+
+    # Invalid args must fail BEFORE any oracle call!
+    spent = [0]
+
+    def counting_ora(req):
+        spent[0] += len(req)
+        return {k: 0 for k in req}
+
+    for bad_call in (
+        lambda: run_native_pulse(ids, 2, counting_ora, [0, 0], emb, budget_cells=4, warmup_per_candidate=1),
+        lambda: run_native_pulse(ids, 2, counting_ora, [0, 1], emb, budget_cells=4, warmup_per_candidate=1, ucb_alpha=float("nan")),
+        lambda: run_native_pulse(ids, 2, counting_ora, [0, 1], emb, budget_cells=4, warmup_per_candidate=1, reg=float("nan")),
+        lambda: run_native_pulse(ids, 2, counting_ora, [0, 1], emb, budget_cells=1, warmup_per_candidate=1),
+        lambda: run_native_pulse(
+            ids, 2, counting_ora, [0, 1],
+            FrozenItemEmbeddings(ids, 0, ((), (), ()), (0.0, 0.0, 0.0), 0),
+            budget_cells=4, warmup_per_candidate=1,
+        ),
+    ):
+        with pytest.raises((ValueError, NativePulseUnavailableError)):
+            bad_call()
+    assert spent[0] == 0
+
+    # Callback mutating caller tie_ranks during warm-up cannot alter committed tie_ranks!
+    mut_tr = [0, 1]
+
+    def mut_ora(req):
+        mut_tr[:] = [1, 0]
+        return {k: 0 for k in req}
+
+    res = run_native_pulse(ids, 2, mut_ora, mut_tr, emb, budget_cells=6, warmup_per_candidate=1, b_cells=2, seed=0)
+    assert res.winner == 0
+
+
+def test_m2_3_native_pulse_periodic_refit_and_pulse_ext_zero_denom():
+    tids = [f"task_{i}" for i in range(20)]
+    hist = [[1 if (i < 10 and h % 2 == 0) or (i >= 10 and h % 2 == 1) else 0 for h in range(6)] for i in range(20)]
+    emb = fit_native_pulse_item_embeddings(tids, hist, rank=2, steps=40, seed=1)
+    full = [[1 if (c == 0 and i < 16) or (c > 0 and i < 5) else 0 for c in range(4)] for i in range(20)]
+    calls = []
+
+    def track(req):
+        calls.append(len(req))
+        return {(i, c): full[i][c] for (i, c) in req}
+
+    res = run_native_pulse(tids, 4, track, [0, 1, 2, 3], emb, budget_cells=48, warmup_per_candidate=2, b_cells=8, seed=2)
+    assert res.method == "Native-PULSE-adapted"
+    assert res.paid_cells == 48 and res.paid_waves == len(calls) and res.max_executed_batch <= 8
+    assert res.winner == 0 and all(math.isfinite(s) for s in res.estimated_scores)
+
+    # S1-R4 M2-3: after equal warm-up, Native-PULSE-adapted MUST select arm with higher finite UCB
+    # (NOT force +inf round-robin back onto lower-scoring arm 0)!
+    ids2 = ("t0", "t1", "t2")
+    emb2 = FrozenItemEmbeddings(ids2, 1, ((0.0,), (0.0,), (0.0,)), (0.0, 0.0, 0.0), 4)
+    full2 = [[0, 1], [0, 1], [0, 1]]
+    pulled_order = []
+
+    def track2(req):
+        pulled_order.extend(c for (_, c) in req)
+        return {(i, c): full2[i][c] for (i, c) in req}
+
+    run_native_pulse(ids2, 2, track2, [0, 1], emb2, budget_cells=3, warmup_per_candidate=1, b_cells=1, ucb_alpha=1.0, seed=0)
+    # Warm-up pulls [0, 1]; 3rd pull MUST go to arm 1 (higher warm-up estimate + equal count)!
+    assert pulled_order == [0, 1, 1]
+
+    # All-zero proxy triggers PULSE-ext zero-denominator fallback cleanly
+    cheap0 = [[0, 0, 0, 0] for _ in range(20)]
+    r_ext = run_pulse_ext(cheap0, make_matrix_oracle(full, 20, 4), [3, 0, 1, 2], budget_cells=32, b_cells=8, seed=5)
+    assert r_ext.is_external_adaptation is True and r_ext.zero_denom_fallbacks > 0 and r_ext.paid_cells == 32
+
+
+def test_m2_4_evaluate_fixed_budget_curve_immutable_and_validates():
+    N, M = 8, 2
+    full = [[1, 0]] * 6 + [[0, 1]] * 2
+    ora = make_matrix_oracle(full, N, M)
+    budgets = [2, 4]
+    seeds = [0, 1]
+    seen_calls = []
+
+    def mutating_factory(b, s):
+        seen_calls.append((b, s))
+        budgets[1] = 999
+        seeds[1] = 99
+        return run_ucbe_fixed_budget(N, M, ora, [0, 1], budget_cells=b, b_cells=2, seed=s)
+
+    curve = evaluate_fixed_budget_curve(budgets, seeds, true_winner=0, runner_factory=mutating_factory)
+    assert seen_calls == [(2, 0), (2, 1), (4, 0), (4, 1)]
+    assert [row["requested_budget_cells"] for row in curve] == [2, 4]
+
+    # Reject mixed methods cleanly
+    def mixed_factory(b, s):
+        if s == 0:
+            return run_ucbe_fixed_budget(N, M, ora, [0, 1], budget_cells=b, b_cells=2, seed=s)
+        return run_pulse_ext(full, ora, [0, 1], budget_cells=b, b_cells=2, seed=s)
+
+    with pytest.raises(ValueError):
+        evaluate_fixed_budget_curve([4], [0, 1], true_winner=0, runner_factory=mixed_factory)
+
+    # S1-R3 M2-4: reject inconsistent effective_budget_cells within the same budget group & wrong requested_budget
+    def mismatched_eff_factory(b, s):
+        n_rows = 1 if s == 0 else 2
+        f_sub = [[1, 0]] * n_rows
+        return run_ucbe_fixed_budget(n_rows, 2, make_matrix_oracle(f_sub, n_rows, 2), [0, 1], budget_cells=b, b_cells=2, seed=s)
+
+    with pytest.raises(ValueError):
+        evaluate_fixed_budget_curve([4], [0, 1], true_winner=0, runner_factory=mismatched_eff_factory)
+
+    with pytest.raises(ValueError):
+        evaluate_fixed_budget_curve(
+            [4], [0], true_winner=0,
+            runner_factory=lambda b, s: run_ucbe_fixed_budget(N, M, ora, [0, 1], budget_cells=2, b_cells=2, seed=s),
+        )
+
+    # S1-R9 M2 regression: reject duplicate seeds AND physically impossible counter tuples!
+    from gateaudit.baselines import FixedBudgetResult
+
+    with pytest.raises(ValueError, match="Duplicate"):
+        evaluate_fixed_budget_curve(
+            [4], [0, 0], true_winner=0,
+            runner_factory=lambda b, s: run_ucbe_fixed_budget(N, M, ora, [0, 1], budget_cells=b, b_cells=2, seed=s),
+        )
+    with pytest.raises(ValueError, match="Impossible"):
+        evaluate_fixed_budget_curve(
+            [4], [0], true_winner=0,
+            runner_factory=lambda b, s: FixedBudgetResult(
+                method="bogus", winner=0, requested_budget_cells=b, effective_budget_cells=b,
+                paid_cells=0, paid_tasks=8, paid_waves=9, max_executed_batch=7,
+                estimated_scores=(1.0, 0.0), zero_denom_fallbacks=0, is_external_adaptation=True,
+            ),
+        )
+    with pytest.raises(ValueError, match="Impossible physical counters"):
+        evaluate_fixed_budget_curve(
+            [4], [0], true_winner=0,
+            runner_factory=lambda b, s: FixedBudgetResult(
+                method="bogus", winner=0, requested_budget_cells=b, effective_budget_cells=b,
+                paid_cells=4, paid_tasks=2, paid_waves=1, max_executed_batch=2,
+                estimated_scores=(1.0, 0.0), zero_denom_fallbacks=0, is_external_adaptation=True,
+            ),
+        )
+
+
+def test_tie_broken_argmax_max_first_and_production_pulse_prefix_unbiasedness():
+    # S1-R2 polish: [1.5e-12, 0.75e-12, 0.0] with ranks (2, 1, 0) must NOT pick candidate 2 (> eps below max!)
+    assert _tie_broken_argmax_float([1.5e-12, 0.75e-12, 0.0], (2, 1, 0), eps=1e-12) == 1
+
+    # Exact permutation unbiasedness using the production _RunningBetaTracker
+    N = 6
+    y_vec = [1, 0, 1, 1, 0, 0]
+    p_vec = [0.9, 0.2, 0.8, 0.3, 0.1, 0.7]
+    true_mu = sum(y_vec) / N
+    m_draws = 4
+    total_est = 0.0
+    n_perms = 0
+    for perm in permutations(range(N)):
+        rem_k = N
+        rem_p_sum = sum(p_vec)
+        post_y = 0
+        tracker = _RunningBetaTracker()
+        z_acc = 0.0
+        for idx in perm[:m_draws]:
+            beta_t, _ = tracker.predictable_beta()
+            z_t = (post_y + rem_k * (y_vec[idx] + beta_t * (rem_p_sum / rem_k - p_vec[idx]))) / N
+            z_acc += z_t
+            rem_k -= 1
+            rem_p_sum -= p_vec[idx]
+            post_y += y_vec[idx]
+            tracker.update(p_vec[idx], y_vec[idx])
+        total_est += z_acc / m_draws
+        n_perms += 1
+    assert abs((total_est / n_perms) - true_mu) < 1e-12

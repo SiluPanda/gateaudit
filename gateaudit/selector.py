@@ -1,0 +1,1078 @@
+"""
+Two-stage blind prospective unit selector for GateAudit:
+  - Stage 0 (Pre-Proxy): estimates the true blind continuation cost E_C[E[L_{a_hat(C)} | C]] via
+    nested split-sample Monte Carlo (inner selection draws strictly separate from independent inner
+    valuation draws — eliminating Jensen/perfect-information bias and finite-sample selection optimism!).
+    Compares continuation costs from the exact Stage-0 decision point, billing calibrated future
+    Stage-1 selection overhead ONLY on the P1 path and using dev-calibrated expected post-P1 residency.
+  - Stage 1 (Post-Proxy): deeply immutable (MappingProxyType + validated immutable family triples)
+    binary-compatible Dirichlet-smoothed conditional transition model P_hat(S*_i | S_hat_i) over
+    complete {0, 1}^M support, exact-Fraction wave-occupancy pricing (consistent across audit waves
+    and full-cohort schedules, zero floating-point tie drift on proportional objectives), overflow-safe
+    scaled Monte Carlo SE (None when < 2 draws), and paired evaluation against cell-count-only selection.
+"""
+from __future__ import annotations
+
+from dataclasses import dataclass
+from fractions import Fraction as Fr
+import hashlib
+import json
+import math
+import random
+import time
+from types import MappingProxyType
+from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
+
+from gateaudit.certifier import (
+    _is_strict_binary,
+    _is_strict_int,
+    _materialize_binary_matrix,
+    _to_strict_unit_fraction,
+    make_matrix_oracle,
+    run_atomic_cell_cpps,
+    run_row_cpps,
+)
+
+
+APPWORLD_FAMILY_SIZE = 3
+
+
+def _exact_rational_str(val: int | float | Fr) -> str:
+    f = val if isinstance(val, Fr) else Fr(val)
+    return f"{f.numerator}/{f.denominator}"
+
+
+def _validate_exact_nonneg_fr(val: Any, name: str) -> Fr:
+    """Validate finite nonnegative int | float | Fraction without float-truncation loss!"""
+    if type(val) is bool or not isinstance(val, (int, float, Fr)):
+        raise ValueError(f"{name} must be finite nonnegative number, got {val!r}.")
+    if isinstance(val, Fr):
+        if val < 0:
+            raise ValueError(f"{name} must be finite nonnegative number, got {val!r}.")
+        try:
+            f = float(val)
+        except OverflowError as exc:
+            raise ValueError(f"{name} overflows float range, got {val!r}.") from exc
+        if not math.isfinite(f):
+            raise ValueError(f"{name} must be finite nonnegative number, got {val!r}.")
+        return val
+    try:
+        f = float(val)
+    except OverflowError as exc:
+        raise ValueError(f"{name} overflows float range, got {val!r}.") from exc
+    if not math.isfinite(f) or f < 0.0:
+        raise ValueError(f"{name} must be finite nonnegative number, got {val!r}.")
+    return Fr(val)
+
+
+def _validate_exact_unit_fr(val: Any, name: str) -> Fr:
+    fr = _validate_exact_nonneg_fr(val, name)
+    if fr > Fr(1):
+        raise ValueError(f"{name} must lie in [0, 1], got {val!r}.")
+    return fr
+
+
+def _validate_finite_nonneg(val: Any, name: str) -> float:
+    return float(_validate_exact_nonneg_fr(val, name))
+
+
+def _validate_unit_interval(val: Any, name: str) -> float:
+    return float(_validate_exact_unit_fr(val, name))
+
+
+def _validate_tie_ranks(tie_ranks: Sequence[int], M: int) -> Tuple[int, ...]:
+    if isinstance(tie_ranks, (str, bytes)):
+        raise ValueError("tie_ranks must be a sequence of strict ints.")
+    tr = tuple(tie_ranks)
+    if len(tr) != M or any(not _is_strict_int(x) for x in tr) or set(tr) != set(range(M)):
+        raise ValueError(f"tie_ranks must be a strict permutation of 0..{M-1}.")
+    return tr
+
+
+def _check_finite_result(val: float, label: str) -> float:
+    if not math.isfinite(val) or val < 0.0:
+        raise ValueError(f"Non-finite or negative computed cost for {label}: {val!r}.")
+    return val
+
+
+def _fraction_to_finite_float(val: Fr, label: str) -> float:
+    try:
+        out = float(val)
+    except OverflowError as exc:
+        raise ValueError(f"Overflow converting {label} to finite float.") from exc
+    return _check_finite_result(out, label)
+
+
+def full_cohort_wave_sizes(N: int, M: int, b_cells: int) -> Tuple[int, ...]:
+    """Canonical chunked wave schedule for full execution of N x M cells capped at b_cells per wave."""
+    if not _is_strict_int(N) or N < 1 or not _is_strict_int(M) or M < 2 or not _is_strict_int(b_cells) or b_cells < 1:
+        raise ValueError(f"Invalid dimensions N={N!r}, M={M!r}, b_cells={b_cells!r}.")
+    q, rem = divmod(N * M, b_cells)
+    if rem > 0:
+        return (b_cells,) * q + (rem,)
+    return (b_cells,) * q
+
+
+@dataclass(frozen=True)
+class ServingCostModel:
+    """
+    Dev-calibrated physical serving & sandbox latency model (all times in milliseconds).
+    Uses exact rational arithmetic internally for wave-occupancy pricing so both audit waves
+    and full-cohort schedules share one identical pricer with zero floating-point tie drift!
+    """
+    p1_proxy_ms_per_task: float
+    cold_task_setup_ms: float  # cold KV prefix miss + fixture load (scaled by 1 - residency)
+    private_reset_ms: float  # always-paid private DB clone/reset per task opened
+    marginal_cell_ms: float  # marginal decode + tool rollout time per cell
+    wave_barrier_ms: float  # synchronization/barrier overhead per audit wave
+    fork_discount_factor: float = 1.0  # (0, 1]: dev-measured forked-full rollout ratio vs. independent MN
+    fork_replay_ms_per_task: float = 0.0  # dev-measured explicit action-replay overhead per forked task
+    batch_concurrency_factor: float = 1.0  # >= 1.0: effective parallel cell slots per wave
+    expected_stage1_selector_ms: float = 0.0  # dev-calibrated future Stage-1 selection elapsed time (P1 path only)
+    expected_post_p1_residency: float = 0.0  # dev-calibrated expected task residency after P1 (default 0.0 = conservative)
+
+    def __post_init__(self) -> None:
+        _validate_exact_nonneg_fr(self.p1_proxy_ms_per_task, "p1_proxy_ms_per_task")
+        _validate_exact_nonneg_fr(self.cold_task_setup_ms, "cold_task_setup_ms")
+        _validate_exact_nonneg_fr(self.private_reset_ms, "private_reset_ms")
+        _validate_exact_nonneg_fr(self.marginal_cell_ms, "marginal_cell_ms")
+        _validate_exact_nonneg_fr(self.wave_barrier_ms, "wave_barrier_ms")
+        _validate_exact_nonneg_fr(self.fork_replay_ms_per_task, "fork_replay_ms_per_task")
+        _validate_exact_nonneg_fr(self.expected_stage1_selector_ms, "expected_stage1_selector_ms")
+        _validate_exact_unit_fr(self.expected_post_p1_residency, "expected_post_p1_residency")
+        fd = _validate_exact_nonneg_fr(self.fork_discount_factor, "fork_discount_factor")
+        if fd <= Fr(0) or fd > Fr(1):
+            raise ValueError(f"fork_discount_factor must lie in (0, 1], got {self.fork_discount_factor!r}.")
+        bc = _validate_exact_nonneg_fr(self.batch_concurrency_factor, "batch_concurrency_factor")
+        if bc < Fr(1):
+            raise ValueError(f"batch_concurrency_factor must be >= 1.0, got {self.batch_concurrency_factor!r}.")
+
+    def _effective_task_open_exact(self, cache_residency: Any) -> Fr:
+        res_fr = _validate_exact_unit_fr(cache_residency, "cache_residency")
+        return (Fr(1) - res_fr) * Fr(self.cold_task_setup_ms) + Fr(self.private_reset_ms)
+
+    def effective_task_open_ms(self, cache_residency: Any) -> float:
+        return _fraction_to_finite_float(self._effective_task_open_exact(cache_residency), "effective_task_open_ms")
+
+    def predict_wave_sequence_wall_exact(
+        self,
+        wave_sizes: Sequence[int],
+        paid_tasks: int | float | Fr,
+        cache_residency: Any,
+        rollout_multiplier: int | float | Fr = 1.0,
+    ) -> Fr:
+        """
+        Exact-Fraction wave-occupancy-aware latency: each non-empty wave of size k >= 1 consumes
+        `max(1, k / batch_concurrency_factor)` sequential cell slots.
+        """
+        if isinstance(wave_sizes, (str, bytes)):
+            raise ValueError("wave_sizes must be a sequence of positive strict ints.")
+        tasks_fr = _validate_exact_nonneg_fr(paid_tasks, "paid_tasks")
+        rm_fr = _validate_exact_nonneg_fr(rollout_multiplier, "rollout_multiplier")
+        p_eff = self._effective_task_open_exact(cache_residency)
+        conc_fr = Fr(self.batch_concurrency_factor)
+        eff_slots = Fr(0)
+        n_waves = 0
+        for sz in wave_sizes:
+            if not _is_strict_int(sz) or sz < 1:
+                raise ValueError(f"wave_sizes must contain positive strict ints, got {sz!r}.")
+            n_waves += 1
+            ratio = Fr(sz) / conc_fr
+            eff_slots += ratio if ratio > Fr(1) else Fr(1)
+        return (
+            tasks_fr * p_eff
+            + eff_slots * Fr(self.marginal_cell_ms) * rm_fr
+            + Fr(n_waves) * Fr(self.wave_barrier_ms)
+        )
+
+    def predict_wave_sequence_wall_ms(
+        self,
+        wave_sizes: Sequence[int],
+        paid_tasks: float,
+        cache_residency: float,
+    ) -> float:
+        exact = self.predict_wave_sequence_wall_exact(wave_sizes, paid_tasks, cache_residency)
+        return _fraction_to_finite_float(exact, "predict_wave_sequence_wall_ms")
+
+    def predict_audit_wall_ms(
+        self,
+        paid_cells: int | float | Fr,
+        paid_tasks: int | float | Fr,
+        paid_waves: int | float | Fr,
+        cache_residency: Any,
+    ) -> float:
+        """Aggregate wave-occupancy-aware heuristic (each wave consumes >= 1 sequential slot)."""
+        cells_fr = _validate_exact_nonneg_fr(paid_cells, "paid_cells")
+        tasks_fr = _validate_exact_nonneg_fr(paid_tasks, "paid_tasks")
+        waves_fr = _validate_exact_nonneg_fr(paid_waves, "paid_waves")
+        p_eff = self._effective_task_open_exact(cache_residency)
+        if cells_fr > Fr(0):
+            c_slots = cells_fr / Fr(self.batch_concurrency_factor)
+            eff_slots = c_slots if c_slots > waves_fr else waves_fr
+        else:
+            eff_slots = Fr(0)
+        total = tasks_fr * p_eff + eff_slots * Fr(self.marginal_cell_ms) + waves_fr * Fr(self.wave_barrier_ms)
+        return _fraction_to_finite_float(total, "predict_audit_wall_ms")
+
+    def predict_full_forked_wall_exact(
+        self, N: int, M: int, b_cells: int, cache_residency: float
+    ) -> Fr:
+        """
+        Exact-Fraction full-cohort latency using the EXACT SAME wave-occupancy pricer as
+        `predict_wave_sequence_wall_exact` over the canonical chunked schedule `(b_cells, ..., rem)`.
+        """
+        if not _is_strict_int(N) or N < 1 or not _is_strict_int(M) or M < 2 or not _is_strict_int(b_cells) or b_cells < 1:
+            raise ValueError(f"Invalid dimensions N={N!r}, M={M!r}, b_cells={b_cells!r}.")
+        p_eff = self._effective_task_open_exact(cache_residency)
+        conc_fr = Fr(self.batch_concurrency_factor)
+        q, rem = divmod(N * M, b_cells)
+        full_slot = Fr(b_cells) / conc_fr
+        if full_slot < Fr(1):
+            full_slot = Fr(1)
+        eff_slots = Fr(q) * full_slot
+        n_waves = q
+        if rem > 0:
+            rem_slot = Fr(rem) / conc_fr
+            if rem_slot < Fr(1):
+                rem_slot = Fr(1)
+            eff_slots += rem_slot
+            n_waves += 1
+        return (
+            Fr(N) * (p_eff + Fr(self.fork_replay_ms_per_task))
+            + eff_slots * Fr(self.marginal_cell_ms) * Fr(self.fork_discount_factor)
+            + Fr(n_waves) * Fr(self.wave_barrier_ms)
+        )
+
+    def predict_full_forked_wall_ms(
+        self, N: int, M: int, b_cells: int, cache_residency: float
+    ) -> float:
+        exact = self.predict_full_forked_wall_exact(N, M, b_cells, cache_residency)
+        return _fraction_to_finite_float(exact, "predict_full_forked_wall_ms")
+
+    def fingerprint_dict(self) -> Dict[str, str]:
+        """Lossless exact-rational parameter representation (preserves 2**53 vs 2**53+1!)."""
+        return {
+            "p1_proxy_ms_per_task": _exact_rational_str(self.p1_proxy_ms_per_task),
+            "cold_task_setup_ms": _exact_rational_str(self.cold_task_setup_ms),
+            "private_reset_ms": _exact_rational_str(self.private_reset_ms),
+            "marginal_cell_ms": _exact_rational_str(self.marginal_cell_ms),
+            "wave_barrier_ms": _exact_rational_str(self.wave_barrier_ms),
+            "fork_discount_factor": _exact_rational_str(self.fork_discount_factor),
+            "fork_replay_ms_per_task": _exact_rational_str(self.fork_replay_ms_per_task),
+            "batch_concurrency_factor": _exact_rational_str(self.batch_concurrency_factor),
+            "expected_stage1_selector_ms": _exact_rational_str(self.expected_stage1_selector_ms),
+            "expected_post_p1_residency": _exact_rational_str(self.expected_post_p1_residency),
+        }
+
+
+def _all_bitvectors(M: int) -> Tuple[Tuple[int, ...], ...]:
+    if not _is_strict_int(M) or M < 2 or M > 8:
+        raise ValueError(f"Exact 2^M transition table supports strict int 2 <= M <= 8, got M={M!r}.")
+    return tuple(tuple((mask >> (M - 1 - bit)) & 1 for bit in range(M)) for mask in range(1 << M))
+
+
+def _validate_bitvector(row: Any, M: int, label: str) -> Tuple[int, ...]:
+    if isinstance(row, (str, bytes)) or not isinstance(row, (tuple, list)):
+        raise ValueError(f"{label} must be a length-{M} sequence of strict binary ints, got {row!r}.")
+    rt = tuple(row)
+    if len(rt) != M or any(not _is_strict_binary(v) for v in rt):
+        raise ValueError(f"{label} must be a length-{M} tuple of strict binary ints, got {row!r}.")
+    return rt
+
+
+@dataclass(frozen=True)
+class ConditionalBitTransitionModel:
+    """
+    Deeply immutable, binary-compatible Dirichlet-smoothed conditional transition table
+    P_hat(S*_i | S_hat_i) over complete {0, 1}^M bitvector support, optionally retaining validated
+    deeply frozen 3-variant dev family blocks for empirical family-block resampling on exact
+    family cheap-signature matches (with fallback to the Dirichlet-smoothed row table on unseen
+    family signatures). Runtime serving covariates (e.g., task setup, residency, concurrency) are
+    parameterized separately in `ServingCostModel`.
+    """
+    M: int
+    n_dev_tasks: int
+    transitions: Mapping[Tuple[int, ...], Tuple[Tuple[Tuple[int, ...], float], ...]]
+    cheap_pattern_probs: Tuple[Tuple[Tuple[int, ...], float], ...]
+    dev_family_blocks: Tuple[Tuple[Tuple[Tuple[int, ...], Tuple[int, ...]], ...], ...]
+    dev_fingerprint_sha256: str
+    model_version: str = "cond_bit_v3"
+
+    def __post_init__(self) -> None:
+        all_pats = _all_bitvectors(self.M)
+        all_pats_set = set(all_pats)
+        if not _is_strict_int(self.n_dev_tasks) or self.n_dev_tasks < 1:
+            raise ValueError(f"n_dev_tasks must be positive strict int, got {self.n_dev_tasks!r}.")
+        if type(self.dev_fingerprint_sha256) is not str or not self.dev_fingerprint_sha256:
+            raise ValueError("dev_fingerprint_sha256 must be non-empty strict str.")
+        if not isinstance(self.transitions, Mapping):
+            raise ValueError("transitions must be a Mapping.")
+
+        # Validate complete {0,1}^M keys AND complete {0,1}^M target support for every key!
+        frozen_trans: Dict[Tuple[int, ...], Tuple[Tuple[Tuple[int, ...], float], ...]] = {}
+        raw_keys = list(self.transitions.keys())
+        validated_keys = [_validate_bitvector(k, self.M, "transitions key") for k in raw_keys]
+        if len(validated_keys) != len(all_pats) or set(validated_keys) != all_pats_set:
+            raise ValueError("transitions must define distributions over the complete {0, 1}^M support.")
+        key_lookup = {vk: rk for vk, rk in zip(validated_keys, raw_keys)}
+        for u in all_pats:
+            raw_dist = self.transitions[key_lookup[u]]
+            if isinstance(raw_dist, (str, bytes)):
+                raise ValueError(f"transitions[{u}] must be a sequence of (target, prob) pairs.")
+            dist_items = tuple(raw_dist)
+            seen_targets: Dict[Tuple[int, ...], float] = {}
+            tot = 0.0
+            for item in dist_items:
+                if not isinstance(item, (tuple, list)) or len(item) != 2:
+                    raise ValueError(f"transitions[{u}] entries must be (target, prob) pairs.")
+                target, prob = item
+                tv = _validate_bitvector(target, self.M, f"transitions[{u}] target")
+                if tv in seen_targets:
+                    raise ValueError(f"Duplicate target {tv} in transitions[{u}].")
+                pf = _validate_finite_nonneg(prob, f"transitions[{u}][{tv}] prob")
+                seen_targets[tv] = pf
+                tot += pf
+            if set(seen_targets.keys()) != all_pats_set:
+                raise ValueError(f"transitions[{u}] must cover the complete {{0, 1}}^{self.M} target support.")
+            if tot <= 0.0 or not math.isfinite(tot) or abs(tot - 1.0) > 1e-6:
+                raise ValueError(f"Transition probabilities for {u} must sum to 1.0, got {tot}.")
+            frozen_trans[u] = tuple((v, seen_targets[v] / tot) for v in all_pats)
+
+        # Validate complete {0,1}^M support for cheap_pattern_probs!
+        if isinstance(self.cheap_pattern_probs, (str, bytes)):
+            raise ValueError("cheap_pattern_probs must be a sequence of (pattern, prob) pairs.")
+        raw_cp = tuple(self.cheap_pattern_probs)
+        seen_cp: Dict[Tuple[int, ...], float] = {}
+        cp_tot = 0.0
+        for item in raw_cp:
+            if not isinstance(item, (tuple, list)) or len(item) != 2:
+                raise ValueError("cheap_pattern_probs entries must be (pattern, prob) pairs.")
+            pat, prob = item
+            pv = _validate_bitvector(pat, self.M, "cheap_pattern_probs key")
+            if pv in seen_cp:
+                raise ValueError(f"Duplicate pattern {pv} in cheap_pattern_probs.")
+            pf = _validate_finite_nonneg(prob, "cheap_pattern_probs val")
+            seen_cp[pv] = pf
+            cp_tot += pf
+        if set(seen_cp.keys()) != all_pats_set:
+            raise ValueError(f"cheap_pattern_probs must cover the complete {{0, 1}}^{self.M} support.")
+        if cp_tot <= 0.0 or not math.isfinite(cp_tot) or abs(cp_tot - 1.0) > 1e-6:
+            raise ValueError(f"cheap_pattern_probs must sum to 1.0, got {cp_tot}.")
+
+        # Validate & deeply freeze dev_family_blocks (strictly intact 3-variant AppWorld families!)
+        if isinstance(self.dev_family_blocks, (str, bytes)) or not isinstance(self.dev_family_blocks, (tuple, list)):
+            raise ValueError("dev_family_blocks must be a sequence of 3-variant family blocks.")
+        frozen_blocks: List[Tuple[Tuple[Tuple[int, ...], Tuple[int, ...]], ...]] = []
+        for b_idx, blk in enumerate(self.dev_family_blocks):
+            if isinstance(blk, (str, bytes)) or not isinstance(blk, (tuple, list)):
+                raise ValueError(f"dev_family_blocks[{b_idx}] must be a sequence of 3 (cheap, full) pairs.")
+            if len(blk) != APPWORLD_FAMILY_SIZE:
+                raise ValueError(
+                    f"dev_family_blocks[{b_idx}] has size {len(blk)}; expected exact intact family size {APPWORLD_FAMILY_SIZE}."
+                )
+            clean_blk: List[Tuple[Tuple[int, ...], Tuple[int, ...]]] = []
+            for r_idx, pair in enumerate(blk):
+                if not isinstance(pair, (tuple, list)) or len(pair) != 2:
+                    raise ValueError(f"dev_family_blocks[{b_idx}][{r_idx}] must be a (cheap_row, full_row) pair.")
+                c_row = _validate_bitvector(pair[0], self.M, f"dev_family_blocks[{b_idx}][{r_idx}].cheap")
+                f_row = _validate_bitvector(pair[1], self.M, f"dev_family_blocks[{b_idx}][{r_idx}].full")
+                clean_blk.append((c_row, f_row))
+            frozen_blocks.append(tuple(clean_blk))
+
+        # Deeply freeze EVERY container so post-construction mutation is impossible!
+        object.__setattr__(self, "transitions", MappingProxyType(frozen_trans))
+        object.__setattr__(self, "cheap_pattern_probs", tuple((u, seen_cp[u] / cp_tot) for u in all_pats))
+        object.__setattr__(self, "dev_family_blocks", tuple(frozen_blocks))
+
+    @property
+    def canonical_law_sha256(self) -> str:
+        """
+        Lossless cryptographic digest of the ACTUAL frozen probability law (transitions,
+        cheap_pattern_probs, and dev_family_blocks). Immune to `dataclasses.replace(...)`
+        retaining a stale `dev_fingerprint_sha256`!
+        """
+        all_pats = _all_bitvectors(self.M)
+        payload = json.dumps(
+            {
+                "version": "canonical_law_v1",
+                "M": self.M,
+                "n_dev_tasks": self.n_dev_tasks,
+                "transitions": [
+                    [list(u), [[list(v), _exact_rational_str(p)] for v, p in self.transitions[u]]]
+                    for u in all_pats
+                ],
+                "cheap_pattern_probs": [
+                    [list(u), _exact_rational_str(p)] for u, p in self.cheap_pattern_probs
+                ],
+                "dev_family_blocks": [
+                    [[list(c_row), list(f_row)] for c_row, f_row in blk]
+                    for blk in self.dev_family_blocks
+                ],
+            },
+            sort_keys=True,
+            separators=(",", ":"),
+        )
+        return hashlib.sha256(payload.encode("utf-8")).hexdigest()
+
+    def _draw_from_dist(
+        self, dist: Tuple[Tuple[Tuple[int, ...], float], ...], rng: random.Random
+    ) -> Tuple[int, ...]:
+        """Half-open CDF sampling (u < cumulative) that strictly skips zero-mass bins."""
+        u = rng.random()
+        acc = 0.0
+        last_pos: Optional[Tuple[int, ...]] = None
+        for target, prob in dist:
+            if prob <= 0.0:
+                continue
+            last_pos = target
+            acc += prob
+            if u < acc:
+                return target
+        assert last_pos is not None
+        return last_pos
+
+    def sample_full_matrix(
+        self,
+        cheap: Sequence[Sequence[int]],
+        rng: random.Random,
+        family_ids: Optional[Sequence[str]] = None,
+    ) -> Tuple[Tuple[int, ...], ...]:
+        """
+        Sample a strictly binary N x M full matrix S* ~ P_hat(S* | cheap).
+        When `family_ids` and `dev_family_blocks` are available, validates intact 3-variant families
+        and performs family-block conditional resampling for matching family cheap patterns, smoothly
+        falling back to the binary-compatible row transition law for novel family patterns.
+        """
+        ch = _materialize_binary_matrix(cheap, "cheap", expected_M=self.M)
+        N = len(ch)
+        if family_ids is not None and self.dev_family_blocks:
+            if isinstance(family_ids, (str, bytes)):
+                raise ValueError("family_ids must be a sequence of non-empty strings.")
+            fids = tuple(family_ids)
+            if len(fids) != N or any(type(f) is not str or not f for f in fids):
+                raise ValueError("family_ids must be a length-N sequence of non-empty strings.")
+            by_cheap_sig: Dict[Tuple[Tuple[int, ...], ...], List[Tuple[Tuple[int, ...], ...]]] = {}
+            for block in self.dev_family_blocks:
+                c_sig = tuple(c_row for c_row, _ in block)
+                f_sig = tuple(f_row for _, f_row in block)
+                by_cheap_sig.setdefault(c_sig, []).append(f_sig)
+
+            out_rows: List[Optional[Tuple[int, ...]]] = [None] * N
+            fam_positions: Dict[str, List[int]] = {}
+            for i, fid in enumerate(fids):
+                fam_positions.setdefault(fid, []).append(i)
+            for fid, pos_list in fam_positions.items():
+                if len(pos_list) != APPWORLD_FAMILY_SIZE:
+                    raise ValueError(
+                        f"Family {fid!r} has {len(pos_list)} variants; expected exact intact family size {APPWORLD_FAMILY_SIZE}."
+                    )
+                c_sig = tuple(ch[i] for i in pos_list)
+                matched = by_cheap_sig.get(c_sig)
+                if matched:
+                    chosen_block = matched[rng.randrange(len(matched))]
+                    for idx_in_blk, row_idx in enumerate(pos_list):
+                        out_rows[row_idx] = chosen_block[idx_in_blk]
+                else:
+                    for row_idx in pos_list:
+                        out_rows[row_idx] = self._draw_from_dist(self.transitions[ch[row_idx]], rng)
+            return tuple(r for r in out_rows if r is not None)
+
+        return tuple(self._draw_from_dist(self.transitions[row], rng) for row in ch)
+
+    def sample_cheap_matrix(
+        self, N: int, rng: random.Random, use_family_blocks: bool = False
+    ) -> Tuple[Tuple[Tuple[int, ...], ...], Optional[Tuple[str, ...]]]:
+        """
+        Sample an N x M synthetic cheap matrix. When `use_family_blocks=True` and dev family blocks
+        are present, requires `N` to be an exact multiple of 3 (never truncating an intact family!).
+        """
+        if not _is_strict_int(N) or N < 1:
+            raise ValueError(f"N must be positive strict int, got {N!r}.")
+        if type(use_family_blocks) is not bool:
+            raise ValueError("use_family_blocks must be strict bool.")
+        if use_family_blocks and self.dev_family_blocks:
+            if N % APPWORLD_FAMILY_SIZE != 0:
+                raise ValueError(
+                    f"Family-block sampling requires N to be a multiple of {APPWORLD_FAMILY_SIZE} "
+                    f"(refusing to truncate intact families), got N={N}."
+                )
+            rows: List[Tuple[int, ...]] = []
+            fids: List[str] = []
+            n_fams = N // APPWORLD_FAMILY_SIZE
+            for fam_idx in range(n_fams):
+                blk = self.dev_family_blocks[rng.randrange(len(self.dev_family_blocks))]
+                fam_name = f"sim_fam_{fam_idx}"
+                for c_row, _ in blk:
+                    rows.append(c_row)
+                    fids.append(fam_name)
+            return tuple(rows), tuple(fids)
+        return tuple(self._draw_from_dist(self.cheap_pattern_probs, rng) for _ in range(N)), None
+
+
+def fit_transition_model_from_dev(
+    dev_cheap: Sequence[Sequence[int]],
+    dev_full: Sequence[Sequence[int]],
+    prior_strength: float = 2.0,
+    dev_family_ids: Optional[Sequence[str]] = None,
+    cheap_prior_total_mass: float = 1.0,
+) -> ConditionalBitTransitionModel:
+    """
+    Fit a deeply immutable, numerically stable binary-compatible Dirichlet-smoothed transition model
+    strictly from dev matrices (never reading held-out test data!).
+      - For unseen cheap patterns (n_u == 0), uses the normalized prior directly (immune to 5e-324 underflow).
+      - Validates exact 3-variant intact families whenever `dev_family_ids` is supplied and commits
+        the exact family block grouping into `dev_fingerprint_sha256`!
+    """
+    ch = _materialize_binary_matrix(dev_cheap, "dev_cheap")
+    N = len(ch)
+    M = len(ch[0])
+    fu = _materialize_binary_matrix(dev_full, "dev_full", expected_N=N, expected_M=M)
+    alpha = _validate_finite_nonneg(prior_strength, "prior_strength")
+    if alpha <= 0.0:
+        raise ValueError("prior_strength must be strictly positive.")
+    c_mass = _validate_finite_nonneg(cheap_prior_total_mass, "cheap_prior_total_mass")
+    if c_mass <= 0.0:
+        raise ValueError("cheap_prior_total_mass must be strictly positive.")
+
+    all_pats = _all_bitvectors(M)
+
+    p_0to1: List[float] = []
+    p_1to0: List[float] = []
+    for c in range(M):
+        n0 = sum(1 for i in range(N) if ch[i][c] == 0)
+        n1 = N - n0
+        f01 = sum(1 for i in range(N) if ch[i][c] == 0 and fu[i][c] == 1)
+        f10 = sum(1 for i in range(N) if ch[i][c] == 1 and fu[i][c] == 0)
+        p_0to1.append((f01 + 0.5) / (n0 + 1.0))
+        p_1to0.append((f10 + 0.5) / (n1 + 1.0))
+
+    joint_counts: Dict[Tuple[int, ...], Dict[Tuple[int, ...], int]] = {u: {} for u in all_pats}
+    cheap_counts: Dict[Tuple[int, ...], int] = {u: 0 for u in all_pats}
+    for i in range(N):
+        u = ch[i]
+        v = fu[i]
+        cheap_counts[u] += 1
+        joint_counts[u][v] = joint_counts[u].get(v, 0) + 1
+
+    transitions: Dict[Tuple[int, ...], Tuple[Tuple[Tuple[int, ...], float], ...]] = {}
+    for u in all_pats:
+        prior_vec: List[Tuple[Tuple[int, ...], float]] = []
+        prior_sum = 0.0
+        for v in all_pats:
+            pv = 1.0
+            for c in range(M):
+                if u[c] == 0:
+                    pv *= p_0to1[c] if v[c] == 1 else (1.0 - p_0to1[c])
+                else:
+                    pv *= p_1to0[c] if v[c] == 0 else (1.0 - p_1to0[c])
+            prior_vec.append((v, pv))
+            prior_sum += pv
+        norm_prior = [(v, pv / prior_sum) for v, pv in prior_vec]
+
+        n_u = cheap_counts[u]
+        if n_u == 0:
+            transitions[u] = tuple(norm_prior)
+        else:
+            w_emp = n_u / (n_u + alpha)
+            w_pri = alpha / (n_u + alpha)
+            mixed: List[Tuple[Tuple[int, ...], float]] = []
+            tot_m = 0.0
+            for v, p_pri in norm_prior:
+                p_emp = joint_counts[u].get(v, 0) / n_u
+                pm = w_emp * p_emp + w_pri * p_pri
+                mixed.append((v, pm))
+                tot_m += pm
+            transitions[u] = tuple((v, pm / tot_m) for v, pm in mixed)
+
+    per_pat_prior = c_mass / len(all_pats)
+    c_denom = N + c_mass
+    cheap_probs = tuple((u, (cheap_counts[u] + per_pat_prior) / c_denom) for u in all_pats)
+
+    fam_blocks: List[Tuple[Tuple[Tuple[int, ...], Tuple[int, ...]], ...]] = []
+    if dev_family_ids is not None:
+        if isinstance(dev_family_ids, (str, bytes)):
+            raise ValueError("dev_family_ids must be a sequence of non-empty strings.")
+        fids = tuple(dev_family_ids)
+        if len(fids) != N or any(type(f) is not str or not f for f in fids):
+            raise ValueError("dev_family_ids must be a length-N sequence of non-empty strings.")
+        grouped: Dict[str, List[Tuple[Tuple[int, ...], Tuple[int, ...]]]] = {}
+        for i, fid in enumerate(fids):
+            grouped.setdefault(fid, []).append((ch[i], fu[i]))
+        for fid in sorted(grouped.keys()):
+            blk = tuple(grouped[fid])
+            if len(blk) != APPWORLD_FAMILY_SIZE:
+                raise ValueError(
+                    f"Dev family {fid!r} has {len(blk)} variants; expected exact intact family size {APPWORLD_FAMILY_SIZE}."
+                )
+            fam_blocks.append(blk)
+
+    # Commit the ACTUAL family block grouping (not a boolean!) into the dev fingerprint!
+    fp_payload = json.dumps(
+        {
+            "version": "cond_bit_v3",
+            "ch": ch,
+            "fu": fu,
+            "alpha": alpha,
+            "c_mass": c_mass,
+            "family_blocks": fam_blocks,
+        },
+        sort_keys=True,
+    )
+    dev_fp = hashlib.sha256(fp_payload.encode("utf-8")).hexdigest()
+
+    return ConditionalBitTransitionModel(
+        M=M,
+        n_dev_tasks=N,
+        transitions=transitions,
+        cheap_pattern_probs=cheap_probs,
+        dev_family_blocks=tuple(fam_blocks),
+        dev_fingerprint_sha256=dev_fp,
+    )
+
+
+@dataclass(frozen=True)
+class ProspectiveSelectorModel:
+    """Frozen dev-calibrated bundle consumed by Stage 0 and Stage 1 (zero held-out leakage)."""
+    transition_model: ConditionalBitTransitionModel
+    cost_model: ServingCostModel
+    stage0_full_tie_margin: float = 0.02  # Route to Optimized Full unless P1 continuation saves > 2%
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.transition_model, ConditionalBitTransitionModel):
+            raise ValueError("transition_model must be ConditionalBitTransitionModel.")
+        if not isinstance(self.cost_model, ServingCostModel):
+            raise ValueError("cost_model must be ServingCostModel.")
+        _validate_unit_interval(self.stage0_full_tie_margin, "stage0_full_tie_margin")
+
+    @property
+    def model_fingerprint_sha256(self) -> str:
+        """
+        Full immutable fingerprint binding the ACTUAL frozen probability law (`canonical_law_sha256`),
+        dev-source provenance hash, lossless exact-rational cost calibration, and tie margin.
+        """
+        payload = json.dumps(
+            {
+                "version": "prospective_selector_model_v4",
+                "canonical_law_sha256": self.transition_model.canonical_law_sha256,
+                "dev_source_sha256": self.transition_model.dev_fingerprint_sha256,
+                "cost_model": self.cost_model.fingerprint_dict(),
+                "stage0_full_tie_margin": _exact_rational_str(self.stage0_full_tie_margin),
+            },
+            sort_keys=True,
+            separators=(",", ":"),
+        )
+        return hashlib.sha256(payload.encode("utf-8")).hexdigest()
+
+
+@dataclass(frozen=True)
+class Stage0Decision:
+    action: str  # "full_forked_no_proxy" | "acquire_p1_proxy"
+    predicted_full_continuation_ms: float
+    predicted_p1_continuation_ms: float  # P1 + expected_stage1_selector_ms + E_C[E[L_{a_hat(C)} | C]]
+    predicted_relative_saving: float
+    predicted_diff_se_ms: Optional[float]  # None when n_outer_mc < 2 (unavailable SE, NOT 0.0!)
+    selector_elapsed_ms: float  # Stage-0 elapsed time (common overhead on BOTH routes)
+    n_outer_mc: int
+    n_inner_select: int
+    n_inner_eval: int
+    selector_seed: int
+    sampling_mode: str  # "family_block" | "iid_row"
+    expected_post_p1_residency: float
+    model_fingerprint_sha256: str
+
+
+@dataclass(frozen=True)
+class Stage1Decision:
+    action: str  # "lazy_row" | "atomic_cell" | "complete_full"
+    objective: str  # "wall_clock" | "cell_count_only"
+    predicted_post_proxy_ms: Mapping[str, float]
+    predicted_end_to_end_ms: Mapping[str, float]  # sunk_p1_ms + selector_elapsed_ms + post_proxy_ms
+    predicted_mean_cells: Mapping[str, float]
+    predicted_mean_tasks: Mapping[str, float]
+    predicted_mean_waves: Mapping[str, float]
+    best_vs_runner_up_se_ms: Optional[float]  # None when n_mc < 2 (unavailable SE, NOT 0.0!)
+    sunk_p1_ms: float
+    selector_elapsed_ms: float
+    n_mc: int
+    selector_seed: int
+    sampling_mode: str
+    model_fingerprint_sha256: str
+
+
+def _run_certified_and_track_waves(
+    arm: str,
+    cheap_mat: Tuple[Tuple[int, ...], ...],
+    sim_full: Tuple[Tuple[int, ...], ...],
+    tie_ranks: Tuple[int, ...],
+    delta: Fr,
+    b_cells: int,
+    eta: Fr,
+    seed: int,
+) -> Tuple[int, int, Tuple[int, ...]]:
+    """Run certified engine on synthetic matrix, recording exact realized wave sizes for occupancy pricing."""
+    N = len(cheap_mat)
+    M = len(cheap_mat[0])
+    base_ora = make_matrix_oracle(sim_full, N, M)
+    wave_sizes: List[int] = []
+
+    def tracking_ora(req: List[Tuple[int, int]]) -> Dict[Tuple[int, int], int]:
+        wave_sizes.append(len(req))
+        return base_ora(req)
+
+    if arm == "lazy_row":
+        res = run_row_cpps(cheap_mat, tracking_ora, tie_ranks, delta=delta, b_cells=b_cells, eta=eta, seed=seed)
+    elif arm == "atomic_cell":
+        res = run_atomic_cell_cpps(cheap_mat, tracking_ora, tie_ranks, delta=delta, b_cells=b_cells, eta=eta, seed=seed)
+    else:
+        raise ValueError(f"Unknown audit arm {arm!r}.")
+    return res.paid_cells, res.paid_tasks, tuple(wave_sizes)
+
+
+def _simulate_stage1_draws(
+    cheap_mat: Tuple[Tuple[int, ...], ...],
+    tie_ranks: Tuple[int, ...],
+    model: ProspectiveSelectorModel,
+    delta: Fr,
+    b_cells: int,
+    eta: Fr,
+    post_p1_residency: float,
+    n_mc: int,
+    rng: random.Random,
+    family_ids: Optional[Sequence[str]] = None,
+) -> Tuple[Dict[str, List[Fr]], Dict[str, int], Dict[str, int], Dict[str, int]]:
+    """
+    Run `n_mc` paired synthetic realizations for all three Stage-1 arms using EXACT-FRACTION
+    wave-occupancy pricing (eliminating floating-point drift on proportional-cost ties!).
+    Returns `(exact_arm_samples, total_cells_int, total_tasks_int, total_waves_int)`.
+    """
+    N = len(cheap_mat)
+    M = len(cheap_mat[0])
+    full_cost_exact = model.cost_model.predict_full_forked_wall_exact(N, M, b_cells, post_p1_residency)
+    arm_samples: Dict[str, List[Fr]] = {"lazy_row": [], "atomic_cell": [], "complete_full": []}
+    row_c = row_t = row_w = 0
+    atm_c = atm_t = atm_w = 0
+
+    for _ in range(n_mc):
+        sim_full = model.transition_model.sample_full_matrix(cheap_mat, rng, family_ids=family_ids)
+        s_row = rng.randrange(1, 2**31 - 1)
+        s_atm = rng.randrange(1, 2**31 - 1)
+        rc, rt, r_waves = _run_certified_and_track_waves("lazy_row", cheap_mat, sim_full, tie_ranks, delta, b_cells, eta, s_row)
+        ac, at, a_waves = _run_certified_and_track_waves("atomic_cell", cheap_mat, sim_full, tie_ranks, delta, b_cells, eta, s_atm)
+        arm_samples["lazy_row"].append(
+            model.cost_model.predict_wave_sequence_wall_exact(r_waves, rt, post_p1_residency)
+        )
+        arm_samples["atomic_cell"].append(
+            model.cost_model.predict_wave_sequence_wall_exact(a_waves, at, post_p1_residency)
+        )
+        arm_samples["complete_full"].append(full_cost_exact)
+        row_c += rc
+        row_t += rt
+        row_w += len(r_waves)
+        atm_c += ac
+        atm_t += at
+        atm_w += len(a_waves)
+
+    full_waves = math.ceil((N * M) / b_cells)
+    total_cells = {"lazy_row": row_c, "atomic_cell": atm_c, "complete_full": N * M * n_mc}
+    total_tasks = {"lazy_row": row_t, "atomic_cell": atm_t, "complete_full": N * n_mc}
+    total_waves = {"lazy_row": row_w, "atomic_cell": atm_w, "complete_full": full_waves * n_mc}
+    return arm_samples, total_cells, total_tasks, total_waves
+
+
+def _sample_se(vals: Sequence[float]) -> Optional[float]:
+    """
+    Overflow-safe scaled sample standard error.
+    Returns `None` (unavailable SE, never misleading 0.0!) when `len(vals) < 2`.
+    """
+    n = len(vals)
+    if n < 2:
+        return None
+    fvals = [float(v) for v in vals]
+    if any(not math.isfinite(x) for x in fvals):
+        raise ValueError("Non-finite value passed to _sample_se.")
+    scale = max(abs(x) for x in fvals)
+    if scale == 0.0:
+        return 0.0
+    svals = [x / scale for x in fvals]
+    mean = sum(svals) / n
+    var = sum((x - mean) ** 2 for x in svals) / (n - 1)
+    se = scale * math.sqrt(max(0.0, var) / n)
+    if not math.isfinite(se):
+        raise ValueError(f"Non-finite standard error: {se!r}.")
+    return se
+
+
+_STAGE1_TIE_PREF = {"complete_full": 0, "lazy_row": 1, "atomic_cell": 2}
+
+
+def select_stage0_pre_proxy(
+    N: int,
+    M: int,
+    tie_ranks: Sequence[int],
+    model: ProspectiveSelectorModel,
+    initial_residency: float,
+    expected_post_p1_residency: Optional[float] = None,
+    delta: Any = Fr(1, 20),
+    b_cells: int = 16,
+    eta: Any = Fr(17, 20),
+    n_outer_mc: int = 16,
+    n_inner_select: int = 16,
+    n_inner_eval: int = 4,
+    selector_seed: int = 9001,
+    use_family_blocks: bool = False,
+) -> Stage0Decision:
+    """
+    Stage 0 (Pre-Proxy) blind decision estimating the TRUE blind continuation cost:
+        E_C [ E_{S*, audit | C} [ L_{a_hat(C)} ] ]
+    using split-sample inner simulations (separate `n_inner_select` draws to pick `a_hat(C)` and
+    independent `n_inner_eval` draws to value `a_hat(C)` — zero Jensen or selection-optimism bias!).
+    Uses `model.cost_model.expected_post_p1_residency` when `expected_post_p1_residency` is None.
+    """
+    t0 = time.perf_counter()
+    if not isinstance(model, ProspectiveSelectorModel):
+        raise ValueError("model must be ProspectiveSelectorModel.")
+    if not _is_strict_int(N) or N < 1 or not _is_strict_int(M) or M != model.transition_model.M:
+        raise ValueError(f"Suite dimensions ({N}, {M}) incompatible with model M={model.transition_model.M}.")
+    tr = _validate_tie_ranks(tie_ranks, M)
+    d_fr = _to_strict_unit_fraction(delta, "delta")
+    e_fr = _to_strict_unit_fraction(eta, "eta")
+    if not _is_strict_int(b_cells) or b_cells < M:
+        raise ValueError(f"b_cells must be strict int >= M ({M}), got {b_cells!r}.")
+    for nm, val in (("n_outer_mc", n_outer_mc), ("n_inner_select", n_inner_select), ("n_inner_eval", n_inner_eval)):
+        if not _is_strict_int(val) or val < 1:
+            raise ValueError(f"{nm} must be positive strict int, got {val!r}.")
+    if not _is_strict_int(selector_seed):
+        raise ValueError("Explicit strict int selector_seed is mandatory.")
+    if type(use_family_blocks) is not bool:
+        raise ValueError("use_family_blocks must be strict bool.")
+    init_res = _validate_unit_interval(initial_residency, "initial_residency")
+    eff_post_res = (
+        model.cost_model.expected_post_p1_residency
+        if expected_post_p1_residency is None
+        else _validate_unit_interval(expected_post_p1_residency, "expected_post_p1_residency")
+    )
+
+    eff_fam_mode = use_family_blocks and bool(model.transition_model.dev_family_blocks)
+    if eff_fam_mode and (N % APPWORLD_FAMILY_SIZE != 0):
+        raise ValueError(
+            f"Stage 0 family_block mode requires N to be a multiple of {APPWORLD_FAMILY_SIZE}, got N={N}."
+        )
+
+    rng = random.Random(selector_seed)
+    full_cont_exact = model.cost_model.predict_full_forked_wall_exact(N, M, b_cells, init_res)
+    full_cont_ms = _fraction_to_finite_float(full_cont_exact, "predicted_full_continuation_ms")
+    p1_exact = Fr(N) * Fr(model.cost_model.p1_proxy_ms_per_task)
+    future_s1_exact = Fr(model.cost_model.expected_stage1_selector_ms)
+
+    outer_p1_exact: List[Fr] = []
+    outer_p1_floats: List[float] = []
+
+    for _ in range(n_outer_mc):
+        sim_cheap, sim_fids = model.transition_model.sample_cheap_matrix(N, rng, use_family_blocks=eff_fam_mode)
+        # 1. Inner selection draws: choose blind Stage-1 arm a_hat(sim_cheap) using EXACT rational totals
+        sel_samples, _, _, _ = _simulate_stage1_draws(
+            sim_cheap, tr, model, d_fr, b_cells, e_fr, eff_post_res,
+            n_mc=n_inner_select, rng=rng, family_ids=sim_fids,
+        )
+        sel_exact_means = {arm: sum(vs, Fr(0)) / len(vs) for arm, vs in sel_samples.items()}
+        chosen_arm = min(sel_exact_means.keys(), key=lambda arm: (sel_exact_means[arm], _STAGE1_TIE_PREF[arm]))
+
+        # 2. Independent inner valuation draws: price ONLY `chosen_arm` (ZERO selection optimism!)
+        eval_cost_exact = Fr(0)
+        for _ in range(n_inner_eval):
+            if chosen_arm == "complete_full":
+                eval_cost_exact += model.cost_model.predict_full_forked_wall_exact(N, M, b_cells, eff_post_res)
+            else:
+                eval_full = model.transition_model.sample_full_matrix(sim_cheap, rng, family_ids=sim_fids)
+                s_ev = rng.randrange(1, 2**31 - 1)
+                _, ev_t, ev_waves = _run_certified_and_track_waves(
+                    chosen_arm, sim_cheap, eval_full, tr, d_fr, b_cells, e_fr, s_ev
+                )
+                eval_cost_exact += model.cost_model.predict_wave_sequence_wall_exact(ev_waves, ev_t, eff_post_res)
+        outer_cost = p1_exact + future_s1_exact + (eval_cost_exact / n_inner_eval)
+        outer_p1_exact.append(outer_cost)
+        outer_p1_floats.append(_fraction_to_finite_float(outer_cost, "outer_p1_cost"))
+
+    p1_cont_exact = sum(outer_p1_exact, Fr(0)) / len(outer_p1_exact)
+    p1_cont_ms = _fraction_to_finite_float(p1_cont_exact, "predicted_p1_continuation_ms")
+    diff_se = _sample_se([full_cont_ms - c for c in outer_p1_floats])
+    elapsed_ms = (time.perf_counter() - t0) * 1000.0
+
+    if full_cont_exact > Fr(0):
+        rel_saving_exact = (full_cont_exact - p1_cont_exact) / full_cont_exact
+        rel_saving = float(rel_saving_exact)
+        if not math.isfinite(rel_saving):
+            raise ValueError(f"Non-finite predicted_relative_saving: {rel_saving!r}.")
+        action = (
+            "acquire_p1_proxy"
+            if rel_saving_exact > Fr(model.stage0_full_tie_margin)
+            else "full_forked_no_proxy"
+        )
+    else:
+        rel_saving = 0.0
+        action = "full_forked_no_proxy"
+
+    return Stage0Decision(
+        action=action,
+        predicted_full_continuation_ms=full_cont_ms,
+        predicted_p1_continuation_ms=p1_cont_ms,
+        predicted_relative_saving=rel_saving,
+        predicted_diff_se_ms=diff_se,
+        selector_elapsed_ms=elapsed_ms,
+        n_outer_mc=n_outer_mc,
+        n_inner_select=n_inner_select,
+        n_inner_eval=n_inner_eval,
+        selector_seed=selector_seed,
+        sampling_mode="family_block" if eff_fam_mode else "iid_row",
+        expected_post_p1_residency=eff_post_res,
+        model_fingerprint_sha256=model.model_fingerprint_sha256,
+    )
+
+
+def compare_stage1_selectors_paired(
+    cheap: Sequence[Sequence[int]],
+    tie_ranks: Sequence[int],
+    model: ProspectiveSelectorModel,
+    post_p1_residency: float,
+    sunk_p1_ms: float,
+    delta: Any = Fr(1, 20),
+    b_cells: int = 16,
+    eta: Any = Fr(17, 20),
+    n_mc: int = 24,
+    selector_seed: int = 9002,
+    family_ids: Optional[Sequence[str]] = None,
+) -> Tuple[Stage1Decision, Stage1Decision]:
+    """
+    Run ONE paired set of Stage-1 Monte Carlo simulations and return `(time_aware_decision,
+    cell_count_only_decision)` evaluated on the EXACT SAME simulated realizations using EXACT
+    rational totals (zero floating-point tie drift on proportional objectives!).
+    """
+    t0 = time.perf_counter()
+    if not isinstance(model, ProspectiveSelectorModel):
+        raise ValueError("model must be ProspectiveSelectorModel.")
+    ch = _materialize_binary_matrix(cheap, "cheap")
+    N = len(ch)
+    M = len(ch[0])
+    if M != model.transition_model.M:
+        raise ValueError(f"cheap width M={M} != model M={model.transition_model.M}.")
+    tr = _validate_tie_ranks(tie_ranks, M)
+    d_fr = _to_strict_unit_fraction(delta, "delta")
+    e_fr = _to_strict_unit_fraction(eta, "eta")
+    if not _is_strict_int(b_cells) or b_cells < M:
+        raise ValueError(f"b_cells must be strict int >= M ({M}), got {b_cells!r}.")
+    if not _is_strict_int(n_mc) or n_mc < 1:
+        raise ValueError(f"n_mc must be positive strict int, got {n_mc!r}.")
+    if not _is_strict_int(selector_seed):
+        raise ValueError("Explicit strict int selector_seed is mandatory.")
+    post_res = _validate_unit_interval(post_p1_residency, "post_p1_residency")
+    sunk_ms = _validate_finite_nonneg(sunk_p1_ms, "sunk_p1_ms")
+
+    rng = random.Random(selector_seed)
+    eff_fam = (family_ids is not None) and bool(model.transition_model.dev_family_blocks)
+    arm_samples_exact, tot_cells, tot_tasks, tot_waves = _simulate_stage1_draws(
+        ch, tr, model, d_fr, b_cells, e_fr, post_res, n_mc=n_mc, rng=rng, family_ids=family_ids
+    )
+    elapsed_ms = (time.perf_counter() - t0) * 1000.0
+
+    pred_post_exact = {arm: sum(vs, Fr(0)) / len(vs) for arm, vs in arm_samples_exact.items()}
+    pred_post = {arm: _fraction_to_finite_float(v, f"pred_post[{arm}]") for arm, v in pred_post_exact.items()}
+    pred_e2e = {
+        arm: _check_finite_result(sunk_ms + elapsed_ms + pt, f"pred_e2e[{arm}]")
+        for arm, pt in pred_post.items()
+    }
+    mean_cells = {arm: tot_cells[arm] / n_mc for arm in tot_cells}
+    mean_tasks = {arm: tot_tasks[arm] / n_mc for arm in tot_tasks}
+    mean_waves = {arm: tot_waves[arm] / n_mc for arm in tot_waves}
+
+    # Exact rational comparison guarantees ZERO float tie drift between wall_clock & cell_count_only!
+    ranked_time = sorted(pred_post_exact.keys(), key=lambda arm: (pred_post_exact[arm], _STAGE1_TIE_PREF[arm]))
+    chosen_time = ranked_time[0]
+    runner_up = ranked_time[1]
+    diffs_float = [
+        _fraction_to_finite_float(b - a, "diff_signed") if b >= a else -_fraction_to_finite_float(a - b, "diff_signed")
+        for a, b in zip(arm_samples_exact[chosen_time], arm_samples_exact[runner_up])
+    ]
+    diff_se = _sample_se(diffs_float)
+
+    # Exact integer cell totals for cell_count_only ranking!
+    chosen_cells = min(tot_cells.keys(), key=lambda arm: (tot_cells[arm], _STAGE1_TIE_PREF[arm]))
+
+    frozen_post = MappingProxyType(pred_post)
+    frozen_e2e = MappingProxyType(pred_e2e)
+    frozen_cells = MappingProxyType(mean_cells)
+    frozen_tasks = MappingProxyType(mean_tasks)
+    frozen_waves = MappingProxyType(mean_waves)
+    mode_str = "family_block" if eff_fam else "iid_row"
+    fp = model.model_fingerprint_sha256
+
+    d_time = Stage1Decision(
+        action=chosen_time,
+        objective="wall_clock",
+        predicted_post_proxy_ms=frozen_post,
+        predicted_end_to_end_ms=frozen_e2e,
+        predicted_mean_cells=frozen_cells,
+        predicted_mean_tasks=frozen_tasks,
+        predicted_mean_waves=frozen_waves,
+        best_vs_runner_up_se_ms=diff_se,
+        sunk_p1_ms=sunk_ms,
+        selector_elapsed_ms=elapsed_ms,
+        n_mc=n_mc,
+        selector_seed=selector_seed,
+        sampling_mode=mode_str,
+        model_fingerprint_sha256=fp,
+    )
+    d_cells = Stage1Decision(
+        action=chosen_cells,
+        objective="cell_count_only",
+        predicted_post_proxy_ms=frozen_post,
+        predicted_end_to_end_ms=frozen_e2e,
+        predicted_mean_cells=frozen_cells,
+        predicted_mean_tasks=frozen_tasks,
+        predicted_mean_waves=frozen_waves,
+        best_vs_runner_up_se_ms=diff_se,
+        sunk_p1_ms=sunk_ms,
+        selector_elapsed_ms=elapsed_ms,
+        n_mc=n_mc,
+        selector_seed=selector_seed,
+        sampling_mode=mode_str,
+        model_fingerprint_sha256=fp,
+    )
+    return d_time, d_cells
+
+
+def select_stage1_post_proxy(
+    cheap: Sequence[Sequence[int]],
+    tie_ranks: Sequence[int],
+    model: ProspectiveSelectorModel,
+    post_p1_residency: float,
+    sunk_p1_ms: float,
+    delta: Any = Fr(1, 20),
+    b_cells: int = 16,
+    eta: Any = Fr(17, 20),
+    n_mc: int = 24,
+    selector_seed: int = 9002,
+    family_ids: Optional[Sequence[str]] = None,
+) -> Stage1Decision:
+    d_time, _ = compare_stage1_selectors_paired(
+        cheap, tie_ranks, model, post_p1_residency, sunk_p1_ms, delta, b_cells, eta, n_mc, selector_seed, family_ids
+    )
+    return d_time
+
+
+def select_stage1_cell_count_only(
+    cheap: Sequence[Sequence[int]],
+    tie_ranks: Sequence[int],
+    model: ProspectiveSelectorModel,
+    post_p1_residency: float,
+    sunk_p1_ms: float,
+    delta: Any = Fr(1, 20),
+    b_cells: int = 16,
+    eta: Any = Fr(17, 20),
+    n_mc: int = 24,
+    selector_seed: int = 9002,
+    family_ids: Optional[Sequence[str]] = None,
+) -> Stage1Decision:
+    _, d_cells = compare_stage1_selectors_paired(
+        cheap, tie_ranks, model, post_p1_residency, sunk_p1_ms, delta, b_cells, eta, n_mc, selector_seed, family_ids
+    )
+    return d_cells

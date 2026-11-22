@@ -1,0 +1,355 @@
+import decimal
+from fractions import Fraction as Fr
+from itertools import permutations
+import inspect
+import pytest
+
+from gateaudit.certifier import (
+    _round_ratio,
+    _run_full_row_polling_with_order,
+    _snapshot_and_validate,
+    cpps_step_exact,
+    emit_record_dict,
+    exact_winner,
+    make_matrix_oracle,
+    prop3_breakeven_exact,
+    run_atomic_cell_cpps,
+    run_full_cell_polling,
+    run_full_row_polling,
+    run_row_cpps,
+    summarize_records_direct,
+    write_jsonl,
+)
+
+
+def test_b1_statistical_elimination_never_overrides_known_loss():
+    """Regression for S1-R1 B1: 3x3 reproducer where candidate 1 cannot win under any completion."""
+    x = [[0, 0, 1], [0, 1, 0], [1, 0, 0]]
+    m = make_matrix_oracle(x, 3, 3)
+    calls = []
+
+    def score(q):
+        calls.append(list(q))
+        return m(q)
+
+    res = run_full_cell_polling(3, 3, score, [0, 1, 2], delta=Fr(1, 4), b_cells=4, seed=10)
+    assert res.winner == 0
+    assert res.determined_among_survivors is True
+    assert res.globally_determined is False
+    assert res.early_certificate is False
+    assert res.paid_cells == 8
+    assert res.paid_waves == 2
+
+    # Also verify across all four runners & seeds on this 3x3 matrix that EVERY returned winner
+    # (including nonglobal returns!) is globally feasible under independently reconstructed bounds.
+    for seed in range(50):
+        for fn in (
+            lambda s, o: run_full_row_polling(3, 3, o, [0, 1, 2], delta=Fr(1, 4), b_cells=3, seed=s),
+            lambda s, o: run_full_cell_polling(3, 3, o, [0, 1, 2], delta=Fr(1, 4), b_cells=4, seed=s),
+            lambda s, o: run_row_cpps([[0, 1, 0], [0, 1, 0], [1, 0, 0]], o, [0, 1, 2], delta=Fr(1, 4), b_cells=3, seed=s),
+            lambda s, o: run_atomic_cell_cpps([[0, 1, 0], [0, 1, 0], [1, 0, 0]], o, [0, 1, 2], delta=Fr(1, 4), b_cells=4, seed=s),
+        ):
+            seen = {}
+
+            def logged_ora(q):
+                ans = m(q)
+                seen.update(ans)
+                return ans
+
+            r = fn(seed, logged_ora)
+            lb = [sum(seen[(i, c)] for i in range(3) if (i, c) in seen) for c in range(3)]
+            ub = [lb[c] + sum(1 for i in range(3) if (i, c) not in seen) for c in range(3)]
+            w = r.winner
+            # Reconstructed global feasibility check: no candidate a beats w deterministically!
+            for a in range(3):
+                if a == w:
+                    continue
+                if a < w:  # tie_ranks == [0, 1, 2]
+                    assert not (lb[a] >= ub[w])
+                else:
+                    assert not (lb[a] > ub[w])
+
+
+def test_b1_residual_completion_determined_among_survivors_flag():
+    """Regression for S1-R2 B1 residual: completion resolves entry pair {0,2} -> determined_among_survivors=True."""
+    r = run_atomic_cell_cpps(
+        [[0, 0, 0], [0, 0, 0]],
+        make_matrix_oracle([[0, 0, 0], [0, 0, 1]], 2, 3),
+        [0, 1, 2], delta=Fr(9, 10), b_cells=1, seed=0,
+    )
+    assert r.winner == 2
+    assert r.paid_cells == 5 and r.paid_waves == 5
+    assert r.globally_determined is False
+    assert r.determined_among_survivors is True
+    assert r.relies_on_statistical_elimination is True
+    assert r.used_completion is True
+    assert r.early_certificate is False
+
+
+def test_b2_reused_mutable_row_buffer_copied_immediately():
+    """Regression for S1-R2 B2 residual: reused yielded row buffers must not corrupt earlier rows."""
+    def rows():
+        buf = [0, 1]
+        yield buf
+        buf[:] = [1, 0]
+        yield buf
+
+    o = make_matrix_oracle(rows(), 2, 2)
+    assert o([(0, 0), (0, 1)]) == {(0, 0): 0, (0, 1): 1}
+    assert o([(1, 0), (1, 1)]) == {(1, 0): 1, (1, 1): 0}
+
+
+def test_b2_short_iter_matrix_and_exact_winner_validation():
+    class Short(list):
+        def __iter__(self):
+            return iter(self[:1])
+
+    s = Short([[1, 0], [0, 1]])
+    with pytest.raises(ValueError):
+        make_matrix_oracle(s, 2, 2)
+    with pytest.raises(ValueError):
+        run_row_cpps(s, make_matrix_oracle([[1, 0], [0, 1]], 2, 2), [0, 1], b_cells=2, seed=1)
+
+    with pytest.raises(ValueError):
+        exact_winner(["2", "10"], [0, 1])  # type: ignore[list-item]
+    with pytest.raises(ValueError):
+        exact_winner([float("nan"), 100], [0, 1])  # type: ignore[list-item]
+    assert exact_winner([-5, -2], [0, 1]) == 1
+
+
+def test_b3_exact_helpers_reject_floats_and_out_of_domain():
+    with pytest.raises(ValueError):
+        cpps_step_exact(1.0, 0, 2, 1, 1, Fr(3, 4), Fr(20))  # type: ignore[arg-type]
+    with pytest.raises(ValueError):
+        cpps_step_exact(Fr(1), 0, 2, 1, 1, 1.1, Fr(20))  # type: ignore[arg-type]
+    with pytest.raises(ValueError):
+        cpps_step_exact(Fr(0), 0, 2, 1, -1, Fr(3, 4), Fr(20))
+
+    s = lambda t, c, w: {"mean_tasks": t, "mean_cells": c, "mean_waves": w}
+    with pytest.raises(ValueError):
+        prop3_breakeven_exact(s(1.0, 10, 3), s(4, 5, 1))
+    alpha, beta = prop3_breakeven_exact(s(1, 10, 3), s(4, 5, 1))
+    assert type(alpha) is Fr and type(beta) is Fr
+    assert alpha == Fr(5, 3) and beta == Fr(2, 3)
+
+
+def test_b4_summarize_records_rejects_malformed_and_handles_mutated_yield():
+    base = {
+        "N": 32, "regime": "clean", "arm": "ActUncl", "winner": 0, "true_winner": 0,
+        "paid_cells": 10, "paid_tasks": 5, "paid_waves": 2,
+        "early_certificate": False, "used_completion": False,
+    }
+    for bad_patch in (
+        {"early_certificate": "False"},
+        {"paid_cells": 3.9},
+        {"paid_tasks": 5, "paid_docs": 6},
+    ):
+        rec = dict(base, **bad_patch)
+        with pytest.raises(ValueError):
+            summarize_records_direct([rec])
+
+    no_tasks = dict(base)
+    del no_tasks["paid_tasks"]
+    with pytest.raises(ValueError):
+        summarize_records_direct([no_tasks])
+
+    def mutating_rows():
+        r = dict(base)
+        r["paid_cells"] = 1
+        yield r
+        r["paid_cells"] = 5
+        yield r
+
+    summ = summarize_records_direct(mutating_rows())
+    assert summ[(32, "clean", "ActUncl")]["mean_cells"] == Fr(3, 1)
+
+
+def test_b5_round_ratio_independent_of_decimal_context():
+    with decimal.localcontext() as ctx:
+        ctx.prec = 3
+        assert _round_ratio(2174, 500, 1) == "4.3"
+    assert _round_ratio(10**28 + 31, 125, 1).endswith(".2")
+    assert _round_ratio(5, 2, 0) == "3"
+
+
+def test_make_matrix_oracle_rejects_coercible_entries():
+    for bad_val in (0.7, 1.7, True, False, "1", "0", None, 2, -1):
+        with pytest.raises(ValueError):
+            make_matrix_oracle([[bad_val, 0]], 1, 2)
+
+
+def test_public_api_has_no_forced_order_bypass_and_validates_flags():
+    sig = inspect.signature(run_full_row_polling)
+    assert "_forced_order_test_only" not in sig.parameters
+    assert "order" not in sig.parameters
+    o = make_matrix_oracle([[1, 0], [0, 1]], 2, 2)
+    with pytest.raises(ValueError):
+        run_row_cpps([[1, 0], [0, 1]], o, [0, 1], b_cells=2, active_cond="False", seed=1)  # type: ignore[arg-type]
+    with pytest.raises(ValueError):
+        run_row_cpps([[1, 0], [0, 1]], o, [0, 1], b_cells=2, unclipped=1, seed=1)  # type: ignore[arg-type]
+
+
+def test_strict_callback_boundary_and_tuple_subclasses():
+    class SubTuple(tuple):
+        pass
+
+    tie2 = [1, 0]
+    bad_callbacks = [
+        lambda req: {SubTuple(cell): 1 for cell in req},
+        lambda req: {(float(i), float(c)): 1 for (i, c) in req},
+        lambda req: {(bool(i), c): 1 for (i, c) in req},
+        lambda req: {cell: True for cell in req},
+        lambda req: {cell: 1.0 for cell in req},
+        lambda req: {cell: 2 for cell in req},
+        lambda req: {},
+        lambda req: {**{cell: 0 for cell in req}, (99, 99): 0},
+        lambda req: "not-a-dict",
+    ]
+    for cb in bad_callbacks:
+        for fn in (
+            lambda: run_full_row_polling(2, 2, cb, tie2, b_cells=2, seed=1),
+            lambda: run_full_cell_polling(2, 2, cb, tie2, b_cells=2, seed=1),
+            lambda: run_row_cpps([[1, 0], [0, 1]], cb, tie2, b_cells=2, seed=1),
+            lambda: run_atomic_cell_cpps([[1, 0], [0, 1]], cb, tie2, b_cells=2, seed=1),
+        ):
+            with pytest.raises(ValueError):
+                fn()
+
+
+def test_entry_snapshots_block_callback_mutation():
+    mut_tr = [0, 1]
+    mut_rw = [1]
+    mut_cheap = [[0, 0]]
+
+    def mutating_cb(req):
+        out = {cell: 0 for cell in req}
+        req.clear()
+        mut_tr[:] = [1, 0]
+        mut_rw[:] = [999]
+        mut_cheap[0][:] = [0, 1]
+        return out
+
+    for fn in (
+        lambda: run_full_row_polling(1, 2, mutating_cb, mut_tr, row_weights=mut_rw, b_cells=2, seed=1),
+        lambda: run_full_cell_polling(1, 2, mutating_cb, mut_tr, row_weights=mut_rw, b_cells=2, seed=1),
+        lambda: run_row_cpps(mut_cheap, mutating_cb, mut_tr, row_weights=mut_rw, b_cells=2, seed=1),
+        lambda: run_atomic_cell_cpps(mut_cheap, mutating_cb, mut_tr, row_weights=mut_rw, b_cells=2, seed=1),
+    ):
+        mut_tr[:] = [0, 1]
+        mut_rw[:] = [1]
+        mut_cheap[0][:] = [0, 0]
+        r = fn()
+        assert r.winner == 0 and r.globally_determined and not r.relies_on_statistical_elimination
+
+
+def test_extreme_delta_exact_only_and_24_tie_permutations():
+    rows_1100 = [[1, 0]] * 550 + [[0, 1]] * 550
+    o_1100 = make_matrix_oracle(rows_1100, 1100, 2)
+    witness_order = list(range(540)) + list(range(550, 1100)) + list(range(540, 550))
+    tr_w, rw_w, _, d_w, e_w, _ = _snapshot_and_validate(
+        1100, 2, [1, 0], None, Fr(1, 10**310), Fr(10**16 - 1, 10**16), 2, seed=1, require_row_wave_fit=True
+    )
+    r_ext = _run_full_row_polling_with_order(1100, 2, o_1100, tr_w, rw_w, d_w, e_w, 2, witness_order)
+    assert r_ext.winner == 1 and r_ext.globally_determined and not r_ext.relies_on_statistical_elimination
+
+    ch4 = [[1, 0, 1, 0], [0, 1, 0, 1]]
+    rw_big = [10**200 + 1, 10**200 + 1]
+    o4 = make_matrix_oracle(ch4, 2, 4)
+    for perm in permutations(range(4)):
+        tr_p = list(perm)
+        exp_w = exact_winner([10**200 + 1] * 4, perm)
+        for r in (
+            run_full_row_polling(2, 4, o4, tr_p, row_weights=rw_big, b_cells=4, seed=1),
+            run_full_cell_polling(2, 4, o4, tr_p, row_weights=rw_big, b_cells=4, seed=1),
+            run_row_cpps(ch4, o4, tr_p, row_weights=rw_big, b_cells=4, seed=1),
+            run_atomic_cell_cpps(ch4, o4, tr_p, row_weights=rw_big, b_cells=4, seed=1),
+        ):
+            assert r.winner == exp_w and r.globally_determined and not r.relies_on_statistical_elimination
+
+
+def test_zero_boundary_and_chunked_completion_and_serialization(tmp_path):
+    w0, ref_neg = cpps_step_exact(Fr(1, 1), 0, 2, 1, -1, Fr(17, 20), Fr(20, 1))
+    assert w0 == Fr(1, 1) and ref_neg is True
+    w1, ref_nobet = cpps_step_exact(Fr(3, 2), 0, 2, 1, 0, Fr(17, 20), Fr(20, 1))
+    assert w1 == Fr(3, 2) and ref_nobet is False
+    w2, ref_pos = cpps_step_exact(Fr(3, 2), 1, 2, 1, 0, Fr(17, 20), Fr(20, 1))
+    assert w2 == Fr(3, 2) and ref_pos is True
+
+    calls = []
+
+    def tracking_oracle(req):
+        calls.append(len(req))
+        return {(i, c): int(c == 1) for (i, c) in req}
+
+    r = run_atomic_cell_cpps([[0, 0]] * 5, tracking_oracle, [0, 1], b_cells=2, seed=1)
+    assert r.winner == 1 and r.paid_waves == len(calls) and r.max_executed_batch == max(calls) <= 2
+
+    with pytest.raises(ValueError):
+        emit_record_dict(float("nan"), "r", "a", 1, 0, r)  # type: ignore[arg-type]
+    with pytest.raises(ValueError):
+        write_jsonl(tmp_path / "bad.jsonl", [{"x": float("nan")}])
+    n_written = write_jsonl(tmp_path / "ok.jsonl", [emit_record_dict(5, "r", "a", 1, 1, r)])
+    assert n_written == 1
+
+
+def test_separate_absorbing_exact_dfs_and_prop2_witness():
+    eta_q = Fr(85, 100)
+    th_q = Fr(20, 1)
+
+    def run_exact_dfs(mid_wave_latch: bool) -> Fr:
+        wrong = Fr(0, 1)
+        tot = Fr(0, 1)
+
+        def dfs(ra: int, rc: int, prob: Fr, w_val: Fr, cum_e: int, stop_now: bool) -> None:
+            nonlocal wrong, tot
+            if stop_now:
+                tot += prob
+                if ra + rc > 0:
+                    wrong += prob
+                return
+            if ra + rc == 0:
+                tot += prob
+                return
+
+            def step_b(k_rem, cra, crc, bp, cw, cce, clat):
+                if k_rem == 0:
+                    dfs(cra, crc, bp, cw, cce, False if cra + crc == 0 else (clat if mid_wave_latch else (cw >= th_q)))
+                    return
+                cn = cra + crc
+                for is_adv, cnt in [(True, cra), (False, crc)]:
+                    if cnt == 0:
+                        continue
+                    ei = 2 if is_adv else 0
+                    nw, cr = cpps_step_exact(cw, 2 - ei, 2 * cn, 2, 2 * cn - (10 - cce), eta_q, th_q)
+                    step_b(
+                        k_rem - 1, cra - int(is_adv), crc - int(not is_adv),
+                        bp * Fr(cnt, cn), nw, cce + ei, (clat or cr) if mid_wave_latch else False,
+                    )
+
+            step_b(min(2, ra + rc), ra, rc, prob, w_val, cum_e, False)
+
+        dfs(5, 7, Fr(1, 1), Fr(1, 1), 0, False)
+        assert tot == Fr(1, 1)
+        return wrong
+
+    assert run_exact_dfs(True) == Fr(13, 396)
+    assert run_exact_dfs(False) == Fr(1, 66)
+
+    ch8 = [[0, 0]] * 8
+    o8 = make_matrix_oracle(ch8, 8, 2)
+    row_tasks = sum(run_row_cpps(ch8, o8, [0, 1], delta=Fr(1, 20), b_cells=2, seed=s).paid_tasks for s in range(100)) / 100
+    atm_tasks = sum(run_atomic_cell_cpps(ch8, o8, [0, 1], delta=Fr(1, 20), b_cells=2, seed=s).paid_tasks for s in range(100)) / 100
+    assert row_tasks >= 7.2 and atm_tasks >= 7.2
+
+
+def test_s1_r9_os_system_random_seed_none_arbitrary_delta():
+    """S1-R9 M1 regression: seed=None uses fresh OS SystemRandom per draw cleanly even at delta=1e-12!"""
+    ch = [[1, 0]] * 16 + [[0, 1]] * 2
+    o = make_matrix_oracle(ch, 18, 2)
+    res_row = run_row_cpps(ch, o, [0, 1], delta=Fr(1, 10**12), b_cells=4, seed=None)
+    res_atm = run_atomic_cell_cpps(ch, o, [0, 1], delta=Fr(1, 10**12), b_cells=4, seed=None)
+    res_full = run_full_row_polling(18, 2, o, [0, 1], delta=Fr(1, 10**12), b_cells=4, seed=None)
+    assert res_row.winner == 0 and res_atm.winner == 0 and res_full.winner == 0
+    for bad_seed in (True, "0", 1.5):
+        with pytest.raises(ValueError):
+            run_row_cpps(ch, o, [0, 1], b_cells=4, seed=bad_seed)  # type: ignore[arg-type]

@@ -1,0 +1,221 @@
+import pytest
+
+from gateaudit.harnesses import (
+    HarnessConfig,
+    HarnessContextBuilder,
+    MockTestTokenizer,
+    ProxyFallbackTracker,
+    ProxyPolicyConfig,
+    SummarizerOutput,
+    diagnose_proxy_separation,
+    first_prompt_divergence_step,
+    longest_common_prefix_tokens,
+    make_default_full_harnesses,
+    make_default_p1_harnesses,
+    make_mock_test_summarizer,
+    render_qwen3_chat_messages,
+)
+
+
+def test_m4_1_qwen3_chat_template_exact_newlines_and_tool_response_framing():
+    # Official Qwen3-8B b968826 fixtures: thinking=False MUST end with TWO newlines after </think>!
+    r_on = render_qwen3_chat_messages([("system", "S"), ("user", "Q")], enable_thinking=True)
+    r_off = render_qwen3_chat_messages([("system", "S"), ("user", "Q")], enable_thinking=False)
+    assert r_on.endswith("<|im_start|>assistant\n")
+    assert r_off.endswith("<|im_start|>assistant\n<think>\n\n</think>\n\n")
+
+    # Tool outputs MUST be wrapped inside user + <tool_response>, NOT literal <|im_start|>tool
+    r_tool = render_qwen3_chat_messages(
+        [("system", "S"), ("user", "Q"), ("assistant", "A"), ("tool", "O")],
+        enable_thinking=True,
+    )
+    assert "<|im_start|>tool" not in r_tool
+    assert "<|im_start|>user\n<tool_response>\nO\n</tool_response><|im_end|>\n" in r_tool
+
+    # Byte-exact mock tokenizer preserves newline difference (r_off has extra \n vs single \n)
+    tok = MockTestTokenizer()
+    assert tok.encode_text("</think>\n\n") != tok.encode_text("</think>\n")
+
+    # Strict token ID validation rejects bool / float / negative in longest_common_prefix_tokens
+    with pytest.raises(ValueError):
+        longest_common_prefix_tokens([True, 2], [1, 2])
+    with pytest.raises(ValueError):
+        longest_common_prefix_tokens([-1, 2], [-1, 2])
+
+
+def test_m4_2_m4_3_m4_4_terminal_contract_c2_non_expanding_and_idempotent_c3_billing():
+    tok = MockTestTokenizer()
+    sum_fn = make_mock_test_summarizer(tok)
+
+    # M4-2: max_steps=1 enforces terminal contract and refuses record_turn past limit!
+    cfg_step = HarnessConfig("C0_1", "full_history", max_steps=1, max_context_tokens=2000, max_generation_tokens=100)
+    b1 = HarnessContextBuilder(cfg_step, "t1", "Solve it.", tok)
+    p1 = b1.build_next_prompt()
+    assert p1.is_terminal is False
+    b1.record_turn(1, "act", "out")
+    p2 = b1.build_next_prompt()
+    assert p2.is_terminal is True and p2.terminal_reason == "step_limit_reached"
+    with pytest.raises(RuntimeError):
+        b1.record_turn(2, "act2", "out2")
+
+    # M4-3: C2 compression-preserving masking NEVER expands short/empty observations beyond C0!
+    c0_cfg = HarnessConfig("C0", "full_history", max_steps=5, max_context_tokens=600, max_generation_tokens=50)
+    c2_cfg = HarnessConfig("C2", "observation_masking", max_steps=5, max_context_tokens=600, max_generation_tokens=50, mask_keep_recent=1)
+    b_c0 = HarnessContextBuilder(c0_cfg, "t1", "task", tok)
+    b_c2 = HarnessContextBuilder(c2_cfg, "t1", "task", tok)
+    for step in (1, 2):
+        b_c0.build_next_prompt(); b_c2.build_next_prompt()
+        b_c0.record_turn(step, "x", "")  # empty observation shorter than mask placeholder!
+        b_c2.record_turn(step, "x", "")
+    assert b_c2.build_next_prompt().token_count <= b_c0.build_next_prompt().token_count
+
+    # M4-4: SummarizerOutput rejects NaN / bool / fractional tokens strictly!
+    with pytest.raises(ValueError):
+        SummarizerOutput("x", float("nan"), 1, 1.0)  # type: ignore[arg-type]
+    with pytest.raises(ValueError):
+        SummarizerOutput("x", 10, True, 1.0)  # type: ignore[arg-type]
+    with pytest.raises(ValueError):
+        SummarizerOutput("x", 10, 5, True)  # type: ignore[arg-type]
+
+    # M4-4: Idempotent repeated build_next_prompt() on C3 returns exact same cached CompactionEvent!
+    c3_cfg = HarnessConfig(
+        "C3", "working_memory", max_steps=10, max_context_tokens=2000, max_generation_tokens=200,
+        compaction_trigger_tokens=550, compaction_keep_recent=1, max_summarizer_input_tokens=1500,
+    )
+    b3 = HarnessContextBuilder(c3_cfg, "t1", "Solve task.", tok, summarizer=sum_fn)
+    for step in range(1, 5):
+        rp = b3.build_next_prompt()
+        if rp.is_terminal:
+            break
+        b3.record_turn(step, f"action_{step}", "payload " * 25)
+    rp_a = b3.build_next_prompt()
+    calls_after_a = b3.total_summarizer_calls
+    rp_b = b3.build_next_prompt()
+    assert rp_a is rp_b
+    assert rp_a.compaction_event is not None and rp_b.compaction_event == rp_a.compaction_event
+    assert calls_after_a >= 1 and b3.total_summarizer_calls == calls_after_a
+
+
+def test_m4_5_m4_6_proxy_policy_validation_ties_and_persistent_fallback_tracker():
+    # M4-5: NaN thresholds and non-bool already_used_fallback MUST be rejected!
+    with pytest.raises(ValueError):
+        ProxyPolicyConfig(max_all_agree_frac=float("nan"))
+    with pytest.raises(ValueError):
+        ProxyPolicyConfig(max_disagreement_error_rate=float("nan"))
+    with pytest.raises(ValueError):
+        diagnose_proxy_separation([[0, 0]], [[1, 0]], [0, 1], already_used_fallback="False")  # type: ignore[arg-type]
+
+    # M4-6: Tied full leaders with perfect proxy is NOT proxy collapse!
+    tied = [[1, 0, 0, 0], [0, 1, 0, 0]]
+    rep_allow_tie = diagnose_proxy_separation(tied, tied, [0, 1, 2, 3], ProxyPolicyConfig(require_unique_full_winner=False))
+    assert rep_allow_tie.decision == "ok" and rep_allow_tie.cheap_winner_matches_full_winner is True
+    rep_req_uniq = diagnose_proxy_separation(tied, tied, [0, 1, 2, 3], ProxyPolicyConfig(require_unique_full_winner=True))
+    assert rep_req_uniq.decision == "stop_tied_full_leaders"
+
+    # Persistent ProxyFallbackTracker enforces single-use fallback across two diagnostic calls
+    # AND S1-R9 M4 regression: terminal stop_proxy_collapsed stays permanently absorbing on 3rd+ call!
+    tracker = ProxyFallbackTracker()
+    cheap_zero = [[0, 0, 0, 0]] * 10
+    full_sep = [[1, 0, 0, 0]] * 6 + [[0, 1, 0, 0]] * 4
+    r1 = tracker.evaluate_and_record(cheap_zero, full_sep, [0, 1, 2, 3])
+    assert r1.decision == "invoke_single_fallback" and tracker.fallback_used is True
+    r2 = tracker.evaluate_and_record(cheap_zero, full_sep, [0, 1, 2, 3])
+    assert r2.decision == "stop_proxy_collapsed" and tracker.stopped is True
+    r3 = tracker.evaluate_and_record(full_sep, full_sep, [0, 1, 2, 3])
+    assert r3.decision == "stop_proxy_collapsed"
+
+
+def test_s1_r9_c3_rendered_summarizer_cap_and_pinned_hf_revision():
+    from gateaudit.harnesses import HuggingFaceChatTokenizerAdapter, PINNED_QWEN3_REVISION, format_summarizer_messages
+
+    tok = MockTestTokenizer()
+
+    # 1. When even a single turn + chat framing exceeds max_summarizer_input_tokens=180 -> compaction_overflow (0 calls)!
+    c3_impossible = HarnessConfig(
+        "C3_imposs", "working_memory", max_steps=10, max_context_tokens=2000, max_generation_tokens=100,
+        compaction_trigger_tokens=150, compaction_keep_recent=1, max_summarizer_input_tokens=180,
+    )
+    b_imp = HarnessContextBuilder(c3_impossible, "t1", "Short task.", tok, summarizer=make_mock_test_summarizer(tok))
+    b_imp.build_next_prompt(); b_imp.record_turn(1, "act_1", "x" * 160)
+    b_imp.build_next_prompt(); b_imp.record_turn(2, "act_2", "x" * 160)
+    rp_imp = b_imp.build_next_prompt()
+    assert rp_imp.is_terminal is True and rp_imp.terminal_reason == "compaction_overflow"
+    assert b_imp.total_summarizer_calls == 0
+
+    # 2. When cap=650 fits chat framing + 1 turn (571 tok) but NOT 2 turns (770 tok) -> rendered request strictly <= cap!
+    cap = 650
+    observed_rendered_tokens = []
+
+    def inspecting_summarizer(system, task_inst, turns):
+        _, rendered_ids = tok.render_and_tokenize(
+            format_summarizer_messages(system, task_inst, turns), enable_thinking=False
+        )
+        observed_rendered_tokens.append(len(rendered_ids))
+        return SummarizerOutput("compact", len(rendered_ids), 7, 1.0, is_mock=True)
+
+    c3_tight = HarnessConfig(
+        "C3_tight", "working_memory", max_steps=10, max_context_tokens=2000, max_generation_tokens=100,
+        compaction_trigger_tokens=300, compaction_keep_recent=1, max_summarizer_input_tokens=cap,
+    )
+    b = HarnessContextBuilder(c3_tight, "t1", "Short task.", tok, summarizer=inspecting_summarizer)
+    for step in range(1, 5):
+        rp = b.build_next_prompt()
+        if rp.is_terminal:
+            break
+        b.record_turn(step, f"act_{step}", "x" * 100)
+    b.build_next_prompt()
+    assert len(observed_rendered_tokens) >= 1
+    assert all(n <= cap for n in observed_rendered_tokens)
+
+    # 3. Rogue summarizer reporting prompt_tokens > max_summarizer_input_tokens MUST fail loudly!
+    def rogue_summarizer(system, task_inst, turns):
+        return SummarizerOutput("compact", cap + 50, 7, 1.0, is_mock=True)
+
+    b_rogue = HarnessContextBuilder(c3_tight, "t1", "Short task.", tok, summarizer=rogue_summarizer)
+    b_rogue.build_next_prompt(); b_rogue.record_turn(1, "act_1", "x" * 100)
+    b_rogue.build_next_prompt(); b_rogue.record_turn(2, "act_2", "x" * 100)
+    with pytest.raises(ValueError, match="exceeding cap"):
+        b_rogue.build_next_prompt()
+
+    # 4. HuggingFaceChatTokenizerAdapter rejects unpinned "main" revision and empty chat_template!
+    class _DummyHF:
+        chat_template = "{% for m in messages %}{{ m.content }}{% endfor %}"
+
+    class _NoTplHF:
+        chat_template = ""
+
+    with pytest.raises(ValueError, match="40-hex"):
+        HuggingFaceChatTokenizerAdapter(_DummyHF(), "Qwen/Qwen3-8B", "main")
+    with pytest.raises(ValueError, match="chat_template"):
+        HuggingFaceChatTokenizerAdapter(_NoTplHF(), "Qwen/Qwen3-8B", PINNED_QWEN3_REVISION)
+    ok_adapter = HuggingFaceChatTokenizerAdapter(_DummyHF(), "Qwen/Qwen3-8B", PINNED_QWEN3_REVISION)
+    assert ok_adapter.is_mock is False and len(ok_adapter.template_sha256) == 64
+
+
+def test_m4_7_divergence_step_alignment_and_censoring_distinction():
+    tok = MockTestTokenizer()
+    cfg0 = HarnessConfig("C0", "full_history", max_steps=10, max_context_tokens=4000, max_generation_tokens=200)
+    cfg2 = HarnessConfig("C2", "observation_masking", max_steps=10, max_context_tokens=4000, max_generation_tokens=200, mask_keep_recent=2)
+    b0 = HarnessContextBuilder(cfg0, "t1", "Solve it.", tok)
+    b2 = HarnessContextBuilder(cfg2, "t1", "Solve it.", tok)
+    t0, t2 = [], []
+    for step in range(1, 5):
+        t0.append(b0.build_next_prompt())
+        t2.append(b2.build_next_prompt())
+        b0.record_turn(step, f"a{step}", "long observation text " * 10)
+        b2.record_turn(step, f"a{step}", "long observation text " * 10)
+
+    # Step 4 is true token_mismatch when C2 masks step 1's long observation
+    div = first_prompt_divergence_step({"C0": t0, "C2": t2})
+    assert div.kind == "token_mismatch" and div.step == 4
+
+    # Early termination / different trajectory length -> length_censoring (NOT token_mismatch!)
+    div_cens = first_prompt_divergence_step({"C0": t0[:3], "C2": t2[:2]})
+    assert div_cens.kind == "length_censoring" and div_cens.step == 3
+
+    # Misaligned step_index MUST raise ValueError (never silently compare step 1 vs step 4!)
+    with pytest.raises(ValueError, match="Misaligned step_index"):
+        first_prompt_divergence_step({"C0": t0[1:], "C2": t2[1:]})
+
+    # Default full & P1 factories remain aligned
+    assert len(make_default_full_harnesses()) == 4 and len(make_default_p1_harnesses()) == 4

@@ -1,0 +1,937 @@
+"""
+Frozen context-engineering harnesses (C0-C3), Qwen3-8B-faithful chat templating, terminal
+step/context enforcement, idempotent billed compaction events, step-aligned divergence tracking,
+and P1 proxy separation diagnostics.
+
+Four explicitly distinct harnesses sharing identical protected system/task prompts & decoding:
+  - C0 (full_history):           Appends all turns verbatim; terminates cleanly on context overflow.
+  - C1 (sliding_window):         Retains protected prefix + last K_w complete (assistant, tool) turns.
+  - C2 (observation_masking):    Retains full assistant actions/thoughts; compression-preserving masking
+                                 replaces tool outputs older than K_o turns ONLY when strictly shorter in tokens.
+  - C3 (working_memory_compact): Triggers pinned LLM summarizer (receiving protected task context +
+                                 bounded older turns) when prompt exceeds tau_c tokens, caching the step
+                                 prompt & compaction_event_id idempotently and billing strict token/ms usage.
+"""
+from __future__ import annotations
+
+from dataclasses import asdict, dataclass, replace
+import hashlib
+import json
+import math
+import time
+from typing import Any, Callable, Dict, List, Mapping, Optional, Protocol, Sequence, Tuple
+
+from gateaudit.certifier import _materialize_binary_matrix, exact_winner
+
+
+PINNED_QWEN3_REVISION = "b968826d9c46dd6066d109eabc6255188de91218"
+
+PINNED_SYSTEM_PROMPT = (
+    "You are an autonomous Python tool-use agent operating in an isolated AppWorld environment. "
+    "Solve the task completely using available APIs without modifying unrelated user records."
+)
+
+PINNED_SUMMARIZER_PROMPT = (
+    "Summarize the completed tool steps, discovered IDs, key state mutations, and open subgoals "
+    "concisely and factually. Do not invent unobserved values."
+)
+
+
+def _validate_token_ids(raw_ids: Sequence[Any], context: str = "token_ids") -> Tuple[int, ...]:
+    """Validate strict nonnegative integer token IDs (rejects bool, float, str, negative ints)."""
+    out: List[int] = []
+    for idx, x in enumerate(raw_ids):
+        if type(x) is not int or x < 0:
+            raise ValueError(f"{context}[{idx}] must be nonnegative strict int, got {x!r} ({type(x).__name__}).")
+        out.append(x)
+    return tuple(out)
+
+
+class ChatTemplateTokenizer(Protocol):
+    tokenizer_id: str
+    template_sha256: str
+    is_mock: bool
+
+    def render_and_tokenize(
+        self, messages: Sequence[Tuple[str, str]], enable_thinking: bool
+    ) -> Tuple[str, Tuple[int, ...]]:
+        ...
+
+    def encode_text(self, text: str) -> Tuple[int, ...]:
+        ...
+
+
+import re
+
+
+def _strip_historical_think(content: str) -> str:
+    """Strip historical <think>...</think> reasoning block matching Qwen3 b968826 Jinja template."""
+    return re.sub(r"^<think>.*?</think>\s*", "", content, count=1, flags=re.DOTALL)
+
+
+def render_qwen3_chat_messages(messages: Sequence[Tuple[str, str]], enable_thinking: bool) -> str:
+    """
+    TEST-ONLY approximation of the Qwen3-8B (revision b968826) chat template:
+      - Strips historical `<think>...</think>` blocks prior to `last_query_idx`, groups consecutive
+        `"tool"` responses inside a `user` `<tool_response>` block, and emits TWO trailing newlines
+        after `</think>` when `enable_thinking=False`.
+      - Note: Production scored runs MUST use `HuggingFaceChatTokenizerAdapter` backed by the pinned
+        model tokenizer's authoritative `apply_chat_template(...)` (which handles every reasoning and
+        whitespace normalization corner case verbatim).
+    """
+    if type(enable_thinking) is not bool:
+        raise ValueError("enable_thinking must be strict bool.")
+    # Find last query (non-tool user) index matching Qwen3's last_query_index logic
+    last_query_idx = -1
+    for i, (role, _) in enumerate(messages):
+        if role == "user":
+            last_query_idx = i
+    parts: List[str] = []
+    idx = 0
+    n = len(messages)
+    while idx < n:
+        role, content = messages[idx]
+        if type(role) is not str or type(content) is not str:
+            raise ValueError("Each message must be a (str role, str content) tuple.")
+        if role == "tool":
+            tool_blocks: List[str] = []
+            while idx < n and messages[idx][0] == "tool":
+                tool_blocks.append(f"<tool_response>\n{messages[idx][1]}\n</tool_response>")
+                idx += 1
+            parts.append("<|im_start|>user\n" + "\n".join(tool_blocks) + "<|im_end|>\n")
+        elif role == "assistant":
+            clean_c = _strip_historical_think(content) if idx < last_query_idx else content
+            parts.append(f"<|im_start|>assistant\n{clean_c}<|im_end|>\n")
+            idx += 1
+        elif role in ("system", "user"):
+            parts.append(f"<|im_start|>{role}\n{content}<|im_end|>\n")
+            idx += 1
+        else:
+            raise ValueError(f"Unsupported chat role {role!r}.")
+
+    if enable_thinking:
+        parts.append("<|im_start|>assistant\n")
+    else:
+        parts.append("<|im_start|>assistant\n<think>\n\n</think>\n\n")
+    return "".join(parts)
+
+
+class MockTestTokenizer:
+    """
+    Explicit TEST-ONLY deterministic byte-exact tokenizer (preserves exact newlines & framing,
+    unlike whitespace-splitting mocks). Never valid for production GPU token accounting.
+    """
+
+    def __init__(self, tokenizer_id: str = "mock_byte_qwen3_test_only") -> None:
+        self.tokenizer_id = tokenizer_id
+        self.template_sha256 = hashlib.sha256(b"qwen3_b968826_faithful_v1").hexdigest()
+        self.is_mock = True
+
+    def encode_text(self, text: str) -> Tuple[int, ...]:
+        if type(text) is not str:
+            raise ValueError(f"Expected str to tokenize, got {type(text).__name__}.")
+        return tuple(int(b) for b in text.encode("utf-8"))
+
+    def render_and_tokenize(
+        self, messages: Sequence[Tuple[str, str]], enable_thinking: bool
+    ) -> Tuple[str, Tuple[int, ...]]:
+        rendered = render_qwen3_chat_messages(messages, enable_thinking)
+        return rendered, self.encode_text(rendered)
+
+
+class HuggingFaceChatTokenizerAdapter:
+    """
+    Production authoritative adapter wrapping a pinned HuggingFace tokenizer's
+    `apply_chat_template(..., tokenize=True, add_generation_prompt=True, enable_thinking=...)`.
+    Requires a pinned 40-hex git commit SHA revision by default (rejecting floating branches
+    like 'main') and verifies a non-empty chat template exists on the tokenizer object.
+    """
+
+    def __init__(
+        self,
+        hf_tokenizer: Any,
+        model_id: str,
+        revision: str,
+        *,
+        allow_unpinned_revision: bool = False,
+    ) -> None:
+        if type(model_id) is not str or not model_id or type(revision) is not str or not revision:
+            raise ValueError("model_id and revision must be non-empty strict str.")
+        if type(allow_unpinned_revision) is not bool:
+            raise ValueError("allow_unpinned_revision must be strict bool.")
+        if not allow_unpinned_revision:
+            if len(revision) != 40 or any(ch not in "0123456789abcdef" for ch in revision):
+                raise ValueError(
+                    f"HuggingFaceChatTokenizerAdapter requires a pinned 40-hex commit SHA revision "
+                    f"(got {revision!r}); floating refs like 'main' are rejected for scored runs."
+                )
+        tpl = getattr(hf_tokenizer, "chat_template", None)
+        if not isinstance(tpl, str) or not tpl.strip():
+            raise ValueError("hf_tokenizer must expose a non-empty string `chat_template`.")
+        self._tok = hf_tokenizer
+        self.model_id = model_id
+        self.revision = revision
+        self.tokenizer_id = f"{model_id}@{revision}"
+        self.template_sha256 = hashlib.sha256(tpl.encode("utf-8")).hexdigest()
+        self.is_mock = False
+
+    def encode_text(self, text: str) -> Tuple[int, ...]:
+        if type(text) is not str:
+            raise ValueError(f"Expected str to tokenize, got {type(text).__name__}.")
+        ids = self._tok.encode(text, add_special_tokens=False)
+        return _validate_token_ids(ids, "hf_encode")
+
+    def render_and_tokenize(
+        self, messages: Sequence[Tuple[str, str]], enable_thinking: bool
+    ) -> Tuple[str, Tuple[int, ...]]:
+        if type(enable_thinking) is not bool:
+            raise ValueError("enable_thinking must be strict bool.")
+        hf_msgs = [{"role": r, "content": c} for r, c in messages]
+        rendered = self._tok.apply_chat_template(
+            hf_msgs, tokenize=False, add_generation_prompt=True, enable_thinking=enable_thinking
+        )
+        raw_ids = self._tok.apply_chat_template(
+            hf_msgs, tokenize=True, add_generation_prompt=True, enable_thinking=enable_thinking, return_dict=False
+        )
+        if isinstance(raw_ids, Mapping) and "input_ids" in raw_ids:
+            raw_ids = raw_ids["input_ids"]
+        return str(rendered), _validate_token_ids(raw_ids, "hf_chat_template")
+
+
+@dataclass(frozen=True)
+class TurnRecord:
+    step_index: int
+    assistant_text: str
+    tool_output: str
+
+
+@dataclass(frozen=True)
+class SummarizerOutput:
+    summary_text: str
+    prompt_tokens: int
+    completion_tokens: int
+    wall_ms: float
+    is_mock: bool = False
+
+    def __post_init__(self) -> None:
+        if type(self.summary_text) is not str:
+            raise ValueError("summary_text must be strict str.")
+        if type(self.prompt_tokens) is not int or self.prompt_tokens < 0:
+            raise ValueError(f"prompt_tokens must be nonnegative strict int, got {self.prompt_tokens!r}.")
+        if type(self.completion_tokens) is not int or self.completion_tokens < 0:
+            raise ValueError(f"completion_tokens must be nonnegative strict int, got {self.completion_tokens!r}.")
+        if (
+            type(self.wall_ms) is bool
+            or not isinstance(self.wall_ms, (int, float))
+            or not math.isfinite(float(self.wall_ms))
+            or float(self.wall_ms) < 0.0
+        ):
+            raise ValueError(f"wall_ms must be finite nonnegative number, got {self.wall_ms!r}.")
+        if type(self.is_mock) is not bool:
+            raise ValueError(f"is_mock must be strict bool, got {self.is_mock!r}.")
+
+
+# Summarizer receives (summarizer_system_prompt, protected_task_instruction, turns_to_compact)
+SummarizerFn = Callable[[str, str, Tuple[TurnRecord, ...]], SummarizerOutput]
+
+
+@dataclass(frozen=True)
+class HarnessConfig:
+    name: str
+    strategy: str  # "full_history" | "sliding_window" | "observation_masking" | "working_memory"
+    max_steps: int = 40
+    max_context_tokens: int = 32768
+    max_generation_tokens: int = 1024
+    window_turns: int = 10  # K_w for C1
+    mask_keep_recent: int = 4  # K_o for C2
+    compaction_trigger_tokens: int = 8192  # tau_c for C3
+    compaction_keep_recent: int = 4  # K_keep for C3
+    max_summarizer_input_tokens: int = 16384
+    enable_thinking: bool = True
+    temperature: float = 0.0
+    top_p: float = 1.0
+    decode_seed: int = 42
+    system_prompt: str = PINNED_SYSTEM_PROMPT
+
+    def __post_init__(self) -> None:
+        if type(self.name) is not str or not self.name:
+            raise ValueError("Harness name must be non-empty strict str.")
+        if self.strategy not in ("full_history", "sliding_window", "observation_masking", "working_memory"):
+            raise ValueError(f"Unknown strategy {self.strategy!r}.")
+        for fname in (
+            "max_steps",
+            "max_context_tokens",
+            "max_generation_tokens",
+            "window_turns",
+            "mask_keep_recent",
+            "compaction_trigger_tokens",
+            "compaction_keep_recent",
+            "max_summarizer_input_tokens",
+            "decode_seed",
+        ):
+            val = getattr(self, fname)
+            if type(val) is not int or val < 1:
+                raise ValueError(f"{fname} must be positive strict int, got {val!r}.")
+        if self.max_generation_tokens >= self.max_context_tokens:
+            raise ValueError("max_generation_tokens must be strictly less than max_context_tokens.")
+        if type(self.enable_thinking) is not bool:
+            raise ValueError("enable_thinking must be strict bool.")
+        if type(self.system_prompt) is not str or not self.system_prompt:
+            raise ValueError("system_prompt must be non-empty strict str.")
+        if (
+            type(self.temperature) is bool
+            or not isinstance(self.temperature, (int, float))
+            or not math.isfinite(self.temperature)
+            or self.temperature < 0.0
+        ):
+            raise ValueError("temperature must be finite nonnegative number.")
+        if (
+            type(self.top_p) is bool
+            or not isinstance(self.top_p, (int, float))
+            or not math.isfinite(self.top_p)
+            or not (0.0 < self.top_p <= 1.0)
+        ):
+            raise ValueError("top_p must lie in (0, 1].")
+        if self.strategy == "working_memory" and self.compaction_trigger_tokens >= self.admissible_prompt_tokens:
+            raise ValueError(
+                f"compaction_trigger_tokens ({self.compaction_trigger_tokens}) must be < "
+                f"admissible_prompt_tokens ({self.admissible_prompt_tokens})."
+            )
+
+    @property
+    def admissible_prompt_tokens(self) -> int:
+        return self.max_context_tokens - self.max_generation_tokens
+
+
+def make_default_full_harnesses(max_steps: int = 40) -> Tuple[HarnessConfig, ...]:
+    """Return the 4 frozen full-mode harnesses (C0-C3) with identical protected prompt & decoding."""
+    return (
+        HarnessConfig(name="C0_full_history", strategy="full_history", max_steps=max_steps, enable_thinking=True),
+        HarnessConfig(name="C1_sliding_window", strategy="sliding_window", max_steps=max_steps, window_turns=10, enable_thinking=True),
+        HarnessConfig(name="C2_observation_masking", strategy="observation_masking", max_steps=max_steps, mask_keep_recent=4, enable_thinking=True),
+        HarnessConfig(name="C3_working_memory", strategy="working_memory", max_steps=max_steps, compaction_trigger_tokens=8192, compaction_keep_recent=4, enable_thinking=True),
+    )
+
+
+def make_default_p1_harnesses(max_steps: int = 12) -> Tuple[HarnessConfig, ...]:
+    """Return P1 fast non-thinking dry-run harnesses on the same Qwen3-8B model weights."""
+    return tuple(
+        HarnessConfig(
+            name=h.name,
+            strategy=h.strategy,
+            max_steps=max_steps,
+            max_context_tokens=h.max_context_tokens,
+            max_generation_tokens=h.max_generation_tokens,
+            window_turns=h.window_turns,
+            mask_keep_recent=h.mask_keep_recent,
+            compaction_trigger_tokens=h.compaction_trigger_tokens,
+            compaction_keep_recent=h.compaction_keep_recent,
+            max_summarizer_input_tokens=h.max_summarizer_input_tokens,
+            enable_thinking=False,
+            temperature=0.0,
+            top_p=1.0,
+            decode_seed=h.decode_seed,
+            system_prompt=h.system_prompt,
+        )
+        for h in make_default_full_harnesses(max_steps=max_steps)
+    )
+
+
+def compute_harness_roster_sha256(harnesses: Sequence[HarnessConfig]) -> str:
+    """Compute a deterministic 64-hex SHA-256 commitment over an ordered roster of frozen HarnessConfigs."""
+    snap = tuple(harnesses)
+    if len(snap) < 2 or any(type(h) is not HarnessConfig for h in snap):
+        raise ValueError("harnesses must be a sequence of >= 2 exact HarnessConfig instances.")
+    payload = json.dumps([asdict(h) for h in snap], sort_keys=True, separators=(",", ":"))
+    return hashlib.sha256(payload.encode("utf-8")).hexdigest()
+
+
+@dataclass(frozen=True)
+class ProxyPolicyConfig:
+    primary_model: str = "Qwen/Qwen3-8B"
+    primary_enable_thinking: bool = False
+    primary_max_steps: int = 12
+    fallback_model: str = "Qwen/Qwen3-4B"
+    fallback_enable_thinking: bool = True
+    fallback_max_steps: int = 20
+    max_all_agree_frac: float = 0.85
+    max_disagreement_error_rate: float = 0.50
+    require_unique_full_winner: bool = False
+
+    def __post_init__(self) -> None:
+        for sname in ("primary_model", "fallback_model"):
+            v = getattr(self, sname)
+            if type(v) is not str or not v:
+                raise ValueError(f"{sname} must be non-empty strict str.")
+        for bname in ("primary_enable_thinking", "fallback_enable_thinking", "require_unique_full_winner"):
+            if type(getattr(self, bname)) is not bool:
+                raise ValueError(f"{bname} must be strict bool.")
+        for iname in ("primary_max_steps", "fallback_max_steps"):
+            v = getattr(self, iname)
+            if type(v) is not int or v < 1:
+                raise ValueError(f"{iname} must be positive strict int, got {v!r}.")
+        for fname in ("max_all_agree_frac", "max_disagreement_error_rate"):
+            v = getattr(self, fname)
+            if type(v) is bool or not isinstance(v, (int, float)) or not math.isfinite(float(v)) or not (0.0 <= float(v) <= 1.0):
+                raise ValueError(f"{fname} must be finite number in [0, 1], got {v!r}.")
+
+
+@dataclass(frozen=True)
+class CompactionEvent:
+    event_id: str
+    step_index: int
+    compacted_turn_indices: Tuple[int, ...]
+    prompt_tokens: int
+    completion_tokens: int
+    wall_ms: float
+    is_mock: bool
+
+
+@dataclass(frozen=True)
+class RenderedPrompt:
+    step_index: int
+    tokenizer_id: str
+    template_sha256: str
+    is_mock_tokenizer: bool
+    messages: Tuple[Tuple[str, str], ...]
+    rendered_text: str
+    token_ids: Tuple[int, ...]
+    token_count: int
+    admissible_prompt_tokens: int
+    is_terminal: bool
+    terminal_reason: Optional[str]  # None | "step_limit_reached" | "context_overflow" | "compaction_overflow"
+    intervention_active: bool
+    compaction_event: Optional[CompactionEvent]
+
+    @property
+    def context_overflow(self) -> bool:
+        return self.terminal_reason in ("context_overflow", "compaction_overflow")
+
+
+def _mask_observation(step_index: int, output: str) -> str:
+    chars = len(output)
+    lines = output.count("\n") + (1 if output else 0)
+    sha8 = hashlib.sha256(output.encode("utf-8")).hexdigest()[:8]
+    return f"[OBSERVATION_MASKED step={step_index} chars={chars} lines={lines} sha8={sha8}]"
+
+
+def format_summarizer_messages(
+    sys_prompt: str, task_instruction: str, turns: Sequence[TurnRecord]
+) -> Tuple[Tuple[str, str], ...]:
+    """Canonical chat message framing for C3 working-memory summarizer requests."""
+    msgs: List[Tuple[str, str]] = [
+        ("system", sys_prompt),
+        ("user", f"Task instruction:\n{task_instruction}"),
+    ]
+    for tr in turns:
+        msgs.append(("assistant", tr.assistant_text))
+        msgs.append(("tool", tr.tool_output))
+    msgs.append(("user", "Produce a concise factual working-memory summary of the steps above."))
+    return tuple(msgs)
+
+
+def make_mock_test_summarizer(tokenizer: ChatTemplateTokenizer) -> SummarizerFn:
+    """Explicit TEST-ONLY deterministic mock summarizer billing the EXACT rendered chat request tokens."""
+
+    def _summarize(sys_prompt: str, task_instruction: str, turns: Tuple[TurnRecord, ...]) -> SummarizerOutput:
+        t0 = time.perf_counter()
+        summ_msgs = format_summarizer_messages(sys_prompt, task_instruction, turns)
+        _, rendered_ids = tokenizer.render_and_tokenize(summ_msgs, enable_thinking=False)
+        parts = [f"s{t.step_index}:{t.assistant_text[:32]}->{t.tool_output[:32]}" for t in turns]
+        summary = "[WORKING_MEMORY_SUMMARY]\n" + "\n".join(parts)
+        p_toks = len(rendered_ids)
+        c_toks = len(tokenizer.encode_text(summary))
+        return SummarizerOutput(
+            summary_text=summary,
+            prompt_tokens=p_toks,
+            completion_tokens=c_toks,
+            wall_ms=(time.perf_counter() - t0) * 1000.0,
+            is_mock=True,
+        )
+
+    return _summarize
+
+
+class HarnessContextBuilder:
+    """
+    Stateful per-episode prompt builder enforcing terminal contracts, idempotent step caching,
+    compression-preserving C2 masking, and strictly bounded/validated C3 compaction billing.
+    """
+
+    def __init__(
+        self,
+        config: HarnessConfig,
+        task_id: str,
+        task_instruction: str,
+        tokenizer: ChatTemplateTokenizer,
+        summarizer: Optional[SummarizerFn] = None,
+    ) -> None:
+        if not isinstance(config, HarnessConfig):
+            raise ValueError("config must be HarnessConfig.")
+        if type(task_id) is not str or not task_id:
+            raise ValueError("task_id must be non-empty strict str.")
+        if type(task_instruction) is not str or not task_instruction:
+            raise ValueError("task_instruction must be non-empty strict str.")
+        self.config = config
+        self.task_id = task_id
+        self.task_instruction = task_instruction
+        self.tokenizer = tokenizer
+        if config.strategy == "working_memory" and summarizer is None:
+            raise ValueError("working_memory strategy requires an explicit summarizer (use make_mock_test_summarizer in tests).")
+        self.summarizer = summarizer
+
+        self._turns: List[TurnRecord] = []
+        self._compacted_count: int = 0
+        self._summary_text: Optional[str] = None
+        self._terminated: bool = False
+        self._terminal_reason: Optional[str] = None
+        # Idempotent cache for the currently prepared step (prevents repeated-read ledger drift!)
+        self._cached_step_prompt: Optional[RenderedPrompt] = None
+
+        self.first_intervention_step: Optional[int] = None
+        self.compaction_events: List[CompactionEvent] = []
+        self.total_summarizer_calls: int = 0
+        self.total_summarizer_prompt_tokens: int = 0
+        self.total_summarizer_completion_tokens: int = 0
+        self.total_summarizer_wall_ms: float = 0.0
+
+    def record_turn(self, step_index: int, assistant_text: str, tool_output: str) -> None:
+        if self._terminated:
+            raise RuntimeError(
+                f"Cannot record turn {step_index} on terminated episode (reason={self._terminal_reason!r})."
+            )
+        if step_index > self.config.max_steps:
+            raise RuntimeError(f"step_index={step_index} exceeds max_steps={self.config.max_steps}.")
+        if type(step_index) is not int or step_index != len(self._turns) + 1:
+            raise ValueError(f"Expected sequential step_index={len(self._turns) + 1}, got {step_index!r}.")
+        if type(assistant_text) is not str or type(tool_output) is not str:
+            raise ValueError("assistant_text and tool_output must be strict str.")
+        # Require that the current step was admissible (not overflow) if already prepared
+        if self._cached_step_prompt is not None and self._cached_step_prompt.step_index == step_index:
+            if self._cached_step_prompt.is_terminal:
+                raise RuntimeError(
+                    f"Cannot record turn {step_index}: prepared prompt is terminal ({self._cached_step_prompt.terminal_reason})."
+                )
+        self._turns.append(TurnRecord(step_index=step_index, assistant_text=assistant_text, tool_output=tool_output))
+        self._cached_step_prompt = None
+
+    def _protected_prefix(self) -> List[Tuple[str, str]]:
+        return [
+            ("system", self.config.system_prompt),
+            ("user", self.task_instruction),
+        ]
+
+    def _build_raw_messages(self, turns: Sequence[TurnRecord], summary_text: Optional[str] = None) -> List[Tuple[str, str]]:
+        msgs = self._protected_prefix()
+        if summary_text is not None:
+            msgs.append(("user", summary_text))
+        for t in turns:
+            msgs.append(("assistant", t.assistant_text))
+            msgs.append(("tool", t.tool_output))
+        return msgs
+
+    def _render_strict(self, msgs: Sequence[Tuple[str, str]]) -> Tuple[str, Tuple[int, ...]]:
+        rendered, raw_ids = self.tokenizer.render_and_tokenize(msgs, self.config.enable_thinking)
+        if type(rendered) is not str:
+            raise ValueError("Tokenizer render_and_tokenize must return str rendered text.")
+        return rendered, _validate_token_ids(raw_ids, "rendered_token_ids")
+
+    def build_next_prompt(self) -> RenderedPrompt:
+        """
+        Prepare (idempotently) the exact prompt for step `len(turns) + 1`.
+        Repeated calls at the same step return the exact cached RenderedPrompt and CompactionEvent!
+        """
+        step_index = len(self._turns) + 1
+        if self._cached_step_prompt is not None and self._cached_step_prompt.step_index == step_index:
+            return self._cached_step_prompt
+
+        admissible = self.config.admissible_prompt_tokens
+        if step_index > self.config.max_steps:
+            self._terminated = True
+            self._terminal_reason = "step_limit_reached"
+            rp = RenderedPrompt(
+                step_index=step_index,
+                tokenizer_id=self.tokenizer.tokenizer_id,
+                template_sha256=self.tokenizer.template_sha256,
+                is_mock_tokenizer=bool(self.tokenizer.is_mock),
+                messages=(),
+                rendered_text="",
+                token_ids=(),
+                token_count=0,
+                admissible_prompt_tokens=admissible,
+                is_terminal=True,
+                terminal_reason="step_limit_reached",
+                intervention_active=self.first_intervention_step is not None,
+                compaction_event=None,
+            )
+            self._cached_step_prompt = rp
+            return rp
+
+        strat = self.config.strategy
+        intervention_active = False
+        comp_event: Optional[CompactionEvent] = None
+
+        if strat == "full_history":
+            msgs = self._build_raw_messages(self._turns)
+        elif strat == "sliding_window":
+            if len(self._turns) > self.config.window_turns:
+                kept = self._turns[-self.config.window_turns :]
+                intervention_active = True
+            else:
+                kept = self._turns
+            msgs = self._build_raw_messages(kept)
+        elif strat == "observation_masking":
+            msgs = self._build_raw_messages(self._turns)
+            cutoff = len(self._turns) - self.config.mask_keep_recent
+            if cutoff > 0:
+                # Compare FULL rendered token counts (accounting for BPE boundary merges!) before
+                # accepting each candidate mask replacement.
+                _, cur_toks = self._render_strict(msgs)
+                cur_len = len(cur_toks)
+                prefix_offset = len(self._protected_prefix())
+                for idx in range(cutoff):
+                    t = self._turns[idx]
+                    tool_msg_pos = prefix_offset + 2 * idx + 1
+                    masked = _mask_observation(t.step_index, t.tool_output)
+                    cand_msgs = list(msgs)
+                    cand_msgs[tool_msg_pos] = ("tool", masked)
+                    _, cand_toks = self._render_strict(cand_msgs)
+                    if len(cand_toks) < cur_len:
+                        msgs = cand_msgs
+                        cur_len = len(cand_toks)
+                        intervention_active = True
+        elif strat == "working_memory":
+            assert self.summarizer is not None
+            active_turns = self._turns[self._compacted_count :]
+            msgs = self._build_raw_messages(active_turns, summary_text=self._summary_text)
+            intervention_active = self._summary_text is not None
+            _, cand_toks = self._render_strict(msgs)
+            if (
+                len(cand_toks) > self.config.compaction_trigger_tokens
+                and len(active_turns) > self.config.compaction_keep_recent
+            ):
+                to_compact = tuple(active_turns[: len(active_turns) - self.config.compaction_keep_recent])
+                base_sum_turns = (
+                    (TurnRecord(0, "[PRIOR_SUMMARY]", self._summary_text),) + to_compact
+                    if self._summary_text is not None
+                    else to_compact
+                )
+                # Enforce max_summarizer_input_tokens on the ACTUAL rendered chat-templated request!
+                bounded_turns: List[TurnRecord] = []
+                for tr in base_sum_turns:
+                    cand_turns = bounded_turns + [tr]
+                    cand_msgs = format_summarizer_messages(PINNED_SUMMARIZER_PROMPT, self.task_instruction, cand_turns)
+                    _, cand_req_ids = self.tokenizer.render_and_tokenize(cand_msgs, enable_thinking=False)
+                    if len(cand_req_ids) > self.config.max_summarizer_input_tokens:
+                        break
+                    bounded_turns = cand_turns
+
+                actual_compacted = tuple(t for t in bounded_turns if t.step_index > 0)
+                if not actual_compacted:
+                    self._terminated = True
+                    self._terminal_reason = "compaction_overflow"
+                    rendered, tok_ids = self._render_strict(msgs)
+                    rp = RenderedPrompt(
+                        step_index=step_index,
+                        tokenizer_id=self.tokenizer.tokenizer_id,
+                        template_sha256=self.tokenizer.template_sha256,
+                        is_mock_tokenizer=bool(self.tokenizer.is_mock),
+                        messages=tuple(msgs),
+                        rendered_text=rendered,
+                        token_ids=tok_ids,
+                        token_count=len(tok_ids),
+                        admissible_prompt_tokens=admissible,
+                        is_terminal=True,
+                        terminal_reason="compaction_overflow",
+                        intervention_active=True,
+                        compaction_event=None,
+                    )
+                    self._cached_step_prompt = rp
+                    return rp
+
+                s_out = self.summarizer(PINNED_SUMMARIZER_PROMPT, self.task_instruction, tuple(bounded_turns))
+                if not isinstance(s_out, SummarizerOutput):
+                    raise ValueError(f"Summarizer must return SummarizerOutput, got {type(s_out).__name__}.")
+                if s_out.prompt_tokens > self.config.max_summarizer_input_tokens:
+                    raise ValueError(
+                        f"Summarizer billed {s_out.prompt_tokens} prompt tokens exceeding cap "
+                        f"{self.config.max_summarizer_input_tokens}."
+                    )
+                ev_id = f"{self.task_id}:{self.config.name}:step_{step_index}:compact_{len(self.compaction_events) + 1}"
+                comp_event = CompactionEvent(
+                    event_id=ev_id,
+                    step_index=step_index,
+                    compacted_turn_indices=tuple(t.step_index for t in actual_compacted),
+                    prompt_tokens=s_out.prompt_tokens,
+                    completion_tokens=s_out.completion_tokens,
+                    wall_ms=float(s_out.wall_ms),
+                    is_mock=s_out.is_mock,
+                )
+                # Advance _compacted_count ONLY by turns actually summarized (unsummarized turns are retained!)
+                self._summary_text = s_out.summary_text
+                self._compacted_count += len(actual_compacted)
+                intervention_active = True
+                self.compaction_events.append(comp_event)
+                self.total_summarizer_calls += 1
+                self.total_summarizer_prompt_tokens += s_out.prompt_tokens
+                self.total_summarizer_completion_tokens += s_out.completion_tokens
+                self.total_summarizer_wall_ms += float(s_out.wall_ms)
+                remaining_after_compact = self._turns[self._compacted_count :]
+                msgs = self._build_raw_messages(remaining_after_compact, summary_text=self._summary_text)
+        else:  # pragma: no cover
+            raise ValueError(f"Unknown strategy {strat!r}.")
+
+        rendered, tok_ids = self._render_strict(msgs)
+        is_overflow = len(tok_ids) > admissible
+        term_reason: Optional[str] = None
+        if is_overflow:
+            term_reason = "compaction_overflow" if (strat == "working_memory" and comp_event is not None) else "context_overflow"
+            self._terminated = True
+            self._terminal_reason = term_reason
+
+        if intervention_active and self.first_intervention_step is None:
+            self.first_intervention_step = step_index
+
+        rp = RenderedPrompt(
+            step_index=step_index,
+            tokenizer_id=self.tokenizer.tokenizer_id,
+            template_sha256=self.tokenizer.template_sha256,
+            is_mock_tokenizer=bool(self.tokenizer.is_mock),
+            messages=tuple(msgs),
+            rendered_text=rendered,
+            token_ids=tok_ids,
+            token_count=len(tok_ids),
+            admissible_prompt_tokens=admissible,
+            is_terminal=is_overflow,
+            terminal_reason=term_reason,
+            intervention_active=intervention_active,
+            compaction_event=comp_event,
+        )
+        self._cached_step_prompt = rp
+        return rp
+
+
+# ---------------------------------------------------------------------------
+# Step-Aligned Divergence & Proxy Diagnostics
+# ---------------------------------------------------------------------------
+
+def longest_common_prefix_tokens(seq_a: Sequence[int], seq_b: Sequence[int]) -> int:
+    """Exact token-ID longest common prefix length with strict nonnegative int validation."""
+    a = _validate_token_ids(seq_a, "seq_a")
+    b = _validate_token_ids(seq_b, "seq_b")
+    n = min(len(a), len(b))
+    for i in range(n):
+        if a[i] != b[i]:
+            return i
+    return n
+
+
+@dataclass(frozen=True)
+class DivergenceReport:
+    step: Optional[int]  # actual step_index where divergence/censoring occurred, or None
+    kind: str  # "none" | "token_mismatch" | "length_censoring"
+    tokenizer_id: str
+
+
+def first_prompt_divergence_step(prompts_by_harness: Mapping[str, Sequence[RenderedPrompt]]) -> DivergenceReport:
+    """
+    Snapshot trajectories, validate identical tokenizer/template identity and sequential step_index
+    alignment across all harnesses, and return a DivergenceReport separating genuine token_mismatch
+    from early termination/length_censoring.
+    """
+    names = sorted(prompts_by_harness.keys())
+    if len(names) < 2:
+        raise ValueError("Need at least 2 harnesses to compute prompt divergence.")
+    snaps: Dict[str, Tuple[RenderedPrompt, ...]] = {n: tuple(prompts_by_harness[n]) for n in names}
+
+    ref_tok_id: Optional[str] = None
+    ref_tpl_sha: Optional[str] = None
+    for n, seq in snaps.items():
+        if not seq:
+            raise ValueError(f"Empty prompt trajectory for harness {n!r}.")
+        for pos, rp in enumerate(seq):
+            if not isinstance(rp, RenderedPrompt):
+                raise ValueError(f"Expected RenderedPrompt in {n}[{pos}].")
+            expected_step = pos + 1
+            if rp.step_index != expected_step:
+                raise ValueError(
+                    f"Misaligned step_index in harness {n!r} at position {pos}: "
+                    f"expected {expected_step}, got {rp.step_index}."
+                )
+            if ref_tok_id is None:
+                ref_tok_id = rp.tokenizer_id
+                ref_tpl_sha = rp.template_sha256
+            elif rp.tokenizer_id != ref_tok_id or rp.template_sha256 != ref_tpl_sha:
+                raise ValueError(
+                    f"Tokenizer/template mismatch across harnesses: {rp.tokenizer_id} != {ref_tok_id}."
+                )
+    assert ref_tok_id is not None
+
+    min_len = min(len(seq) for seq in snaps.values())
+    max_len = max(len(seq) for seq in snaps.values())
+
+    for pos in range(min_len):
+        step_rps = [snaps[n][pos] for n in names]
+        actual_step = step_rps[0].step_index
+        # Check terminal flags BEFORE comparing token_ids so a terminal sentinel vs. live prompt
+        # is classified as terminal_censoring (not token_mismatch)!
+        terms = [rp.is_terminal for rp in step_rps]
+        if any(terms) and not all(terms):
+            return DivergenceReport(step=actual_step, kind="terminal_censoring", tokenizer_id=ref_tok_id)
+        if all(terms):
+            # All terminated on this step; check if terminal_reason differs
+            if len({rp.terminal_reason for rp in step_rps}) > 1:
+                return DivergenceReport(step=actual_step, kind="terminal_censoring", tokenizer_id=ref_tok_id)
+            continue
+        ref_ids = step_rps[0].token_ids
+        if any(rp.token_ids != ref_ids for rp in step_rps[1:]):
+            return DivergenceReport(step=actual_step, kind="token_mismatch", tokenizer_id=ref_tok_id)
+
+    if min_len < max_len:
+        return DivergenceReport(step=min_len + 1, kind="length_censoring", tokenizer_id=ref_tok_id)
+    return DivergenceReport(step=None, kind="none", tokenizer_id=ref_tok_id)
+
+
+class ProxyFallbackTracker:
+    """
+    Experiment-level persistent guard enforcing at most ONE fallback model attempt AND
+    making terminal `stop_proxy_collapsed` permanently absorbing!
+    """
+
+    def __init__(self, policy: ProxyPolicyConfig = ProxyPolicyConfig()) -> None:
+        if not isinstance(policy, ProxyPolicyConfig):
+            raise ValueError("policy must be ProxyPolicyConfig.")
+        self.policy = policy
+        self._fallback_used = False
+        self._stopped = False
+
+    @property
+    def fallback_used(self) -> bool:
+        return self._fallback_used
+
+    @property
+    def stopped(self) -> bool:
+        return self._stopped
+
+    def evaluate_and_record(
+        self,
+        cheap_matrix: Sequence[Sequence[int]],
+        full_matrix: Sequence[Sequence[int]],
+        tie_ranks: Sequence[int],
+    ) -> "ProxyDiagnosticReport":
+        rep = diagnose_proxy_separation(
+            cheap_matrix=cheap_matrix,
+            full_matrix=full_matrix,
+            tie_ranks=tie_ranks,
+            policy=self.policy,
+            already_used_fallback=self._fallback_used,
+        )
+        if self._stopped:
+            # Terminal stop is absorbing: once both primary and fallback collapsed, never re-open!
+            return replace(rep, decision="stop_proxy_collapsed")
+        if rep.decision == "invoke_single_fallback":
+            self._fallback_used = True
+        elif rep.decision == "stop_proxy_collapsed":
+            self._stopped = True
+        return rep
+
+
+@dataclass(frozen=True)
+class ProxyDiagnosticReport:
+    n_tasks: int
+    n_candidates: int
+    all_candidates_agree_frac: float
+    pairwise_full_disagreements: Dict[Tuple[int, int], int]
+    total_disagreement_pairs: int
+    proxy_margin_error_rate_on_disagreements: Optional[float]
+    proxy_margin_error_rate_on_full_tie_rows: Optional[float]
+    full_totals: Tuple[int, ...]
+    cheap_totals: Tuple[int, ...]
+    top_two_margin: int
+    cheap_winner_matches_full_winner: bool
+    decision: str  # "ok" | "invoke_single_fallback" | "stop_no_full_disagreement" | "stop_tied_full_leaders" | "stop_proxy_collapsed"
+
+
+def diagnose_proxy_separation(
+    cheap_matrix: Sequence[Sequence[int]],
+    full_matrix: Sequence[Sequence[int]],
+    tie_ranks: Sequence[int],
+    policy: ProxyPolicyConfig = ProxyPolicyConfig(),
+    already_used_fallback: bool = False,
+) -> ProxyDiagnosticReport:
+    """
+    Evaluate P1 proxy usefulness STRICTLY on full-run pairwise disagreements AND report full-tie
+    row errors separately, cleanly distinguishing no_full_disagreement, tied_full_leaders, and
+    proxy collapse.
+    """
+    if not isinstance(policy, ProxyPolicyConfig):
+        raise ValueError("policy must be ProxyPolicyConfig.")
+    if type(already_used_fallback) is not bool:
+        raise ValueError(f"already_used_fallback must be strict bool, got {already_used_fallback!r}.")
+
+    ch = _materialize_binary_matrix(cheap_matrix, "cheap_matrix")
+    N = len(ch)
+    M = len(ch[0])
+    fu = _materialize_binary_matrix(full_matrix, "full_matrix", expected_N=N, expected_M=M)
+
+    full_totals = tuple(sum(fu[i][c] for i in range(N)) for c in range(M))
+    cheap_totals = tuple(sum(ch[i][c] for i in range(N)) for c in range(M))
+    w_full = exact_winner(full_totals, tie_ranks)
+    w_cheap = exact_winner(cheap_totals, tie_ranks)
+
+    all_agree_rows = sum(1 for row in ch if len(set(row)) == 1)
+    all_agree_frac = all_agree_rows / N
+
+    sorted_tots = sorted(full_totals, reverse=True)
+    top_two_margin = sorted_tots[0] - sorted_tots[1]
+
+    pairwise_dis: Dict[Tuple[int, int], int] = {}
+    total_dis = 0
+    wrong_on_dis = 0
+    total_tie_pairs = 0
+    wrong_on_ties = 0
+    for c1 in range(M):
+        for c2 in range(c1 + 1, M):
+            cnt = 0
+            for i in range(N):
+                d_full = fu[i][c1] - fu[i][c2]
+                d_cheap = ch[i][c1] - ch[i][c2]
+                if d_full != 0:
+                    cnt += 1
+                    total_dis += 1
+                    if d_cheap != d_full:
+                        wrong_on_dis += 1
+                else:
+                    total_tie_pairs += 1
+                    if d_cheap != 0:
+                        wrong_on_ties += 1
+            pairwise_dis[(c1, c2)] = cnt
+
+    err_on_dis: Optional[float] = (wrong_on_dis / total_dis) if total_dis > 0 else None
+    err_on_ties: Optional[float] = (wrong_on_ties / total_tie_pairs) if total_tie_pairs > 0 else None
+
+    if total_dis == 0:
+        decision = "stop_no_full_disagreement"
+    elif policy.require_unique_full_winner and top_two_margin == 0:
+        decision = "stop_tied_full_leaders"
+    elif all_agree_frac > policy.max_all_agree_frac or (
+        err_on_dis is not None and err_on_dis > policy.max_disagreement_error_rate
+    ):
+        decision = "stop_proxy_collapsed" if already_used_fallback else "invoke_single_fallback"
+    else:
+        decision = "ok"
+
+    return ProxyDiagnosticReport(
+        n_tasks=N,
+        n_candidates=M,
+        all_candidates_agree_frac=all_agree_frac,
+        pairwise_full_disagreements=pairwise_dis,
+        total_disagreement_pairs=total_dis,
+        proxy_margin_error_rate_on_disagreements=err_on_dis,
+        proxy_margin_error_rate_on_full_tie_rows=err_on_ties,
+        full_totals=full_totals,
+        cheap_totals=cheap_totals,
+        top_two_margin=top_two_margin,
+        cheap_winner_matches_full_winner=(w_cheap == w_full),
+        decision=decision,
+    )

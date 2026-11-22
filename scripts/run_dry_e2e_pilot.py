@@ -1,0 +1,309 @@
+#!/usr/bin/env python3
+"""
+GateAudit Zero-GPU Synthetic Smoke Test (M1..M8 Integration Check).
+
+IMPORTANT: This script uses SYNTHETIC matrices, mock deterministic LLM policies, and
+`SimulatedServingBackend` (`timing_provenance="simulated_model"`). It verifies end-to-end
+software wiring, AppWorld protected-split blinding, commit-before-audit hashes, same-matrix
+invariance checks, and confirms that simulated evidence is HELD (non-authorizing) by the
+confirmatory preregistered gate. It does NOT represent real H100 GPU timings or real AppWorld scores!
+"""
+from __future__ import annotations
+
+import hashlib
+import json
+import pathlib
+import tempfile
+
+from gateaudit.analysis import (
+    ConfirmatoryStudyBundle,
+    check_regime_b_utility_noninferiority,
+    evaluate_confirmatory_preregistered_decision,
+    evaluate_hypothesis_H_from_menu,
+    evaluate_hypothesis_X,
+    evaluate_policy_vs_best_fixed,
+)
+from gateaudit.appworld_pool import (
+    IsolatedAppWorldPool,
+    make_synthetic_appworld_split,
+    partition_families_into_cohorts,
+)
+from gateaudit.baselines import (
+    run_atomic_cell_alpha_adaptive,
+    run_pulse_ext,
+    run_ucbe_fixed_budget,
+)
+from gateaudit.certifier import make_matrix_oracle, run_atomic_cell_cpps, run_row_cpps
+from gateaudit.forking import (
+    MockDeterministicLLM,
+    run_forked_full_task,
+    run_independent_full_task,
+    verify_fork_equivalence,
+)
+from gateaudit.harnesses import (
+    MockTestTokenizer,
+    compute_harness_roster_sha256,
+    make_default_full_harnesses,
+    make_mock_test_summarizer,
+)
+from gateaudit.runner import (
+    SimulatedServingBackend,
+    run_same_matrix_residency_intervention,
+    run_sealed_cohort_policy,
+    verify_record_route_commit,
+    verify_serialized_record_route_commit,
+    write_sealed_ledger_jsonl,
+)
+from gateaudit.selector import (
+    ProspectiveSelectorModel,
+    ServingCostModel,
+    compare_stage1_selectors_paired,
+    fit_transition_model_from_dev,
+)
+
+
+def _synth_matrix_pair(n_rows: int, seed_offset: int = 0) -> tuple[list[list[int]], list[list[int]]]:
+    rates = [0.76, 0.48, 0.42, 0.36]
+    cheap = [
+        [1 if ((i * 37 + c * 11 + seed_offset) % n_rows) < round(rates[c] * n_rows) else 0 for c in range(4)]
+        for i in range(n_rows)
+    ]
+    full = [row[:] for row in cheap]
+    return cheap, full
+
+
+def main() -> int:
+    print("=" * 78)
+    print("GateAudit Zero-GPU Synthetic Smoke Test (NON-AUTHORIZING — NO H100 / NO REAL APPWORLD)")
+    print("=" * 78)
+
+    # 1. M1 & M2 verification on synthetic 57x4 dev matrix
+    dev_tasks = make_synthetic_appworld_split("dev")
+    assert len(dev_tasks) == 57
+    dev_cheap, dev_full = _synth_matrix_pair(57, seed_offset=0)
+    tr = (3, 0, 1, 2)
+    r_row = run_row_cpps(dev_cheap, make_matrix_oracle(dev_full, 57, 4), tr, seed=101)
+    r_atm = run_atomic_cell_cpps(dev_cheap, make_matrix_oracle(dev_full, 57, 4), tr, seed=101)
+    r_alp = run_atomic_cell_alpha_adaptive(dev_cheap, make_matrix_oracle(dev_full, 57, 4), tr, seed=101)
+    r_pls = run_pulse_ext(dev_cheap, make_matrix_oracle(dev_full, 57, 4), tr, budget_cells=80, seed=101)
+    r_ucb = run_ucbe_fixed_budget(57, 4, make_matrix_oracle(dev_full, 57, 4), tr, budget_cells=80, seed=101)
+    assert r_row.winner == r_atm.winner == r_alp.winner == 0
+    print(
+        f"[M1/M2] dev 57x4: row_cells={r_row.paid_cells}, atom_cells={r_atm.paid_cells}, "
+        f"alpha_cells={r_alp.paid_cells}, pulse_winner={r_pls.winner}, ucbe_winner={r_ucb.winner}"
+    )
+
+    # 2. M3 + M4 + M5 fork equivalence across ALL FOUR frozen harnesses (C0, C1, C2, C3!)
+    roster = make_default_full_harnesses(max_steps=6)
+    roster_sha = compute_harness_roster_sha256(roster)
+    tok = MockTestTokenizer()
+    summ_map = {h.name: make_mock_test_summarizer(tok) for h in roster if h.strategy == "working_memory"}
+
+    def det_policy(ids, prompt, seed):
+        n_tools = prompt.count("<tool_response>")
+        if n_tools < 4:
+            return f"Step {n_tools + 1}", f"api_set('k{n_tools}', '{'v' * 40}')"
+        return "Done", f"api_set('status', 'done:{dev_tasks[0].task_id}')"
+
+    with IsolatedAppWorldPool(num_workers=2, backend="local_sqlite") as pool:
+        ind = run_independent_full_task(
+            pool, dev_tasks[0], roster, tok, MockDeterministicLLM(det_policy),
+            summarizers=summ_map, experiment_prefix="dry_ind",
+        )
+        frk = run_forked_full_task(
+            pool, dev_tasks[0], roster, tok, MockDeterministicLLM(det_policy),
+            summarizers=summ_map, experiment_prefix="dry_frk",
+        )
+        eq = verify_fork_equivalence(ind, frk)
+        assert eq.verdict == "equivalent" and eq.equivalent is True
+        assert set(ind.traces.keys()) == {h.name for h in roster}
+        print(f"[M3/M4/M5] All 4 harnesses (C0..C3) fork equivalence: verdict={eq.verdict}, llm_calls_saved={eq.llm_calls_saved}")
+
+    # 3. M6 fit strictly on dev (57 tasks, 19 intact families)
+    dev_fids = [t.family_id for t in dev_tasks]
+    tm = fit_transition_model_from_dev(dev_cheap, dev_full, prior_strength=0.5, dev_family_ids=dev_fids)
+    cm_cold = ServingCostModel(
+        p1_proxy_ms_per_task=300.0, cold_task_setup_ms=14000.0, private_reset_ms=200.0,
+        marginal_cell_ms=1200.0, wave_barrier_ms=100.0, fork_discount_factor=0.95,
+        expected_post_p1_residency=0.0,
+    )
+    cm_warm = ServingCostModel(
+        p1_proxy_ms_per_task=300.0, cold_task_setup_ms=14000.0, private_reset_ms=200.0,
+        marginal_cell_ms=1200.0, wave_barrier_ms=100.0, fork_discount_factor=0.95,
+        expected_post_p1_residency=0.95,
+    )
+    model_cold = ProspectiveSelectorModel(tm, cm_cold)
+    model_warm = ProspectiveSelectorModel(tm, cm_warm)
+
+    # 4. M7 sealed blinded runner on 8 disjoint synthetic test_normal cohorts (4 cold + 4 warm)
+    test_tasks = make_synthetic_appworld_split("test_normal")
+    cohorts = partition_families_into_cohorts(test_tasks, n_cohorts=8, seed=2027)
+    assert len(cohorts) == 8
+
+    cohort_ids: list[str] = []
+    cohort_fams: dict[str, list[str]] = {}
+    cohort_strata: dict[str, str] = {}
+    prosp_costs: dict[str, float] = {}
+    naive_costs: dict[str, float] = {}
+    row_costs: dict[str, float] = {}
+    atom_costs: dict[str, float] = {}
+    full_costs: dict[str, float] = {}
+    sealed_records = []
+
+    for idx, coh_tasks in enumerate(cohorts):
+        cid = f"tn_cohort_{idx:02d}"
+        cohort_ids.append(cid)
+        cohort_fams[cid] = sorted({t.family_id for t in coh_tasks})
+        is_cold = idx < 4
+        cohort_strata[cid] = "cold" if is_cold else "warm"
+        res = 0.0 if is_cold else 0.95
+        cm_cur = cm_cold if is_cold else cm_warm
+        model_cur = model_cold if is_cold else model_warm
+        c_ch, c_fu = _synth_matrix_pair(len(coh_tasks), seed_offset=idx * 3)
+        be = SimulatedServingBackend(c_ch, c_fu, cm_cur, initial_residency=res, post_p1_residency=res)
+
+        rec_p = run_sealed_cohort_policy(
+            cid, coh_tasks, 4, tr, "A_same_oracle_deterministic", "prospective",
+            be, model=model_cur, harness_roster_sha256=roster_sha,
+            blind_release_mode=True, evaluate_reference=False,
+            n_stage0_outer=6, n_stage0_inner_eval=2, n_stage1_mc=6,
+            audit_seed_provider=lambda _c, k=idx: 1000 + k,
+        )
+        assert rec_p.is_protected_test is True
+        assert rec_p.winner_cohort_tgc is None
+        assert verify_record_route_commit(rec_p) is True
+        sealed_records.append(rec_p)
+
+        rec_r = run_sealed_cohort_policy(
+            cid, coh_tasks, 4, tr, "A_same_oracle_deterministic", "fixed_lazy_row",
+            be, harness_roster_sha256=roster_sha, blind_release_mode=True, evaluate_reference=False,
+            audit_seed_provider=lambda _c, k=idx: 1000 + k,
+        )
+        rec_a = run_sealed_cohort_policy(
+            cid, coh_tasks, 4, tr, "A_same_oracle_deterministic", "fixed_atomic_cell",
+            be, harness_roster_sha256=roster_sha, blind_release_mode=True, evaluate_reference=False,
+            audit_seed_provider=lambda _c, k=idx: 1000 + k,
+        )
+        rec_f = run_sealed_cohort_policy(
+            cid, coh_tasks, 4, tr, "A_same_oracle_deterministic", "fixed_full_no_proxy",
+            be, harness_roster_sha256=roster_sha, blind_release_mode=True, evaluate_reference=False,
+        )
+        _, d_naive = compare_stage1_selectors_paired(
+            c_ch, tr, model_cur, post_p1_residency=res, sunk_p1_ms=rec_r.p1_reported_ms,
+            n_mc=6, selector_seed=9002, family_ids=[t.family_id for t in coh_tasks],
+        )
+        naive_map = {
+            "lazy_row": rec_r.total_critical_path_ms,
+            "atomic_cell": rec_a.total_critical_path_ms,
+            "complete_full": rec_r.p1_reported_ms + rec_f.total_critical_path_ms,
+        }
+        prosp_costs[cid] = rec_p.total_critical_path_ms
+        naive_costs[cid] = naive_map[d_naive.action]
+        row_costs[cid] = rec_r.total_critical_path_ms
+        atom_costs[cid] = rec_a.total_critical_path_ms
+        full_costs[cid] = rec_f.total_critical_path_ms
+
+    with tempfile.TemporaryDirectory() as td:
+        ledger_path = pathlib.Path(td) / "sealed_dry_ledger.jsonl"
+        n_written = write_sealed_ledger_jsonl(ledger_path, sealed_records)
+        raw_txt = ledger_path.read_text(encoding="utf-8")
+        assert n_written == 8
+        for t in test_tasks:
+            assert t.task_id not in raw_txt
+        for line in raw_txt.splitlines():
+            parsed = json.loads(line)
+            assert parsed["timing_provenance"] == "simulated_model"
+            assert verify_serialized_record_route_commit(parsed) is True
+
+    # Same-matrix residency intervention check on dev subset
+    dev_be = SimulatedServingBackend(dev_cheap[:48], dev_full[:48], cm_cold, initial_residency=0.0, post_p1_residency=0.0)
+    res_int = run_same_matrix_residency_intervention(
+        "dev_res_dry", dev_tasks[:48], 4, tr, "fixed_atomic_cell", dev_be,
+        harness_roster_sha256=roster_sha, warm_residency=0.95, cold_residency=0.0,
+        audit_seed=4242, order_seed=11, evaluate_reference=True,
+    )
+    assert res_int.invariance_scope == "full_oracle_matrix"
+    assert res_int.full_matrix_invariance_verified is True and res_int.warm_to_cold_delta_ms is not None
+    print(
+        f"[M6/M7] 8 blinded test_normal cohorts written & round-trip verified (0 task IDs leaked); "
+        f"same-matrix invariance={res_int.full_matrix_invariance_verified} (delta={res_int.warm_to_cold_delta_ms:.1f} ms simulated)"
+    )
+
+    # 5. M8 analysis & provenance-bound confirmatory gate (MUST HOLD simulated evidence at Row 1!)
+    weights = {c: 1.0 / len(cohort_ids) for c in cohort_ids}
+    locked_menu = {
+        "fixed_lazy_row": row_costs,
+        "fixed_atomic_cell": atom_costs,
+        "fixed_full_no_proxy": full_costs,
+    }
+    bf = evaluate_policy_vs_best_fixed(
+        cohort_ids, prosp_costs, locked_menu, weights,
+        cohort_family_ids=cohort_fams, cohort_strata=cohort_strata,
+        regime="A_same_oracle_deterministic", timing_provenance="simulated_model",
+        n_bootstrap=1000, seed=202701,
+    )
+    h_res = evaluate_hypothesis_H_from_menu(
+        cohort_ids, prosp_costs, naive_costs, locked_menu, weights,
+        cohort_family_ids=cohort_fams, cohort_strata=cohort_strata,
+        timing_provenance="simulated_model", n_bootstrap=1000, seed=202703,
+    )
+    cold_cids = cohort_ids[:4]
+    warm_cids = cohort_ids[4:]
+    # Honestly tag simulated data as constructed_stress (NEVER native_regime_a!)
+    x_res = evaluate_hypothesis_X(
+        evidence_kind="constructed_stress",
+        row_wins_cohort_ids=cold_cids,
+        row_wins_lazy_row_costs={c: row_costs[c] for c in cold_cids},
+        row_wins_atomic_cell_costs={c: atom_costs[c] for c in cold_cids},
+        row_wins_weights={c: 0.25 for c in cold_cids},
+        row_wins_family_ids={c: cohort_fams[c] for c in cold_cids},
+        atom_wins_cohort_ids=warm_cids,
+        atom_wins_lazy_row_costs={c: row_costs[c] for c in warm_cids},
+        atom_wins_atomic_cell_costs={c: atom_costs[c] for c in warm_cids},
+        atom_wins_weights={c: 0.25 for c in warm_cids},
+        atom_wins_family_ids={c: cohort_fams[c] for c in warm_cids},
+        timing_provenance="simulated_model",
+        prespecified_manifest_sha256=hashlib.sha256(b"dry_run_constructed_demo").hexdigest(),
+        n_bootstrap=1000,
+        seed=202704,
+    )
+    u_match = check_regime_b_utility_noninferiority(
+        cohort_ids,
+        {c: 0.76 for c in cohort_ids},
+        {c: 0.76 for c in cohort_ids},
+        weights,
+        cohort_family_ids=cohort_fams,
+        cohort_strata=cohort_strata,
+        regime="A_same_oracle_deterministic",
+        timing_provenance="simulated_model",
+        n_bootstrap=1000,
+        seed=202702,
+    )
+    conf_decision = evaluate_confirmatory_preregistered_decision(
+        ConfirmatoryStudyBundle(
+            regime_b_best_fixed=bf,
+            regime_b_utility=u_match,
+            hypothesis_H=h_res,
+            hypothesis_X=x_res,
+            required_fixed_menu=frozenset(locked_menu.keys()),
+            dev_screen_manifest_sha256=hashlib.sha256(b"synthetic_not_real_dev_screen").hexdigest(),
+            integrity_invariance_passed=(eq.equivalent and res_int.full_matrix_invariance_verified),
+            dev_separation_and_proxy_passed=False,  # Real H100 dev screen has NOT run yet!
+        )
+    )
+    assert conf_decision.precedence_row == 1
+    assert conf_decision.authorize_gpu_expansion is False
+    assert conf_decision.is_confirmatory_eligible is False
+
+    print(
+        f"[M8] Synthetic Stratified Ratio vs Best-Fixed ({bf.best_fixed_arm}): "
+        f"{bf.point_ratio:.3f} (approx 95% simultaneous CI [{bf.ci_low:.3f}, {bf.ci_high:.3f}])"
+    )
+    print(f"[M8] Confirmatory Gate -> Row {conf_decision.precedence_row} ({conf_decision.outcome}); "
+          f"authorize_gpu_expansion={conf_decision.authorize_gpu_expansion}")
+    print("SYNTHETIC SMOKE TEST PASSED (non-authorizing; real H100 & AppWorld measurements pending).")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
