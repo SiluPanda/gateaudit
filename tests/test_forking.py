@@ -1301,3 +1301,98 @@ def test_s1_r9_roster_hash_step_status_replay_completion_tokens_and_late_branch_
         assert gen_c28[0] == 0 and r_dg28.total_llm_calls_issued == 0
         # Also verify _hash_tokens handles arbitrarily large (>4300-digit) token IDs cleanly!
         assert _fk_mod2._hash_tokens((10**5000,)) != _fk_mod2._hash_tokens((10**5000 + 1,))
+
+        # S1-R29 M5 regressions:
+        #   a) Two C3 harnesses with identical terminal main prompt hash & distinct summarizer-overflow
+        #      input token counts MUST reconstruct identically and verify "equivalent"!
+        import re as _re
+        from gateaudit.harnesses import SummarizerOutput as _SO, format_summarizer_messages as _fmt_sm
+        ro_col = tuple(
+            HarnessConfig(
+                nm, "working_memory", max_steps=6, compaction_trigger_tokens=1,
+                compaction_keep_recent=1, max_summarizer_input_tokens=cap,
+            )
+            for nm, cap in (("LowR29", 700), ("HighR29", 1300))
+        )
+        def _col_sum(sys_p, inst, turns):
+            _, ids_s = tok.render_and_tokenize(_fmt_sm(sys_p, inst, turns), False)
+            return _SO("s" * 500, len(ids_s), 500, 0.1, True, (1,) * 500)
+        def _col_pol(ids, prompt, seed):
+            n_t = max([0] + [int(x) for x in _re.findall(r"TURN (\d+)", prompt)]) + 1
+            return f"TURN {n_t}", "print('x'*%d)" % (1200 if n_t == 2 else 10)
+        i_col = run_independent_full_task(
+            pool, task, ro_col, tok, MockDeterministicLLM(_col_pol),
+            {h.name: _col_sum for h in ro_col}, experiment_prefix="r29_coli",
+        )
+        f_col = run_forked_full_task(
+            pool, task, ro_col, tok, MockDeterministicLLM(_col_pol),
+            {h.name: _col_sum for h in ro_col}, experiment_prefix="r29_colf",
+        )
+        rep_col = verify_fork_equivalence(i_col, f_col, expected_roster=ro_col)
+        assert rep_col.verdict == "equivalent" and not rep_col.inconclusive_reasons
+        assert (
+            f_col.traces["LowR29"].terminal_prompt_token_hash == f_col.traces["HighR29"].terminal_prompt_token_hash
+            and f_col.traces["LowR29"].terminal_summarizer_overflow_input_tokens
+            != f_col.traces["HighR29"].terminal_summarizer_overflow_input_tokens
+        )
+
+        #   b) Later abort preserves completed summarizer prompt & completion tokens in ForkExecutionPartialReceipt!
+        ro_ab = (
+            HarnessConfig("SAb1", "working_memory", max_steps=5, compaction_trigger_tokens=1, compaction_keep_recent=1),
+            HarnessConfig("SAb2", "working_memory", max_steps=5, compaction_trigger_tokens=1, compaction_keep_recent=1),
+        )
+        ab_sum_log = []
+        def _ab_sum(sys_p, inst, turns):
+            _, ids_s = tok.render_and_tokenize(_fmt_sm(sys_p, inst, turns), False)
+            ab_sum_log.append((len(ids_s), 7))
+            return _SO("SUMMARY", len(ids_s), 7, 0.1, True, tuple(range(7)))
+        class _FailAfterSumLLM:
+            def __init__(self):
+                self.n = 0
+            def generate_from_token_ids(self, token_ids, rendered_text, **kw):
+                self.n += 1
+                if self.n == 3:
+                    raise RuntimeError("injected abort after completed summaries")
+                return LLMResponse("ACT", "print('x'*100)", len(token_ids), 1, 0, 0.1, (9,))
+        with pytest.raises(ForkExecutionError) as exc_ab:
+            run_forked_full_task(
+                pool, task, ro_ab, tok, _FailAfterSumLLM(),
+                {h.name: _ab_sum for h in ro_ab}, experiment_prefix="r29_sumab",
+            )
+        pr_ab = exc_ab.value.partial_receipt
+        assert pr_ab.total_summarizer_calls_incurred == len(ab_sum_log) == 2
+        assert pr_ab.completed_summarizer_prompt_tokens_incurred == sum(p for p, _ in ab_sum_log) > 0
+        assert pr_ab.completed_summarizer_completion_tokens_incurred == sum(c for _, c in ab_sum_log) == 14
+
+    #   c) Injectable Python wrapper clock preempted at its return event inside gate_stream MUST
+    #      produce ZERO backend generation calls after timeout + close_gate + receipt return!
+    def _mono_wrap():
+        return _t.perf_counter()
+    p_ev29 = _thr.Event()
+    r_ev29 = _thr.Event()
+    calls_29 = []
+    def _wrap_trace(frame, event, arg):
+        if event == "return" and frame.f_code is _mono_wrap.__code__:
+            fb = frame.f_back
+            if fb is not None and fb.f_code.co_name == "step_cb" and "gate_stream" in fb.f_locals and not p_ev29.is_set():
+                p_ev29.set()
+                r_ev29.wait(3.0)
+        return _wrap_trace
+    class _WrapBackend:
+        def cancel_active(self):
+            pass
+        def generate_from_token_ids(self, **kw):
+            calls_29.append(_t.perf_counter())
+            return LLMResponse("end", None, len(kw["token_ids"]), 1, 0, 0.0, (1,))
+    with IsolatedAppWorldPool(num_workers=1, backend="local_sqlite", clock=_mono_wrap) as p_w29:
+        _thr.settrace(_wrap_trace)
+        try:
+            rec_w29 = run_forked_full_task(
+                p_w29, task, h_pair, tok, _WrapBackend(), experiment_prefix="r29_wrapclk", step_timeout_s=0.10,
+            )
+        finally:
+            _thr.settrace(None)
+            r_ev29.set()
+        p_w29.drain_outstanding_callbacks(2.0)
+        assert p_ev29.is_set()
+        assert rec_w29.total_llm_calls_issued == 0 and calls_29 == []

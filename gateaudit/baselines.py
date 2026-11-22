@@ -396,6 +396,106 @@ def _native_pulse_jointly_feasible(
     return any(_w_ok(w_c) for w_c in range(2, min(w_hi, 1 + span)))
 
 
+def _ucbe_scores_jointly_feasible(
+    scores_f: Tuple[float, ...],
+    paid_cells: int,
+    paid_tasks: int,
+    paid_waves: int,
+    max_batch: int,
+) -> bool:
+    """
+    Verify that UCB-E empirical binary means `scores_f` are jointly achievable by a valid integer
+    per-arm pull-count allocation (n_0, ..., n_{M-1}) summing to `paid_cells`:
+      - When paid_cells < M: only paid_cells arms receive 1 pull (scores in {0.0, 1.0}, at most paid_cells ones).
+      - When paid_cells >= M: Wave 1 pulls all M arms round-robin for `max_batch` draws (and later
+        waves pull any remaining unpulled arms), so every arm has n_min <= n_c <= n_max where
+        n_min = max(1, max_batch // M) and n_max = min(paid_tasks, paid_cells - (M - 1) * n_min).
+        Each score s_c = k_c / n_c requires d_min(s_c) | n_c, checked exactly for single-wave runs
+        and via exact multiple-sum bounds + GCD + bitmask DP (paid_cells <= 4096) for multi-wave runs.
+    """
+    m_cur = len(scores_f)
+    if any(not (0.0 <= s <= 1.0) for s in scores_f):
+        return False
+    if paid_cells < m_cur:
+        return all(s in (0.0, 1.0) for s in scores_f) and sum(1 for s in scores_f if s == 1.0) <= paid_cells
+    n_min_arm = max(1, max_batch // m_cur)
+    n_max_arm = min(paid_tasks, paid_cells - (m_cur - 1) * n_min_arm)
+    if n_max_arm < n_min_arm:
+        return False
+    if n_max_arm > 10_000_000:
+        return True
+
+    d_mins: List[int] = []
+    for s in scores_f:
+        if s == 0.0 or s == 1.0:
+            d_mins.append(1)
+        else:
+            q = Fr(s).limit_denominator(n_max_arm)
+            d = q.denominator
+            try:
+                k_s = round(s * d)
+                grid_s = k_s / d
+            except OverflowError:
+                return False
+            if d < 1 or d > n_max_arm or not (0 <= k_s <= d) or s != grid_s:
+                return False
+            d_mins.append(d)
+
+    if paid_waves == 1:
+        q_w, r_w = divmod(paid_cells, m_cur)
+        if r_w == 0:
+            return all(q_w % d == 0 for d in d_mins)
+        must_q1 = 0
+        can_q1_cnt = 0
+        for d in d_mins:
+            can_q = (q_w % d == 0)
+            can_q1 = ((q_w + 1) % d == 0)
+            if not (can_q or can_q1):
+                return False
+            if not can_q:
+                must_q1 += 1
+            if can_q1:
+                can_q1_cnt += 1
+        return must_q1 <= r_w <= can_q1_cnt
+
+    lows: List[int] = []
+    highs: List[int] = []
+    for d in d_mins:
+        lo = ((n_min_arm + d - 1) // d) * d
+        hi = (n_max_arm // d) * d
+        if lo > hi:
+            return False
+        lows.append(lo)
+        highs.append(hi)
+    if sum(lows) > paid_cells or sum(highs) < paid_cells:
+        return False
+    g_all = math.gcd(*d_mins)
+    if paid_cells % g_all != 0:
+        return False
+    if paid_cells <= 4096:
+        ones = sum(1 for d in d_mins if d == 1)
+        non_ones = [(lo, hi, d) for lo, hi, d in zip(lows, highs, d_mins) if d >= 2]
+        mask = (1 << (paid_cells + 1)) - 1
+        reach = 1
+        for lo, hi, step in non_ones:
+            nxt = 0
+            for m_val in range(lo, hi + 1, step):
+                nxt |= (reach << m_val) & mask
+            reach = nxt
+            if reach == 0:
+                return False
+        min_ones = ones * n_min_arm
+        max_ones = ones * n_max_arm
+        lo_rem = max(0, paid_cells - max_ones)
+        hi_rem = paid_cells - min_ones
+        if hi_rem < lo_rem:
+            return False
+        window = ((1 << (hi_rem - lo_rem + 1)) - 1) << lo_rem
+        if (reach & window) == 0:
+            return False
+    return True
+
+
 @dataclass(frozen=True)
 class FixedBudgetResult:
     method: str
@@ -534,28 +634,20 @@ class FixedBudgetResult:
                 raise ValueError(
                     f"Contradictory UCB-E FixedBudgetResult: empirical scores must lie in [0, 1], got {scores_f!r}."
                 )
-            # UCB-E pulls unpulled arms round-robin first, so no arm can exceed 1 + max(0, paid_cells - M) pulls
-            # (nor paid_tasks). Every empirical score must be an exact binary mean k/d with 1 <= d <= n_max_ucbe (or 0.0).
-            n_max_ucbe = min(self.paid_tasks, 1 + max(0, self.paid_cells - m_cur))
-            if n_max_ucbe == 1 and any(s not in (0.0, 1.0) for s in scores_f):
-                raise ValueError(
-                    f"Contradictory UCB-E FixedBudgetResult: with max per-arm pulls=1 (paid_cells={self.paid_cells}, "
-                    f"M={m_cur}, paid_tasks={self.paid_tasks}), empirical binary means must be 0.0 or 1.0, got {scores_f!r}."
-                )
-            if 1 < n_max_ucbe <= 32:
-                for s in scores_f:
-                    if s != 0.0 and not any(
-                        0 <= round(s * d) <= d and s == round(s * d) / d for d in range(1, n_max_ucbe + 1)
-                    ):
-                        raise ValueError(
-                            f"Contradictory UCB-E FixedBudgetResult: score {s!r} cannot be an exact empirical "
-                            f"binary mean k/d for any 1 <= d <= {n_max_ucbe}."
-                        )
             exp_waves = (self.paid_cells + self.max_executed_batch - 1) // self.max_executed_batch
             if self.paid_waves != exp_waves:
                 raise ValueError(
                     f"Contradictory UCB-E FixedBudgetResult wave partition: paid_waves={self.paid_waves} != "
                     f"ceil(paid_cells={self.paid_cells} / max_batch={self.max_executed_batch})={exp_waves}."
+                )
+            if not _ucbe_scores_jointly_feasible(
+                scores_f, self.paid_cells, self.paid_tasks, self.paid_waves, self.max_executed_batch
+            ):
+                raise ValueError(
+                    f"Contradictory UCB-E FixedBudgetResult: empirical binary mean scores {scores_f!r} are not jointly "
+                    f"realizable by any valid integer per-arm pull counts summing to paid_cells={self.paid_cells} "
+                    f"(M={m_cur}, paid_tasks={self.paid_tasks}, paid_waves={self.paid_waves}, "
+                    f"max_batch={self.max_executed_batch})."
                 )
             if eff_n_tasks is not None:
                 min_tasks = _min_single_loop_max_arm(self.paid_cells, m_cur, self.max_executed_batch, eff_n_tasks)
@@ -1889,6 +1981,7 @@ def evaluate_fixed_budget_curve(
                 raise ValueError(
                     f"Inconsistent task-pool size across fixed-budget curve: paid_tasks={min_observed_N} > N={expected_N}."
                 )
+            census_scores: Optional[Tuple[float, ...]] = None
             for req_b_i, eff_b_i, grp_results in all_curve_points:
                 if eff_b_i != min(req_b_i, expected_N * expected_M):
                     raise ValueError(
@@ -1920,6 +2013,13 @@ def evaluate_fixed_budget_curve(
                             raise ValueError(
                                 f"Contradictory full-census {expected_method} FixedBudgetResult at budget={req_b_i}: "
                                 f"paid all N*M={expected_N * expected_M} cells yet returned winner={r_i.winner} != true_winner={true_winner}."
+                            )
+                        if census_scores is None:
+                            census_scores = r_i.estimated_scores
+                        elif r_i.estimated_scores != census_scores:
+                            raise ValueError(
+                                f"Inconsistent full-census {expected_method} estimated_scores across seeds/budgets on "
+                                f"the same fixed matrix: {r_i.estimated_scores!r} != {census_scores!r} at budget={req_b_i}, seed={r_i.seed}."
                             )
                 if expected_method in ("UCB-E", "PULSE-ext"):
                     for r_i in grp_results:
@@ -1959,6 +2059,21 @@ def evaluate_fixed_budget_curve(
                                 f"{min_fb_i} for paid_cells={eff_b_i}, M={expected_M}, paid_tasks={r_i.paid_tasks}, "
                                 f"max_batch={r_i.max_executed_batch}, N={expected_N}."
                             )
+            if census_scores is not None and expected_method == "UCB-E":
+                k_true = [round(s * expected_N) for s in census_scores]
+                for req_b_i, eff_b_i, grp_results in all_curve_points:
+                    for r_i in grp_results:
+                        for c_idx, sc in enumerate(r_i.estimated_scores):
+                            if k_true[c_idx] == 0 and sc != 0.0:
+                                raise ValueError(
+                                    f"Inconsistent UCB-E curve scores at budget={req_b_i}, seed={r_i.seed}: "
+                                    f"arm {c_idx} has full-census mean 0.0 yet reported score {sc!r}."
+                                )
+                            if k_true[c_idx] == expected_N and r_i.paid_cells >= expected_M and sc != 1.0:
+                                raise ValueError(
+                                    f"Inconsistent UCB-E curve scores at budget={req_b_i}, seed={r_i.seed}: "
+                                    f"arm {c_idx} has full-census mean 1.0 yet reported score {sc!r}."
+                                )
         else:
             for req_b_i, eff_b_i, _ in all_curve_points:
                 if eff_b_i < min(req_b_i, min_observed_N * expected_M):

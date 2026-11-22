@@ -816,3 +816,104 @@ def test_m3_3_m3_4_m3_7_parallel_isolation_timeout_error_accounting_and_transcri
         ])
         assert r_prop2[0].status == "ok" and r_prop2[0].worker_pid != r_prop[0].worker_pid
         assert r_prop2[0].digest_kind == LOCAL_STATE_DIGEST_VERSION
+
+    # S1-R29 M3 regressions:
+    #   a) SQLite completeness: builtin kv_store rowid, extra-table column literally named `rowid`,
+    #      ALTER TABLE extra column on main.kv_store, uncommitted rollback context, and TEMP shadow grading!
+    with tempfile.TemporaryDirectory(dir="/tmp") as td29:
+        tp29 = pathlib.Path(td29)
+        def _pair29(tag, fn):
+            outs = []
+            for idx in (1, 2):
+                w = LocalSQLiteWorld("dev_fam_000_1", f"{tag}_{idx}", tp29 / "f", tp29 / "w")
+                try:
+                    fn(w, idx)
+                    outs.append(w.state_digest_with_kind())
+                finally:
+                    w.close()
+            return outs[0], outs[1]
+
+        (h1, k1), (h2, k2) = _pair29("r29_brid", lambda w, i: (w.conn.execute("UPDATE main.kv_store SET rowid=rowid+?", (i + 10,)), w.conn.commit()))
+        assert k1 == k2 == LOCAL_STATE_DIGEST_VERSION and h1 != h2
+
+        (h1, k1), (h2, k2) = _pair29("r29_erid", lambda w, i: (w.conn.execute("CREATE TABLE ex(rowid TEXT, q TEXT)"), w.conn.execute("INSERT INTO ex(_rowid_, rowid, q) VALUES (?, 'biz', 'z')", (i,)), w.conn.commit()))
+        assert k1 == k2 == LOCAL_STATE_DIGEST_VERSION and h1 != h2
+
+        (h1, k1), (h2, k2) = _pair29("r29_ecol", lambda w, i: (w.conn.execute("ALTER TABLE main.kv_store ADD COLUMN note TEXT"), w.conn.execute("UPDATE main.kv_store SET note=?", ("x" * i,)), w.conn.commit()))
+        assert k1 == k2 == LOCAL_STATE_DIGEST_VERSION and h1 != h2
+
+        (h1, k1), (h2, k2) = _pair29("r29_rb", lambda w, i: (w.conn.execute("CREATE TABLE tb(a)"), w.conn.execute("INSERT INTO tb VALUES (?)", (i,)), w.conn.commit(), w.conn.execute("BEGIN"), w.conn.execute("UPDATE tb SET a=0")))
+        assert k1 == k2 == LOCAL_DB_ONLY_DIGEST_VERSION and h1 != h2
+
+        w_sh = LocalSQLiteWorld("dev_fam_000_1", "r29_sh", tp29 / "f", tp29 / "w")
+        try:
+            w_sh.execute("api_set('status', 'done:' + TASK_ID)")
+            assert w_sh.evaluate()[:2] == (1, True)
+            w_sh.conn.execute("CREATE TEMP TABLE kv_store (key, value)")
+            assert w_sh.evaluate()[:2] == (1, True)
+        finally:
+            w_sh.close()
+
+    #   b) Unbounded depth (>32), fn.__module__, fn.__type_params__, and class __bases__ mutations MUST downgrade & respawn!
+    with IsolatedAppWorldPool(num_workers=1, backend="local_sqlite") as p_r29:
+        for tag29, mut29, chk29 in (
+            ("fn_mod", "api_set.__func__.__module__ = 'leak'", "assert api_set.__func__.__module__ == 'gateaudit.appworld_pool'"),
+            ("fn_tp", "api_set.__func__.__type_params__ = (707,)", "assert api_set.__func__.__type_params__ == ()"),
+            (
+                "depth40",
+                "d={'v':0}\nfor _ in range(40): d={'c':d}\napi_set.__func__.__globals__['_r29_deep'] = d",
+                "assert '_r29_deep' not in api_set.__func__.__globals__",
+            ),
+        ):
+            r_m, _ = p_r29.run_episodes_parallel([("dev_fam_000_1", f"r29_{tag29}_m", [mut29])])
+            assert r_m[0].status == "ok" and r_m[0].digest_kind == LOCAL_DB_ONLY_DIGEST_VERSION
+            r_c, _ = p_r29.run_episodes_parallel([("dev_fam_000_1", f"r29_{tag29}_c", [chk29])])
+            assert r_c[0].status == "ok" and r_c[0].worker_pid != r_m[0].worker_pid
+            assert r_c[0].digest_kind == LOCAL_STATE_DIGEST_VERSION
+
+    #   c) Cross-pool preemption right at `_leased_slots.add(chosen)` MUST still refuse Pool B dispatch!
+    import inspect as _insp, sys as _sys
+    rel_cb29 = threading.Event()
+    ent_cb29 = threading.Event()
+    pau_res29 = threading.Event()
+    rel_res29 = threading.Event()
+    h29 = {}
+    q29 = {}
+    with (
+        IsolatedAppWorldPool(num_workers=1, backend="local_sqlite", callback_drain_timeout_s=0.025) as pa29,
+        IsolatedAppWorldPool(num_workers=1, backend="local_sqlite", callback_drain_timeout_s=0.025) as pb29,
+    ):
+        rs_lines, rs_start = _insp.getsourcelines(IsolatedAppWorldPool._reserve_slot_and_key)
+        rs_tgt = rs_start + next(i for i, l in enumerate(rs_lines) if "self._leased_slots.add(chosen)" in l)
+        def _cb29(s, o):
+            ent_cb29.set()
+            rel_cb29.wait(5.0)
+            return None
+        def _t_old29():
+            h29["res"] = pa29.run_interactive_session(0, "dev_fam_000_1", "r29_old", _cb29, max_steps=1, step_timeout_s=0.15)
+        th_o29 = threading.Thread(target=_t_old29)
+        th_o29.start()
+        assert ent_cb29.wait(2.0)
+        def _tr29(frame, event, arg):
+            if event == "line" and frame.f_code is IsolatedAppWorldPool._reserve_slot_and_key.__code__ and frame.f_lineno == rs_tgt:
+                pau_res29.set()
+                rel_res29.wait(5.0)
+            return _tr29
+        def _t_new29():
+            _sys.settrace(_tr29)
+            try:
+                q29["res"] = pb29.run_episodes_parallel([("dev_fam_000_1", "r29_new", ["api_set('status','done:'+TASK_ID)"])])
+            except Exception as exc:
+                q29["err"] = type(exc).__name__
+            finally:
+                _sys.settrace(None)
+        th_n29 = threading.Thread(target=_t_new29)
+        th_n29.start()
+        assert pau_res29.wait(2.0)
+        th_o29.join(2.0)
+        assert "res" in h29 and h29["res"].status == "timeout" and pa29.outstanding_callback_count == 1
+        rel_res29.set()
+        th_n29.join(3.0)
+        assert q29.get("err") == "PoolUnavailableError" and "res" not in q29
+        rel_cb29.set()
+        pa29.drain_outstanding_callbacks(2.0)

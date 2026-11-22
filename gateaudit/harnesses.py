@@ -570,6 +570,8 @@ class HarnessContextBuilder:
                 "min_sent_prompt_tokens": self.total_summarizer_min_sent_prompt_tokens,
                 "prompt_tokens": None if unknown else self.total_summarizer_prompt_tokens,
                 "completion_tokens": None if unknown else self.total_summarizer_completion_tokens,
+                "completed_prompt_tokens": self.total_summarizer_prompt_tokens,
+                "completed_completion_tokens": self.total_summarizer_completion_tokens,
                 "wall_ms": self.total_summarizer_wall_ms + in_flight_ms,
                 "observed_wall_ms": self.total_summarizer_observed_wall_ms + in_flight_ms,
                 "reported_wall_ms": self.total_summarizer_reported_wall_ms,

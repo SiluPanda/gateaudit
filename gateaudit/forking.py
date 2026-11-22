@@ -233,6 +233,8 @@ class BranchExecutionTrace:
     completed_prompt_tokens_total: int = 0
     completed_completion_tokens_total: int = 0
     completed_kv_cached_tokens_total: int = 0
+    completed_summarizer_prompt_tokens: int = 0
+    completed_summarizer_completion_tokens: int = 0
 
     @property
     def fork_replay_steps(self) -> int:
@@ -338,6 +340,9 @@ class ForkExecutionPartialReceipt:
     completed_prompt_tokens_incurred: int = 0
     completed_completion_tokens_incurred: int = 0
     completed_kv_cached_tokens_incurred: int = 0
+    completed_summarizer_prompt_tokens_incurred: int = 0
+    completed_summarizer_completion_tokens_incurred: int = 0
+    summarizer_min_sent_prompt_tokens_incurred: int = 0
 
 
 class ForkExecutionError(RuntimeError):
@@ -648,7 +653,11 @@ def _run_subgroup_tree(
             functools.partial(gen_fn, **gen_kwargs),
         )
         # (S1) Arm dispatch slot, (S2) check cancellation & shared turn deadline, then (S3) execute
-        # pure-C atomic (dispatch_slots non-empty AND turn_deadline > clock()) + accounting + gen_fn!
+        # pure-C 3-way zip(dispatch_slots, takewhile(deadline > clock()), dispatch_slots) + accounting + gen_fn!
+        # Checking `dispatch_slots` in pure C BOTH BEFORE and STRICTLY AFTER `cur_clock()` returns ensures
+        # zero Python bytecode between `cur_clock()` return and `listiter_next(dispatch_slots)`, so even an
+        # injectable Python clock wrapper preempted right after sampling time sees the cleared slot after
+        # controller `close_gate()` and invokes ZERO backend calls!
         cur_deadline = turn_deadline_box[0]
         cur_clock = clock_fn_box[0]
         dispatch_slots[:] = [dispatch_pack]
@@ -658,13 +667,14 @@ def _run_subgroup_tree(
         try:
             gate_stream = itertools.chain.from_iterable(
                 map(
-                    operator.itemgetter(0),
+                    operator.itemgetter(2),
                     zip(
                         dispatch_slots,
                         itertools.takewhile(
                             functools.partial(operator.gt, cur_deadline),
                             map(operator.call, (cur_clock,)),
                         ),
+                        dispatch_slots,
                     ),
                 )
             )
@@ -782,6 +792,9 @@ def _run_subgroup_tree(
         completed_traces = tuple(traces_out.values())
         tot_summ_calls = sum(s["calls"] for s in all_sum_snaps)
         tot_summ_ms = sum(s["wall_ms"] for s in all_sum_snaps)
+        tot_summ_comp_p = sum(s["completed_prompt_tokens"] for s in all_sum_snaps)
+        tot_summ_comp_c = sum(s["completed_completion_tokens"] for s in all_sum_snaps)
+        tot_summ_min_sent = sum(s["min_sent_prompt_tokens"] for s in all_sum_snaps)
         tot_llm_calls = issued_snap + sum(t.llm_calls_attributed for t in completed_traces)
         tot_llm_ms = llm_ms_snap + sum(t.llm_simulated_or_wall_ms for t in completed_traces)
         tot_rep_ms = replay_ms + sum(t.fork_replay_ms for t in completed_traces)
@@ -829,6 +842,9 @@ def _run_subgroup_tree(
             completed_prompt_tokens_incurred=known_tot_p,
             completed_completion_tokens_incurred=known_tot_c,
             completed_kv_cached_tokens_incurred=known_tot_kv,
+            completed_summarizer_prompt_tokens_incurred=tot_summ_comp_p,
+            completed_summarizer_completion_tokens_incurred=tot_summ_comp_c,
+            summarizer_min_sent_prompt_tokens_incurred=tot_summ_min_sent,
         )
         raise ForkExecutionError(
             f"Forked branch {leader_h.name} on {task.task_id} aborted: {exc}",
@@ -948,6 +964,8 @@ def _run_subgroup_tree(
         completed_prompt_tokens_total=known_p_snap,
         completed_completion_tokens_total=known_c_snap,
         completed_kv_cached_tokens_total=known_kv_snap,
+        completed_summarizer_prompt_tokens=lead_sum["completed_prompt_tokens"],
+        completed_summarizer_completion_tokens=lead_sum["completed_completion_tokens"],
     )
 
     # Any followers that remained 100% identical to active_group[0] through termination reuse the logical trace
@@ -1004,6 +1022,8 @@ def _run_subgroup_tree(
             terminal_prompt_token_count=f_term_count,
             terminal_summarizer_overflow_input_tokens=f_term_sum_ov,
             max_generation_tokens=follower.max_generation_tokens,
+            completed_summarizer_prompt_tokens=f_sum["completed_prompt_tokens"],
+            completed_summarizer_completion_tokens=f_sum["completed_completion_tokens"],
         )
 
     # Recurse sequentially onto every forked sibling subgroup with their LIVE preserved builders!
@@ -1230,20 +1250,28 @@ def _reconstruct_expected_fork_tree(
 
         while True:
             idx = step - 1
-            buckets_order: List[Tuple[bool, Optional[str], Optional[str], Optional[int]]] = []
-            buckets: Dict[Tuple[bool, Optional[str], Optional[str], Optional[int]], List[str]] = {}
+            buckets_order: List[Tuple[bool, Optional[str], Optional[str], Optional[int], Optional[int]]] = []
+            buckets: Dict[Tuple[bool, Optional[str], Optional[str], Optional[int], Optional[int]], List[str]] = {}
             for nm in active:
                 tr = traces[nm]
                 if idx < len(tr.prompt_token_hashes):
-                    sig: Tuple[bool, Optional[str], Optional[str], Optional[int]] = (
+                    sig: Tuple[bool, Optional[str], Optional[str], Optional[int], Optional[int]] = (
                         False,
                         None,
                         tr.prompt_token_hashes[idx],
                         tr.max_generation_tokens,
+                        None,
                     )
                 else:
-                    # Match runtime line 495 EXACTLY: terminal buckets also partition by terminal prompt token IDs!
-                    sig = (True, tr.terminal_reason, tr.terminal_prompt_token_hash, None)
+                    # Match runtime partition key EXACTLY: terminal buckets partition by terminal reason,
+                    # terminal prompt token hash/count, AND terminal_summarizer_overflow_input_tokens!
+                    sig = (
+                        True,
+                        tr.terminal_reason,
+                        tr.terminal_prompt_token_hash,
+                        tr.terminal_prompt_token_count,
+                        tr.terminal_summarizer_overflow_input_tokens,
+                    )
                 if sig not in buckets:
                     buckets_order.append(sig)
                     buckets[sig] = []
@@ -1308,6 +1336,9 @@ def _reconstruct_expected_fork_tree(
             ftr_end = traces[follower]
             if (
                 ftr_end.terminal_reason != ref_end.terminal_reason
+                or ftr_end.terminal_prompt_token_hash != ref_end.terminal_prompt_token_hash
+                or ftr_end.terminal_prompt_token_count != ref_end.terminal_prompt_token_count
+                or ftr_end.terminal_summarizer_overflow_input_tokens != ref_end.terminal_summarizer_overflow_input_tokens
                 or ftr_end.eval_result.tgc_pass != ref_end.eval_result.tgc_pass
                 or ftr_end.eval_result.collateral_intact != ref_end.eval_result.collateral_intact
                 or ftr_end.eval_result.digest != ref_end.eval_result.digest

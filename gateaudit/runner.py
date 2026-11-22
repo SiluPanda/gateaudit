@@ -500,6 +500,7 @@ class CommittedRouteRecord:
     pre_p1_residency: float
     post_p1_residency: Optional[float]
     p1_matrix_sha256: Optional[str]
+    p1_wave1_positive_units: Optional[int]
     stage0_action: str
     final_action: str
     selector_seed_stage0: int
@@ -574,6 +575,7 @@ class SealedCohortRecord:
     pre_p1_cache: CacheResidencySnapshot
     post_p1_cache: Optional[CacheResidencySnapshot]
     post_exec_cache: CacheResidencySnapshot
+    p1_wave1_positive_units: Optional[int] = None
 
     def __post_init__(self) -> None:
         if type(self) is not SealedCohortRecord:
@@ -933,27 +935,112 @@ class SealedCohortRecord:
                 f"tasks={self.paid_tasks}, waves={self.paid_waves}, max_batch={self.max_executed_batch}, "
                 f"b_cells={self.b_cells}."
             )
-        # Wave-1 physical floors: before Wave 1 finishes, all M candidates are live and unrevealed,
-        # so Wave 1 ALWAYS buys its full initial chunk!
-        if self.final_action in ("lazy_row", "row_poll"):
+        # Wave-1 physical floors:
+        # - Polling (`row_poll`, `cell_poll`) samples uniformly over ALL N rows / N*M cells (no P1 weights).
+        # - Proxy-weighted CPPS (`lazy_row`, `atomic_cell`) strictly excludes zero-weight units from PPS, so
+        #   Wave 1 buys min(positive_support, wave_capacity) units derived from the pre-Wave-1 committed
+        #   `p1_wave1_positive_units` (bounded below universally by ceil(N/2) rows for lazy_row and N cells
+        #   for atomic_cell under uniform row weights)!
+        if self.final_action in ("row_poll", "cell_poll", "full_forked_no_proxy", "complete_full"):
+            if self.p1_wave1_positive_units is not None:
+                raise ValueError(
+                    f"Contradictory SealedCohortRecord: final_action={self.final_action!r} does not run "
+                    f"CPPS positive-support draws, yet p1_wave1_positive_units={self.p1_wave1_positive_units!r}."
+                )
+        elif self.final_action == "lazy_row":
+            min_pos_rows = (self.n_tasks + 1) // 2
+            if self.p1_wave1_positive_units is None:
+                raise ValueError(
+                    "Contradictory SealedCohortRecord: final_action='lazy_row' requires committed "
+                    "p1_wave1_positive_units."
+                )
+            if (
+                not _is_strict_int(self.p1_wave1_positive_units)
+                or not (min_pos_rows <= self.p1_wave1_positive_units <= self.n_tasks)
+            ):
+                raise ValueError(
+                    f"Impossible SealedCohortRecord p1_wave1_positive_units={self.p1_wave1_positive_units!r} "
+                    f"for final_action='lazy_row' (N={self.n_tasks}): must be strict int in [{min_pos_rows}, {self.n_tasks}]."
+                )
+        elif self.final_action == "atomic_cell":
+            if self.p1_wave1_positive_units is None:
+                raise ValueError(
+                    "Contradictory SealedCohortRecord: final_action='atomic_cell' requires committed "
+                    "p1_wave1_positive_units."
+                )
+            if (
+                not _is_strict_int(self.p1_wave1_positive_units)
+                or not (self.n_tasks <= self.p1_wave1_positive_units <= self.n_tasks * self.n_candidates)
+            ):
+                raise ValueError(
+                    f"Impossible SealedCohortRecord p1_wave1_positive_units={self.p1_wave1_positive_units!r} "
+                    f"for final_action='atomic_cell' (N={self.n_tasks}, M={self.n_candidates}): "
+                    f"must be strict int in [{self.n_tasks}, {self.n_tasks * self.n_candidates}]."
+                )
+
+        if self.final_action == "row_poll":
             fw_rows = min(self.n_tasks, self.b_cells // self.n_candidates)
             fw_cells = fw_rows * self.n_candidates
-            if self.paid_tasks < fw_rows or self.paid_cells < fw_cells or self.max_executed_batch < fw_cells:
+            if (
+                self.paid_tasks < fw_rows
+                or self.paid_cells < fw_cells
+                or self.max_executed_batch < fw_cells
+                or (self.paid_waves == 1 and (self.paid_tasks != fw_rows or self.paid_cells != fw_cells or self.max_executed_batch != fw_cells))
+            ):
                 raise ValueError(
-                    f"Impossible SealedCohortRecord wave-1 floor for final_action={self.final_action!r} "
+                    f"Impossible SealedCohortRecord wave-1 floor for final_action='row_poll' "
                     f"(N={self.n_tasks}, M={self.n_candidates}, b_cells={self.b_cells}): Wave 1 buys "
                     f"{fw_rows} rows ({fw_cells} cells), got paid_tasks={self.paid_tasks}, "
-                    f"paid_cells={self.paid_cells}, max_executed_batch={self.max_executed_batch}."
+                    f"paid_cells={self.paid_cells}, paid_waves={self.paid_waves}, max_executed_batch={self.max_executed_batch}."
                 )
-        elif self.final_action in ("atomic_cell", "cell_poll"):
+        elif self.final_action == "cell_poll":
             fw_cells = min(self.b_cells, self.n_tasks * self.n_candidates)
             fw_min_tasks = (fw_cells + self.n_candidates - 1) // self.n_candidates
-            if self.paid_cells < fw_cells or self.max_executed_batch < fw_cells or self.paid_tasks < fw_min_tasks:
+            if (
+                self.paid_cells < fw_cells
+                or self.max_executed_batch < fw_cells
+                or self.paid_tasks < fw_min_tasks
+                or (self.paid_waves == 1 and (self.paid_cells != fw_cells or self.max_executed_batch != fw_cells))
+            ):
                 raise ValueError(
-                    f"Impossible SealedCohortRecord wave-1 floor for final_action={self.final_action!r} "
+                    f"Impossible SealedCohortRecord wave-1 floor for final_action='cell_poll' "
                     f"(N={self.n_tasks}, M={self.n_candidates}, b_cells={self.b_cells}): Wave 1 buys "
                     f"{fw_cells} cells (>= {fw_min_tasks} tasks), got paid_tasks={self.paid_tasks}, "
-                    f"paid_cells={self.paid_cells}, max_executed_batch={self.max_executed_batch}."
+                    f"paid_cells={self.paid_cells}, paid_waves={self.paid_waves}, max_executed_batch={self.max_executed_batch}."
+                )
+        elif self.final_action == "lazy_row":
+            assert self.p1_wave1_positive_units is not None
+            fw_rows = min(self.p1_wave1_positive_units, self.b_cells // self.n_candidates)
+            fw_cells = fw_rows * self.n_candidates
+            if (
+                self.paid_tasks < fw_rows
+                or self.paid_cells < fw_cells
+                or self.max_executed_batch < fw_cells
+                or (self.paid_waves == 1 and (self.paid_tasks != fw_rows or self.paid_cells != fw_cells or self.max_executed_batch != fw_cells))
+            ):
+                raise ValueError(
+                    f"Impossible SealedCohortRecord wave-1 floor for final_action='lazy_row' "
+                    f"(N={self.n_tasks}, M={self.n_candidates}, b_cells={self.b_cells}, "
+                    f"p1_pos_rows={self.p1_wave1_positive_units}): Wave 1 buys {fw_rows} rows ({fw_cells} cells), "
+                    f"got paid_tasks={self.paid_tasks}, paid_cells={self.paid_cells}, "
+                    f"paid_waves={self.paid_waves}, max_executed_batch={self.max_executed_batch}."
+                )
+        elif self.final_action == "atomic_cell":
+            assert self.p1_wave1_positive_units is not None
+            fw_cells = min(self.b_cells, self.p1_wave1_positive_units)
+            fw_min_tasks = (fw_cells + self.n_candidates - 1) // self.n_candidates
+            if (
+                self.paid_cells < fw_cells
+                or self.max_executed_batch < fw_cells
+                or self.paid_tasks < fw_min_tasks
+                or (self.paid_waves == 1 and (self.paid_cells != fw_cells or self.max_executed_batch != fw_cells))
+            ):
+                raise ValueError(
+                    f"Impossible SealedCohortRecord wave-1 floor for final_action='atomic_cell' "
+                    f"(N={self.n_tasks}, M={self.n_candidates}, b_cells={self.b_cells}, "
+                    f"p1_pos_cells={self.p1_wave1_positive_units}): Wave 1 buys {fw_cells} cells (>= {fw_min_tasks} tasks), "
+                    f"got paid_tasks={self.paid_tasks}, paid_cells={self.paid_cells}, "
+                    f"paid_waves={self.paid_waves}, max_executed_batch={self.max_executed_batch}."
                 )
         if self.predicted_post_p1_residency is not None:
             f_pred = _validate_unit_float(
@@ -1321,6 +1408,7 @@ def _build_committed_route(
     pre_p1_residency: float,
     post_p1_residency: Optional[float],
     p1_matrix_sha256: Optional[str],
+    p1_wave1_positive_units: Optional[int],
     stage0_action: str,
     final_action: str,
     selector_seed_stage0: int,
@@ -1329,7 +1417,7 @@ def _build_committed_route(
     backend_revision: str,
     timing_provenance: str,
 ) -> CommittedRouteRecord:
-    manifest_version = "gateaudit_route_manifest_v2"
+    manifest_version = "gateaudit_route_manifest_v3"
     delta_str = f"{delta_fr.numerator}/{delta_fr.denominator}"
     eta_str = f"{eta_fr.numerator}/{eta_fr.denominator}"
     pred_f = float(predicted_post_p1_residency) if predicted_post_p1_residency is not None else None
@@ -1359,6 +1447,7 @@ def _build_committed_route(
         "pre_p1_residency": pre_f,
         "post_p1_residency": post_f,
         "p1_matrix_sha256": p1_matrix_sha256,
+        "p1_wave1_positive_units": p1_wave1_positive_units,
         "stage0_action": stage0_action,
         "final_action": final_action,
         "selector_seed_stage0": selector_seed_stage0,
@@ -1392,6 +1481,7 @@ def _build_committed_route(
         pre_p1_residency=pre_f,
         post_p1_residency=post_f,
         p1_matrix_sha256=p1_matrix_sha256,
+        p1_wave1_positive_units=p1_wave1_positive_units,
         stage0_action=stage0_action,
         final_action=final_action,
         selector_seed_stage0=selector_seed_stage0,
@@ -1431,6 +1521,7 @@ _SEALED_RECORD_ALLOWLIST_KEYS: FrozenSet[str] = frozenset({
     "use_family_blocks", "n_stage0_outer", "n_stage0_inner_select",
     "n_stage0_inner_eval", "n_stage1_mc", "ordered_task_manifest_sha256",
     "harness_roster_sha256", "model_fingerprint_sha256", "p1_matrix_sha256",
+    "p1_wave1_positive_units",
     "outcome_digest_sha256", "route_commit_sha256", "selector_seed_stage0",
     "selector_seed_stage1", "audit_seed", "audit_seed_source", "winner",
     "winner_cohort_tgc", "oracle_correct_vs_cohort_winner", "paid_cells",
@@ -1460,7 +1551,7 @@ def _deserialize_cache_snapshot_strict(raw_snap: Any) -> CacheResidencySnapshot:
 def verify_serialized_record_route_commit(raw: Mapping[str, Any]) -> bool:
     """
     Validate a complete JSON-deserialized sealed ledger record AND verify its `route_commit_sha256`.
-    Enforces the exact closed 55-key allowlist schema (rejecting omitted `n_families`, omitted timing
+    Enforces the exact closed 56-key allowlist schema (rejecting omitted `n_families`, omitted timing
     blocks, impossible physical counters/flags, JSON bools as numbers, invalid cache snapshots, or
     extra smuggled keys) by strictly reconstructing `SealedCohortRecord` before checking the route hash.
     """
@@ -1533,9 +1624,10 @@ def verify_serialized_record_route_commit(raw: Mapping[str, Any]) -> bool:
             pre_p1_cache=pre_cache,
             post_p1_cache=post_p1_cache,
             post_exec_cache=post_exec_cache,
+            p1_wave1_positive_units=raw["p1_wave1_positive_units"],
         )
         manifest = {
-            "manifest_version": "gateaudit_route_manifest_v2",
+            "manifest_version": "gateaudit_route_manifest_v3",
             "cohort_id": rec.cohort_id,
             "split": rec.split,
             "ordered_task_manifest_sha256": rec.ordered_task_manifest_sha256,
@@ -1558,6 +1650,7 @@ def verify_serialized_record_route_commit(raw: Mapping[str, Any]) -> bool:
             "pre_p1_residency": rec.pre_p1_cache.estimated_task_residency,
             "post_p1_residency": rec.post_p1_cache.estimated_task_residency if rec.post_p1_cache is not None else None,
             "p1_matrix_sha256": rec.p1_matrix_sha256,
+            "p1_wave1_positive_units": rec.p1_wave1_positive_units,
             "stage0_action": rec.stage0_action,
             "final_action": rec.final_action,
             "selector_seed_stage0": rec.selector_seed_stage0,
@@ -1829,6 +1922,26 @@ def _run_sealed_cohort_policy_internal(
     elif policy_arm == "fixed_cell_poll":
         final_action = "cell_poll"
 
+    # Compute pre-Wave-1 CPPS positive-weight support count (rows for lazy_row, cells for atomic_cell)
+    # directly from the committed P1 matrix BEFORE drawing any audit seed or executing any oracle cell.
+    p1_wave1_positive_units: Optional[int] = None
+    if final_action in ("lazy_row", "atomic_cell"):
+        assert cheap_mat is not None
+        tots_p1 = [sum(cheap_mat[i][c] for i in range(N)) for c in range(M)]
+        w_p1 = exact_winner(tots_p1, tr_snap)
+        rivals_p1 = [c for c in range(M) if c != w_p1]
+        if final_action == "lazy_row":
+            p1_wave1_positive_units = sum(
+                1
+                for i in range(N)
+                if any((1 + cheap_mat[i][w_p1] - cheap_mat[i][rv]) > 0 for rv in rivals_p1)
+            )
+        else:
+            p1_wave1_positive_units = (
+                sum(cheap_mat[i][w_p1] for i in range(N))
+                + sum(1 - cheap_mat[i][rv] for i in range(N) for rv in rivals_p1)
+            )
+
     # --- 2. COMMIT FULL EXECUTION MANIFEST BEFORE DRAWING AUDIT SEED ---
     committed = _build_committed_route(
         cohort_id=clean_cohort_id,
@@ -1853,6 +1966,7 @@ def _run_sealed_cohort_policy_internal(
         pre_p1_residency=pre_cache.estimated_task_residency,
         post_p1_residency=post_p1_cache.estimated_task_residency if post_p1_cache is not None else None,
         p1_matrix_sha256=p1_matrix_hash,
+        p1_wave1_positive_units=p1_wave1_positive_units,
         stage0_action=stage0_action,
         final_action=final_action,
         selector_seed_stage0=s0_seed,
@@ -2201,6 +2315,7 @@ def _run_sealed_cohort_policy_internal(
         pre_p1_cache=pre_cache,
         post_p1_cache=post_p1_cache,
         post_exec_cache=post_exec_cache,
+        p1_wave1_positive_units=p1_wave1_positive_units,
     )
     if not verify_record_route_commit(rec):
         raise RuntimeError("Internal integrity error: emitted SealedCohortRecord failed route-commit self-verification.")
@@ -3053,6 +3168,7 @@ def _serialize_sealed_record_allowlist(rec: SealedCohortRecord) -> Dict[str, Any
         "harness_roster_sha256": rec.harness_roster_sha256,
         "model_fingerprint_sha256": rec.model_fingerprint_sha256,
         "p1_matrix_sha256": rec.p1_matrix_sha256,
+        "p1_wave1_positive_units": rec.p1_wave1_positive_units,
         "outcome_digest_sha256": rec.outcome_digest_sha256,
         "route_commit_sha256": rec.route_commit_sha256,
         "selector_seed_stage0": rec.selector_seed_stage0,

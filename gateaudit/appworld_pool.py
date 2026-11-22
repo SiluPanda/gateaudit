@@ -27,6 +27,7 @@ import array
 import builtins
 import collections
 from dataclasses import dataclass
+import functools
 import hashlib
 import json
 import math
@@ -107,14 +108,16 @@ def _snapshot_monitored_modules_and_classes(
     *, include_main: bool
 ) -> Tuple[
     Tuple[Tuple[str, Any, Tuple[Tuple[Any, Any], ...]], ...],
-    Tuple[Tuple[type, Tuple[Tuple[Any, Any], ...]], ...],
-    Tuple[Tuple[Any, Tuple[Tuple[Any, Any], ...], Any, Any, Any, Tuple[Tuple[Any, Any], ...], Any, Any, Any], ...],
+    Tuple[Tuple[type, Tuple[Tuple[Any, Any], ...], Tuple[type, ...]], ...],
+    Tuple[Tuple[Any, Tuple[Tuple[Any, Any], ...], Any, Any, Any, Tuple[Tuple[Any, Any], ...], Any, Any, Any, Any, Any], ...],
 ]:
     mod_snaps: List[Tuple[str, Any, Tuple[Tuple[Any, Any], ...]]] = []
     seen_cls_ids: Set[int] = set()
-    cls_snaps: List[Tuple[type, Tuple[Tuple[Any, Any], ...]]] = []
+    cls_snaps: List[Tuple[type, Tuple[Tuple[Any, Any], ...], Tuple[type, ...]]] = []
     seen_fn_ids: Set[int] = set()
-    fn_snaps: List[Tuple[Any, Tuple[Tuple[Any, Any], ...], Any, Any, Any, Tuple[Tuple[Any, Any], ...], Any, Any, Any]] = []
+    fn_snaps: List[
+        Tuple[Any, Tuple[Tuple[Any, Any], ...], Any, Any, Any, Tuple[Tuple[Any, Any], ...], Any, Any, Any, Any, Any]
+    ] = []
 
     def _record_fn(obj: Any) -> None:
         if isinstance(obj, (staticmethod, classmethod)):
@@ -138,6 +141,8 @@ def _snapshot_monitored_modules_and_classes(
                     obj.__code__,
                     obj.__name__,
                     obj.__qualname__,
+                    obj.__module__,
+                    getattr(obj, "__type_params__", ()),
                 ))
 
     for mname, mod in list(sys.modules.items()):
@@ -157,7 +162,7 @@ def _snapshot_monitored_modules_and_classes(
                 if cid not in seen_cls_ids:
                     seen_cls_ids.add(cid)
                     citems = tuple(v.__dict__.items())
-                    cls_snaps.append((v, citems))
+                    cls_snaps.append((v, citems, v.__bases__))
                     for _ak, av in citems:
                         _record_fn(av)
             else:
@@ -169,7 +174,7 @@ def _snapshot_monitored_modules_and_classes(
             if cid not in seen_cls_ids:
                 seen_cls_ids.add(cid)
                 citems = tuple(cls_mro.__dict__.items())
-                cls_snaps.append((cls_mro, citems))
+                cls_snaps.append((cls_mro, citems, cls_mro.__bases__))
                 for _ak, av in citems:
                     _record_fn(av)
     return tuple(mod_snaps), tuple(cls_snaps), tuple(fn_snaps)
@@ -181,24 +186,32 @@ def _deep_process_globals_digest(
     ignore_obj_ids: frozenset[int] = frozenset(),
 ) -> str:
     """
-    Deep structural digest of monitored loaded modules in sys.modules (up to depth 32), covering
-    nested containers (dict/dict-subclasses, list, tuple, deque, set, frozenset, bytearray, array),
-    classes & nested classes, function/method/property/descriptor metadata & closures, and custom
-    instance __dict__ / __slots__ with exact type-name tags (distinguishing int(0) vs bool(False)).
+    Deep unbounded-depth (cycle-checked, fail-closed node-budgeted) structural digest of monitored
+    loaded modules in sys.modules, covering nested containers (dict/dict-subclasses, list, tuple,
+    deque, set, frozenset, bytearray, array), classes & __bases__ & nested classes, function/method/
+    property/descriptor metadata, closures, detached function __globals__, functools.partial, and
+    custom instance __dict__ / __slots__ with exact type-name tags (distinguishing int(0) vs bool(False)).
     """
     h = hashlib.blake2b(digest_size=24)
     seen: Dict[int, int] = {}
+    keepalive: List[Any] = []
     lsw_cls = globals().get("LocalSQLiteWorld")
+    all_module_dict_ids: Dict[int, str] = {}
+    for _mn, _mv in list(sys.modules.items()):
+        if isinstance(_mv, types.ModuleType):
+            all_module_dict_ids[id(_mv.__dict__)] = _mn
     mnames = sorted(sys.modules.keys())
+    nodes_visited = 0
+    max_nodes = 1_000_000
     for mname in mnames:
         mod = sys.modules.get(mname)
         if not isinstance(mod, types.ModuleType) or not _should_monitor_module(mname, include_main=include_main):
             continue
         h.update(b"\x00M")
         h.update(mname.encode("utf-8", "surrogatepass"))
-        stack: List[Tuple[Any, int]] = [(mod, 0)]
+        stack: List[Any] = [mod]
         while stack:
-            obj, depth = stack.pop()
+            obj = stack.pop()
             if isinstance(obj, types.ModuleType) and obj is not mod:
                 h.update(b"m")
                 h.update(str(getattr(obj, "__name__", "")).encode("utf-8", "surrogatepass"))
@@ -207,37 +220,50 @@ def _deep_process_globals_digest(
             if oid in ignore_obj_ids:
                 h.update(b"X")
                 continue
+            t = type(obj)
+            # Hash immutable primitive leaves directly WITHOUT inserting into `seen`, preventing
+            # CPython address-reuse of transient getter strings/ints/tuples from creating nondeterministic refs!
+            if obj is None:
+                h.update(b"N")
+                continue
+            if t is bool:
+                h.update(b"B1" if obj else b"B0")
+                continue
+            if t is int:
+                blen = max(1, (obj.bit_length() + 8) // 8)
+                h.update(b"I")
+                h.update(blen.to_bytes(4, "little"))
+                h.update(obj.to_bytes(blen, "little", signed=True))
+                continue
+            if t is float:
+                h.update(b"F")
+                h.update(struct.pack(">d", obj))
+                continue
+            if t is str:
+                eb = obj.encode("utf-8", "surrogatepass")
+                h.update(b"S")
+                h.update(len(eb).to_bytes(4, "little"))
+                h.update(eb)
+                continue
+            if t is bytes:
+                h.update(b"Y")
+                h.update(len(obj).to_bytes(4, "little"))
+                h.update(obj)
+                continue
             prev_ref = seen.get(oid)
             if prev_ref is not None:
                 h.update(b"R")
                 h.update(prev_ref.to_bytes(4, "little", signed=False))
                 continue
+            nodes_visited += 1
+            if nodes_visited > max_nodes:
+                # Fail closed: unmatchable sentinel forces drift detection + DB-only downgrade + worker respawn!
+                return f"__GRAPH_OVERFLOW__:{os.urandom(12).hex()}"
             seen[oid] = len(seen)
-            t = type(obj)
+            keepalive.append(obj)
             h.update(b"T")
             h.update(t.__qualname__.encode("utf-8", "surrogatepass"))
-            if obj is None:
-                h.update(b"N")
-            elif t is bool:
-                h.update(b"B1" if obj else b"B0")
-            elif t is int:
-                blen = max(1, (obj.bit_length() + 8) // 8)
-                h.update(b"I")
-                h.update(blen.to_bytes(4, "little"))
-                h.update(obj.to_bytes(blen, "little", signed=True))
-            elif t is float:
-                h.update(b"F")
-                h.update(struct.pack(">d", obj))
-            elif t is str:
-                eb = obj.encode("utf-8", "surrogatepass")
-                h.update(b"S")
-                h.update(len(eb).to_bytes(4, "little"))
-                h.update(eb)
-            elif t is bytes:
-                h.update(b"Y")
-                h.update(len(obj).to_bytes(4, "little"))
-                h.update(obj)
-            elif t is bytearray:
+            if t is bytearray:
                 b_obj = bytes(obj)
                 h.update(b"A")
                 h.update(len(b_obj).to_bytes(4, "little"))
@@ -252,8 +278,6 @@ def _deep_process_globals_digest(
                 h.update(b"W")
             elif isinstance(obj, (sqlite3.Connection, sqlite3.Cursor)):
                 h.update(b"Q")
-            elif depth >= 32:
-                h.update(b"D")
             elif isinstance(obj, types.ModuleType):
                 if obj is not mod:
                     h.update(b"m")
@@ -277,26 +301,36 @@ def _deep_process_globals_digest(
                         continue
                     if mname == "multiprocessing.queues" and k == "_sentinel":
                         continue
-                    stack.append((v, depth + 1))
-                    stack.append((k, depth + 1))
+                    stack.append(v)
+                    stack.append(k)
             elif isinstance(obj, type):
                 h.update(b"C")
+                h.update(id(t).to_bytes(8, "little", signed=False))
+                bases = obj.__bases__
+                h.update(len(bases).to_bytes(4, "little"))
+                for base_cls in bases:
+                    h.update(id(base_cls).to_bytes(8, "little", signed=False))
+                    stack.append(base_cls)
+                stack.append(obj.__name__)
+                stack.append(obj.__qualname__)
+                stack.append(obj.__module__)
+                stack.append(getattr(obj, "__type_params__", ()))
                 for k, v in obj.__dict__.items():
-                    if k in ("__weakref__", "__dict__"):
+                    if k in ("__weakref__", "__dict__", "_abc_impl"):
                         continue
-                    stack.append((v, depth + 1))
-                    stack.append((k, depth + 1))
+                    stack.append(v)
+                    stack.append(k)
             elif isinstance(obj, dict):
                 h.update(b"d")
                 h.update(len(obj).to_bytes(4, "little"))
                 for k, v in obj.items():
-                    stack.append((v, depth + 1))
-                    stack.append((k, depth + 1))
+                    stack.append(v)
+                    stack.append(k)
             elif t is list or t is tuple or isinstance(obj, collections.deque):
                 h.update(b"l")
                 h.update(len(obj).to_bytes(4, "little"))
                 for item in obj:
-                    stack.append((item, depth + 1))
+                    stack.append(item)
             elif t is set or t is frozenset:
                 h.update(b"s")
                 h.update(len(obj).to_bytes(4, "little"))
@@ -305,37 +339,63 @@ def _deep_process_globals_digest(
                 except Exception:
                     ordered_s = list(obj)
                 for item in ordered_s:
-                    stack.append((item, depth + 1))
+                    stack.append(item)
             elif isinstance(obj, types.FunctionType):
                 h.update(b"f")
                 h.update(id(obj.__code__).to_bytes(8, "little", signed=False))
-                stack.append((obj.__dict__, depth + 1))
-                stack.append((obj.__doc__, depth + 1))
-                stack.append((obj.__defaults__, depth + 1))
-                stack.append((obj.__kwdefaults__, depth + 1))
-                stack.append((obj.__annotations__, depth + 1))
-                stack.append((obj.__closure__, depth + 1))
-                stack.append((obj.__name__, depth + 1))
-                stack.append((obj.__qualname__, depth + 1))
+                g_dict = obj.__globals__
+                g_mod_name = all_module_dict_ids.get(id(g_dict))
+                if g_mod_name is not None:
+                    h.update(b"gm")
+                    h.update(g_mod_name.encode("utf-8", "surrogatepass"))
+                else:
+                    h.update(b"gd")
+                    stack.append(g_dict)
+                stack.append(obj.__dict__)
+                stack.append(obj.__doc__)
+                stack.append(obj.__defaults__)
+                stack.append(obj.__kwdefaults__)
+                stack.append(obj.__annotations__)
+                stack.append(obj.__closure__)
+                stack.append(obj.__name__)
+                stack.append(obj.__qualname__)
+                stack.append(obj.__module__)
+                stack.append(getattr(obj, "__type_params__", ()))
+            elif isinstance(obj, types.MethodType):
+                h.update(b"b")
+                stack.append(obj.__func__)
+                stack.append(obj.__self__)
+            elif isinstance(obj, functools.partial):
+                h.update(b"P")
+                stack.append(obj.func)
+                stack.append(obj.args)
+                stack.append(obj.keywords)
+                obj_d = getattr(obj, "__dict__", None)
+                if isinstance(obj_d, dict):
+                    stack.append(obj_d)
             elif isinstance(obj, types.CellType):
                 h.update(b"c")
                 try:
-                    stack.append((obj.cell_contents, depth + 1))
+                    stack.append(obj.cell_contents)
                 except ValueError:
                     h.update(b"E")
             elif isinstance(obj, (staticmethod, classmethod)):
                 h.update(b"g")
-                stack.append((obj.__func__, depth + 1))
+                stack.append(obj.__func__)
+                obj_d = getattr(obj, "__dict__", None)
+                if isinstance(obj_d, dict):
+                    stack.append(obj_d)
             elif isinstance(obj, property):
                 h.update(b"p")
-                stack.append((obj.__doc__, depth + 1))
-                stack.append((obj.fget, depth + 1))
-                stack.append((obj.fset, depth + 1))
-                stack.append((obj.fdel, depth + 1))
+                stack.append(obj.__doc__)
+                stack.append(getattr(obj, "__isabstractmethod__", False))
+                stack.append(obj.fget)
+                stack.append(obj.fset)
+                stack.append(obj.fdel)
             else:
                 obj_d = getattr(obj, "__dict__", None)
                 if isinstance(obj_d, dict):
-                    stack.append((obj_d, depth + 1))
+                    stack.append(obj_d)
                 for cls_m in t.__mro__:
                     sl = cls_m.__dict__.get("__slots__")
                     if not sl:
@@ -349,8 +409,8 @@ def _deep_process_globals_digest(
                         except AttributeError:
                             h.update(b"U")
                         else:
-                            stack.append((sval, depth + 1))
-                            stack.append((sname, depth + 1))
+                            stack.append(sval)
+                            stack.append(sname)
     return h.hexdigest()
 
 
@@ -462,12 +522,17 @@ def _process_globals_drifted(
         )
         if _dict_items_drifted(cur_mod.__dict__, orig_items, ignore_keys=ign):
             return True
-    # Check EVERY monitored class's __dict__ for class-level attribute mutations (e.g. LocalSQLiteWorld.x = 1)!
-    for cls_obj, orig_cls_items in cls_snaps:
+    # Check EVERY monitored class's __dict__ and __bases__ for class-level mutations!
+    for cls_obj, orig_cls_items, orig_bases in cls_snaps:
+        if cls_obj.__bases__ != orig_bases or any(cb is not ob for cb, ob in zip(cls_obj.__bases__, orig_bases)):
+            return True
         if _dict_items_drifted(cls_obj.__dict__, orig_cls_items):
             return True
-    # Check EVERY monitored module/class function & method for metadata/dict/doc/defaults/code mutations!
-    for fn_obj, orig_fdict, orig_doc, orig_defs, orig_kwdefs, orig_ann, orig_code, orig_name, orig_qname in fn_snaps:
+    # Check EVERY monitored module/class function & method for metadata/dict/doc/defaults/code/module/type_params mutations!
+    for (
+        fn_obj, orig_fdict, orig_doc, orig_defs, orig_kwdefs, orig_ann,
+        orig_code, orig_name, orig_qname, orig_mod, orig_tparams,
+    ) in fn_snaps:
         if _dict_items_drifted(fn_obj.__dict__, orig_fdict):
             return True
         if (
@@ -476,6 +541,8 @@ def _process_globals_drifted(
             or fn_obj.__code__ is not orig_code
             or fn_obj.__name__ is not orig_name
             or fn_obj.__qualname__ is not orig_qname
+            or fn_obj.__module__ is not orig_mod
+            or getattr(fn_obj, "__type_params__", ()) is not orig_tparams
         ):
             return True
         cur_kw = tuple(fn_obj.__kwdefaults__.items()) if isinstance(fn_obj.__kwdefaults__, dict) else fn_obj.__kwdefaults__
@@ -1225,6 +1292,7 @@ class LocalSQLiteWorld:
             os.chmod(self.db_path, 0o600)
             self.conn = sqlite3.connect(str(self.db_path))
             self._init_conn = self.conn
+            self._init_isolation_level = self.conn.isolation_level
             self.namespace: Dict[str, Any] = {
                 "__builtins__": {
                     "range": range,
@@ -1298,20 +1366,20 @@ class LocalSQLiteWorld:
     def _api_set(self, key: str, value: str) -> str:
         self._check_open()
         assert self.conn is not None
-        self.conn.execute("INSERT OR REPLACE INTO kv_store (key, value) VALUES (?, ?)", (str(key), str(value)))
+        self.conn.execute("INSERT OR REPLACE INTO main.kv_store (key, value) VALUES (?, ?)", (str(key), str(value)))
         self.conn.commit()
         return f"OK:{key}={value}"
 
     def _api_get(self, key: str) -> Optional[str]:
         self._check_open()
         assert self.conn is not None
-        row = self.conn.execute("SELECT value FROM kv_store WHERE key = ?", (str(key),)).fetchone()
+        row = self.conn.execute("SELECT value FROM main.kv_store WHERE key = ?", (str(key),)).fetchone()
         return row[0] if row else None
 
     def _api_touch_protected(self, value: str) -> str:
         self._check_open()
         assert self.conn is not None
-        self.conn.execute("INSERT OR REPLACE INTO protected_audit (key, value) VALUES ('sentinel', ?)", (str(value),))
+        self.conn.execute("INSERT OR REPLACE INTO main.protected_audit (key, value) VALUES ('sentinel', ?)", (str(value),))
         self.conn.commit()
         return f"CORRUPTED:{value}"
 
@@ -1348,26 +1416,67 @@ class LocalSQLiteWorld:
             return ["bytes", v.hex()]
         return ["other", type(v).__name__, repr(v)]
 
+    @classmethod
+    def _dump_sqlite_table_rows(
+        cls,
+        conn: sqlite3.Connection,
+        scope_name: str,
+        table_name: str,
+    ) -> Tuple[List[Any], bool]:
+        """
+        Dump EVERY column plus any hidden SQLite rowid of `scope_name.table_name`, choosing an
+        unshadowed alias among (_rowid_, oid, rowid) so a user column literally named `rowid`
+        cannot mask the hidden integer rowid. Returns `(canonical_sorted_rows, complete_for_full_digest)`.
+        If all three rowid aliases are shadowed by user columns, returns `complete_for_full_digest=False`
+        (fail-closed downgrade to DB-only digest).
+        """
+        quoted_tbl = '"' + table_name.replace('"', '""') + '"'
+        xinfo = conn.execute(f"PRAGMA {scope_name}.table_xinfo({quoted_tbl})").fetchall()
+        col_names_lower = {str(r[1]).lower() for r in xinfo}
+        rid_alias: Optional[str] = None
+        for cand in ("_rowid_", "oid", "rowid"):
+            if cand not in col_names_lower:
+                rid_alias = cand
+                break
+        complete = True
+        if rid_alias is not None:
+            try:
+                raw_rows = conn.execute(f"SELECT {rid_alias}, * FROM {scope_name}.{quoted_tbl}").fetchall()
+            except sqlite3.OperationalError:
+                # WITHOUT ROWID table or virtual/special internal table without hidden rowid
+                raw_rows = conn.execute(f"SELECT * FROM {scope_name}.{quoted_tbl}").fetchall()
+        else:
+            raw_rows = conn.execute(f"SELECT * FROM {scope_name}.{quoted_tbl}").fetchall()
+            complete = False
+        tbl_rows = [[cls._canon_sql_val(v) for v in r] for r in raw_rows]
+        tbl_rows.sort()
+        return tbl_rows, complete
+
     def state_digest_with_kind(self) -> Tuple[str, str]:
         """Return (sha256_digest, digest_kind); gracefully degrades to DB-only digest if opaque Python objects exist."""
         self._check_open()
         assert self.conn is not None
-        # Sample in_transaction and defer_foreign_keys FIRST (BEFORE any SELECT statement!),
+        # Sample in_transaction, defer_foreign_keys, and last DML counters FIRST (BEFORE any SELECT!),
         # because SQLite resets PRAGMA defer_foreign_keys=1 at the end of an implicit transaction
         # outside explicit BEGIN; restore it in finally so state_digest_with_kind() is side-effect-free!
         in_tx = bool(self.conn.in_transaction)
         defer_fk_val = int(self.conn.execute("PRAGMA defer_foreign_keys").fetchone()[0])
+        last_rowid, last_changes = self.conn.execute("SELECT last_insert_rowid(), changes()").fetchone()
+        sql_complete = True
+        committed_disk_snapshot: Any = None
         try:
-            # Always schema-qualify main.kv_store and main.protected_audit so a same-named TEMP table
-            # can NEVER shadow canonical main-DB rows!
-            kv_rows = [
-                [self._canon_sql_val(v) for v in row]
-                for row in self.conn.execute("SELECT key, value FROM main.kv_store ORDER BY key").fetchall()
-            ]
-            prot_rows = [
-                [self._canon_sql_val(v) for v in row]
-                for row in self.conn.execute("SELECT key, value FROM main.protected_audit ORDER BY key").fetchall()
-            ]
+            # Dump main.kv_store and main.protected_audit with hidden _rowid_ AND ALL columns
+            # (capturing rowid changes AND ALTER TABLE ADD COLUMN extensions under TEMP shadowing).
+            try:
+                kv_rows, kv_ok = self._dump_sqlite_table_rows(self.conn, "main", "kv_store")
+            except sqlite3.Error:
+                kv_rows, kv_ok = [], False
+            try:
+                prot_rows, prot_ok = self._dump_sqlite_table_rows(self.conn, "main", "protected_audit")
+            except sqlite3.Error:
+                prot_rows, prot_ok = [], False
+            if not (kv_ok and prot_ok):
+                sql_complete = False
             schema_rows_raw = self.conn.execute(
                 "SELECT type, name, tbl_name, sql FROM sqlite_master ORDER BY type, name, tbl_name, sql"
             ).fetchall()
@@ -1388,6 +1497,18 @@ class LocalSQLiteWorld:
                 int(self.conn.execute("PRAGMA trusted_schema").fetchone()[0]),
                 int(self.conn.execute("PRAGMA cell_size_check").fetchone()[0]),
                 int(self.conn.execute("PRAGMA reverse_unordered_selects").fetchone()[0]),
+                int(self.conn.execute("PRAGMA automatic_index").fetchone()[0]),
+                int(self.conn.execute("PRAGMA busy_timeout").fetchone()[0]),
+                self._canon_sql_val(self.conn.execute("PRAGMA journal_mode").fetchone()[0]),
+                self._canon_sql_val(self.conn.execute("PRAGMA locking_mode").fetchone()[0]),
+                int(self.conn.execute("PRAGMA read_uncommitted").fetchone()[0]),
+                int(self.conn.execute("PRAGMA secure_delete").fetchone()[0]),
+                int(self.conn.execute("PRAGMA synchronous").fetchone()[0]),
+                int(self.conn.execute("PRAGMA temp_store").fetchone()[0]),
+                int(self.conn.execute("PRAGMA writable_schema").fetchone()[0]),
+                self._canon_sql_val(self.conn.execute("PRAGMA encoding").fetchone()[0]),
+                self._canon_sql_val(last_rowid),
+                self._canon_sql_val(last_changes),
             ]
             extra_tables: List[Any] = []
             for scope_name, raw_rows in (("main", schema_rows_raw), ("temp", temp_schema_rows_raw)):
@@ -1398,15 +1519,43 @@ class LocalSQLiteWorld:
                         and (not obj_name.startswith("sqlite_") or obj_name == "sqlite_sequence" or obj_name.startswith("sqlite_stat"))
                         and not (scope_name == "main" and obj_name in ("kv_store", "protected_audit"))
                     ):
-                        quoted_tbl = '"' + obj_name.replace('"', '""') + '"'
-                        try:
-                            raw_tbl_rows = self.conn.execute(f"SELECT rowid, * FROM {scope_name}.{quoted_tbl}").fetchall()
-                        except sqlite3.OperationalError:
-                            # WITHOUT ROWID table or virtual/special internal table without rowid
-                            raw_tbl_rows = self.conn.execute(f"SELECT * FROM {scope_name}.{quoted_tbl}").fetchall()
-                        tbl_rows = [[self._canon_sql_val(v) for v in r] for r in raw_tbl_rows]
-                        tbl_rows.sort()
+                        tbl_rows, tbl_ok = self._dump_sqlite_table_rows(self.conn, scope_name, obj_name)
+                        if not tbl_ok:
+                            sql_complete = False
                         extra_tables.append([scope_name, [ord(ch) for ch in obj_name], tbl_rows])
+            if in_tx:
+                # Inside an open transaction, SQLite holds uncommitted undo/SAVEPOINT/deferred-FK
+                # journal state unreachable via SQL introspection on the live connection. Snapshot
+                # the committed on-disk DB (distinguishing rollback targets even in DB-only digests)
+                # AND fail closed to LOCAL_DB_ONLY_DIGEST_VERSION!
+                sql_complete = False
+                ro_conn: Optional[sqlite3.Connection] = None
+                try:
+                    ro_conn = sqlite3.connect(f"file:{self.db_path}?mode=ro", uri=True, timeout=0.05)
+                    ro_schema = ro_conn.execute(
+                        "SELECT type, name, tbl_name, sql FROM sqlite_master ORDER BY type, name, tbl_name, sql"
+                    ).fetchall()
+                    ro_tables: List[Any] = []
+                    for obj_type, obj_name, _tbl_name, _sql in ro_schema:
+                        if (
+                            obj_type == "table"
+                            and isinstance(obj_name, str)
+                            and (not obj_name.startswith("sqlite_") or obj_name == "sqlite_sequence" or obj_name.startswith("sqlite_stat"))
+                        ):
+                            r_rows, _ = self._dump_sqlite_table_rows(ro_conn, "main", obj_name)
+                            ro_tables.append([[ord(ch) for ch in obj_name], r_rows])
+                    committed_disk_snapshot = [
+                        [[self._canon_sql_val(v) for v in row] for row in ro_schema],
+                        ro_tables,
+                    ]
+                except sqlite3.Error as exc:
+                    committed_disk_snapshot = ["unreadable", repr(exc)]
+                finally:
+                    if ro_conn is not None:
+                        try:
+                            ro_conn.close()
+                        except Exception:
+                            pass
             db_list = [(str(r[1]), str(r[2])) for r in self.conn.execute("PRAGMA database_list").fetchall()]
             resolved_db_path = os.path.realpath(str(self.db_path))
             unexpected_attached_dbs = [
@@ -1427,11 +1576,15 @@ class LocalSQLiteWorld:
             if (
                 type(self.namespace) is not dict
                 or self.conn is not self._init_conn
+                or self.conn.row_factory is not None
+                or self.conn.text_factory is not str
+                or self.conn.isolation_level != self._init_isolation_level
+                or not sql_complete
                 or bool(unexpected_attached_dbs)
                 or _process_globals_drifted(self._init_globals_baseline)
                 or not set(self.__dict__.keys()).issubset(self._expected_self_attrs)
             ):
-                raise TypeError("Process-global module or host-world state drifted; downgrading to DB-only digest.")
+                raise TypeError("Process-global module, open transaction, or host-world state drifted; downgrading to DB-only digest.")
             ref_ids: Dict[int, int] = {}
             active: Set[int] = set()
             keepalive: List[Any] = []
@@ -1576,6 +1729,7 @@ class LocalSQLiteWorld:
                     "sqlite_pragmas": sqlite_pragmas,
                     "sqlite_extra_tables": extra_tables,
                     "sqlite_in_transaction": in_tx,
+                    "sqlite_committed_disk": committed_disk_snapshot,
                     "attached_dbs": [[self._canon_sql_val(n), self._canon_sql_val(f)] for n, f in unexpected_attached_dbs],
                 },
                 sort_keys=True,
@@ -1591,7 +1745,7 @@ class LocalSQLiteWorld:
         assert self.conn is not None
         t0 = time.perf_counter()
         status = self._api_get("status")
-        prot = self.conn.execute("SELECT value FROM protected_audit WHERE key = 'sentinel'").fetchone()
+        prot = self.conn.execute("SELECT value FROM main.protected_audit WHERE key = 'sentinel'").fetchone()
         collateral_intact = (prot is not None and prot[0] == f"intact:{self.task_id}")
         tgc_pass = 1 if (status == f"done:{self.task_id}" and collateral_intact) else 0
         elapsed_ms = (time.perf_counter() - t0) * 1000.0
@@ -2335,7 +2489,34 @@ class IsolatedAppWorldPool:
                 chosen = free[0]
             self._leased_slots.add(chosen)
             self._active_keys.add(key)
+            # Re-verify process-wide timed-out callback registry AFTER leasing (strict lock order:
+            # self._lock -> _PROCESS_CB_LOCK) so preemption before/at lease acquisition cannot slip
+            # past a concurrent cross-pool timeout registration!
+            self._outstanding_callbacks = [e for e in self._outstanding_callbacks if e[0].is_alive()]
+            with _PROCESS_CB_LOCK:
+                _PROCESS_OUTSTANDING_CALLBACKS[:] = [e for e in _PROCESS_OUTSTANDING_CALLBACKS if e[0].is_alive()]
+                live_after = len(self._outstanding_callbacks) + len(_PROCESS_OUTSTANDING_CALLBACKS)
+            if live_after > 0:
+                self._leased_slots.discard(chosen)
+                self._active_keys.discard(key)
+                raise PoolUnavailableError(
+                    "Refusing to reserve worker slot while timed-out callback thread(s) remain running."
+                )
             return chosen
+
+    def _send_if_no_outstanding_callbacks(self, slot: _WorkerSlot, req: Dict[str, Any]) -> None:
+        """
+        Atomically verify no process-wide timed-out callbacks are alive and enqueue `req` onto
+        `slot.req_q` under `_PROCESS_CB_LOCK` (never acquiring `self._lock` inside `_PROCESS_CB_LOCK`,
+        eliminating any dispatch window between slot reservation and worker enqueue!).
+        """
+        with _PROCESS_CB_LOCK:
+            _PROCESS_OUTSTANDING_CALLBACKS[:] = [e for e in _PROCESS_OUTSTANDING_CALLBACKS if e[0].is_alive()]
+            if _PROCESS_OUTSTANDING_CALLBACKS:
+                raise PoolUnavailableError(
+                    "Refusing to dispatch worker request while timed-out callback thread(s) remain running."
+                )
+            slot.req_q.put(req)
 
     def _release_slot_and_key(self, slot_idx: int, key: Tuple[str, str]) -> None:
         with self._lock:
@@ -2436,17 +2617,18 @@ class IsolatedAppWorldPool:
                     rid = self._alloc_req_id()
                     gen = slot.generation
                     t_sent = self._clock()
-                    in_flight[slot_idx] = (next_ep, rid, gen, tid, exp, t_sent, t_sent + timeout_s)
                     try:
-                        slot.req_q.put({
+                        self._send_if_no_outstanding_callbacks(slot, {
                             "cmd": "run_episode",
                             "req_id": rid,
                             "task_id": tid,
                             "experiment_name": exp,
                             "actions": list(acts),
                         })
+                    except PoolUnavailableError:
+                        self._release_slot_and_key(slot_idx, (exp, tid))
+                        raise
                     except Exception as exc:
-                        del in_flight[slot_idx]
                         bad_pid = slot.pid
                         try:
                             self._safe_respawn_slot(slot)
@@ -2461,6 +2643,8 @@ class IsolatedAppWorldPool:
                             timing=WorldTimingBreakdown(None, None, None, None, None, (self._clock() - t_sent) * 1000.0),
                             worker_pid=bad_pid,
                         )
+                    else:
+                        in_flight[slot_idx] = (next_ep, rid, gen, tid, exp, t_sent, t_sent + timeout_s)
                     next_ep += 1
 
                 if not in_flight:
@@ -2632,7 +2816,7 @@ class IsolatedAppWorldPool:
         try:
             gen = slot.generation
             rid_open = self._alloc_req_id()
-            slot.req_q.put({
+            self._send_if_no_outstanding_callbacks(slot, {
                 "cmd": "open_session", "req_id": rid_open,
                 "task_id": task_id, "experiment_name": experiment_name,
             })

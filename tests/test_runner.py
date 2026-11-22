@@ -1128,3 +1128,35 @@ def test_s1_r9_runner_entropy_protected_challenge_phase2_auth_hex_and_full_censu
     #   b) Unknown / nonexistent split rejected by SealedCohortRecord & serialized verifier!
     with pytest.raises(ValueError, match="Invalid or deferred split"):
         replace(rec_rp9, split="not_a_split")
+
+    # S1-R29 M7 regressions:
+    #   a) Proxy-weighted CPPS Wave-1 floors derive from committed positive support (NOT full-universe polling),
+    #      so genuine 9-task/3-family (12 positive cells < b_cells=16) and 3-task/1-family (8 positive cells/2 rows)
+    #      dev screens MUST be accepted and cryptographically bind `p1_wave1_positive_units` in route_commit_sha256!
+    c_9_sep = [[1, 1, 1, 1] for _ in range(9)]
+    for i_sep in range(3):
+        c_9_sep[i_sep][i_sep + 1] = 0
+    rec_ac9 = run_sealed_cohort_policy(
+        "dev_r29_ac9", dev_9, 4, [0, 1, 2, 3], "A_same_oracle_deterministic", "fixed_atomic_cell",
+        SimulatedServingBackend(c_9_sep, c_9_sep, cm),
+        harness_roster_sha256=ROSTER_SHA, b_cells=16, audit_seed_provider=lambda _: 123,
+    )
+    assert rec_ac9.paid_cells == 12 and rec_ac9.paid_tasks == 9 and rec_ac9.p1_wave1_positive_units == 12
+    assert verify_record_route_commit(rec_ac9) is True
+    raw_ac9 = _serialize_sealed_record_allowlist(rec_ac9)
+    assert verify_serialized_record_route_commit(raw_ac9) is True
+    assert verify_serialized_record_route_commit({**raw_ac9, "p1_wave1_positive_units": 10}) is False
+    with pytest.raises(ValueError, match="wave-1 floor"):
+        replace(rec_ac9, paid_cells=10, max_executed_batch=10)
+
+    c_3_row = ((0, 1, 1, 1), (1, 0, 0, 0), (1, 0, 0, 0))
+    for arm_r29, exp_pos in (("fixed_lazy_row", 2), ("fixed_atomic_cell", 8)):
+        rec_r3 = run_sealed_cohort_policy(
+            f"dev_r29_{arm_r29}", dev_c[:3], 4, [0, 1, 2, 3], "A_same_oracle_deterministic", arm_r29,
+            SimulatedServingBackend(c_3_row, c_3_row, cm),
+            harness_roster_sha256=ROSTER_SHA, b_cells=16, audit_seed_provider=lambda _: 6,
+        )
+        assert rec_r3.paid_cells == 8 and rec_r3.paid_tasks == 2 and rec_r3.p1_wave1_positive_units == exp_pos
+        assert verify_record_route_commit(rec_r3) is True
+    with pytest.raises(ValueError, match="p1_wave1_positive_units"):
+        replace(rec_rp9, p1_wave1_positive_units=3)

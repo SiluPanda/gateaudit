@@ -555,12 +555,49 @@ def test_m2_4_evaluate_fixed_budget_curve_immutable_and_validates():
             ),
         )
     # S1-R28 M2 regressions: UCB-E wave-1 score 0.5 with paid_cells<=M AND PULSE-ext / Native-PULSE N=1 census means!
-    with pytest.raises(ValueError, match="empirical binary means must be 0.0 or 1.0"):
+    with pytest.raises(ValueError, match="not jointly realizable"):
         FixedBudgetResult(
             method="UCB-E", winner=0, requested_budget_cells=2, effective_budget_cells=2,
             paid_cells=2, paid_tasks=2, paid_waves=1, max_executed_batch=2,
             estimated_scores=(0.5, 0.0), zero_denom_fallbacks=0,
             is_external_adaptation=False, seed=0, n_tasks=3,
+        )
+    # S1-R29 M2 regressions:
+    #   a) Joint UCB-E denominator feasibility rejects (0.5, 0.5) on 3 pulls (single-wave) AND 5 pulls (multi-wave)!
+    with pytest.raises(ValueError, match="not jointly realizable"):
+        FixedBudgetResult(
+            method="UCB-E", winner=0, requested_budget_cells=3, effective_budget_cells=3,
+            paid_cells=3, paid_tasks=2, paid_waves=1, max_executed_batch=3,
+            estimated_scores=(0.5, 0.5), zero_denom_fallbacks=0,
+            is_external_adaptation=False, seed=17, n_tasks=3,
+        )
+    with pytest.raises(ValueError, match="not jointly realizable"):
+        FixedBudgetResult(
+            method="UCB-E", winner=0, requested_budget_cells=5, effective_budget_cells=5,
+            paid_cells=5, paid_tasks=3, paid_waves=5, max_executed_batch=1,
+            estimated_scores=(0.5, 0.5), zero_denom_fallbacks=0,
+            is_external_adaptation=False, seed=17, n_tasks=3,
+        )
+    #   b) Full-census score vectors MUST agree across seeds/budgets on the same fixed matrix!
+    with pytest.raises(ValueError, match="Inconsistent full-census"):
+        evaluate_fixed_budget_curve(
+            [4, 5], [0, 1], true_winner=0,
+            runner_factory=lambda b, s: FixedBudgetResult(
+                method="UCB-E", winner=0, requested_budget_cells=b, effective_budget_cells=4,
+                paid_cells=4, paid_tasks=2, paid_waves=1, max_executed_batch=4,
+                estimated_scores=((1.0, 0.0) if s == 0 else (0.5, 0.0)),
+                zero_denom_fallbacks=0, is_external_adaptation=False, seed=s, n_tasks=2,
+            ),
+        )
+    with pytest.raises(ValueError, match="full-census mean 0.0"):
+        evaluate_fixed_budget_curve(
+            [2, 4], [0], true_winner=0,
+            runner_factory=lambda b, s: FixedBudgetResult(
+                method="UCB-E", winner=0, requested_budget_cells=b, effective_budget_cells=b,
+                paid_cells=b, paid_tasks=(1 if b == 2 else 2), paid_waves=1, max_executed_batch=b,
+                estimated_scores=((1.0, 1.0) if b == 2 else (1.0, 0.0)),
+                zero_denom_fallbacks=0, is_external_adaptation=False, seed=s, n_tasks=2,
+            ),
         )
     for m_p, ext_p, fb_p in (("PULSE-ext", True, 2), ("Native-PULSE-adapted", False, 0)):
         with pytest.raises(ValueError, match="exact binary mean"):
