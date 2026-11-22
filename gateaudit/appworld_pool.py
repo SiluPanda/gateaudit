@@ -322,6 +322,12 @@ def _deep_process_globals_digest(
                     h.update(b"1" if obj.readonly else b"0")
                     stack.append(obj.shape)
                     stack.append(obj.strides)
+                    try:
+                        mv_backing = obj.obj
+                    except ValueError:
+                        mv_backing = None
+                    if mv_backing is not None:
+                        stack.append(mv_backing)
             elif isinstance(obj, slice):
                 h.update(b"SL")
                 stack.append(obj.start)
@@ -388,7 +394,6 @@ def _deep_process_globals_digest(
             elif isinstance(obj, dict):
                 h.update(b"d")
                 h.update(len(obj).to_bytes(4, "little"))
-                h.update(obj.__sizeof__().to_bytes(8, "little"))
                 if isinstance(obj, collections.defaultdict):
                     h.update(b"DF")
                     stack.append(obj.default_factory)
@@ -1335,6 +1340,21 @@ _UNBOUND_SET_MUTATORS = frozenset({
     set.intersection_update,
     set.symmetric_difference_update,
 })
+_SQLITE_HOOK_METHOD_NAMES: FrozenSet[str] = frozenset({
+    "create_function",
+    "create_aggregate",
+    "create_window_function",
+    "create_collation",
+    "set_authorizer",
+    "set_progress_handler",
+    "set_trace_callback",
+    "enable_load_extension",
+})
+_UNBOUND_SQLITE_HOOKS = frozenset(
+    getattr(sqlite3.Connection, _nm)
+    for _nm in _SQLITE_HOOK_METHOD_NAMES
+    if hasattr(sqlite3.Connection, _nm)
+)
 
 
 class _TrackedSQLiteConnection(sqlite3.Connection):
@@ -1445,6 +1465,7 @@ class LocalSQLiteWorld:
             )
             self._init_sqlite_collations = sorted(self.conn.execute("PRAGMA collation_list").fetchall())
             self._process_set_mutated: bool = False
+            self._sqlite_hook_registered: bool = False
             self.namespace: Dict[str, Any] = {
                 "__builtins__": {
                     "range": range,
@@ -1551,11 +1572,16 @@ class LocalSQLiteWorld:
         def _set_mutation_profiler(frame: Any, event: str, arg: Any) -> None:
             if event == "c_call":
                 slf = getattr(arg, "__self__", None)
+                aname = getattr(arg, "__name__", "")
                 if slf is not None:
-                    if id(slf) in set_ids and getattr(arg, "__name__", "") in _SET_MUTATING_METHOD_NAMES:
+                    if id(slf) in set_ids and aname in _SET_MUTATING_METHOD_NAMES:
                         self._process_set_mutated = True
+                    elif isinstance(slf, sqlite3.Connection) and aname in _SQLITE_HOOK_METHOD_NAMES:
+                        self._sqlite_hook_registered = True
                 elif arg in _UNBOUND_SET_MUTATORS:
                     self._process_set_mutated = True
+                elif arg in _UNBOUND_SQLITE_HOOKS:
+                    self._sqlite_hook_registered = True
             if prev_prof is not None:
                 prev_prof(frame, event, arg)
 
@@ -1566,6 +1592,7 @@ class LocalSQLiteWorld:
         finally:
             if sys.getprofile() is not _set_mutation_profiler:
                 self._process_set_mutated = True
+                self._sqlite_hook_registered = True
             sys.setprofile(prev_prof)
             if self.namespace.get("print") is _capture_print:
                 del self.namespace["print"]
@@ -1689,12 +1716,17 @@ class LocalSQLiteWorld:
                 int(self.conn.execute("PRAGMA soft_heap_limit").fetchone()[0]),
                 self._canon_sql_val(self.conn.execute("PRAGMA encoding").fetchone()[0]),
                 int(self.conn.execute("SELECT ('a' LIKE 'A')").fetchone()[0]),
+                int(self.conn.execute("SELECT ('a' = 'A' COLLATE NOCASE)").fetchone()[0]),
+                int(self.conn.execute("SELECT ('a' = 'b' COLLATE NOCASE)").fetchone()[0]),
+                int(self.conn.execute("SELECT ('a' = 'A' COLLATE BINARY)").fetchone()[0]),
+                int(self.conn.execute("SELECT ('a ' = 'a' COLLATE RTRIM)").fetchone()[0]),
                 self._canon_sql_val(conn_total_changes),
                 self._canon_sql_val(last_rowid),
                 self._canon_sql_val(last_changes),
             ]
             if (
-                getattr(self.conn, "_custom_hooks_registered", False)
+                self._sqlite_hook_registered
+                or getattr(self.conn, "_custom_hooks_registered", False)
                 or sorted(r for r in self.conn.execute("PRAGMA function_list").fetchall() if r[0] != "like") != self._init_sqlite_functions
                 or sorted(self.conn.execute("PRAGMA collation_list").fetchall()) != self._init_sqlite_collations
             ):

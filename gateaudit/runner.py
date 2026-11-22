@@ -1792,8 +1792,10 @@ def _run_sealed_cohort_policy_internal(
         )
     regime_b_manifest_hash: Optional[str] = None
     if regime == "B_deployment_normal":
-        if not isinstance(regime_b_config, RegimeBConfig):
-            raise ValueError("Regime 'B_deployment_normal' requires an explicit RegimeBConfig.")
+        if type(regime_b_config) is not RegimeBConfig:
+            raise ValueError("Regime 'B_deployment_normal' requires an explicit exact RegimeBConfig.")
+        # Re-validate at consumer boundary so post-construction field edits cannot bypass RegimeBConfig invariants!
+        regime_b_config.__post_init__()
         m_rb = regime_b_config.utility_noninferiority_margin
         regime_b_manifest_hash = hashlib.sha256(
             json.dumps(
@@ -1834,7 +1836,14 @@ def _run_sealed_cohort_policy_internal(
         # Protected split execution ITSELF (not just reference grading!) is held until Phase-1 dev passes
         # and a cryptographically verified Phase2ReleaseAuthorization bound to THIS roster & selector model
         # is supplied BEFORE spending any backend compute!
-        if type(release_authorization) is not Phase2ReleaseAuthorization or release_authorization.approved_split != split_name:
+        if type(release_authorization) is not Phase2ReleaseAuthorization:
+            raise ProtectedSplitComplianceError(
+                f"HOLD on protected AppWorld split {split_name!r}: refusing backend execution without a verified "
+                f"Phase2ReleaseAuthorization (approved_split={split_name!r}, phase1_dev_gate_passed=True)."
+            )
+        # Re-validate authorization invariants & cryptographic manifest_sha256 at the consumer boundary!
+        release_authorization.__post_init__()
+        if release_authorization.approved_split != split_name:
             raise ProtectedSplitComplianceError(
                 f"HOLD on protected AppWorld split {split_name!r}: refusing backend execution without a verified "
                 f"Phase2ReleaseAuthorization (approved_split={split_name!r}, phase1_dev_gate_passed=True)."
@@ -2823,6 +2832,12 @@ class ResidencyInterventionResult:
                             "Contradictory ResidencyInterventionResult: ordered_batch_coords disagrees with "
                             "purchased_cells or sealed record counters."
                         )
+            else:
+                if self.ordered_batch_coords != () or self.ordered_batch_outcomes != ():
+                    raise ValueError(
+                        "Contradictory ResidencyInterventionResult: fixed_full_no_proxy must have empty "
+                        "ordered_batch_coords and ordered_batch_outcomes."
+                    )
 
 
 def run_same_matrix_residency_intervention(
@@ -2913,9 +2928,15 @@ def run_same_matrix_residency_intervention(
             "Split 'test_challenge' (417 tasks) is explicitly DEFERRED in docs/paper_spec_decaudit.md."
         )
     if split_name in PROTECTED_SPLITS:
+        if type(release_authorization) is not Phase2ReleaseAuthorization:
+            raise ProtectedSplitComplianceError(
+                f"HOLD on protected AppWorld split {split_name!r}: refusing intervention without verified "
+                f"Phase2ReleaseAuthorization bound to this harness_roster_sha256."
+            )
+        # Re-validate authorization invariants & cryptographic manifest_sha256 BEFORE touching backend residency!
+        release_authorization.__post_init__()
         if (
-            type(release_authorization) is not Phase2ReleaseAuthorization
-            or release_authorization.approved_split != split_name
+            release_authorization.approved_split != split_name
             or release_authorization.harness_roster_sha256 != harness_roster_sha256
         ):
             raise ProtectedSplitComplianceError(

@@ -416,15 +416,26 @@ def _float_matches_exact(fval: Any, exact: Fr) -> bool:
 
 
 def _positive_float_ratio_matches(num: float, den: float, expected_ratio: Fr) -> bool:
-    """Scale-invariant float64 ratio check (handling normal AND subnormal floats with zero fixed abs_tol)."""
+    """
+    Exact IEEE-754 binary64 rounding-interval ratio check (normal & subnormal, zero fixed abs_tol).
+    A positive float64 `x` represents a real value in [max(x - ulp(x)/2, x/2), x + ulp(x)/2], so
+    e.g. `num = den = 2^-1074` admits ratios in [1/3, 3] (up to 1e-7 relative margin), NEVER 100!
+    """
     if not (math.isfinite(num) and math.isfinite(den) and num > 0.0 and den > 0.0):
         return False
     if expected_ratio <= 0:
         return False
-    ulp_rel = 4.0 * (math.ulp(num) / num + math.ulp(den) / den)
-    rel_tol = max(1e-7, ulp_rel)
-    obs_ratio = Fr(num) / Fr(den)
-    return abs(obs_ratio - expected_ratio) <= Fr(rel_tol) * expected_ratio
+    num_f = Fr(num)
+    den_f = Fr(den)
+    u_num = Fr(math.ulp(num)) / 2
+    u_den = Fr(math.ulp(den)) / 2
+    num_lo = max(num_f - u_num, num_f / 2)
+    num_hi = num_f + u_num
+    den_lo = max(den_f - u_den, den_f / 2)
+    den_hi = den_f + u_den
+    ratio_lo = (num_lo / den_hi) * Fr(9_999_999, 10_000_000)
+    ratio_hi = (num_hi / den_lo) * Fr(10_000_001, 10_000_000)
+    return ratio_lo <= expected_ratio <= ratio_hi
 
 
 @dataclass(frozen=True)

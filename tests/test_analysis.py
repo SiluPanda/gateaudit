@@ -1102,3 +1102,31 @@ def test_s1_r9_mixture_binding_cross_arm_intervention_pairing_and_sub_ulp_ni():
             [r_int0_mut, r_int1], [a_9500, a_int1], {"c0": Fr(1, 2), "c1": Fr(1, 2)},
             prespecified_manifest_sha256=x_int_plan_sha, n_bootstrap=100,
         )
+
+    # 26. S1-R31 M8 closure regression: subnormal float-only mixture costs (2^-1074 / 2^-1074) admit ratio=1
+    #     within exact IEEE-754 rounding interval [1/3, 3] and strictly REJECT impossible ratio=100!
+    k_sub31 = float.fromhex("0x0.0000000000001p-1022")
+    bf_sub_ok = dataclasses.replace(
+        bf_r30_ok,
+        prospective_mixture_cost=k_sub31,
+        best_fixed_mixture_cost=k_sub31,
+        fixed_arm_mixture_costs={"fixed": k_sub31},
+        point_ratio=1.0, point_ratio_exact=Fr(1),
+        ci_low=1.0, ci_high=1.0, ci_low_exact=Fr(1), ci_high_exact=Fr(1),
+        per_arm_point_ratio={"fixed": 1.0},
+        per_arm_simultaneous_ci={"fixed": (1.0, 1.0)},
+        prospective_mixture_cost_exact=None,
+        best_fixed_mixture_cost_exact=None,
+        fixed_arm_mixture_costs_exact=None,
+        per_arm_point_ratio_exact=None,
+        per_arm_simultaneous_ci_exact=None,
+    )
+    assert bf_sub_ok.point_ratio == 1.0
+    with pytest.raises(ValueError, match="mixture ratio"):
+        dataclasses.replace(
+            bf_sub_ok,
+            point_ratio=100.0, point_ratio_exact=Fr(100),
+            ci_low=100.0, ci_high=100.0, ci_low_exact=Fr(100), ci_high_exact=Fr(100),
+            per_arm_point_ratio={"fixed": 100.0},
+            per_arm_simultaneous_ci={"fixed": (100.0, 100.0)},
+        )

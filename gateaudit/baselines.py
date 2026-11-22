@@ -453,7 +453,11 @@ def _mult_sum_feasible(
     if len(steps) == 2 and ones_count == 0:
         (lo0, hi0, st0), (lo1, hi1, st1) = steps
         return _two_var_diophantine_feasible(lo0, hi0, st0, lo1, hi1, st1, target)
-    if target <= 4096:
+    lo_rem = max(0, target - max_ones)
+    hi_rem = target - min_ones
+    if hi_rem < lo_rem:
+        return False
+    if target <= 65536:
         mask = (1 << (target + 1)) - 1
         reach = 1
         for lo, hi, st in steps:
@@ -463,12 +467,62 @@ def _mult_sum_feasible(
             reach = nxt
             if reach == 0:
                 return False
-        lo_rem = max(0, target - max_ones)
-        hi_rem = target - min_ones
-        if hi_rem < lo_rem:
-            return False
         window = ((1 << (hi_rem - lo_rem + 1)) - 1) << lo_rem
         return (reach & window) != 0
+    # Sparse exact partial-sum + O(log d) 2-variable linear Diophantine leaf (handles arbitrary target sizes
+    # whenever the first len(steps)-2 arms have <= 65536 reachable partial sums!).
+    ordered = sorted(steps, key=lambda item: (item[1] - item[0]) // item[2])
+    prefix = ordered[:-2]
+    (lo0, hi0, st0), (lo1, hi1, st1) = ordered[-2], ordered[-1]
+    min_last2 = lo0 + lo1
+    partial: Set[int] = {0}
+    sparse_exact = True
+    for lo, hi, st in prefix:
+        nxt_p: Set[int] = set()
+        limit_p = hi_rem - min_last2
+        for base_s in partial:
+            for val in range(lo, hi + 1, st):
+                nv = base_s + val
+                if nv <= limit_p:
+                    nxt_p.add(nv)
+                    if len(nxt_p) > 65536:
+                        sparse_exact = False
+                        break
+            if not sparse_exact:
+                break
+        if not sparse_exact:
+            break
+        partial = nxt_p
+        if not partial:
+            return False
+    if sparse_exact:
+        if ones_count == 0:
+            for p_sum in partial:
+                if _two_var_diophantine_feasible(lo0, hi0, st0, lo1, hi1, st1, target - p_sum):
+                    return True
+            return False
+        # ones_count > 0: need x0 + x1 in [L_p, R_p] where L_p = lo_rem - p_sum, R_p = hi_rem - p_sum
+        cnt0 = (hi0 - lo0) // st0 + 1
+        if cnt0 <= 4096:
+            for p_sum in partial:
+                lp = max(lo0 + lo1, lo_rem - p_sum)
+                rp = min(hi0 + hi1, hi_rem - p_sum)
+                if lp > rp:
+                    continue
+                for x0 in range(lo0, hi0 + 1, st0):
+                    l1 = max(lo1, lp - x0)
+                    r1 = min(hi1, rp - x0)
+                    if l1 <= r1 and ((l1 + st1 - 1) // st1) * st1 <= r1:
+                        return True
+            return False
+        if (hi_rem - lo_rem) <= 64:
+            for p_sum in partial:
+                lp = max(lo0 + lo1, lo_rem - p_sum)
+                rp = min(hi0 + hi1, hi_rem - p_sum)
+                for tv in range(lp, rp + 1):
+                    if _two_var_diophantine_feasible(lo0, hi0, st0, lo1, hi1, st1, tv):
+                        return True
+            return False
     return True
 
 
@@ -657,8 +711,8 @@ def _ucbe_scores_jointly_feasible(
             d_mins.append(d)
 
     # 3. Exact reachable-state BFS whenever N is known and the wave-state graph fits within 4096 states
-    #    (exact even under saturation spillover at paid_tasks == N, and covers dev-size wave counts!).
-    if eff_n_tasks is not None and m_cur <= 6 and paid_waves <= 32:
+    #    (governed by `max_states=4096`, covering small/dev/saturated M up to 16 including M=7/8!).
+    if eff_n_tasks is not None and m_cur <= 16 and paid_waves <= 64:
         reach = _ucbe_reachable_states_bounded(m_cur, eff_n_tasks, paid_cells, max_batch, max_states=4096)
         if reach is not None:
             for st in reach:
@@ -2362,16 +2416,21 @@ def evaluate_fixed_budget_curve(
                                 f"max_batch={r_i.max_executed_batch}, N={expected_N}."
                             )
             if census_scores is not None and expected_method == "UCB-E":
-                k_true = [round(s * expected_N) for s in census_scores]
+                # Exact binary64 endpoint checks (avoids float64 rounding loss of `1.0 * N` at N > 2^53!):
+                # For N < 2^54 (tested directly via `(N - 1) / N < 1.0`), census mean 1.0 guarantees all N
+                # tasks passed; for `1 / N > 0.0`, census mean 0.0 guarantees 0 tasks passed!
+                one_minus_eps_strict = ((expected_N - 1) / expected_N) < 1.0
+                zero_plus_eps_strict = (1 / expected_N) > 0.0
                 for req_b_i, eff_b_i, grp_results in all_curve_points:
                     for r_i in grp_results:
                         for c_idx, sc in enumerate(r_i.estimated_scores):
-                            if k_true[c_idx] == 0 and sc != 0.0:
+                            c_true = census_scores[c_idx]
+                            if c_true == 0.0 and zero_plus_eps_strict and sc != 0.0:
                                 raise ValueError(
                                     f"Inconsistent UCB-E curve scores at budget={req_b_i}, seed={r_i.seed}: "
                                     f"arm {c_idx} has full-census mean 0.0 yet reported score {sc!r}."
                                 )
-                            if k_true[c_idx] == expected_N and r_i.paid_cells >= expected_M and sc != 1.0:
+                            if c_true == 1.0 and one_minus_eps_strict and r_i.paid_cells >= expected_M and sc != 1.0:
                                 raise ValueError(
                                     f"Inconsistent UCB-E curve scores at budget={req_b_i}, seed={r_i.seed}: "
                                     f"arm {c_idx} has full-census mean 1.0 yet reported score {sc!r}."

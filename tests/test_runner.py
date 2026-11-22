@@ -1215,3 +1215,41 @@ def test_s1_r9_runner_entropy_protected_challenge_phase2_auth_hex_and_full_censu
         with tempfile.TemporaryDirectory(dir="/tmp") as td_w30:
             with pytest.raises(ValueError):
                 write_sealed_ledger_jsonl(pathlib.Path(td_w30) / "bad.jsonl", [mut_rec30])
+
+    # S1-R31 M7 closure regressions:
+    #   a) Full-census ResidencyInterventionResult rejects non-empty / malformed rehashed ordered_batch_coords!
+    from gateaudit.runner import compute_intervention_trace_envelope_sha256 as _cenv31
+    bad_fc_coords = (((True, 999),),)
+    bad_fc_env = _cenv31(
+        backend_trace_digest_sha256=full_iv_none.backend_trace_digest_sha256,
+        cell_trace_digests_sha256=full_iv_none.cell_trace_digests_sha256,
+        outcome_digest_sha256=full_iv_none.warm_record.outcome_digest_sha256,
+        ordered_batch_coords=bad_fc_coords,
+        oracle_matrix_commitment_sha256=full_iv_none.oracle_matrix_commitment_sha256,
+    )
+    with pytest.raises(ValueError, match="fixed_full_no_proxy must have empty"):
+        replace(full_iv_none, ordered_batch_coords=bad_fc_coords, execution_trace_digest_sha256=bad_fc_env)
+    #   b) Post-construction corrupted Phase2ReleaseAuthorization & RegimeBConfig rejected at consumer boundaries!
+    auth_bad31 = _cp30.copy(auth)
+    object.__setattr__(auth_bad31, "phase1_dev_gate_passed", False)
+    with pytest.raises(ProtectedSplitComplianceError):
+        run_sealed_cohort_policy(
+            "tn_bad_auth31", tn, 2, [0, 1], "A_same_oracle_deterministic", "fixed_full_no_proxy",
+            SimulatedServingBackend([(1, 0)] * 3, [(1, 0)] * 3, cm), harness_roster_sha256=ROSTER_SHA,
+            release_authorization=auth_bad31,
+        )
+    with pytest.raises(ProtectedSplitComplianceError):
+        run_same_matrix_residency_intervention(
+            "tn_iv_bad31", tn, 2, [0, 1], "fixed_full_no_proxy",
+            SimulatedServingBackend([(1, 0)] * 3, [(1, 0)] * 3, cm), harness_roster_sha256=ROSTER_SHA,
+            release_authorization=auth_bad31,
+        )
+    cfg_bad31 = _cp30.copy(RegimeBConfig(serving_engine_manifest_sha256="e" * 64))
+    object.__setattr__(cfg_bad31, "utility_noninferiority_margin", Fr(1))
+    be_rb31 = SimulatedServingBackend([(1, 0)] * 3, [(1, 0)] * 3, cm)
+    be_rb31.supported_regimes = frozenset({"A_same_oracle_deterministic", "B_deployment_normal"})
+    with pytest.raises(ValueError, match="utility_noninferiority_margin"):
+        run_sealed_cohort_policy(
+            "dev_rb_bad31", dev_c[:3], 2, [0, 1], "B_deployment_normal", "fixed_full_no_proxy",
+            be_rb31, regime_b_config=cfg_bad31, harness_roster_sha256=ROSTER_SHA,
+        )

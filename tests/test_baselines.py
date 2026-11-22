@@ -661,6 +661,31 @@ def test_m2_4_evaluate_fixed_budget_curve_immutable_and_validates():
         )
         assert ok_53.winner == 0
 
+    # S1-R31 M2 closure regressions:
+    #   a) Sparse exact partial-sum + 2-var Diophantine rejects >4096-target M=3 & B<M M=4 impossible UCB-E receipts!
+    #   b) State-budgeted BFS catches M=7 saturation spillover!
+    #   c) Exact endpoint check catches N=2^53+1 curve with (0,0) alongside census (1,0)!
+    for w31, C31, t31, B31, N31, sc31 in (
+        (0, 90018, 60028, 3, 100000, (1 / 15001, 1 / 15004, 1 / 15007)),
+        (0, 135000, 60040, 3, 200000, (1 / 15001, 1 / 15004, 1 / 15007, 1 / 15010)),
+        (2, 18, 3, 7, 3, (2 / 3, 0.5, 1.0, 0.0, 2 / 3, 1 / 3, 0.5)),
+    ):
+        with pytest.raises(ValueError, match="empirical binary mean"):
+            FixedBudgetResult(
+                method="UCB-E", winner=w31, requested_budget_cells=C31, effective_budget_cells=C31,
+                paid_cells=C31, paid_tasks=t31, paid_waves=(C31 + B31 - 1) // B31, max_executed_batch=B31,
+                estimated_scores=sc31, zero_denom_fallbacks=0, is_external_adaptation=False, seed=0, n_tasks=N31,
+            )
+    with pytest.raises(ValueError, match="full-census mean 1.0"):
+        evaluate_fixed_budget_curve(
+            [2, 2 * N_53], [0], true_winner=0,
+            runner_factory=lambda b_c, s_c: (
+                FixedBudgetResult("UCB-E", 0, 2, 1, 1, 2, 2, 2, (0.0, 0.0), False, 0, s_c, None)
+                if b_c == 2
+                else FixedBudgetResult("UCB-E", 0, 2 * N_53, N_53, 1, 2 * N_53, 2 * N_53, 2 * N_53, (1.0, 0.0), False, 0, s_c, N_53)
+            ),
+        )
+
 
 def test_tie_broken_argmax_max_first_and_production_pulse_prefix_unbiasedness():
     # S1-R2 polish: [1.5e-12, 0.75e-12, 0.0] with ranks (2, 1, 0) must NOT pick candidate 2 (> eps below max!)

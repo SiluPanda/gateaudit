@@ -1038,3 +1038,31 @@ def test_m3_3_m3_4_m3_7_parallel_isolation_timeout_error_accounting_and_transcri
         finally:
             w_fn.close()
         assert k_fn == LOCAL_DB_ONLY_DIGEST_VERSION
+
+    # S1-R31 M3 regressions:
+    #   a) Backing buffer outside a read-only memoryview slice (`mv.obj`) is included in deep globals digest!
+    import gateaudit.appworld_pool as _ap31
+    _mv_buf31 = bytearray(b"ABCDEF")
+    _ap31._r31_view = memoryview(_mv_buf31)[1:2].toreadonly()
+    try:
+        bl31 = _ap31._deep_process_globals_digest(include_main=False)
+        _mv_buf31[5] = ord("Z")
+        assert _ap31._deep_process_globals_digest(include_main=False) != bl31
+    finally:
+        del _ap31._r31_view
+    #   b) Unbound `sqlite3.Connection.create_collation(conn, 'NOCASE', ...)` downgrades to DB-only;
+    #      AND consecutive clean batch episodes MUST reuse the same worker PID (zero false respawns)!
+    with IsolatedAppWorldPool(num_workers=1, backend="local_sqlite") as p_r31:
+        pid_init = p_r31.worker_pids[0]
+        for idx_c in range(3):
+            r_clean, _ = p_r31.run_episodes_parallel([
+                ("dev_fam_000_1", f"r31_clean_{idx_c}", ["api_set('status', 'done:' + TASK_ID)"]),
+            ])
+            assert r_clean[0].status == "ok" and r_clean[0].digest_kind == LOCAL_STATE_DIGEST_VERSION
+            assert r_clean[0].worker_pid == pid_init and p_r31.worker_pids[0] == pid_init
+        r_coll, _ = p_r31.run_episodes_parallel([
+            ("dev_fam_000_1", "r31_coll", [
+                "api_set.__func__.__globals__['sqlite3'].Connection.create_collation(api_set.__self__.conn, 'NOCASE', lambda a, b: 0)"
+            ]),
+        ])
+        assert r_coll[0].status == "ok" and r_coll[0].digest_kind == LOCAL_DB_ONLY_DIGEST_VERSION
