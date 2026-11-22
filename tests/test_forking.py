@@ -497,6 +497,41 @@ def test_s1_r9_roster_hash_step_status_replay_completion_tokens_and_late_branch_
         )
         assert rep_nofork.verdict == "inconclusive" and rep_nofork.equivalent is False
 
+        # S1-R15 M5 regressions:
+        #   i) Relabeling an actual step-3 fork as fork_step=1 with (0,0,0) replay MUST return inconclusive!
+        c1_step1 = dataclasses.replace(
+            c1_tr, fork_step=1, fork_replay_issued=0, fork_replay_completed=0, fork_replay_verified=0, fork_replay_ms=0.0,
+        )
+        rep_step1 = verify_fork_equivalence(
+            ind_rep_ok, dataclasses.replace(frk_rep_ok, traces={**frk_rep_ok.traces, "C1": c1_step1})
+        )
+        assert rep_step1.verdict == "inconclusive" and rep_step1.equivalent is False
+        #   j) Stripping ALL turn/token evidence on BOTH sides while retaining eval_result/LLM counts -> inconclusive!
+        blank_fields = dict(
+            assistant_outputs=(), actions=(), tool_outputs=(), step_statuses=(),
+            prompt_token_hashes=(), completion_token_hashes=(), completion_token_counts=(),
+        )
+        ind_blank = dataclasses.replace(
+            ind_rep_ok, traces={nm: dataclasses.replace(tr, **blank_fields) for nm, tr in ind_rep_ok.traces.items()}
+        )
+        frk_blank = dataclasses.replace(
+            frk_rep_ok, traces={nm: dataclasses.replace(tr, **blank_fields) for nm, tr in frk_rep_ok.traces.items()}
+        )
+        rep_blank = verify_fork_equivalence(ind_blank, frk_blank)
+        assert rep_blank.verdict in ("inconclusive", "mismatch") and rep_blank.equivalent is False
+        #   k) Forged summary-level total_llm_calls=0 OR inconsistent per-branch LLM counters -> inconclusive!
+        frk_sum_fake = dataclasses.replace(frk_rep_ok, total_llm_calls=0, total_llm_calls_issued=0, total_llm_calls_completed=0)
+        assert verify_fork_equivalence(ind_rep_ok, frk_sum_fake).verdict == "inconclusive"
+        for bad_llm in ((2, 1, 1), (0, 0, 0), (1, 0, 99)):
+            c0_bad_llm = dataclasses.replace(
+                frk_rep_ok.traces["C0"],
+                llm_calls_issued=bad_llm[0], llm_calls_completed=bad_llm[1], llm_calls_failed=bad_llm[2],
+            )
+            rep_llm = verify_fork_equivalence(
+                ind_rep_ok, dataclasses.replace(frk_rep_ok, traces={**frk_rep_ok.traces, "C0": c0_bad_llm})
+            )
+            assert rep_llm.verdict == "inconclusive" and rep_llm.equivalent is False
+
         #    c) Timed-out prefix replay MUST NOT copy unexecuted expected prefix outputs/statuses!
         class TimeoutFirstReplayWrapper:
             def __init__(self, inner):

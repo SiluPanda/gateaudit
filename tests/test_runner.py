@@ -763,3 +763,66 @@ def test_s1_r9_runner_entropy_protected_challenge_phase2_auth_hex_and_full_censu
             res_lazy_full.warm_record,
             paid_cells=12, paid_tasks=1, paid_waves=3, max_executed_batch=4,
         )
+
+    # S1-R15 M7 regressions:
+    #   a) Surplus backend cells (OverbuyBackend), malformed extra keys, and type-aliased keys ((bool, float))
+    #      MUST all be rejected by lazy_oracle while still keeping strictly 1 value read per requested cell!
+    class OverbuyBackend(SimulatedServingBackend):
+        def execute_cell_batch(self, tasks, batch):
+            all_cells = [(i, c) for i in range(len(tasks)) for c in range(4)]
+            return super().execute_cell_batch(tasks, all_cells)
+
+    class AliasKeysBackend(SimulatedServingBackend):
+        def execute_cell_batch(self, tasks, batch):
+            ret, ms = super().execute_cell_batch(tasks, batch)
+            return {(bool(i) if i in (0, 1) else i, float(c)): v for (i, c), v in ret.items()}, ms
+
+    with pytest.raises(ValueError, match="surplus or missing backend executions"):
+        run_sealed_cohort_policy(
+            "dev_overbuy", dev_c[:3], 4, [0, 1, 2, 3], "A_same_oracle_deterministic", "fixed_lazy_row",
+            OverbuyBackend([(1, 0, 0, 0)] * 3, [(1, 0, 0, 0)] * 3, cm),
+            harness_roster_sha256=ROSTER_SHA, b_cells=4, audit_seed_provider=lambda _: 120,
+        )
+    with pytest.raises(ValueError, match="non-plain-int-tuple key"):
+        run_sealed_cohort_policy(
+            "dev_alias", dev_c[:3], 4, [0, 1, 2, 3], "A_same_oracle_deterministic", "fixed_lazy_row",
+            AliasKeysBackend([(1, 0, 0, 0)] * 3, [(1, 0, 0, 0)] * 3, cm),
+            harness_roster_sha256=ROSTER_SHA, b_cells=4, audit_seed_provider=lambda _: 120,
+        )
+
+    #   b) Authorized protected test_normal intervention with blind_release_mode=True MUST withhold raw
+    #      binary test labels (ordered_batch_outcomes == (), outcomes_blinded=True) while remaining verified!
+    tn_tasks3 = make_synthetic_appworld_split("test_normal")[:3]
+    tn_auth = Phase2ReleaseAuthorization.create_verified(
+        dev_screen_manifest_sha256="d" * 64, harness_roster_sha256=ROSTER_SHA, selector_model_sha256="e" * 64,
+    )
+    prot_iv = run_same_matrix_residency_intervention(
+        "tn_blind", tn_tasks3, 4, [0, 1, 2, 3], "fixed_lazy_row",
+        SimulatedServingBackend(zeros_3x4, zeros_3x4, cm),
+        harness_roster_sha256=ROSTER_SHA, b_cells=4, audit_seed=120,
+        blind_release_mode=True, release_authorization=tn_auth,
+    )
+    assert prot_iv.invariance_verified is True
+    assert prot_iv.outcomes_blinded is True
+    assert prot_iv.ordered_batch_outcomes == ()
+    assert len(prot_iv.ordered_batch_coords) == prot_iv.warm_record.paid_waves
+
+    #   c) ResidencyInterventionResult constructor MUST reject ALL 8 contradictory receipt mutations!
+    from types import MappingProxyType
+    clean_iv = run_same_matrix_residency_intervention(
+        "dev_clean_iv", dev_c[:3], 4, [0, 1, 2, 3], "fixed_lazy_row",
+        SimulatedServingBackend(zeros_3x4, zeros_3x4, cm),
+        harness_roster_sha256=ROSTER_SHA, b_cells=4, audit_seed=120,
+    )
+    for bad_kw in (
+        dict(invariance_verified=False),
+        dict(warm_to_cold_delta_ms=float("nan")),
+        dict(invariance_verified=1, observed_path_invariance_verified=1, full_matrix_invariance_verified=1),
+        dict(cell_trace_digests_sha256=MappingProxyType({})),
+        dict(execution_trace_digest_sha256="invalid"),
+        dict(backend_trace_digest_sha256=None),
+        dict(purchased_cells=(), ordered_batch_outcomes=()),
+        dict(achieved_warm_residency=0.0, achieved_cold_residency=1.0),
+    ):
+        with pytest.raises(ValueError):
+            replace(clean_iv, **bad_kw)

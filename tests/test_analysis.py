@@ -412,12 +412,8 @@ def test_s1_r9_mixture_binding_cross_arm_intervention_pairing_and_sub_ulp_ni():
 
     # Swapped cold record from another cohort (r_int1.cold_record put into r_int0) MUST be rejected!
     import dataclasses
-    r_swapped = dataclasses.replace(r_int0, cold_record=r_int1.cold_record)
-    with pytest.raises(ValueError, match="mismatched record cohort_id"):
-        evaluate_hypothesis_X_from_interventions(
-            [r_swapped, r_int1], [a_int0_diff, a_int1], {"c0": Fr(1, 2), "c1": Fr(1, 2)},
-            prespecified_manifest_sha256=x_int_plan_sha, n_bootstrap=100,
-        )
+    with pytest.raises(ValueError, match="cohort_id mismatch"):
+        dataclasses.replace(r_int0, cold_record=r_int1.cold_record)
 
     # Shared cell trace mismatch between Row and Atomic arms on the SAME cohort MUST be rejected!
     class DiffTokenAtomicBackend(SimulatedServingBackend):
@@ -496,11 +492,14 @@ def test_s1_r9_mixture_binding_cross_arm_intervention_pairing_and_sub_ulp_ni():
     ))
     assert d_tamp.precedence_row == 1 and "X_sign_plan_hash_mismatch" in d_tamp.hold_reasons
 
-    #    c) Incomplete cell_trace_digests_sha256 on hand-tampered intervention receipt MUST be rejected by M8!
-    r_partial_only = dataclasses.replace(
-        r_int0, cell_trace_digests_sha256={(0, 0): next(iter(r_int0.cell_trace_digests_sha256.values()))}
-    )
-    with pytest.raises(ValueError, match="cell_trace_digests_sha256 envelope|incomplete per-cell trace coverage"):
+    #    c) Incomplete cell_trace_digests_sha256 on hand-tampered intervention receipt MUST be rejected
+    #       BOTH at construction AND if mutated post-init in M8!
+    partial_ct = {(0, 0): next(iter(r_int0.cell_trace_digests_sha256.values()))}
+    with pytest.raises(ValueError, match="compute_intervention_trace_envelope_sha256|does not cover all purchased_cells"):
+        dataclasses.replace(r_int0, cell_trace_digests_sha256=partial_ct)
+    r_partial_only = dataclasses.replace(r_int0)
+    object.__setattr__(r_partial_only, "cell_trace_digests_sha256", partial_ct)
+    with pytest.raises(ValueError, match="compute_intervention_trace_envelope_sha256|cell_trace_digests_sha256 envelope|incomplete per-cell trace coverage"):
         evaluate_hypothesis_X_from_interventions(
             [r_partial_only, r_int1], [a_int0_difftok, a_int1], {"c0": Fr(1, 2), "c1": Fr(1, 2)},
             prespecified_manifest_sha256=x_int_plan_sha, n_bootstrap=100,
@@ -541,7 +540,8 @@ def test_s1_r9_mixture_binding_cross_arm_intervention_pairing_and_sub_ulp_ni():
     assert d_forged_ut.precedence_row == 1 and "internally_contradictory_utility_result" in d_forged_ut.hold_reasons
 
     #     b) Swapping a genuinely purchased cell out of purchased_cells & cell_trace_digests_sha256 for an
-    #        unpurchased cell (keeping paid_cells & outcome_digest_sha256 unchanged!) MUST be rejected!
+    #        unpurchased cell (keeping paid_cells & outcome_digest_sha256 unchanged!) MUST be rejected
+    #        at construction AND if mutated post-init!
     assert len(r_int0.purchased_cells) < 12 * 4
     unpurchased = next(
         (i, c) for i in range(12) for c in range(4) if (i, c) not in set(r_int0.purchased_cells)
@@ -550,9 +550,13 @@ def test_s1_r9_mixture_binding_cross_arm_intervention_pairing_and_sub_ulp_ni():
     swapped_pcells = tuple(sorted((set(r_int0.purchased_cells) - {dropped}) | {unpurchased}))
     swapped_ct = {k: v for k, v in r_int0.cell_trace_digests_sha256.items() if k != dropped}
     swapped_ct[unpurchased] = "0" * 64
-    r_swapped_cell = dataclasses.replace(r_int0, purchased_cells=swapped_pcells, cell_trace_digests_sha256=swapped_ct)
+    with pytest.raises(ValueError, match="execution_trace_digest_sha256|ordered_batch_outcomes"):
+        dataclasses.replace(r_int0, purchased_cells=swapped_pcells, cell_trace_digests_sha256=swapped_ct)
+    r_swapped_cell = dataclasses.replace(r_int0)
+    object.__setattr__(r_swapped_cell, "purchased_cells", swapped_pcells)
+    object.__setattr__(r_swapped_cell, "cell_trace_digests_sha256", swapped_ct)
     a_int0_ok = run_same_matrix_residency_intervention("c0", dev_t[:12], 4, [3, 0, 1, 2], "fixed_atomic_cell", be12, harness_roster_sha256=roster_sha)
-    with pytest.raises(ValueError, match="cell_trace_digests_sha256 envelope|tampered or incomplete"):
+    with pytest.raises(ValueError, match="execution_trace_digest_sha256|cell_trace_digests_sha256 envelope|tampered or incomplete"):
         evaluate_hypothesis_X_from_interventions(
             [r_swapped_cell, r_int1], [a_int0_ok, a_int1], {"c0": Fr(1, 2), "c1": Fr(1, 2)},
             prespecified_manifest_sha256=x_int_plan_sha, n_bootstrap=100,
@@ -583,13 +587,108 @@ def test_s1_r9_mixture_binding_cross_arm_intervention_pairing_and_sub_ulp_ni():
     with pytest.raises(ValueError, match="Contradictory ResidencyInterventionResult"):
         dataclasses.replace(r_int0, observed_path_invariance_verified=False, invariance_failures=("explicit trace mismatch",))
 
-    #     c) Two-sided identical edit of a shared-cell trace digest leaving aggregate hashes unchanged rejected!
+    #     c) Two-sided identical edit of a shared-cell trace digest leaving aggregate hashes unchanged rejected
+    #        BOTH at construction AND if mutated post-init!
     shared_k = next(iter(set(r_int0.cell_trace_digests_sha256.keys()).intersection(a_int0_ok.cell_trace_digests_sha256.keys())))
     fake_d = "f" * 64
-    r_2edit = dataclasses.replace(r_int0, cell_trace_digests_sha256={**r_int0.cell_trace_digests_sha256, shared_k: fake_d})
-    a_2edit = dataclasses.replace(a_int0_ok, cell_trace_digests_sha256={**a_int0_ok.cell_trace_digests_sha256, shared_k: fake_d})
-    with pytest.raises(ValueError, match="cell_trace_digests_sha256 envelope"):
+    with pytest.raises(ValueError, match="compute_intervention_trace_envelope_sha256"):
+        dataclasses.replace(r_int0, cell_trace_digests_sha256={**r_int0.cell_trace_digests_sha256, shared_k: fake_d})
+    r_2edit = dataclasses.replace(r_int0)
+    a_2edit = dataclasses.replace(a_int0_ok)
+    object.__setattr__(r_2edit, "cell_trace_digests_sha256", {**r_int0.cell_trace_digests_sha256, shared_k: fake_d})
+    object.__setattr__(a_2edit, "cell_trace_digests_sha256", {**a_int0_ok.cell_trace_digests_sha256, shared_k: fake_d})
+    with pytest.raises(ValueError, match="compute_intervention_trace_envelope_sha256|cell_trace_digests_sha256 envelope"):
         evaluate_hypothesis_X_from_interventions(
             [r_2edit, r_int1], [a_2edit, a_int1], {"c0": Fr(1, 2), "c1": Fr(1, 2)},
             prespecified_manifest_sha256=x_int_plan_sha, n_bootstrap=100,
         )
+
+    # 12. S1-R15 M8 regressions:
+    #     a) Non-best-arm ratio forgery rejected!
+    with pytest.raises(ValueError, match="Contradictory BestFixedComparisonResult"):
+        dataclasses.replace(bf_full, per_arm_point_ratio={**bf_full.per_arm_point_ratio, "fixed_full_no_proxy": 0.01})
+
+    #     b) Tiny-unit (1e-301 & 1e-320) BF ratio forgery (2.0 -> 0.75) rejected!
+    for pwr in (301, 320):
+        s_tiny = Fr(1, 10**pwr)
+        bf_tiny = evaluate_policy_vs_best_fixed(
+            c6, {c: 2 * s_tiny for c in c6}, {arm: {c: s_tiny for c in c6} for arm in full_menu}, w_even,
+            cohort_family_ids=fams6, cohort_strata=strata6, regime="B_deployment_normal",
+            timing_provenance="measured_wall", n_bootstrap=101, seed=10,
+        )
+        with pytest.raises(ValueError, match="Contradictory BestFixedComparisonResult"):
+            dataclasses.replace(
+                bf_tiny, point_ratio=0.75, point_ratio_exact=Fr(3, 4),
+                ci_low=0.75, ci_high=0.75, ci_low_exact=Fr(3, 4), ci_high_exact=Fr(3, 4),
+                per_arm_point_ratio={arm: 0.75 for arm in full_menu},
+                per_arm_simultaneous_ci={arm: (0.75, 0.75) for arm in full_menu},
+            )
+
+    #     c) Tiny-unit (1e-301) H reversed regret direction rejected!
+    s301 = Fr(1, 10**301)
+    hh_tiny = evaluate_hypothesis_H_from_menu(
+        c6, {c: 110 * s301 for c in c6}, {c: 105 * s301 for c in c6},
+        {arm: {c: v * s301 for c, v in mp.items()} for arm, mp in full_menu.items()},
+        w_even, cohort_family_ids=fams6, cohort_strata=strata6,
+        timing_provenance="measured_wall", n_bootstrap=101, seed=12,
+    )
+    with pytest.raises(ValueError, match="Contradictory HypothesisHResult"):
+        dataclasses.replace(
+            hh_tiny, regret_diff_ms=-float(5 * s301),
+            regret_diff_ci_low_ms=-float(5 * s301), regret_diff_ci_high_ms=-float(5 * s301),
+            regret_diff_ci_low_exact=-5 * s301, regret_diff_ci_high_exact=-5 * s301,
+            relative_regret_reduction=0.5, relative_regret_reduction_exact=Fr(1, 2), holds=True,
+        )
+
+    #     d) Impossible UtilityNoninferiorityResult CI [2.0, 3.0] AND impossible HypothesisXResult 200% saving rejected!
+    with pytest.raises(ValueError, match="Contradictory UtilityNoninferiorityResult"):
+        dataclasses.replace(ut_ok, ci_low=2.0, ci_high=3.0, ci_low_exact=Fr(2), ci_high_exact=Fr(3), passed=True)
+    with pytest.raises(ValueError, match="Contradictory HypothesisXResult"):
+        dataclasses.replace(
+            xx, row_side_rel_saving=2.0, row_side_rel_saving_exact=Fr(2),
+            row_side_ci_low=2.0, row_side_ci_high=3.0,
+            row_side_ci_low_exact=Fr(2), row_side_ci_high_exact=Fr(3),
+        )
+
+    #     e) Cross-state warm/cold used_statistical_elimination AND winner_cohort_tgc (1.0 vs 0.0) mismatch rejected!
+    r_int0_ref = run_same_matrix_residency_intervention(
+        "c0", dev_t[:12], 4, [3, 0, 1, 2], "fixed_lazy_row", be12, harness_roster_sha256=roster_sha, evaluate_reference=True,
+    )
+    with pytest.raises(ValueError, match="warm_record and cold_record outcomes/flags disagree"):
+        dataclasses.replace(
+            r_int0_ref, cold_record=dataclasses.replace(
+                r_int0_ref.cold_record, used_statistical_elimination=not r_int0_ref.cold_record.used_statistical_elimination
+            )
+        )
+    with pytest.raises(ValueError, match="warm_record and cold_record outcomes/flags disagree"):
+        dataclasses.replace(
+            r_int0_ref, cold_record=dataclasses.replace(r_int0_ref.cold_record, winner_cohort_tgc=0.0)
+        )
+    # Also verify blinded protected-split interventions work end-to-end in evaluate_hypothesis_X_from_interventions!
+    from gateaudit.runner import Phase2ReleaseAuthorization
+    tn_tasks24 = make_synthetic_appworld_split("test_normal")[:24]
+    tn_auth_x = Phase2ReleaseAuthorization.create_verified(
+        dev_screen_manifest_sha256="d" * 64, harness_roster_sha256=roster_sha, selector_model_sha256="e" * 64,
+    )
+    be_tn = SimulatedServingBackend(ch12, ch12, cm)
+    r_tn = [
+        run_same_matrix_residency_intervention(
+            f"tn{k}", tn_tasks24[k * 12 : (k + 1) * 12], 4, [3, 0, 1, 2], "fixed_lazy_row", be_tn,
+            harness_roster_sha256=roster_sha, blind_release_mode=True, release_authorization=tn_auth_x,
+        )
+        for k in range(2)
+    ]
+    a_tn = [
+        run_same_matrix_residency_intervention(
+            f"tn{k}", tn_tasks24[k * 12 : (k + 1) * 12], 4, [3, 0, 1, 2], "fixed_atomic_cell", be_tn,
+            harness_roster_sha256=roster_sha, blind_release_mode=True, release_authorization=tn_auth_x,
+        )
+        for k in range(2)
+    ]
+    assert all(iv.outcomes_blinded and iv.ordered_batch_outcomes == () for iv in r_tn + a_tn)
+    x_tn = evaluate_hypothesis_X_from_interventions(
+        r_tn, a_tn, {"tn0": Fr(1, 2), "tn1": Fr(1, 2)},
+        prespecified_manifest_sha256=compute_x_sign_plan_sha256("same_matrix_intervention", ["tn0", "tn1"], ["tn0", "tn1"]),
+        n_bootstrap=100,
+    )
+    assert x_tn.intervention_receipts_verified is True

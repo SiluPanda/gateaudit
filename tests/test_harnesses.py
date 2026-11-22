@@ -273,6 +273,23 @@ def test_s1_r9_c3_rendered_summarizer_cap_and_pinned_hf_revision():
     snap_fe2 = b_fe.summarizer_usage_snapshot()
     assert snap_fe2["wall_ms"] == snap_fe1["wall_ms"]
 
+    # 3e. S1-R15 M4 regression: delayed summarizer reporting wall_ms=0.0 MUST NEVER underbill wall_ms;
+    #     both CompactionEvent and summarizer_usage_snapshot record observed_wall_ms vs reported_wall_ms!
+    def delayed_zero_wall_summ(system, task_inst, turns):
+        time.sleep(0.03)
+        _, r_ids = tok.render_and_tokenize(format_summarizer_messages(system, task_inst, turns), enable_thinking=False)
+        return SummarizerOutput("ok", len(r_ids), 2, 0.0, is_mock=True)
+
+    b_dw = HarnessContextBuilder(c3_tight, "t1", "Short task.", tok, summarizer=delayed_zero_wall_summ)
+    b_dw.build_next_prompt(); b_dw.record_turn(1, "act_1", "x" * 100)
+    b_dw.build_next_prompt(); b_dw.record_turn(2, "act_2", "x" * 100)
+    rp_dw = b_dw.build_next_prompt()
+    snap_dw = b_dw.summarizer_usage_snapshot()
+    assert rp_dw.compaction_event is not None
+    assert snap_dw["observed_wall_ms"] >= 25.0 and snap_dw["reported_wall_ms"] == 0.0
+    assert snap_dw["wall_ms"] >= 25.0 and rp_dw.compaction_event.wall_ms >= 25.0
+    assert rp_dw.compaction_event.observed_wall_ms >= 25.0 and rp_dw.compaction_event.reported_wall_ms == 0.0
+
     # 4. HuggingFaceChatTokenizerAdapter rejects unpinned "main", empty chat_template, AND post-init template mutation!
     class _DummyHF:
         chat_template = "{% for m in messages %}{{ m.content }}{% endfor %}"

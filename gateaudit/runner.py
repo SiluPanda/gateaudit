@@ -1545,6 +1545,37 @@ def _run_sealed_cohort_policy_internal(
             exec_ms_acc[0] += w_ms_f
             if not isinstance(res_map, Mapping):
                 raise ValueError("execute_cell_batch must return a Mapping of {(i, c): 0|1}.")
+            # Strictly reject surplus, missing, duplicate, or type-aliased keys (bool/float subclasses)
+            # using key iteration ONLY (zero __getitem__ calls), then read each value EXACTLY ONCE!
+            if len(res_map) != len(req_snap):
+                raise ValueError(
+                    f"Backend returned {len(res_map)} cells for a {len(req_snap)}-cell request; "
+                    f"surplus or missing backend executions are prohibited."
+                )
+            req_set = set(req_snap)
+            raw_keys = list(res_map)
+            if len(raw_keys) != len(req_snap):
+                raise ValueError(
+                    f"Backend mapping yielded {len(raw_keys)} keys for a {len(req_snap)}-cell request."
+                )
+            seen_plain: set[Tuple[int, int]] = set()
+            for rk in raw_keys:
+                if (
+                    type(rk) is not tuple
+                    or len(rk) != 2
+                    or not _is_strict_int(rk[0])
+                    or not _is_strict_int(rk[1])
+                ):
+                    raise ValueError(
+                        f"Backend returned non-plain-int-tuple key {rk!r} ({type(rk).__name__})."
+                    )
+                if rk in seen_plain:
+                    raise ValueError(f"Backend returned duplicate cell key {rk!r}.")
+                if rk not in req_set:
+                    raise ValueError(f"Backend returned unexpected surplus cell key {rk!r}.")
+                seen_plain.add(rk)
+            if seen_plain != req_set:
+                raise ValueError("Backend response key set does not match requested batch exactly.")
             # Snapshot exact returned (cell, value) pairs via ONE single res_map[coord] read
             # (never calling `coord in res_map`, because collections.abc.Mapping.__contains__ reads twice!)
             snap_pairs: List[Tuple[Tuple[int, int], int]] = []
@@ -1775,6 +1806,9 @@ class ResidencyInterventionResult:
     ordered cell outcomes, AND all audit verdict flags across randomized warm vs. cold residency.
     Explicitly distinguishes `invariance_scope='full_oracle_matrix'` (full census OR independent
     oracle matrix commitment verified on both states) from `'observed_path_only'`!
+    When executed on a protected split with `blind_release_mode=True`, raw binary test labels are
+    withheld (`outcomes_blinded=True`, `ordered_batch_outcomes=()`) while preserving full
+    cryptographic trace-envelope and coordinate-structure verification.
     """
     cohort_id: str
     policy_arm: str
@@ -1796,11 +1830,53 @@ class ResidencyInterventionResult:
     purchased_cells: Tuple[Tuple[int, int], ...] = ()
     ordered_batch_outcomes: Tuple[Tuple[Tuple[Tuple[int, int], int], ...], ...] = ()
     backend_trace_digest_sha256: Optional[str] = None
+    outcomes_blinded: bool = False
+    ordered_batch_coords: Tuple[Tuple[Tuple[int, int], ...], ...] = ()
 
     def __post_init__(self) -> None:
         if type(self) is not ResidencyInterventionResult:
             raise TypeError("ResidencyInterventionResult subclasses are not permitted.")
-        if self.invariance_verified:
+        if type(self.cohort_id) is not str or not self.cohort_id:
+            raise ValueError("cohort_id must be a non-empty strict str.")
+        if self.policy_arm not in ("fixed_lazy_row", "fixed_atomic_cell", "fixed_full_no_proxy"):
+            raise ValueError(f"Unsupported intervention policy_arm {self.policy_arm!r}.")
+        if self.execution_order not in (("warm", "cold"), ("cold", "warm")):
+            raise ValueError(f"Invalid execution_order {self.execution_order!r}.")
+        if not _is_strict_int(self.audit_seed) or self.audit_seed < 0:
+            raise ValueError(f"audit_seed must be nonnegative strict int, got {self.audit_seed!r}.")
+        for bname in (
+            "observed_path_invariance_verified",
+            "full_matrix_invariance_verified",
+            "invariance_verified",
+            "outcomes_blinded",
+        ):
+            if type(getattr(self, bname)) is not bool:
+                raise ValueError(f"ResidencyInterventionResult.{bname} must be strict bool.")
+        if type(self.warm_record) is not SealedCohortRecord or type(self.cold_record) is not SealedCohortRecord:
+            raise ValueError("warm_record and cold_record must be exact SealedCohortRecord instances.")
+        self.warm_record.__post_init__()
+        self.cold_record.__post_init__()
+        _validate_unit_float(self.achieved_warm_residency, "achieved_warm_residency")
+        _validate_unit_float(self.achieved_cold_residency, "achieved_cold_residency")
+        if self.invariance_scope not in ("full_oracle_matrix", "observed_path_only", "score_only_unverified_trace"):
+            raise ValueError(f"Invalid invariance_scope {self.invariance_scope!r}.")
+        if not isinstance(self.invariance_failures, tuple) or any(
+            type(f) is not str or not f for f in self.invariance_failures
+        ):
+            raise ValueError("invariance_failures must be a tuple of non-empty strings.")
+        if self.outcomes_blinded:
+            if not (self.warm_record.is_protected_test and self.cold_record.is_protected_test):
+                raise ValueError("outcomes_blinded=True is only permitted for protected test splits.")
+            if self.ordered_batch_outcomes != ():
+                raise ValueError("outcomes_blinded=True cannot carry unblinded ordered_batch_outcomes.")
+
+        if not self.invariance_verified:
+            if self.warm_to_cold_delta_ms is not None:
+                raise ValueError(
+                    "Contradictory ResidencyInterventionResult: invariance_verified=False requires "
+                    "warm_to_cold_delta_ms=None."
+                )
+        else:
             if (
                 not self.observed_path_invariance_verified
                 or len(self.invariance_failures) > 0
@@ -1811,17 +1887,214 @@ class ResidencyInterventionResult:
                     "Contradictory ResidencyInterventionResult: invariance_verified=True cannot coexist "
                     "with observed_path_invariance_verified=False, non-empty invariance_failures, or missing delta/trace."
                 )
+            if (
+                type(self.warm_to_cold_delta_ms) is bool
+                or not isinstance(self.warm_to_cold_delta_ms, (int, float))
+                or not math.isfinite(float(self.warm_to_cold_delta_ms))
+            ):
+                raise ValueError(f"warm_to_cold_delta_ms must be finite float, got {self.warm_to_cold_delta_ms!r}.")
+            exp_delta = self.cold_record.total_critical_path_ms - self.warm_record.total_critical_path_ms
+            if not math.isclose(float(self.warm_to_cold_delta_ms), float(exp_delta), rel_tol=1e-9, abs_tol=1e-9):
+                raise ValueError(
+                    f"Contradictory ResidencyInterventionResult: warm_to_cold_delta_ms={self.warm_to_cold_delta_ms} "
+                    f"disagrees with cold - warm critical path ({exp_delta})."
+                )
+
         if self.full_matrix_invariance_verified:
             if (
                 not self.observed_path_invariance_verified
                 or self.invariance_scope != "full_oracle_matrix"
-                or self.oracle_matrix_commitment_sha256 is None
+                or type(self.oracle_matrix_commitment_sha256) is not str
+                or not _SHA256_RE.match(self.oracle_matrix_commitment_sha256)
                 or len(self.invariance_failures) > 0
             ):
                 raise ValueError(
                     "Contradictory ResidencyInterventionResult: full_matrix_invariance_verified=True "
-                    "requires observed_path_invariance_verified=True, full_oracle_matrix scope, oracle SHA, and zero failures."
+                    "requires observed_path_invariance_verified=True, full_oracle_matrix scope, valid oracle SHA, and zero failures."
                 )
+
+        if self.observed_path_invariance_verified:
+            w_r = self.warm_record
+            c_r = self.cold_record
+            if float(self.achieved_warm_residency) <= float(self.achieved_cold_residency):
+                raise ValueError(
+                    f"Contradictory ResidencyInterventionResult: observed_path_invariance_verified=True requires "
+                    f"achieved_warm_residency ({self.achieved_warm_residency}) > achieved_cold_residency ({self.achieved_cold_residency})."
+                )
+            if w_r.cohort_id != f"{self.cohort_id}_warm" or c_r.cohort_id != f"{self.cohort_id}_cold":
+                raise ValueError("Contradictory ResidencyInterventionResult: warm/cold record cohort_id mismatch.")
+            if w_r.policy_arm != self.policy_arm or c_r.policy_arm != self.policy_arm:
+                raise ValueError("Contradictory ResidencyInterventionResult: warm/cold record policy_arm mismatch.")
+            if w_r.audit_seed != self.audit_seed or c_r.audit_seed != self.audit_seed:
+                raise ValueError("Contradictory ResidencyInterventionResult: warm/cold record audit_seed mismatch.")
+            if (
+                w_r.split != c_r.split
+                or w_r.regime != c_r.regime
+                or w_r.timing_provenance != c_r.timing_provenance
+                or w_r.backend_revision != c_r.backend_revision
+                or w_r.ordered_task_manifest_sha256 != c_r.ordered_task_manifest_sha256
+                or w_r.harness_roster_sha256 != c_r.harness_roster_sha256
+                or w_r.p1_matrix_sha256 != c_r.p1_matrix_sha256
+                or w_r.outcome_digest_sha256 != c_r.outcome_digest_sha256
+                or w_r.winner != c_r.winner
+                or w_r.winner_cohort_tgc != c_r.winner_cohort_tgc
+                or w_r.oracle_correct_vs_cohort_winner != c_r.oracle_correct_vs_cohort_winner
+                or (w_r.paid_cells, w_r.paid_tasks, w_r.paid_waves, w_r.max_executed_batch)
+                != (c_r.paid_cells, c_r.paid_tasks, c_r.paid_waves, c_r.max_executed_batch)
+                or (
+                    w_r.early_certificate,
+                    w_r.used_completion,
+                    w_r.globally_determined,
+                    w_r.determined_among_survivors,
+                    w_r.used_statistical_elimination,
+                )
+                != (
+                    c_r.early_certificate,
+                    c_r.used_completion,
+                    c_r.globally_determined,
+                    c_r.determined_among_survivors,
+                    c_r.used_statistical_elimination,
+                )
+            ):
+                raise ValueError(
+                    "Contradictory ResidencyInterventionResult: warm_record and cold_record outcomes/flags disagree."
+                )
+            if type(self.backend_trace_digest_sha256) is not str or not _SHA256_RE.match(self.backend_trace_digest_sha256):
+                raise ValueError(
+                    "Contradictory ResidencyInterventionResult: observed_path_invariance_verified=True requires "
+                    "a valid 64-hex backend_trace_digest_sha256."
+                )
+            if type(self.execution_trace_digest_sha256) is not str or not _SHA256_RE.match(self.execution_trace_digest_sha256):
+                raise ValueError(
+                    "Contradictory ResidencyInterventionResult: observed_path_invariance_verified=True requires "
+                    "a valid 64-hex execution_trace_digest_sha256."
+                )
+            if not isinstance(self.cell_trace_digests_sha256, Mapping):
+                raise ValueError("cell_trace_digests_sha256 must be a Mapping.")
+            for ck, cv in self.cell_trace_digests_sha256.items():
+                if not (
+                    type(ck) is tuple
+                    and len(ck) == 2
+                    and _is_strict_int(ck[0])
+                    and _is_strict_int(ck[1])
+                    and 0 <= ck[0] < w_r.n_tasks
+                    and 0 <= ck[1] < w_r.n_candidates
+                ):
+                    raise ValueError(f"Invalid cell key {ck!r} in cell_trace_digests_sha256.")
+                if type(cv) is not str or not _SHA256_RE.match(cv):
+                    raise ValueError(f"Invalid 64-hex digest for {ck!r} in cell_trace_digests_sha256.")
+            exp_env = compute_intervention_trace_envelope_sha256(
+                backend_trace_digest_sha256=self.backend_trace_digest_sha256,
+                cell_trace_digests_sha256=self.cell_trace_digests_sha256,
+                outcome_digest_sha256=w_r.outcome_digest_sha256,
+            )
+            if self.execution_trace_digest_sha256 != exp_env:
+                raise ValueError(
+                    "Contradictory ResidencyInterventionResult: execution_trace_digest_sha256 does not match "
+                    "compute_intervention_trace_envelope_sha256(...)."
+                )
+            if not isinstance(self.purchased_cells, tuple) or len(self.purchased_cells) != w_r.paid_cells:
+                raise ValueError(
+                    f"Contradictory ResidencyInterventionResult: purchased_cells length ({len(self.purchased_cells) if isinstance(self.purchased_cells, tuple) else 'invalid'}) "
+                    f"!= paid_cells ({w_r.paid_cells})."
+                )
+            p_set: set[Tuple[int, int]] = set()
+            for ck in self.purchased_cells:
+                if not (
+                    type(ck) is tuple
+                    and len(ck) == 2
+                    and _is_strict_int(ck[0])
+                    and _is_strict_int(ck[1])
+                    and 0 <= ck[0] < w_r.n_tasks
+                    and 0 <= ck[1] < w_r.n_candidates
+                ):
+                    raise ValueError(f"Invalid cell {ck!r} in purchased_cells.")
+                if ck in p_set:
+                    raise ValueError(f"Duplicate cell {ck!r} in purchased_cells.")
+                p_set.add(ck)
+            if not p_set.issubset(self.cell_trace_digests_sha256.keys()):
+                raise ValueError(
+                    "Contradictory ResidencyInterventionResult: cell_trace_digests_sha256 does not cover all purchased_cells."
+                )
+            if self.policy_arm != "fixed_full_no_proxy":
+                if not self.outcomes_blinded:
+                    if not isinstance(self.ordered_batch_outcomes, tuple) or not self.ordered_batch_outcomes:
+                        raise ValueError(
+                            "Contradictory ResidencyInterventionResult: non-blinded lazy intervention requires ordered_batch_outcomes."
+                        )
+                    obs_cells: set[Tuple[int, int]] = set()
+                    obs_tasks: set[int] = set()
+                    max_b_obs = 0
+                    for batch in self.ordered_batch_outcomes:
+                        if not isinstance(batch, tuple) or not batch:
+                            raise ValueError("Malformed ordered_batch_outcomes batch.")
+                        max_b_obs = max(max_b_obs, len(batch))
+                        for item in batch:
+                            if not (isinstance(item, tuple) and len(item) == 2):
+                                raise ValueError("Malformed ordered_batch_outcomes entry.")
+                            ck, val = item
+                            if not (
+                                type(ck) is tuple
+                                and len(ck) == 2
+                                and _is_strict_int(ck[0])
+                                and _is_strict_int(ck[1])
+                                and 0 <= ck[0] < w_r.n_tasks
+                                and 0 <= ck[1] < w_r.n_candidates
+                            ):
+                                raise ValueError(f"Invalid cell {ck!r} in ordered_batch_outcomes.")
+                            if not _is_strict_binary(val):
+                                raise ValueError(f"Non-binary outcome {val!r} in ordered_batch_outcomes.")
+                            if ck in obs_cells:
+                                raise ValueError(f"Duplicate cell {ck!r} in ordered_batch_outcomes.")
+                            obs_cells.add(ck)
+                            obs_tasks.add(ck[0])
+                    if (
+                        obs_cells != p_set
+                        or len(obs_tasks) != w_r.paid_tasks
+                        or len(self.ordered_batch_outcomes) != w_r.paid_waves
+                        or max_b_obs != w_r.max_executed_batch
+                        or _hash_revealed_outcomes(self.ordered_batch_outcomes) != w_r.outcome_digest_sha256
+                    ):
+                        raise ValueError(
+                            "Contradictory ResidencyInterventionResult: ordered_batch_outcomes disagrees with "
+                            "purchased_cells, counters, or warm_record.outcome_digest_sha256."
+                        )
+                else:
+                    if not isinstance(self.ordered_batch_coords, tuple) or not self.ordered_batch_coords:
+                        raise ValueError(
+                            "Contradictory ResidencyInterventionResult: blinded lazy intervention requires ordered_batch_coords."
+                        )
+                    obs_cells_b: set[Tuple[int, int]] = set()
+                    obs_tasks_b: set[int] = set()
+                    max_b_obs_b = 0
+                    for batch_c in self.ordered_batch_coords:
+                        if not isinstance(batch_c, tuple) or not batch_c:
+                            raise ValueError("Malformed ordered_batch_coords batch.")
+                        max_b_obs_b = max(max_b_obs_b, len(batch_c))
+                        for ck in batch_c:
+                            if not (
+                                type(ck) is tuple
+                                and len(ck) == 2
+                                and _is_strict_int(ck[0])
+                                and _is_strict_int(ck[1])
+                                and 0 <= ck[0] < w_r.n_tasks
+                                and 0 <= ck[1] < w_r.n_candidates
+                            ):
+                                raise ValueError(f"Invalid cell {ck!r} in ordered_batch_coords.")
+                            if ck in obs_cells_b:
+                                raise ValueError(f"Duplicate cell {ck!r} in ordered_batch_coords.")
+                            obs_cells_b.add(ck)
+                            obs_tasks_b.add(ck[0])
+                    if (
+                        obs_cells_b != p_set
+                        or len(obs_tasks_b) != w_r.paid_tasks
+                        or len(self.ordered_batch_coords) != w_r.paid_waves
+                        or max_b_obs_b != w_r.max_executed_batch
+                    ):
+                        raise ValueError(
+                            "Contradictory ResidencyInterventionResult: ordered_batch_coords disagrees with "
+                            "purchased_cells or sealed record counters."
+                        )
 
 
 def run_same_matrix_residency_intervention(
@@ -2120,6 +2393,11 @@ def run_same_matrix_residency_intervention(
             outcome_digest_sha256=w_rec.outcome_digest_sha256,
         )
 
+    # Blind raw binary per-task outcomes on protected test splits when blind_release_mode=True!
+    should_blind_outcomes = (split_name in PROTECTED_SPLITS) and bool(blind_release_mode)
+    matched_batches = batch_outcomes["warm"] if batch_outcomes["warm"] == batch_outcomes["cold"] else ()
+    matched_coords = tuple(tuple(coord for coord, _val in batch) for batch in matched_batches)
+
     return ResidencyInterventionResult(
         cohort_id=clean_cohort_id,
         policy_arm=policy_arm,
@@ -2139,8 +2417,10 @@ def run_same_matrix_residency_intervention(
         invariance_failures=tuple(all_failures),
         warm_to_cold_delta_ms=delta_ms,
         purchased_cells=tuple(sorted(purchased_cells_by_state["warm"])) if purchased_cells_by_state["warm"] == purchased_cells_by_state["cold"] else (),
-        ordered_batch_outcomes=(batch_outcomes["warm"] if batch_outcomes["warm"] == batch_outcomes["cold"] else ()),
+        ordered_batch_outcomes=() if should_blind_outcomes else matched_batches,
         backend_trace_digest_sha256=common_trace_sha if obs_ok else None,
+        outcomes_blinded=should_blind_outcomes,
+        ordered_batch_coords=matched_coords,
     )
 
 

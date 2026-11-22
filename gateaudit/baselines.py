@@ -56,6 +56,82 @@ class FixedBudgetResult:
     is_external_adaptation: bool
     zero_denom_fallbacks: int
     seed: Optional[int] = None
+    n_tasks: Optional[int] = None
+
+    def __post_init__(self) -> None:
+        if type(self) is not FixedBudgetResult:
+            raise TypeError("FixedBudgetResult subclasses are not permitted.")
+        if type(self.method) is not str or not self.method:
+            raise ValueError(f"method must be non-empty str, got {self.method!r}.")
+        if not isinstance(self.estimated_scores, tuple) or len(self.estimated_scores) < 2:
+            raise ValueError("estimated_scores must be a tuple of length >= 2.")
+        m_cur = len(self.estimated_scores)
+        if any(_is_strict_bool(x) or not isinstance(x, (int, float)) or not math.isfinite(float(x)) for x in self.estimated_scores):
+            raise ValueError(f"Non-finite estimated_scores in result: {self.estimated_scores!r}.")
+        if not _is_strict_int(self.winner) or not (0 <= self.winner < m_cur):
+            raise ValueError(f"Out-of-range winner={self.winner!r} for M={m_cur}.")
+        if not _is_strict_bool(self.is_external_adaptation):
+            raise ValueError("is_external_adaptation must be strict bool.")
+        if self.seed is not None and not _is_strict_int(self.seed):
+            raise ValueError(f"seed must be None or strict int, got {self.seed!r}.")
+        for fname, fval in (
+            ("paid_cells", self.paid_cells),
+            ("paid_tasks", self.paid_tasks),
+            ("paid_waves", self.paid_waves),
+            ("max_executed_batch", self.max_executed_batch),
+            ("requested_budget_cells", self.requested_budget_cells),
+            ("effective_budget_cells", self.effective_budget_cells),
+            ("zero_denom_fallbacks", self.zero_denom_fallbacks),
+        ):
+            if not _is_strict_int(fval) or fval < 0:
+                raise ValueError(f"Result field {fname} must be nonnegative strict int, got {fval!r}.")
+        if self.requested_budget_cells < 1:
+            raise ValueError(f"Budget violation: requested_budget_cells must be >= 1, got {self.requested_budget_cells}.")
+        if (
+            self.effective_budget_cells < 1
+            or self.effective_budget_cells > self.requested_budget_cells
+            or self.paid_cells != self.effective_budget_cells
+        ):
+            raise ValueError(
+                f"Budget violation: fixed-budget run must spend exact effective_budget_cells "
+                f"(paid={self.paid_cells}, effective={self.effective_budget_cells}, requested={self.requested_budget_cells})."
+            )
+        if (
+            self.paid_tasks < 1
+            or self.paid_tasks > self.paid_cells
+            or self.paid_tasks * m_cur < self.paid_cells
+            or self.paid_waves < 1
+            or self.paid_waves > self.paid_cells
+            or self.max_executed_batch < 1
+            or self.max_executed_batch > self.paid_cells
+            or self.paid_cells < self.max_executed_batch + (self.paid_waves - 1)
+            or self.paid_waves * self.max_executed_batch < self.paid_cells
+        ):
+            raise ValueError(
+                f"Impossible physical counters: cells={self.paid_cells}, tasks={self.paid_tasks}, "
+                f"waves={self.paid_waves}, max_batch={self.max_executed_batch}."
+            )
+        # Census-cap identity: effective_budget_cells = min(requested_budget_cells, N * M).
+        # Whenever effective < requested, the run MUST have hit the full N*M census cap, which
+        # purchases every cell of every task => effective_budget_cells == paid_tasks * M!
+        if self.effective_budget_cells < self.requested_budget_cells:
+            if self.effective_budget_cells != self.paid_tasks * m_cur:
+                raise ValueError(
+                    f"Budget violation: effective_budget_cells={self.effective_budget_cells} < "
+                    f"requested_budget_cells={self.requested_budget_cells} is only possible at the full "
+                    f"census cap paid_tasks*M={self.paid_tasks * m_cur} (paid_tasks={self.paid_tasks}, M={m_cur})."
+                )
+        if self.n_tasks is not None:
+            if not _is_strict_int(self.n_tasks) or self.n_tasks < 1:
+                raise ValueError(f"n_tasks must be positive strict int or None, got {self.n_tasks!r}.")
+            if self.paid_tasks > self.n_tasks:
+                raise ValueError(f"Impossible physical counters: paid_tasks={self.paid_tasks} > n_tasks={self.n_tasks}.")
+            exp_eff = min(self.requested_budget_cells, self.n_tasks * m_cur)
+            if self.effective_budget_cells != exp_eff:
+                raise ValueError(
+                    f"Budget violation: effective_budget_cells={self.effective_budget_cells} != "
+                    f"min(requested={self.requested_budget_cells}, N*M={self.n_tasks * m_cur})."
+                )
 
     @property
     def budget_cells(self) -> int:
@@ -599,6 +675,7 @@ def run_ucbe_fixed_budget(
         is_external_adaptation=False,
         zero_denom_fallbacks=0,
         seed=seed,
+        n_tasks=N,
     )
 
 
@@ -1085,6 +1162,7 @@ def _run_pulse_core(
         is_external_adaptation=is_external_adaptation,
         zero_denom_fallbacks=zero_denom_fallbacks,
         seed=seed,
+        n_tasks=N,
     )
 
 
@@ -1222,80 +1300,64 @@ def evaluate_fixed_budget_curve(
     out: List[Dict[str, Any]] = []
     expected_method: Optional[str] = None
     expected_M: Optional[int] = None
+    expected_N: Optional[int] = None
+    min_observed_N: int = 0
+    all_curve_points: List[Tuple[int, int, int]] = []  # (req_b, eff_b, max_paid_tasks_in_group)
 
     for req_b in budgets_snap:
         results: List[FixedBudgetResult] = []
         for s in seeds_snap:
             res = runner_factory(req_b, s)
-            if not isinstance(res, FixedBudgetResult):
+            if type(res) is not FixedBudgetResult:
                 raise ValueError(f"runner_factory must return FixedBudgetResult, got {type(res).__name__}.")
+            res.__post_init__()
             if expected_method is None:
                 expected_method = res.method
             elif res.method != expected_method:
                 raise ValueError(f"Mixed methods in curve: expected {expected_method!r}, got {res.method!r}.")
             m_cur = len(res.estimated_scores)
-            if m_cur < 2:
-                raise ValueError(f"estimated_scores must have length >= 2, got {m_cur}.")
             if expected_M is None:
                 expected_M = m_cur
                 if true_winner >= expected_M:
                     raise ValueError(f"true_winner={true_winner} out of range for M={expected_M}.")
             elif m_cur != expected_M:
                 raise ValueError(f"Inconsistent candidate count M={m_cur} != {expected_M}.")
-            if not _is_strict_int(res.winner) or not (0 <= res.winner < expected_M):
-                raise ValueError(f"Out-of-range winner={res.winner!r} for M={expected_M}.")
-            if any(not math.isfinite(x) for x in res.estimated_scores):
-                raise ValueError(f"Non-finite estimated_scores in result: {res.estimated_scores!r}.")
-            for fname, fval in (
-                ("paid_cells", res.paid_cells),
-                ("paid_tasks", res.paid_tasks),
-                ("paid_waves", res.paid_waves),
-                ("max_executed_batch", res.max_executed_batch),
-                ("requested_budget_cells", res.requested_budget_cells),
-                ("effective_budget_cells", res.effective_budget_cells),
-                ("zero_denom_fallbacks", res.zero_denom_fallbacks),
-            ):
-                if not _is_strict_int(fval) or fval < 0:
-                    raise ValueError(f"Result field {fname} must be nonnegative strict int, got {fval!r}.")
             if res.requested_budget_cells != req_b:
                 raise ValueError(
                     f"Result requested_budget_cells={res.requested_budget_cells} != curve budget {req_b}."
-                )
-            if (
-                res.effective_budget_cells < 1
-                or res.effective_budget_cells > req_b
-                or res.paid_cells != res.effective_budget_cells
-            ):
-                raise ValueError(
-                    f"Budget violation: fixed-budget run must spend exact effective_budget_cells "
-                    f"(paid={res.paid_cells}, effective={res.effective_budget_cells}, requested={req_b})."
                 )
             if not _is_strict_int(res.seed) or res.seed != s:
                 raise ValueError(
                     f"Executed result seed {res.seed!r} does not match requested curve seed {s!r}."
                 )
-            # Physical counter identities (preventing impossible 0-cell or 4-cell/4-wave/max-batch-4 receipts!)
-            if res.paid_cells == 0:
-                if res.effective_budget_cells > 0 or res.paid_tasks != 0 or res.paid_waves != 0 or res.max_executed_batch != 0:
+            # Reconcile pool size N across explicit n_tasks, census-capped points, and observed paid_tasks!
+            run_exact_N: Optional[int] = res.n_tasks
+            if res.effective_budget_cells < req_b:
+                # Census-capped run implies exact N = effective_budget_cells // M == paid_tasks!
+                capped_N = res.paid_tasks
+                if run_exact_N is not None and run_exact_N != capped_N:
                     raise ValueError(
-                        f"Impossible zero-cell counters: eff_budget={res.effective_budget_cells}, "
-                        f"cells=0, tasks={res.paid_tasks}, waves={res.paid_waves}, max_batch={res.max_executed_batch}."
+                        f"Budget violation: n_tasks={run_exact_N} contradicts census-capped paid_tasks={capped_N}."
                     )
-            else:
-                if (
-                    res.paid_tasks < 1
-                    or res.paid_tasks > res.paid_cells
-                    or res.paid_tasks * expected_M < res.paid_cells
-                    or res.paid_waves < 1
-                    or res.paid_waves > res.paid_cells
-                    or res.max_executed_batch < 1
-                    or res.max_executed_batch > res.paid_cells
-                    or res.paid_cells < res.max_executed_batch + (res.paid_waves - 1)
-                    or res.paid_waves * res.max_executed_batch < res.paid_cells
-                ):
+                run_exact_N = capped_N
+            if run_exact_N is not None:
+                if expected_N is None:
+                    expected_N = run_exact_N
+                elif run_exact_N != expected_N:
                     raise ValueError(
-                        f"Impossible physical counters: cells={res.paid_cells}, tasks={res.paid_tasks}, "
-                        f"waves={res.paid_waves}, max_batch={res.max_executed_batch}."
+                        f"Inconsistent task-pool size N across fixed-budget curve: {run_exact_N} != {expected_N}."
+                    )
+            min_observed_N = max(min_observed_N, res.paid_tasks)
+            if expected_N is not None:
+                if min_observed_N > expected_N:
+                    raise ValueError(
+                        f"Inconsistent task-pool size across fixed-budget curve: paid_tasks={min_observed_N} > N={expected_N}."
+                    )
+                exp_eff_n = min(req_b, expected_N * expected_M)
+                if res.effective_budget_cells != exp_eff_n:
+                    raise ValueError(
+                        f"Budget violation: effective_budget_cells={res.effective_budget_cells} != "
+                        f"min(requested={req_b}, N*M={expected_N * expected_M})."
                     )
             if results and res.effective_budget_cells != results[0].effective_budget_cells:
                 raise ValueError(
@@ -1304,6 +1366,7 @@ def evaluate_fixed_budget_curve(
                 )
             results.append(res)
 
+        all_curve_points.append((req_b, results[0].effective_budget_cells, max(r.paid_tasks for r in results)))
         n = len(results)
         out.append({
             "method": expected_method,
@@ -1316,4 +1379,25 @@ def evaluate_fixed_budget_curve(
             "mean_paid_waves": Fr(sum(r.paid_waves for r in results), n),
             "total_zero_denom_fallbacks": sum(r.zero_denom_fallbacks for r in results),
         })
+
+    # Post-pass: verify cross-budget pool-size consistency even when earlier points ran before N was revealed!
+    if expected_M is not None:
+        if expected_N is not None:
+            if min_observed_N > expected_N:
+                raise ValueError(
+                    f"Inconsistent task-pool size across fixed-budget curve: paid_tasks={min_observed_N} > N={expected_N}."
+                )
+            for req_b_i, eff_b_i, _ in all_curve_points:
+                if eff_b_i != min(req_b_i, expected_N * expected_M):
+                    raise ValueError(
+                        f"Budget violation across curve: requested={req_b_i} reported effective={eff_b_i} != "
+                        f"min(requested, N*M={expected_N * expected_M})."
+                    )
+        else:
+            for req_b_i, eff_b_i, _ in all_curve_points:
+                if eff_b_i < min(req_b_i, min_observed_N * expected_M):
+                    raise ValueError(
+                        f"Budget violation across curve: requested={req_b_i} reported effective={eff_b_i} < "
+                        f"min(requested, observed_N*M={min_observed_N * expected_M})."
+                    )
     return out

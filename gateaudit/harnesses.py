@@ -418,6 +418,8 @@ class CompactionEvent:
     completion_tokens: int
     wall_ms: float
     is_mock: bool
+    observed_wall_ms: float = 0.0
+    reported_wall_ms: float = 0.0
 
 
 @dataclass(frozen=True)
@@ -540,6 +542,8 @@ class HarnessContextBuilder:
         self.total_summarizer_prompt_tokens: Optional[int] = 0
         self.total_summarizer_completion_tokens: Optional[int] = 0
         self.total_summarizer_wall_ms: float = 0.0
+        self.total_summarizer_observed_wall_ms: float = 0.0
+        self.total_summarizer_reported_wall_ms: float = 0.0
         self._active_summarizer_started_ts: Optional[float] = None
 
     def summarizer_usage_snapshot(self) -> Dict[str, Any]:
@@ -566,6 +570,8 @@ class HarnessContextBuilder:
                 "prompt_tokens": None if unknown else self.total_summarizer_prompt_tokens,
                 "completion_tokens": None if unknown else self.total_summarizer_completion_tokens,
                 "wall_ms": self.total_summarizer_wall_ms + in_flight_ms,
+                "observed_wall_ms": self.total_summarizer_observed_wall_ms + in_flight_ms,
+                "reported_wall_ms": self.total_summarizer_reported_wall_ms,
             }
 
     def record_turn(self, step_index: int, assistant_text: str, tool_output: str) -> None:
@@ -731,6 +737,7 @@ class HarnessContextBuilder:
                     with self._summ_lock:
                         self.total_summarizer_calls_failed += 1
                         self.total_summarizer_wall_ms += elapsed_sum_ms
+                        self.total_summarizer_observed_wall_ms += elapsed_sum_ms
                         self._active_summarizer_started_ts = None
                         self.has_unknown_summarizer_usage = True
                         self.total_summarizer_prompt_tokens = None
@@ -742,18 +749,23 @@ class HarnessContextBuilder:
                     with self._summ_lock:
                         self.total_summarizer_calls_failed += 1
                         self.total_summarizer_wall_ms += elapsed_sum_ms
+                        self.total_summarizer_observed_wall_ms += elapsed_sum_ms
                         self._active_summarizer_started_ts = None
                         self.has_unknown_summarizer_usage = True
                         self.total_summarizer_prompt_tokens = None
                         self.total_summarizer_completion_tokens = None
                     raise ValueError(f"Summarizer must return SummarizerOutput, got {type(s_out).__name__}.")
 
+                rep_wall_ms = float(s_out.wall_ms)
+                billed_wall_ms = max(rep_wall_ms, elapsed_sum_ms)
                 try:
                     rendered_summary_tokens = len(self.tokenizer.encode_text(s_out.summary_text)) if s_out.summary_text else 0
                 except BaseException:
                     with self._summ_lock:
                         self.total_summarizer_calls_failed += 1
-                        self.total_summarizer_wall_ms += max(float(s_out.wall_ms), elapsed_sum_ms)
+                        self.total_summarizer_wall_ms += billed_wall_ms
+                        self.total_summarizer_observed_wall_ms += elapsed_sum_ms
+                        self.total_summarizer_reported_wall_ms += rep_wall_ms
                         self._active_summarizer_started_ts = None
                         self.has_unknown_summarizer_usage = True
                         self.total_summarizer_prompt_tokens = None
@@ -765,7 +777,9 @@ class HarnessContextBuilder:
                 ):
                     with self._summ_lock:
                         self.total_summarizer_calls_failed += 1
-                        self.total_summarizer_wall_ms += max(float(s_out.wall_ms), elapsed_sum_ms)
+                        self.total_summarizer_wall_ms += billed_wall_ms
+                        self.total_summarizer_observed_wall_ms += elapsed_sum_ms
+                        self.total_summarizer_reported_wall_ms += rep_wall_ms
                         self._active_summarizer_started_ts = None
                         self.has_unknown_summarizer_usage = True
                         self.total_summarizer_prompt_tokens = None
@@ -783,7 +797,9 @@ class HarnessContextBuilder:
                             self.total_summarizer_prompt_tokens += s_out.prompt_tokens
                         if self.total_summarizer_completion_tokens is not None:
                             self.total_summarizer_completion_tokens += s_out.completion_tokens
-                        self.total_summarizer_wall_ms += float(s_out.wall_ms)
+                        self.total_summarizer_wall_ms += billed_wall_ms
+                        self.total_summarizer_observed_wall_ms += elapsed_sum_ms
+                        self.total_summarizer_reported_wall_ms += rep_wall_ms
                         self._active_summarizer_started_ts = None
                     raise ValueError(
                         f"Summarizer billed {s_out.prompt_tokens} prompt tokens exceeding cap "
@@ -796,7 +812,9 @@ class HarnessContextBuilder:
                         self.total_summarizer_prompt_tokens += s_out.prompt_tokens
                     if self.total_summarizer_completion_tokens is not None:
                         self.total_summarizer_completion_tokens += s_out.completion_tokens
-                    self.total_summarizer_wall_ms += float(s_out.wall_ms)
+                    self.total_summarizer_wall_ms += billed_wall_ms
+                    self.total_summarizer_observed_wall_ms += elapsed_sum_ms
+                    self.total_summarizer_reported_wall_ms += rep_wall_ms
                     self._active_summarizer_started_ts = None
                 ev_id = f"{self.task_id}:{self.config.name}:step_{step_index}:compact_{len(self.compaction_events) + 1}"
                 comp_event = CompactionEvent(
@@ -805,8 +823,10 @@ class HarnessContextBuilder:
                     compacted_turn_indices=tuple(t.step_index for t in actual_compacted),
                     prompt_tokens=s_out.prompt_tokens,
                     completion_tokens=s_out.completion_tokens,
-                    wall_ms=float(s_out.wall_ms),
+                    wall_ms=billed_wall_ms,
                     is_mock=s_out.is_mock,
+                    observed_wall_ms=elapsed_sum_ms,
+                    reported_wall_ms=rep_wall_ms,
                 )
                 # Advance _compacted_count ONLY by turns actually summarized (unsummarized turns are retained!)
                 self._summary_text = s_out.summary_text

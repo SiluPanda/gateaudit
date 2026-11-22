@@ -307,6 +307,34 @@ def test_m2_4_evaluate_fixed_budget_curve_immutable_and_validates():
                 estimated_scores=(1.0, 0.0), zero_denom_fallbacks=0, is_external_adaptation=False, seed=s,
             ),
         )
+    # S1-R15 M2 regressions: impossible census cap (requested=9, effective=paid=2 with M=3, paid_tasks=2 => >=6 cells exist!)
+    # AND cross-budget pool-size contradiction MUST be rejected!
+    with pytest.raises(ValueError, match="Budget violation"):
+        evaluate_fixed_budget_curve(
+            [9], [0], true_winner=0,
+            runner_factory=lambda b, s: FixedBudgetResult(
+                method="UCB-E", winner=0, requested_budget_cells=b, effective_budget_cells=2,
+                paid_cells=2, paid_tasks=2, paid_waves=1, max_executed_batch=2,
+                estimated_scores=(1.0, 0.5, 0.0), zero_denom_fallbacks=0, is_external_adaptation=False, seed=s,
+            ),
+        )
+    with pytest.raises(ValueError, match="Inconsistent task-pool size|Budget violation"):
+        evaluate_fixed_budget_curve(
+            [6, 9], [0], true_winner=0,
+            runner_factory=lambda b, s: (
+                FixedBudgetResult(
+                    method="UCB-E", winner=0, requested_budget_cells=b, effective_budget_cells=6,
+                    paid_cells=6, paid_tasks=3, paid_waves=2, max_executed_batch=3,
+                    estimated_scores=(1.0, 0.5, 0.0), zero_denom_fallbacks=0, is_external_adaptation=False, seed=s,
+                )
+                if b == 6
+                else FixedBudgetResult(
+                    method="UCB-E", winner=0, requested_budget_cells=b, effective_budget_cells=6,
+                    paid_cells=6, paid_tasks=2, paid_waves=2, max_executed_batch=3,
+                    estimated_scores=(1.0, 0.5, 0.0), zero_denom_fallbacks=0, is_external_adaptation=False, seed=s,
+                )
+            ),
+        )
 
 
 def test_tie_broken_argmax_max_first_and_production_pulse_prefix_unbiasedness():

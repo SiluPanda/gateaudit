@@ -340,18 +340,28 @@ def _canonicalize_code(
     active: Set[int],
     root_namespace: Optional[Dict[str, Any]] = None,
 ) -> Any:
+    exc_table = code.co_exceptiontable if hasattr(code, "co_exceptiontable") else b""
+    line_table = code.co_linetable if hasattr(code, "co_linetable") else b""
+    qualname = code.co_qualname if hasattr(code, "co_qualname") else code.co_name
     return [
         "code",
         code.co_name,
+        qualname,
+        code.co_filename,
+        code.co_firstlineno,
         code.co_argcount,
         code.co_posonlyargcount,
         code.co_kwonlyargcount,
+        code.co_nlocals,
+        code.co_stacksize,
         code.co_flags,
         list(code.co_varnames),
         list(code.co_names),
         list(code.co_freevars),
         list(code.co_cellvars),
         hashlib.sha256(code.co_code).hexdigest(),
+        hashlib.sha256(exc_table).hexdigest(),
+        hashlib.sha256(line_table).hexdigest(),
         [_canonicalize_value(c, ref_ids, active, root_namespace) for c in code.co_consts],
     ]
 
@@ -361,10 +371,12 @@ def _canonicalize_builtins_mapping(
     ref_ids: Dict[int, int],
     active: Set[int],
     root_namespace: Optional[Dict[str, Any]] = None,
+    *,
+    allow_root_shortcut: bool = True,
 ) -> Any:
-    """Canonicalize a builtins dict/object preserving key insertion order and custom entries."""
+    """Canonicalize a builtins dict/object preserving key insertion order, aliasing, and custom entries."""
     root_b = root_namespace.get("__builtins__") if root_namespace is not None else None
-    if root_b is not None and b_map is root_b:
+    if allow_root_shortcut and root_b is not None and b_map is root_b:
         return ["root_builtins"]
     if b_map is builtins.__dict__ or b_map is builtins:
         return ["std_builtins"]
@@ -379,10 +391,8 @@ def _canonicalize_builtins_mapping(
         active.add(bid)
         b_items: List[Any] = []
         for bk, bv in b_map.items():
-            if type(bk) is str and (
-                (isinstance(root_b, dict) and bk in root_b and bv is root_b[bk])
-                or (bk in builtins.__dict__ and bv is builtins.__dict__[bk])
-            ):
+            # NEVER conflate a mutated root_b[bk] with builtins.__dict__[bk]!
+            if type(bk) is str and bk in builtins.__dict__ and bv is builtins.__dict__[bk]:
                 b_items.append([["str", bk], ["std_builtin_ref", bk]])
             else:
                 b_items.append([
@@ -509,15 +519,13 @@ def _canonicalize_value(
                 g_rid = len(ref_ids)
                 ref_ids[gid] = g_rid
                 active.add(gid)
-                root_b = root_namespace.get("__builtins__") if root_namespace is not None else None
                 g_items: List[Any] = []
                 for gk, gv in g.items():
-                    if gk == "__builtins__" and (
-                        gv is builtins.__dict__
-                        or gv is builtins
-                        or (root_b is not None and gv is root_b)
-                    ):
-                        g_items.append(["__builtins__", ["std_builtins"]])
+                    if gk == "__builtins__":
+                        g_items.append([
+                            ["str", "__builtins__"],
+                            _canonicalize_builtins_mapping(gv, ref_ids, active, root_namespace),
+                        ])
                     else:
                         g_items.append([
                             _canonicalize_value(gk, ref_ids, active, root_namespace),
@@ -528,6 +536,7 @@ def _canonicalize_value(
         fn_builtins = _canonicalize_builtins_mapping(
             getattr(val, "__builtins__", None), ref_ids, active, root_namespace
         )
+        fn_type_params = getattr(val, "__type_params__", ())
         out = [
             "function",
             rid,
@@ -539,6 +548,7 @@ def _canonicalize_value(
             _canonicalize_value(val.__kwdefaults__, ref_ids, active, root_namespace),
             _canonicalize_value(val.__annotations__, ref_ids, active, root_namespace),
             _canonicalize_value(val.__dict__, ref_ids, active, root_namespace),
+            _canonicalize_value(fn_type_params, ref_ids, active, root_namespace),
             fn_globals,
             fn_builtins,
             closure_vals,
@@ -751,7 +761,8 @@ class LocalSQLiteWorld:
                         self.namespace["__builtins__"],
                         ref_ids,
                         active,
-                        {"__builtins__": self._initial_builtins_snapshot},
+                        self.namespace,
+                        allow_root_shortcut=False,
                     ),
                 ]
 

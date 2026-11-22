@@ -335,12 +335,12 @@ def test_m3_3_m3_4_m3_7_parallel_isolation_timeout_error_accounting_and_transcri
             set_digests.add(ds)
         assert len(set_digests) == 1
 
-        # S1-R13 M3 digest regressions:
-        #   a) Equal-key anonymous functions in a set cleanly downgrade to DB-only (NEVER flaky 39/21!)
+        # S1-R13/R15 M3 digest regressions:
+        #   a) Truly equal-key anonymous functions (identical code, line, linetable) in a set cleanly downgrade to DB-only (NEVER flaky!)
         eq_digests = set()
         for idx in range(15):
             weq = LocalSQLiteWorld("dev_fam_000_1", f"eqfn_{idx}", tp / "f", tp / "w")
-            weq.execute("def mk():\n  a = (lambda: 1)\n  b = (lambda: 1)\n  return {a, b}, a\ns, z = mk()\ndel mk")
+            weq.execute("def mk(): return (lambda: 1)\na, b = mk(), mk()\ns, z = {a, b}, a\ndel mk, a, b")
             deq, keq = weq.state_digest_with_kind()
             weq.close()
             assert keq == LOCAL_DB_ONLY_DIGEST_VERSION
@@ -358,6 +358,23 @@ def test_m3_3_m3_4_m3_7_parallel_isolation_timeout_error_accounting_and_transcri
         dg1, kg1 = _run_dig("def t(): return m\nf = t.__class__(t.__code__, {'m': 1})\ndel t", "glob1")
         dg2, kg2 = _run_dig("def t(): return m\nf = t.__class__(t.__code__, {'m': 2})\ndel t", "glob2")
         assert kg1 == kg2 == LOCAL_STATE_DIGEST_VERSION and dg1 != dg2
+
+        # S1-R15 M3 regressions:
+        #   a) Captured standard builtin vs mutated root builtin (same final root __builtins__={'len':7}) MUST differ!
+        cap_a = "__builtins__ = __builtins__.copy()\ndef f(): return len\n__builtins__ = {'len': 7}"
+        cap_b = "__builtins__ = __builtins__.copy()\n__builtins__['len'] = 7\ndef f(): return len\n__builtins__ = {'len': 7}"
+        dc_a, kc_a = _run_dig(cap_a, "cap_std")
+        dc_b, kc_b = _run_dig(cap_b, "cap_mut")
+        assert kc_a == kc_b == LOCAL_STATE_DIGEST_VERSION and dc_a != dc_b
+
+        #   b) Function co_exceptiontable AND co_firstlineno/co_linetable differences MUST produce distinct digests!
+        exc_base = "def f():\n    try: return 1 // 0\n    except: return 7"
+        de_a, ke_a = _run_dig(exc_base, "exctbl_ok")
+        de_b, ke_b = _run_dig(exc_base + "\nf.__code__ = f.__code__.replace(co_exceptiontable=b'')", "exctbl_empty")
+        assert ke_a == ke_b == LOCAL_STATE_DIGEST_VERSION and de_a != de_b
+        dl_a, kl_a = _run_dig("def f(): return 1", "lineno1")
+        dl_b, kl_b = _run_dig("\ndef f(): return 1", "lineno2")
+        assert kl_a == kl_b == LOCAL_STATE_DIGEST_VERSION and dl_a != dl_b
 
         dd1, kd1 = _run_dig("def f(): return 1\nf.__doc__ = 'doc_a'", "doc1")
         dd2, kd2 = _run_dig("def f(): return 1\nf.__doc__ = 'doc_b'", "doc2")

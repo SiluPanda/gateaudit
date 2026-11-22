@@ -304,3 +304,32 @@ def test_s1_r9_exact_fraction_validation_and_pricing():
     #    b) cheap_prior_total_mass=5e-324 underflowing unseen cheap pattern support MUST raise ValueError!
     with pytest.raises(ValueError, match="cheap_prior_total_mass"):
         fit_transition_model_from_dev([(1, 0)] * 4, [(1, 0)] * 4, cheap_prior_total_mass=5e-324)
+
+    # 5. S1-R15 M6 regressions:
+    #    a) Positive final bin (~1.1324e-16) unreachable in [0, 1) after prefix rounds to 1.0 MUST be rejected
+    #       under EVERY input permutation!
+    from gateaudit.selector import ConditionalBitTransitionModel
+    pats2 = ((0, 0), (0, 1), (1, 0), (1, 1))
+    probs_edge = (0.14171996159608174, 0.5479120445985904, 0.3103679938053276, 1.13242748511766e-16)
+    for perm in ((0, 1, 2, 3), (3, 0, 2, 1), (0, 3, 1, 2)):
+        bad_dist = tuple((pats2[i], probs_edge[i]) for i in perm)
+        with pytest.raises(ValueError, match="unsampleable|zero reachable"):
+            ConditionalBitTransitionModel(
+                M=2, n_dev_tasks=4,
+                transitions={u: bad_dist for u in pats2},
+                cheap_pattern_probs=bad_dist,
+                dev_family_blocks=(), dev_fingerprint_sha256="a" * 64,
+            )
+    #    b) Reordering identical (pattern, prob) inputs MUST yield IDENTICAL normalized law & canonical_law_sha256!
+    dist_a = ((pats2[0], 0.1), (pats2[1], 0.2), (pats2[2], 0.3), (pats2[3], 0.4))
+    dist_b = tuple(reversed(dist_a))
+    tm_a = ConditionalBitTransitionModel(
+        M=2, n_dev_tasks=4, transitions={u: dist_a for u in pats2},
+        cheap_pattern_probs=dist_a, dev_family_blocks=(), dev_fingerprint_sha256="a" * 64,
+    )
+    tm_b = ConditionalBitTransitionModel(
+        M=2, n_dev_tasks=4, transitions={u: dist_b for u in pats2},
+        cheap_pattern_probs=dist_b, dev_family_blocks=(), dev_fingerprint_sha256="a" * 64,
+    )
+    assert tm_a.canonical_law_sha256 == tm_b.canonical_law_sha256
+    assert tm_a.cheap_pattern_probs == tm_b.cheap_pattern_probs

@@ -312,6 +312,61 @@ def _validate_bitvector(row: Any, M: int, label: str) -> Tuple[int, ...]:
     return rt
 
 
+def _normalize_and_validate_cdf_dist(
+    probs_by_pat: Mapping[Tuple[int, ...], float],
+    all_pats: Tuple[Tuple[int, ...], ...],
+    label: str,
+    *,
+    require_unit_sum: bool = True,
+    require_all_positive: bool = False,
+) -> Tuple[Tuple[Tuple[int, ...], float], ...]:
+    """
+    Order-invariantly normalize a discrete distribution over `all_pats` via exact rational summation
+    and verify every positive bin is strictly reachable by `rng.random()` in float64 `[0.0, 1.0)`.
+    """
+    # Exact Fr sum is associative and 100% independent of caller input ordering!
+    tot_fr = sum((Fr(probs_by_pat[v]) for v in all_pats), Fr(0))
+    if tot_fr <= 0:
+        raise ValueError(f"{label} probabilities must sum to a positive total, got 0.")
+    if require_unit_sum:
+        tot_f = float(tot_fr)
+        if not math.isfinite(tot_f) or abs(tot_f - 1.0) > 1e-6:
+            raise ValueError(f"{label} probabilities must sum to 1.0, got {tot_f}.")
+    norm_dist = tuple((v, float(Fr(probs_by_pat[v]) / tot_fr)) for v in all_pats)
+    pos_indices = [idx for idx, (_, p) in enumerate(norm_dist) if p > 0.0]
+    if not pos_indices:
+        raise ValueError(f"{label} has no positive probability mass.")
+    if require_all_positive and len(pos_indices) != len(norm_dist):
+        raise ValueError(f"{label} produces an unsampleable/underflowed zero-mass CDF bin in float64.")
+    last_pos_idx = pos_indices[-1]
+    scale_53 = 1 << 53
+    acc = 0.0
+    for idx, (pat, prob) in enumerate(norm_dist):
+        if prob <= 0.0:
+            continue
+        prev_acc = acc
+        next_acc = prev_acc + prob
+        # Every positive bin must satisfy:
+        #   1. (1.0 + prob) > 1.0 (order-independent > 2^-53 mass),
+        #   2. prev_acc < 1.0 (otherwise u in [0, 1) was already absorbed before this bin!),
+        #   3. next_acc > prev_acc, and
+        #   4. at least one 53-bit rng.random() lattice point k * 2^-53 lands in [prev_acc, next_acc).
+        if (1.0 + prob) <= 1.0 or prev_acc >= 1.0 or next_acc <= prev_acc:
+            raise ValueError(
+                f"{label}[{pat}] has unsampleable/underflowed positive float64 CDF bin "
+                f"(prob={prob!r}, prefix_cdf={prev_acc!r})."
+            )
+        k_lo = math.ceil(Fr(prev_acc) * scale_53)
+        k_hi = scale_53 if idx == last_pos_idx else min(scale_53, math.ceil(Fr(next_acc) * scale_53))
+        if k_lo >= k_hi:
+            raise ValueError(
+                f"{label}[{pat}] has zero reachable rng.random() draws in float64 [0, 1) "
+                f"(prob={prob!r}, prefix_cdf={prev_acc!r}, next_cdf={next_acc!r})."
+            )
+        acc = next_acc
+    return norm_dist
+
+
 @dataclass(frozen=True)
 class ConditionalBitTransitionModel:
     """
@@ -353,7 +408,6 @@ class ConditionalBitTransitionModel:
                 raise ValueError(f"transitions[{u}] must be a sequence of (target, prob) pairs.")
             dist_items = tuple(raw_dist)
             seen_targets: Dict[Tuple[int, ...], float] = {}
-            tot = 0.0
             for item in dist_items:
                 if not isinstance(item, (tuple, list)) or len(item) != 2:
                     raise ValueError(f"transitions[{u}] entries must be (target, prob) pairs.")
@@ -363,29 +417,17 @@ class ConditionalBitTransitionModel:
                     raise ValueError(f"Duplicate target {tv} in transitions[{u}].")
                 pf = _validate_finite_nonneg(prob, f"transitions[{u}][{tv}] prob")
                 seen_targets[tv] = pf
-                tot += pf
             if set(seen_targets.keys()) != all_pats_set:
                 raise ValueError(f"transitions[{u}] must cover the complete {{0, 1}}^{self.M} target support.")
-            if tot <= 0.0 or not math.isfinite(tot) or abs(tot - 1.0) > 1e-6:
-                raise ValueError(f"Transition probabilities for {u} must sum to 1.0, got {tot}.")
-            norm_u = tuple((v, seen_targets[v] / tot) for v in all_pats)
-            acc_u = 0.0
-            for tv, prob in norm_u:
-                if prob > 0.0:
-                    next_acc = acc_u + prob
-                    if (1.0 + prob) <= 1.0 or next_acc <= acc_u:
-                        raise ValueError(
-                            f"transitions[{u}][{tv}] has unsampleable positive float64 probability {prob!r}."
-                        )
-                    acc_u = next_acc
-            frozen_trans[u] = norm_u
+            frozen_trans[u] = _normalize_and_validate_cdf_dist(
+                seen_targets, all_pats, f"transitions[{u}]", require_unit_sum=True
+            )
 
         # Validate complete {0,1}^M support for cheap_pattern_probs!
         if isinstance(self.cheap_pattern_probs, (str, bytes)):
             raise ValueError("cheap_pattern_probs must be a sequence of (pattern, prob) pairs.")
         raw_cp = tuple(self.cheap_pattern_probs)
         seen_cp: Dict[Tuple[int, ...], float] = {}
-        cp_tot = 0.0
         for item in raw_cp:
             if not isinstance(item, (tuple, list)) or len(item) != 2:
                 raise ValueError("cheap_pattern_probs entries must be (pattern, prob) pairs.")
@@ -395,21 +437,11 @@ class ConditionalBitTransitionModel:
                 raise ValueError(f"Duplicate pattern {pv} in cheap_pattern_probs.")
             pf = _validate_finite_nonneg(prob, "cheap_pattern_probs val")
             seen_cp[pv] = pf
-            cp_tot += pf
         if set(seen_cp.keys()) != all_pats_set:
             raise ValueError(f"cheap_pattern_probs must cover the complete {{0, 1}}^{self.M} support.")
-        if cp_tot <= 0.0 or not math.isfinite(cp_tot) or abs(cp_tot - 1.0) > 1e-6:
-            raise ValueError(f"cheap_pattern_probs must sum to 1.0, got {cp_tot}.")
-        norm_cp = tuple((u, seen_cp[u] / cp_tot) for u in all_pats)
-        acc_cp = 0.0
-        for pat_u, prob in norm_cp:
-            if prob > 0.0:
-                next_acc = acc_cp + prob
-                if (1.0 + prob) <= 1.0 or next_acc <= acc_cp:
-                    raise ValueError(
-                        f"cheap_pattern_probs[{pat_u}] has unsampleable positive float64 probability {prob!r}."
-                    )
-                acc_cp = next_acc
+        norm_cp = _normalize_and_validate_cdf_dist(
+            seen_cp, all_pats, "cheap_pattern_probs", require_unit_sum=True
+        )
 
         # Validate & deeply freeze dev_family_blocks (strictly intact 3-variant AppWorld families!)
         if isinstance(self.dev_family_blocks, (str, bytes)) or not isinstance(self.dev_family_blocks, (tuple, list)):
@@ -433,7 +465,7 @@ class ConditionalBitTransitionModel:
 
         # Deeply freeze EVERY container so post-construction mutation is impossible!
         object.__setattr__(self, "transitions", MappingProxyType(frozen_trans))
-        object.__setattr__(self, "cheap_pattern_probs", tuple((u, seen_cp[u] / cp_tot) for u in all_pats))
+        object.__setattr__(self, "cheap_pattern_probs", norm_cp)
         object.__setattr__(self, "dev_family_blocks", tuple(frozen_blocks))
 
     @property
@@ -608,8 +640,7 @@ def fit_transition_model_from_dev(
 
     transitions: Dict[Tuple[int, ...], Tuple[Tuple[Tuple[int, ...], float], ...]] = {}
     for u in all_pats:
-        prior_vec: List[Tuple[Tuple[int, ...], float]] = []
-        prior_sum = 0.0
+        prior_map: Dict[Tuple[int, ...], float] = {}
         for v in all_pats:
             pv = 1.0
             for c in range(M):
@@ -617,59 +648,63 @@ def fit_transition_model_from_dev(
                     pv *= p_0to1[c] if v[c] == 1 else (1.0 - p_0to1[c])
                 else:
                     pv *= p_1to0[c] if v[c] == 0 else (1.0 - p_1to0[c])
-            prior_vec.append((v, pv))
-            prior_sum += pv
-        norm_prior = [(v, pv / prior_sum) for v, pv in prior_vec]
-        acc_p = 0.0
-        for _, prob in norm_prior:
-            next_acc = acc_p + prob
-            if prob <= 0.0 or (1.0 + prob) <= 1.0 or next_acc <= acc_p:
-                raise ValueError(
-                    f"Factorized transition prior for u={u} produces an unsampleable/underflowed "
-                    f"CDF bin in float64 (prob={prob!r}) for M={M}."
-                )
-            acc_p = next_acc
+            prior_map[v] = pv
+        try:
+            norm_prior = _normalize_and_validate_cdf_dist(
+                prior_map,
+                all_pats,
+                f"Factorized transition prior for u={u}",
+                require_unit_sum=False,
+                require_all_positive=True,
+            )
+        except ValueError as exc:
+            raise ValueError(
+                f"Factorized transition prior for u={u} produces an unsampleable/underflowed "
+                f"CDF bin in float64 for M={M}: {exc}"
+            ) from exc
 
         n_u = cheap_counts[u]
         if n_u == 0:
-            transitions[u] = tuple(norm_prior)
+            transitions[u] = norm_prior
         else:
             w_emp = n_u / (n_u + alpha)
             w_pri = alpha / (n_u + alpha)
-            mixed: List[Tuple[Tuple[int, ...], float]] = []
-            tot_m = 0.0
+            mixed_map: Dict[Tuple[int, ...], float] = {}
             for v, p_pri in norm_prior:
                 p_emp = joint_counts[u].get(v, 0) / n_u
-                pm = w_emp * p_emp + w_pri * p_pri
-                mixed.append((v, pm))
-                tot_m += pm
-            norm_dist = tuple((v, pm / tot_m) for v, pm in mixed)
-            if alpha > 0.0:
-                acc_m = 0.0
-                for _, prob in norm_dist:
-                    next_acc = acc_m + prob
-                    if prob <= 0.0 or (1.0 + prob) <= 1.0 or next_acc <= acc_m:
-                        raise ValueError(
-                            f"prior_strength={prior_strength!r} produces an unsampleable/underflowed "
-                            f"transition CDF bin in float64 for seen cheap pattern {u} (n_u={n_u}); "
-                            f"use a larger positive prior_strength."
-                        )
-                    acc_m = next_acc
+                mixed_map[v] = w_emp * p_emp + w_pri * p_pri
+            try:
+                norm_dist = _normalize_and_validate_cdf_dist(
+                    mixed_map,
+                    all_pats,
+                    f"transitions[{u}]",
+                    require_unit_sum=False,
+                    require_all_positive=(alpha > 0.0),
+                )
+            except ValueError as exc:
+                raise ValueError(
+                    f"prior_strength={prior_strength!r} produces an unsampleable/underflowed "
+                    f"transition CDF bin in float64 for seen cheap pattern {u} (n_u={n_u}); "
+                    f"use a larger positive prior_strength."
+                ) from exc
             transitions[u] = norm_dist
 
     per_pat_prior = c_mass / len(all_pats)
     c_denom = N + c_mass
-    cheap_probs = tuple((u, (cheap_counts[u] + per_pat_prior) / c_denom) for u in all_pats)
-    if c_mass > 0.0:
-        acc_c = 0.0
-        for _, prob in cheap_probs:
-            next_acc = acc_c + prob
-            if prob <= 0.0 or (1.0 + prob) <= 1.0 or next_acc <= acc_c:
-                raise ValueError(
-                    f"cheap_prior_total_mass={cheap_prior_total_mass!r} produces an unsampleable/underflowed "
-                    f"cheap-pattern CDF bin in float64 (N={N}, patterns={len(all_pats)}); use a larger positive mass."
-                )
-            acc_c = next_acc
+    cheap_map = {u: (cheap_counts[u] + per_pat_prior) / c_denom for u in all_pats}
+    try:
+        cheap_probs = _normalize_and_validate_cdf_dist(
+            cheap_map,
+            all_pats,
+            "cheap_pattern_probs",
+            require_unit_sum=False,
+            require_all_positive=(c_mass > 0.0),
+        )
+    except ValueError as exc:
+        raise ValueError(
+            f"cheap_prior_total_mass={cheap_prior_total_mass!r} produces an unsampleable/underflowed "
+            f"cheap-pattern CDF bin in float64 (N={N}, patterns={len(all_pats)}); use a larger positive mass."
+        ) from exc
 
     fam_blocks: List[Tuple[Tuple[Tuple[int, ...], Tuple[int, ...]], ...]] = []
     if dev_family_ids is not None:

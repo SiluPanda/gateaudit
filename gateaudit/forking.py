@@ -965,6 +965,73 @@ def _logical_compaction_signature(events: Tuple[CompactionEvent, ...]) -> Tuple[
     return tuple((e.step_index, e.compacted_turn_indices, e.prompt_tokens, e.completion_tokens) for e in events)
 
 
+def _reconstruct_expected_fork_tree(
+    roster_names: Tuple[str, ...],
+    traces: Mapping[str, BranchExecutionTrace],
+) -> Tuple[Dict[str, Optional[int]], Dict[str, Optional[str]], int, int]:
+    """
+    Deterministically reconstruct the exact recursive subgroup fork tree
+    (`expected_fork_step`, `expected_shared_worker_leader`, `expected_shared_llm_generations`,
+    `expected_shared_tool_turns`) directly from recorded per-step `prompt_token_hashes`,
+    `actions`, and `terminal_reason` across all harnesses in `roster_names`.
+    """
+    exp_fork_step: Dict[str, Optional[int]] = {}
+    exp_leader: Dict[str, Optional[str]] = {}
+    shared_llm = 0
+    shared_tool_turns = 0
+
+    def _sim(group: List[str], start_step: int, fork_step_in: Optional[int]) -> None:
+        nonlocal shared_llm, shared_tool_turns
+        active = list(group)
+        step = start_step
+        pending: List[Tuple[List[str], int]] = []
+
+        while True:
+            idx = step - 1
+            buckets_order: List[Tuple[bool, Optional[str], Optional[str]]] = []
+            buckets: Dict[Tuple[bool, Optional[str], Optional[str]], List[str]] = {}
+            for nm in active:
+                tr = traces[nm]
+                if idx < len(tr.prompt_token_hashes):
+                    sig: Tuple[bool, Optional[str], Optional[str]] = (False, None, tr.prompt_token_hashes[idx])
+                else:
+                    sig = (True, tr.terminal_reason, None)
+                if sig not in buckets:
+                    buckets_order.append(sig)
+                    buckets[sig] = []
+                buckets[sig].append(nm)
+
+            if len(buckets_order) > 1:
+                active = buckets[buckets_order[0]]
+                for sig in buckets_order[1:]:
+                    pending.append((buckets[sig], step))
+
+            ref = traces[active[0]]
+            if idx >= len(ref.prompt_token_hashes):
+                break
+            if len(active) > 1:
+                shared_llm += 1
+            if idx < len(ref.actions):
+                if len(active) > 1:
+                    shared_tool_turns += 1
+                step += 1
+            else:
+                break
+
+        leader = active[0]
+        exp_fork_step[leader] = fork_step_in
+        exp_leader[leader] = None
+        for follower in active[1:]:
+            exp_fork_step[follower] = fork_step_in
+            exp_leader[follower] = leader
+
+        for child_group, f_step in pending:
+            _sim(child_group, f_step, f_step)
+
+    _sim(list(roster_names), 1, None)
+    return exp_fork_step, exp_leader, shared_llm, shared_tool_turns
+
+
 def verify_fork_equivalence(
     indep: TaskExecutionSummary,
     forked: TaskExecutionSummary,
@@ -977,7 +1044,9 @@ def verify_fork_equivalence(
         (when require_full_state_digest=True) prevents certifying `"equivalent"` -> `"inconclusive"` or `"mismatch"`.
       - Compares full logical outputs (including final assistant answer!), actions, tool outputs,
         prompt token hashes, terminal_reason, tgc_pass, collateral_intact, step counters, recoverable
-        step errors, state digest & kind, and logical compaction events!
+        step errors, state digest & kind, logical compaction events, reconstructed recursive fork-tree
+        provenance (`fork_step`, `shared_worker_leader`, replay counts), per-branch physical LLM
+        counters, and summary-level aggregate counters!
     """
     if indep.task_id != forked.task_id or not indep.task_id:
         raise ValueError(f"Mismatched or empty task_id: {indep.task_id!r} vs {forked.task_id!r}.")
@@ -990,11 +1059,25 @@ def verify_fork_equivalence(
 
     mismatches: List[str] = []
     inconclusive: List[str] = []
+    _sha256_pat = re.compile(r"\A[0-9a-f]{64}\Z")
 
     expected_names = set(indep.roster_names)
     if set(indep.traces.keys()) != expected_names or set(forked.traces.keys()) != expected_names:
         mismatches.append("Missing trace(s) relative to committed roster_names.")
     else:
+        all_ok_traces = all(
+            indep.traces[nm].eval_result.status == "ok" and forked.traces[nm].eval_result.status == "ok"
+            for nm in indep.roster_names
+        )
+        exp_fork_step: Dict[str, Optional[int]] = {}
+        exp_leader: Dict[str, Optional[str]] = {}
+        exp_shared_llm = 0
+        exp_shared_tool_turns = 0
+        if all_ok_traces:
+            exp_fork_step, exp_leader, exp_shared_llm, exp_shared_tool_turns = _reconstruct_expected_fork_tree(
+                indep.roster_names, forked.traces
+            )
+
         for name in indep.roster_names:
             ti = indep.traces[name]
             tf = forked.traces[name]
@@ -1031,7 +1114,6 @@ def verify_fork_equivalence(
                     f"does not establish full Python+DB state equivalence"
                 )
 
-            _sha256_pat = re.compile(r"\A[0-9a-f]{64}\Z")
             i_dig_ok = type(ti.eval_result.digest) is str and bool(_sha256_pat.match(ti.eval_result.digest))
             f_dig_ok = type(tf.eval_result.digest) is str and bool(_sha256_pat.match(tf.eval_result.digest))
             i_kind_ok = type(ti.eval_result.digest_kind) is str and bool(ti.eval_result.digest_kind) and ti.eval_result.digest_kind != "none"
@@ -1053,14 +1135,16 @@ def verify_fork_equivalence(
             ):
                 inconclusive.append(f"{name}: incomplete/unknown LLM or summarizer usage prevents certifying equivalence")
 
-            # Verify replay counters against the required prefix length before certifying equivalence!
+            # Verify replay counters AND reconstructed recursive fork-tree provenance!
             if (
                 ti.fork_step is not None
+                or ti.shared_worker_leader is not None
                 or (ti.fork_replay_issued, ti.fork_replay_completed, ti.fork_replay_verified) != (0, 0, 0)
             ):
                 mismatches.append(
                     f"{name}: independent trace carries unexpected fork/replay provenance "
-                    f"(fork_step={ti.fork_step}, replay=({ti.fork_replay_issued},{ti.fork_replay_completed},{ti.fork_replay_verified}))"
+                    f"(fork_step={ti.fork_step}, leader={ti.shared_worker_leader}, "
+                    f"replay=({ti.fork_replay_issued},{ti.fork_replay_completed},{ti.fork_replay_verified}))"
                 )
             ri, rc, rv = tf.fork_replay_issued, tf.fork_replay_completed, tf.fork_replay_verified
             if (
@@ -1071,61 +1155,72 @@ def verify_fork_equivalence(
                 mismatches.append(
                     f"{name}: impossible forked replay counters (issued={ri}, completed={rc}, verified={rv})"
                 )
-            elif tf.fork_step is None:
-                if (ri, rc, rv) != (0, 0, 0):
-                    mismatches.append(
-                        f"{name}: non-forked branch carries nonzero replay counters ({ri}, {rc}, {rv})"
-                    )
-                root_name = indep.roster_names[0]
-                root_tf = forked.traces[root_name]
-                if name == root_name:
-                    if tf.shared_worker_leader is not None:
-                        mismatches.append(f"{name}: root branch cannot delegate shared_worker_leader={tf.shared_worker_leader!r}")
-                else:
-                    # Non-root branch with fork_step=None is ONLY valid if it never diverged from root!
-                    if (
-                        tf.shared_worker_leader != root_name
-                        or tf.prompt_token_hashes != root_tf.prompt_token_hashes
-                        or tf.terminal_reason != root_tf.terminal_reason
-                        or tf.actions != root_tf.actions
-                    ):
-                        inconclusive.append(
-                            f"{name}: missing fork/replay provenance (fork_step=None) on branch that "
-                            f"diverged from or did not share root worker {root_name!r}"
-                        )
             else:
-                if type(tf.fork_step) is not int or tf.fork_step < 1:
-                    mismatches.append(f"{name}: invalid fork_step={tf.fork_step!r}")
-                else:
-                    req_prefix = tf.fork_step - 1
-                    if req_prefix > len(tf.actions) or req_prefix > len(tf.step_statuses):
-                        mismatches.append(
-                            f"{name}: fork_step={tf.fork_step} exceeds recorded trajectory length "
-                            f"(actions={len(tf.actions)}, statuses={len(tf.step_statuses)})"
+                if all_ok_traces:
+                    if tf.fork_step != exp_fork_step[name]:
+                        inconclusive.append(
+                            f"{name}: declared fork_step={tf.fork_step!r} contradicts reconstructed "
+                            f"prompt-divergence fork_step={exp_fork_step[name]!r}"
                         )
-                    elif tf.shared_worker_leader is not None:
-                        ldr_name = tf.shared_worker_leader
-                        ldr = forked.traces.get(ldr_name)
-                        if (
-                            ldr is None
-                            or ldr_name == name
-                            or ldr.shared_worker_leader is not None
-                            or ldr.fork_step != tf.fork_step
-                            or ldr.prompt_token_hashes != tf.prompt_token_hashes
-                            or ldr.actions != tf.actions
-                            or (ri, rc, rv) != (0, 0, 0)
-                        ):
-                            mismatches.append(
-                                f"{name}: invalid shared_worker_leader={ldr_name!r} replay delegation"
-                            )
+                    if tf.shared_worker_leader != exp_leader[name]:
+                        inconclusive.append(
+                            f"{name}: declared shared_worker_leader={tf.shared_worker_leader!r} contradicts "
+                            f"reconstructed subgroup leader={exp_leader[name]!r}"
+                        )
+                if tf.fork_step is None:
+                    if (ri, rc, rv) != (0, 0, 0):
+                        mismatches.append(
+                            f"{name}: non-forked branch carries nonzero replay counters ({ri}, {rc}, {rv})"
+                        )
+                    root_name = indep.roster_names[0]
+                    root_tf = forked.traces[root_name]
+                    if name == root_name:
+                        if tf.shared_worker_leader is not None:
+                            mismatches.append(f"{name}: root branch cannot delegate shared_worker_leader={tf.shared_worker_leader!r}")
                     else:
-                        exp_comp = sum(1 for ok in tf.step_statuses[:req_prefix] if ok)
-                        if ri != req_prefix or rv != req_prefix or rc != exp_comp:
+                        if (
+                            tf.shared_worker_leader != root_name
+                            or tf.prompt_token_hashes != root_tf.prompt_token_hashes
+                            or tf.terminal_reason != root_tf.terminal_reason
+                            or tf.actions != root_tf.actions
+                        ):
                             inconclusive.append(
-                                f"{name}: incomplete/unverified fork replay for fork_step={tf.fork_step} "
-                                f"(got issued={ri}, completed={rc}, verified={rv}; "
-                                f"expected issued={req_prefix}, completed={exp_comp}, verified={req_prefix})"
+                                f"{name}: missing fork/replay provenance (fork_step=None) on branch that "
+                                f"diverged from or did not share root worker {root_name!r}"
                             )
+                else:
+                    if type(tf.fork_step) is not int or tf.fork_step < 1:
+                        mismatches.append(f"{name}: invalid fork_step={tf.fork_step!r}")
+                    else:
+                        req_prefix = tf.fork_step - 1
+                        if req_prefix > len(tf.actions) or req_prefix > len(tf.step_statuses):
+                            mismatches.append(
+                                f"{name}: fork_step={tf.fork_step} exceeds recorded trajectory length "
+                                f"(actions={len(tf.actions)}, statuses={len(tf.step_statuses)})"
+                            )
+                        elif tf.shared_worker_leader is not None:
+                            ldr_name = tf.shared_worker_leader
+                            ldr = forked.traces.get(ldr_name)
+                            if (
+                                ldr is None
+                                or ldr_name == name
+                                or ldr.shared_worker_leader is not None
+                                or ldr.fork_step != tf.fork_step
+                                or ldr.prompt_token_hashes != tf.prompt_token_hashes
+                                or ldr.actions != tf.actions
+                                or (ri, rc, rv) != (0, 0, 0)
+                            ):
+                                mismatches.append(
+                                    f"{name}: invalid shared_worker_leader={ldr_name!r} replay delegation"
+                                )
+                        else:
+                            exp_comp = sum(1 for ok in tf.step_statuses[:req_prefix] if ok)
+                            if ri != req_prefix or rv != req_prefix or rc != exp_comp:
+                                inconclusive.append(
+                                    f"{name}: incomplete/unverified fork replay for fork_step={tf.fork_step} "
+                                    f"(got issued={ri}, completed={rc}, verified={rv}; "
+                                    f"expected issued={req_prefix}, completed={exp_comp}, verified={req_prefix})"
+                                )
 
             if ti.eval_result.tgc_pass != tf.eval_result.tgc_pass:
                 mismatches.append(f"{name}: tgc_pass {ti.eval_result.tgc_pass} != {tf.eval_result.tgc_pass}")
@@ -1168,9 +1263,12 @@ def verify_fork_equivalence(
                 mismatches.append(f"{name}: structured step_statuses differ")
             if ti.prompt_token_hashes != tf.prompt_token_hashes:
                 mismatches.append(f"{name}: prompt_token_hashes differ")
-            # Require complete, valid 64-hex prompt & completion token digests matching every generation!
+
+            # Require complete, valid 64-hex prompt & completion token digests AND reconcile
+            # trajectory lengths against world step counts, terminal_reason, and physical LLM counters!
             for side_lbl, tr_s in (("indep", ti), ("forked", tf)):
                 n_gen = len(tr_s.assistant_outputs)
+                n_act = len(tr_s.actions)
                 if (
                     len(tr_s.completion_token_counts) != n_gen
                     or len(tr_s.completion_token_hashes) != n_gen
@@ -1187,8 +1285,76 @@ def verify_fork_equivalence(
                         inconclusive.append(f"{name} ({side_lbl}): missing or malformed 64-hex prompt_token_hashes")
                     if any(type(h) is not str or not _sha256_pat.match(h) for h in tr_s.completion_token_hashes):
                         inconclusive.append(f"{name} ({side_lbl}): missing or malformed 64-hex completion_token_hashes")
-                if len(tr_s.actions) > n_gen or len(tr_s.actions) != len(tr_s.tool_outputs) or len(tr_s.actions) != len(tr_s.step_statuses):
+                if n_act > n_gen or n_act != len(tr_s.tool_outputs) or n_act != len(tr_s.step_statuses):
                     inconclusive.append(f"{name} ({side_lbl}): inconsistent action/tool/status trajectory lengths")
+                # Anchor turn arrays against world eval_result step counters and terminal_reason!
+                exp_comp_steps = sum(1 for ok in tr_s.step_statuses if ok)
+                exp_rec_errs = sum(1 for ok in tr_s.step_statuses if not ok)
+                if (
+                    tr_s.eval_result.attempted_steps != n_act
+                    or tr_s.eval_result.completed_steps != exp_comp_steps
+                    or len(tr_s.eval_result.recoverable_step_errors) != exp_rec_errs
+                ):
+                    inconclusive.append(
+                        f"{name} ({side_lbl}): action/status evidence ({n_act}/{exp_comp_steps}/{exp_rec_errs}) "
+                        f"disagrees with eval_result step counters "
+                        f"({tr_s.eval_result.attempted_steps}/{tr_s.eval_result.completed_steps}/{len(tr_s.eval_result.recoverable_step_errors)})"
+                    )
+                if tr_s.terminal_reason == "agent_done":
+                    if n_gen != n_act + 1:
+                        inconclusive.append(
+                            f"{name} ({side_lbl}): terminal_reason='agent_done' requires n_generations={n_act + 1}, got {n_gen}"
+                        )
+                elif tr_s.terminal_reason in ("step_limit_reached", "context_overflow", "compaction_overflow"):
+                    if n_gen != n_act:
+                        inconclusive.append(
+                            f"{name} ({side_lbl}): terminal_reason={tr_s.terminal_reason!r} requires n_generations={n_act}, got {n_gen}"
+                        )
+                else:
+                    inconclusive.append(f"{name} ({side_lbl}): unexpected terminal_reason={tr_s.terminal_reason!r} for ok trace")
+
+                # Anchor per-branch physical LLM counters against recorded live generations!
+                lc_vals = (
+                    tr_s.llm_calls_attributed,
+                    tr_s.llm_calls_issued,
+                    tr_s.llm_calls_completed,
+                    tr_s.llm_calls_failed,
+                    tr_s.llm_calls_outstanding,
+                )
+                if any(type(x) is not int or x < 0 for x in lc_vals):
+                    inconclusive.append(f"{name} ({side_lbl}): invalid negative/non-int LLM call counters {lc_vals!r}")
+                else:
+                    if side_lbl == "indep":
+                        exp_live_llm = n_gen
+                    elif tr_s.shared_worker_leader is not None:
+                        exp_live_llm = 0
+                    else:
+                        prefix_gens = 0 if tr_s.fork_step is None else (tr_s.fork_step - 1)
+                        exp_live_llm = n_gen - prefix_gens
+                    if (
+                        tr_s.llm_calls_failed != 0
+                        or tr_s.llm_calls_outstanding != 0
+                        or tr_s.llm_calls_issued != tr_s.llm_calls_completed + tr_s.llm_calls_failed + tr_s.llm_calls_outstanding
+                        or tr_s.llm_calls_attributed != tr_s.llm_calls_issued
+                        or tr_s.llm_calls_completed != exp_live_llm
+                    ):
+                        inconclusive.append(
+                            f"{name} ({side_lbl}): inconsistent per-branch physical LLM counters "
+                            f"(attr={tr_s.llm_calls_attributed}, issued={tr_s.llm_calls_issued}, "
+                            f"completed={tr_s.llm_calls_completed}, failed={tr_s.llm_calls_failed}, "
+                            f"outstanding={tr_s.llm_calls_outstanding}; expected live={exp_live_llm})"
+                        )
+                if (
+                    tr_s.summarizer_calls != tr_s.summarizer_calls_issued
+                    or tr_s.summarizer_calls_failed != 0
+                    or tr_s.summarizer_calls_outstanding != 0
+                    or tr_s.summarizer_calls_completed != tr_s.summarizer_calls_issued
+                    or tr_s.summarizer_calls != len(tr_s.compaction_events)
+                ):
+                    inconclusive.append(
+                        f"{name} ({side_lbl}): inconsistent summarizer counters vs compaction_events"
+                    )
+
             if ti.terminal_reason != tf.terminal_reason:
                 mismatches.append(f"{name}: terminal_reason {ti.terminal_reason} != {tf.terminal_reason}")
             if _logical_compaction_signature(ti.compaction_events) != _logical_compaction_signature(tf.compaction_events):
@@ -1199,6 +1365,44 @@ def verify_fork_equivalence(
                 or ti.summarizer_completion_tokens != tf.summarizer_completion_tokens
             ):
                 mismatches.append(f"{name}: summarizer usage differs")
+
+        # Reconcile summary-level physical totals against per-branch traces on BOTH sides!
+        for s_lbl, summ in (("indep", indep), ("forked", forked)):
+            trs = tuple(summ.traces[nm] for nm in summ.roster_names)
+            exp_attr = sum(t.llm_calls_attributed for t in trs)
+            exp_iss = sum(t.llm_calls_issued for t in trs)
+            exp_comp = sum(t.llm_calls_completed for t in trs)
+            exp_fail = sum(t.llm_calls_failed for t in trs)
+            exp_out = sum(t.llm_calls_outstanding for t in trs)
+            exp_sc = sum(t.summarizer_calls for t in trs)
+            exp_rms = sum(t.fork_replay_ms for t in trs)
+            exp_unk = any(t.has_unknown_llm_usage or t.has_unknown_summarizer_usage for t in trs)
+            if (
+                summ.total_llm_calls != exp_attr
+                or summ.total_llm_calls_issued != exp_iss
+                or summ.total_llm_calls_completed != exp_comp
+                or summ.total_llm_calls_failed != exp_fail
+                or summ.total_llm_calls_outstanding != exp_out
+                or summ.total_summarizer_calls != exp_sc
+                or summ.has_unknown_usage != exp_unk
+                or not math.isfinite(float(summ.total_fork_replay_ms))
+                or not math.isclose(float(summ.total_fork_replay_ms), float(exp_rms), rel_tol=1e-9, abs_tol=1e-9)
+            ):
+                inconclusive.append(
+                    f"{s_lbl} summary physical counters disagree with per-branch traces "
+                    f"(total_llm={summ.total_llm_calls} vs {exp_attr}, issued={summ.total_llm_calls_issued} vs {exp_iss}, "
+                    f"completed={summ.total_llm_calls_completed} vs {exp_comp}, replay_ms={summ.total_fork_replay_ms} vs {exp_rms})"
+                )
+        if indep.shared_llm_generations != 0 or indep.shared_tool_turns != 0:
+            inconclusive.append("independent summary reports nonzero shared_llm_generations or shared_tool_turns")
+        if all_ok_traces and (
+            forked.shared_llm_generations != exp_shared_llm
+            or forked.shared_tool_turns != exp_shared_tool_turns
+        ):
+            inconclusive.append(
+                f"forked summary shared counts ({forked.shared_llm_generations}, {forked.shared_tool_turns}) "
+                f"disagree with reconstructed fork tree ({exp_shared_llm}, {exp_shared_tool_turns})"
+            )
 
     if mismatches:
         verdict = "mismatch"
