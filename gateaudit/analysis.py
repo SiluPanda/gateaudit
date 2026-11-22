@@ -469,6 +469,20 @@ class BestFixedComparisonResult:
     def __post_init__(self) -> None:
         if type(self) is not BestFixedComparisonResult:
             raise TypeError("BestFixedComparisonResult subclasses are not permitted.")
+        if not _is_strict_int(self.n_bootstrap) or self.n_bootstrap < 100:
+            raise ValueError(f"BestFixedComparisonResult.n_bootstrap must be strict int >= 100, got {self.n_bootstrap!r}.")
+        if not _is_strict_int(self.seed):
+            raise ValueError(f"BestFixedComparisonResult.seed must be strict int, got {self.seed!r}.")
+        if (
+            type(self.simultaneous_critical_value) is bool
+            or not isinstance(self.simultaneous_critical_value, (int, float))
+            or not math.isfinite(float(self.simultaneous_critical_value))
+            or float(self.simultaneous_critical_value) < 0.0
+        ):
+            raise ValueError(
+                f"BestFixedComparisonResult.simultaneous_critical_value must be finite nonnegative float, "
+                f"got {self.simultaneous_critical_value!r}."
+            )
         if (
             not isinstance(self.cohort_ids, tuple)
             or self.n_cohorts != len(self.cohort_ids)
@@ -498,6 +512,11 @@ class BestFixedComparisonResult:
             raise ValueError(
                 f"Contradictory BestFixedComparisonResult bounds: "
                 f"ci_low={self.ci_low_exact}, point={self.point_ratio_exact}, ci_high={self.ci_high_exact}."
+            )
+        if self.ci_low_exact < self.ci_high_exact and float(self.simultaneous_critical_value) <= 0.0:
+            raise ValueError(
+                f"Contradictory BestFixedComparisonResult: non-degenerate CI [{self.ci_low_exact}, {self.ci_high_exact}] "
+                f"requires simultaneous_critical_value > 0, got {self.simultaneous_critical_value!r}."
             )
         if not (Fr(0) < self.alpha_exact < Fr(1, 2)) or not _float_matches_exact(self.alpha, self.alpha_exact):
             raise ValueError("Contradictory BestFixedComparisonResult alpha.")
@@ -590,6 +609,21 @@ class BestFixedComparisonResult:
             or not math.isclose(max_arm_hi, float(self.ci_high_exact), rel_tol=1e-7, abs_tol=0.0)
         ):
             raise ValueError("Contradictory BestFixedComparisonResult: per_arm_simultaneous_ci disagrees with [ci_low, ci_high].")
+        if (
+            self.ci_low_exact < self.ci_high_exact
+            or any(lo < hi for lo, hi in arm_cis_f.values())
+            or (
+                self.per_arm_simultaneous_ci_exact is not None
+                and any(
+                    isinstance(v, tuple) and len(v) == 2 and isinstance(v[0], Fr) and isinstance(v[1], Fr) and v[0] < v[1]
+                    for v in self.per_arm_simultaneous_ci_exact.values()
+                )
+            )
+        ) and float(self.simultaneous_critical_value) <= 0.0:
+            raise ValueError(
+                f"Contradictory BestFixedComparisonResult: non-degenerate simultaneous CI requires "
+                f"simultaneous_critical_value > 0, got {self.simultaneous_critical_value!r}."
+            )
 
         # Exact rational reconciliation whenever exact mixture/arm fields are attached!
         exact_fields = (
@@ -741,16 +775,6 @@ def evaluate_policy_vs_best_fixed(
 
     is_const_arm = {arm: _is_arm_exact_constant(arm) for arm in arm_names}
 
-    def _is_arm_sub_ulp(arm: str) -> bool:
-        if is_const_arm[arm]:
-            return False
-        ratios = [norm_prosp_frs[i] / norm_arm_frs[arm][i] for i in range(G)]
-        r_max = max(ratios)
-        r_min = min(ratios)
-        return (r_max - r_min) * Fr(10**12) < r_max
-
-    sub_ulp_arm = {arm: _is_arm_sub_ulp(arm) for arm in arm_names}
-
     # Precompute exact integer-LCM scaled weights & costs for fast, 100% exact rational ratios!
     w_lcm = math.lcm(*(w.denominator for w in w_frs))
     w_int = [int(w * w_lcm) for w in w_frs]
@@ -761,11 +785,18 @@ def evaluate_policy_vs_best_fixed(
     wp_int = [w_int[i] * int(norm_prosp_frs[i] * c_lcm) for i in range(G)]
     wa_int = {arm: [w_int[i] * int(norm_arm_frs[arm][i] * c_lcm) for i in range(G)] for arm in arm_names}
 
-    # Compute dynamic Decimal precision directly from weight span, cost span, ratio gaps, and
-    # decision-threshold proximity so extreme-weight strata (e.g. 1 - 10^-100 vs 10^-100) NEVER
-    # truncate genuine bootstrap variation into a false degenerate L=U point interval!
+    # Compute dynamic Decimal precision directly from weight span, cost span, ratio/cost gaps, and
+    # decision-threshold proximity so ALL variable arms (including sub-ULP arms like 1 +/- 1e-14
+    # and extreme 10^-100 stratum weights) participate in ONE unified joint sup-t distribution!
     def _mag10_pos_fr(q: Fr) -> int:
         return int((q.numerator.bit_length() - q.denominator.bit_length()) * 0.30103)
+
+    def _min_gap_digits(vals: Sequence[Fr]) -> int:
+        uniq = sorted(set(vals))
+        if len(uniq) < 2:
+            return 0
+        min_gap = min(uniq[k + 1] - uniq[k] for k in range(len(uniq) - 1))
+        return max(0, _mag10_pos_fr(uniq[-1]) - _mag10_pos_fr(min_gap)) + 4
 
     w_mags: List[int] = [_mag10_pos_fr(w) for w in w_frs]
     if strata_spec is not None:
@@ -780,14 +811,15 @@ def evaluate_policy_vs_best_fixed(
         all_c_mags.extend(_mag10_pos_fr(v) for v in norm_arm_frs[arm])
     cost_span_digits = (max(all_c_mags) - min(all_c_mags)) + 4
 
-    max_gap_digits = 0
+    max_gap_digits = _min_gap_digits(norm_prosp_frs)
     max_thresh_digits = 0
     for arm in arm_names:
         if not is_const_arm[arm]:
-            uniq_r = sorted({norm_prosp_frs[i] / norm_arm_frs[arm][i] for i in range(G)})
-            if len(uniq_r) >= 2:
-                min_gap = min(uniq_r[k + 1] - uniq_r[k] for k in range(len(uniq_r) - 1))
-                max_gap_digits = max(max_gap_digits, max(0, _mag10_pos_fr(uniq_r[-1]) - _mag10_pos_fr(min_gap)) + 4)
+            max_gap_digits = max(
+                max_gap_digits,
+                _min_gap_digits(norm_arm_frs[arm]),
+                _min_gap_digits([norm_prosp_frs[i] / norm_arm_frs[arm][i] for i in range(G)]),
+            )
         pr = point_ratios_fr[arm]
         for thresh in (Fr(4, 5), Fr(9, 10), Fr(19, 20)):
             if pr != thresh:
@@ -796,10 +828,11 @@ def evaluate_policy_vs_best_fixed(
     dynamic_prec = max(80, 2 * (weight_span_digits + cost_span_digits + max_gap_digits + max_thresh_digits) + 80)
 
     rng = random.Random(seed)
-    boot_ratios_exact: Dict[str, List[Fr]] = {arm: [] for arm in arm_names if sub_ulp_arm[arm]}
+    boot_ratios_exact: Dict[str, List[Fr]] = {}
 
-    # High-precision dynamic Decimal simultaneous sup-t log-scale bootstrap with outward rounding:
-    # resolves 0.800000000000000001 vs 4/5 AND extreme 10^-100 stratum weights cleanly!
+    # Unified high-precision dynamic Decimal simultaneous sup-t log-scale bootstrap with outward rounding:
+    # EVERY non-constant arm (ordinary AND sub-ULP alike) shares ONE joint sup-t critical value so
+    # simultaneous bootstrap coverage is guaranteed >= 1 - alpha with zero alpha double-spending!
     with localcontext() as ctx:
         ctx.prec = dynamic_prec
         point_log_dec: Dict[str, Decimal] = {
@@ -818,11 +851,7 @@ def evaluate_policy_vs_best_fixed(
                         boot_logs_dec[arm].append(point_log_dec[arm])
                     else:
                         a_num = sum(wa_int[arm][j] for j in idxs)
-                        if sub_ulp_arm[arm]:
-                            boot_ratios_exact[arm].append(Fr(p_num, a_num))
-                            boot_logs_dec[arm].append(point_log_dec[arm])
-                        else:
-                            boot_logs_dec[arm].append((p_dec / Decimal(a_num)).ln())
+                        boot_logs_dec[arm].append((p_dec / Decimal(a_num)).ln())
         else:
             s_mass_dec = [Decimal(s_mass.numerator) / Decimal(s_mass.denominator) for _, _, _, s_mass in strata_spec]
             for _ in range(n_bootstrap):
@@ -831,24 +860,13 @@ def evaluate_policy_vs_best_fixed(
                     for _, s_idxs, _, _ in strata_spec
                 ]
                 sw_list = [sum(w_int[j] for j in draws) for draws in per_s_draws]
-                need_exact_p = any(sub_ulp_arm.values())
-                p_mix_fr = Fr(0)
                 p_mix_dec = Decimal(0)
                 for k, draws in enumerate(per_s_draws):
                     sp = sum(wp_int[j] for j in draws)
                     sw = sw_list[k]
                     p_mix_dec += s_mass_dec[k] * (Decimal(sp) / Decimal(sw))
-                    if need_exact_p:
-                        p_mix_fr += strata_spec[k][3] * Fr(sp, sw)
                 for arm in arm_names:
                     if is_const_arm[arm]:
-                        boot_logs_dec[arm].append(point_log_dec[arm])
-                    elif sub_ulp_arm[arm]:
-                        a_mix_fr = Fr(0)
-                        wa_cur = wa_int[arm]
-                        for k, draws in enumerate(per_s_draws):
-                            a_mix_fr += strata_spec[k][3] * Fr(sum(wa_cur[j] for j in draws), sw_list[k])
-                        boot_ratios_exact[arm].append(p_mix_fr / a_mix_fr)
                         boot_logs_dec[arm].append(point_log_dec[arm])
                     else:
                         a_mix_dec = Decimal(0)
@@ -861,7 +879,7 @@ def evaluate_policy_vs_best_fixed(
         d_n = Decimal(n_bootstrap)
         d_nm1 = Decimal(n_bootstrap - 1)
         for arm in arm_names:
-            if is_const_arm[arm] or sub_ulp_arm[arm]:
+            if is_const_arm[arm]:
                 arm_sd_dec[arm] = Decimal(0)
                 continue
             vals_d = boot_logs_dec[arm]
@@ -870,10 +888,11 @@ def evaluate_policy_vs_best_fixed(
             arm_sd_dec[arm] = var_d.sqrt() if var_d > 0 else Decimal(0)
 
         # Safety net: if a non-constant arm somehow still produced arm_sd_dec == 0, replay its exact
-        # rational bootstrap distribution from `seed` so real variation can NEVER silently collapse!
+        # rational bootstrap distribution from `seed`; if real variation exists, escalate ctx.prec
+        # and include it in the SAME unified joint sup-t distribution (never splitting alpha!).
         zero_sd_nonconst = [
             arm for arm in arm_names
-            if (not is_const_arm[arm]) and (not sub_ulp_arm[arm]) and arm_sd_dec[arm] == 0
+            if (not is_const_arm[arm]) and arm_sd_dec[arm] == 0
         ]
         if zero_sd_nonconst:
             rng_check = random.Random(seed)
@@ -904,6 +923,29 @@ def evaluate_policy_vs_best_fixed(
                             Fr(0),
                         )
                         boot_ratios_exact[arm].append(p_mix_fr / a_mix_fr)
+            needed_prec = ctx.prec
+            varying_escalated: List[str] = []
+            for arm in zero_sd_nonconst:
+                r_lo = min(boot_ratios_exact[arm])
+                r_hi = max(boot_ratios_exact[arm])
+                if r_lo < r_hi:
+                    varying_escalated.append(arm)
+                    span_dig = max(0, _mag10_pos_fr(r_hi) - _mag10_pos_fr(r_hi - r_lo)) + 16
+                    needed_prec = max(needed_prec, 2 * span_dig + 120)
+            if varying_escalated:
+                ctx.prec = needed_prec
+                for arm in varying_escalated:
+                    point_log_dec[arm] = (
+                        Decimal(point_ratios_fr[arm].numerator) / Decimal(point_ratios_fr[arm].denominator)
+                    ).ln()
+                    vals_d = [
+                        (Decimal(r_fr.numerator) / Decimal(r_fr.denominator)).ln()
+                        for r_fr in boot_ratios_exact[arm]
+                    ]
+                    boot_logs_dec[arm] = vals_d
+                    mu_d = sum(vals_d, Decimal(0)) / d_n
+                    var_d = sum(((x - mu_d) ** 2 for x in vals_d), Decimal(0)) / d_nm1
+                    arm_sd_dec[arm] = var_d.sqrt() if var_d > 0 else Decimal(0)
 
         variable_arms = [arm for arm in arm_names if arm_sd_dec[arm] > 0]
         if not variable_arms:
@@ -919,18 +961,19 @@ def evaluate_policy_vs_best_fixed(
         crit = float(crit_dec)
         per_arm_ci_fr: Dict[str, Tuple[Fr, Fr]] = {}
         per_arm_ci_f: Dict[str, Tuple[float, float]] = {}
-        outward_eps = Decimal(10) ** (-(dynamic_prec - 20))
+        outward_eps = Decimal(10) ** (-(ctx.prec - 20))
         for arm in arm_names:
             if is_const_arm[arm]:
                 exact_r = point_ratios_fr[arm]
                 rf = _fr_to_float_checked(exact_r, f"ratio[{arm}]")
                 per_arm_ci_fr[arm] = (exact_r, exact_r)
                 per_arm_ci_f[arm] = (rf, rf)
-            elif sub_ulp_arm[arm] or arm_sd_dec[arm] == 0 or crit_dec == 0:
-                if arm in boot_ratios_exact:
-                    sr = sorted(boot_ratios_exact[arm])
-                    lo_ex = min(point_ratios_fr[arm], _quantile_sorted_exact(sr, alpha_fr / Fr(2 * len(arm_names))))
-                    hi_ex = max(point_ratios_fr[arm], _quantile_sorted_exact(sr, Fr(1) - alpha_fr / Fr(2 * len(arm_names))))
+            elif arm_sd_dec[arm] == 0 or crit_dec == 0:
+                # All n_bootstrap resamples for this arm landed on a single identical rational value
+                # (100% empirical bootstrap inclusion with 0 alpha spent!).
+                if arm in boot_ratios_exact and boot_ratios_exact[arm]:
+                    lo_ex = min(point_ratios_fr[arm], min(boot_ratios_exact[arm]))
+                    hi_ex = max(point_ratios_fr[arm], max(boot_ratios_exact[arm]))
                 else:
                     lo_ex = point_ratios_fr[arm]
                     hi_ex = point_ratios_fr[arm]
@@ -1030,6 +1073,10 @@ class UtilityNoninferiorityResult:
     def __post_init__(self) -> None:
         if type(self) is not UtilityNoninferiorityResult:
             raise TypeError("UtilityNoninferiorityResult subclasses are not permitted.")
+        if not _is_strict_int(self.n_bootstrap) or self.n_bootstrap < 100:
+            raise ValueError(f"UtilityNoninferiorityResult.n_bootstrap must be strict int >= 100, got {self.n_bootstrap!r}.")
+        if not _is_strict_int(self.seed):
+            raise ValueError(f"UtilityNoninferiorityResult.seed must be strict int, got {self.seed!r}.")
         if (
             not isinstance(self.cohort_ids, tuple)
             or self.n_cohorts != len(self.cohort_ids)
@@ -1248,6 +1295,10 @@ class HypothesisHResult:
     def __post_init__(self) -> None:
         if type(self) is not HypothesisHResult:
             raise TypeError("HypothesisHResult subclasses are not permitted.")
+        if not _is_strict_int(self.n_bootstrap) or self.n_bootstrap < 100:
+            raise ValueError(f"HypothesisHResult.n_bootstrap must be strict int >= 100, got {self.n_bootstrap!r}.")
+        if not _is_strict_int(self.seed):
+            raise ValueError(f"HypothesisHResult.seed must be strict int, got {self.seed!r}.")
         if (
             not isinstance(self.cohort_ids, tuple)
             or self.n_cohorts != len(self.cohort_ids)
@@ -1587,6 +1638,10 @@ class HypothesisXResult:
     def __post_init__(self) -> None:
         if type(self) is not HypothesisXResult:
             raise TypeError("HypothesisXResult subclasses are not permitted.")
+        if not _is_strict_int(self.n_bootstrap) or self.n_bootstrap < 100:
+            raise ValueError(f"HypothesisXResult.n_bootstrap must be strict int >= 100, got {self.n_bootstrap!r}.")
+        if not _is_strict_int(self.seed):
+            raise ValueError(f"HypothesisXResult.seed must be strict int, got {self.seed!r}.")
         if self.evidence_kind not in VALID_X_EVIDENCE_KINDS:
             raise ValueError(f"Unknown evidence_kind {self.evidence_kind!r}.")
         if self.is_constructed_only != (self.evidence_kind == "constructed_stress"):

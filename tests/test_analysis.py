@@ -777,3 +777,42 @@ def test_s1_r9_mixture_binding_cross_arm_intervention_pairing_and_sub_ulp_ni():
             r_int0, cold_record=alt_cold,
             warm_to_cold_delta_ms=alt_cold.total_critical_path_ms - r_int0.warm_record.total_critical_path_ms,
         )
+
+    # 14. S1-R17 M8 regressions:
+    #     a) All 4 result receipts reject n_bootstrap < 100 AND BestFixedComparisonResult rejects negative critical value!
+    for obj_r in (bf_full, ut_ok, hh_ok, xx):
+        with pytest.raises(ValueError, match="n_bootstrap"):
+            dataclasses.replace(obj_r, n_bootstrap=0)
+    with pytest.raises(ValueError, match="simultaneous_critical_value"):
+        dataclasses.replace(bf_full, simultaneous_critical_value=-100.0)
+
+    #     b) Hybrid ordinary + sub-ULP + constant arms MUST share ONE unified joint sup-t distribution
+    #        so simultaneous bootstrap inclusion is >= 1 - alpha (95%)!
+    import random as _rnd
+    g_h = 32
+    cs_h = tuple(f"ch_{i}" for i in range(g_h))
+    w_h = {c: Fr(1, g_h) for c in cs_h}
+    p_h = {c: Fr(1) for c in cs_h}
+    large_h = [Fr(1) + Fr(2 * (i // 4) - 7, 20) for i in range(g_h)]
+    tiny_h = [Fr(1) + Fr(2 * (i % 4) - 3, 10**14) for i in range(g_h)]
+    menu_h = {
+        "normal": dict(zip(cs_h, large_h)),
+        "subulp": dict(zip(cs_h, tiny_h)),
+        "constant": {c: Fr(2) for c in cs_h},
+    }
+    n_bh = 2000
+    seed_h = 181
+    res_h = evaluate_policy_vs_best_fixed(cs_h, p_h, menu_h, w_h, n_bootstrap=n_bh, seed=seed_h)
+    res_1 = evaluate_policy_vs_best_fixed(cs_h, p_h, {"normal": menu_h["normal"]}, w_h, n_bootstrap=n_bh, seed=seed_h)
+    assert res_h.simultaneous_critical_value > res_1.simultaneous_critical_value
+    rng_h = _rnd.Random(seed_h)
+    la_h, ua_h = res_h.per_arm_simultaneous_ci_exact["normal"]
+    lb_h, ub_h = res_h.per_arm_simultaneous_ci_exact["subulp"]
+    joint_ok = 0
+    for _ in range(n_bh):
+        ix = [rng_h.randrange(g_h) for _ in range(g_h)]
+        ra = Fr(g_h) / sum((large_h[k] for k in ix), Fr(0))
+        rb = Fr(g_h) / sum((tiny_h[k] for k in ix), Fr(0))
+        if (la_h <= ra <= ua_h) and (lb_h <= rb <= ub_h):
+            joint_ok += 1
+    assert joint_ok / n_bh >= 0.95

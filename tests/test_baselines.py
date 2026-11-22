@@ -335,6 +335,25 @@ def test_m2_4_evaluate_fixed_budget_curve_immutable_and_validates():
                 )
             ),
         )
+    # S1-R17 M2 regressions: winner contradicting estimated_scores AND impossible zero_denom_fallbacks rejected!
+    with pytest.raises(ValueError, match="Contradictory FixedBudgetResult: winner"):
+        FixedBudgetResult(
+            method="UCB-E", winner=1, requested_budget_cells=6, effective_budget_cells=6,
+            paid_cells=6, paid_tasks=3, paid_waves=1, max_executed_batch=6,
+            estimated_scores=(1.0, 0.0), zero_denom_fallbacks=0, is_external_adaptation=False, seed=0,
+        )
+    with pytest.raises(ValueError, match="zero_denom_fallbacks"):
+        FixedBudgetResult(
+            method="UCB-E", winner=0, requested_budget_cells=6, effective_budget_cells=6,
+            paid_cells=6, paid_tasks=3, paid_waves=1, max_executed_batch=6,
+            estimated_scores=(1.0, 0.0), zero_denom_fallbacks=1000, is_external_adaptation=False, seed=0,
+        )
+    with pytest.raises(ValueError, match="zero_denom_fallbacks"):
+        FixedBudgetResult(
+            method="PULSE-ext", winner=0, requested_budget_cells=6, effective_budget_cells=6,
+            paid_cells=6, paid_tasks=3, paid_waves=1, max_executed_batch=6,
+            estimated_scores=(1.0, 0.0), zero_denom_fallbacks=7, is_external_adaptation=True, seed=0,
+        )
 
 
 def test_tie_broken_argmax_max_first_and_production_pulse_prefix_unbiasedness():

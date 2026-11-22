@@ -861,3 +861,22 @@ def test_s1_r9_runner_entropy_protected_challenge_phase2_auth_hex_and_full_censu
         replace(clean_iv.warm_record, paid_waves=1, max_executed_batch=clean_iv.warm_record.paid_cells)
     with pytest.raises(ValueError, match="Contradictory SealedCohortRecord simulated_model timing"):
         replace(clean_iv.warm_record, total_critical_path_ms=1.0)
+
+    # S1-R17 M7 regressions:
+    #   a) Explicit audit_seed=None MUST be accepted for fixed_full_no_proxy (still rejected for lazy arms)!
+    full_iv_none = run_same_matrix_residency_intervention(
+        "dev_full_iv_none", dev_c[:3], 4, [0, 1, 2, 3], "fixed_full_no_proxy",
+        SimulatedServingBackend(zeros_3x4, zeros_3x4, cm),
+        harness_roster_sha256=ROSTER_SHA, b_cells=4, audit_seed=None,
+    )
+    assert full_iv_none.invariance_verified is True and full_iv_none.audit_seed is None
+    with pytest.raises(ValueError, match="audit_seed"):
+        run_same_matrix_residency_intervention(
+            "dev_lazy_none", dev_c[:3], 4, [0, 1, 2, 3], "fixed_lazy_row",
+            SimulatedServingBackend(zeros_3x4, zeros_3x4, cm),
+            harness_roster_sha256=ROSTER_SHA, b_cells=4, audit_seed=None,
+        )
+    #   b) Tampering ONLY with a completed full-census oracle_matrix_commitment_sha256 MUST fail validation!
+    forged_ora = ("0" if full_iv_none.oracle_matrix_commitment_sha256[0] != "0" else "1") * 64
+    with pytest.raises(ValueError, match="oracle_matrix_commitment_sha256 disagrees"):
+        replace(full_iv_none, oracle_matrix_commitment_sha256=forged_ora)

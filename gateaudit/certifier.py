@@ -1270,6 +1270,17 @@ def summarize_records_direct(records: Iterable[Dict[str, Any]]) -> Dict[Tuple[in
                         f"Impossible wave-shape counters: cells={paid_cells}, waves={paid_waves}, "
                         f"max_executed_batch={max_batch}."
                     )
+        if "globally_determined" in rec:
+            glob_det = rec["globally_determined"]
+            if not _is_strict_bool(glob_det):
+                raise ValueError(f"Invalid record globally_determined={glob_det!r}.")
+            if glob_det and winner != true_winner:
+                raise ValueError(
+                    f"Contradictory record: globally_determined=True requires winner==true_winner "
+                    f"(got winner={winner}, true_winner={true_winner})."
+                )
+            if glob_det and paid_cells == 0:
+                raise ValueError("Contradictory record: globally_determined=True with paid_cells=0.")
 
         key = (N, regime, arm)
         bucket = acc.get(key)

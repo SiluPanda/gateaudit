@@ -400,6 +400,8 @@ class ConditionalBitTransitionModel:
     dev_family_blocks: Tuple[Tuple[Tuple[Tuple[int, ...], Tuple[int, ...]], ...], ...]
     dev_fingerprint_sha256: str
     model_version: str = "cond_bit_v3"
+    prior_strength: float = 2.0
+    cheap_prior_total_mass: float = 1.0
 
     def __post_init__(self) -> None:
         all_pats = _all_bitvectors(self.M)
@@ -408,6 +410,12 @@ class ConditionalBitTransitionModel:
             raise ValueError(f"n_dev_tasks must be positive strict int, got {self.n_dev_tasks!r}.")
         if type(self.dev_fingerprint_sha256) is not str or not _SHA256_RE.match(self.dev_fingerprint_sha256):
             raise ValueError("dev_fingerprint_sha256 must be a valid lowercase 64-hex SHA-256 string.")
+        ps_f = _validate_finite_nonneg(self.prior_strength, "prior_strength")
+        if ps_f <= 0.0:
+            raise ValueError(f"prior_strength must be strictly positive, got {self.prior_strength!r}.")
+        cm_f = _validate_finite_nonneg(self.cheap_prior_total_mass, "cheap_prior_total_mass")
+        if cm_f <= 0.0:
+            raise ValueError(f"cheap_prior_total_mass must be strictly positive, got {self.cheap_prior_total_mass!r}.")
         if not isinstance(self.transitions, Mapping):
             raise ValueError("transitions must be a Mapping.")
 
@@ -488,20 +496,24 @@ class ConditionalBitTransitionModel:
         object.__setattr__(self, "transitions", MappingProxyType(frozen_trans))
         object.__setattr__(self, "cheap_pattern_probs", norm_cp)
         object.__setattr__(self, "dev_family_blocks", tuple(frozen_blocks))
+        object.__setattr__(self, "prior_strength", ps_f)
+        object.__setattr__(self, "cheap_prior_total_mass", cm_f)
 
     @property
     def canonical_law_sha256(self) -> str:
         """
         Lossless cryptographic digest of the ACTUAL frozen probability law (transitions,
-        cheap_pattern_probs, and dev_family_blocks). Immune to `dataclasses.replace(...)`
-        retaining a stale `dev_fingerprint_sha256`!
+        cheap_pattern_probs, dev_family_blocks, and family-smoothing hyperparameters).
+        Immune to `dataclasses.replace(...)` retaining a stale `dev_fingerprint_sha256`!
         """
         all_pats = _all_bitvectors(self.M)
         payload = json.dumps(
             {
-                "version": "canonical_law_v1",
+                "version": "canonical_law_v2",
                 "M": self.M,
                 "n_dev_tasks": self.n_dev_tasks,
+                "prior_strength": _exact_rational_str(self.prior_strength),
+                "cheap_prior_total_mass": _exact_rational_str(self.cheap_prior_total_mass),
                 "transitions": [
                     [list(u), [[list(v), _exact_rational_str(p)] for v, p in self.transitions[u]]]
                     for u in all_pats
@@ -545,8 +557,10 @@ class ConditionalBitTransitionModel:
         """
         Sample a strictly binary N x M full matrix S* ~ P_hat(S* | cheap).
         When `family_ids` and `dev_family_blocks` are available, validates intact 3-variant families
-        and performs family-block conditional resampling for matching family cheap patterns, smoothly
-        falling back to the binary-compatible row transition law for novel family patterns.
+        and draws from a Dirichlet-smoothed family-block mixture: on matched cheap-family signatures
+        with count n_sig, draws an empirical family block with probability n_sig / (n_sig + prior_strength)
+        and otherwise draws from the Dirichlet-smoothed row transition law `self.transitions` (ensuring
+        `prior_strength` continuously smooths BOTH matched and unseen family signatures).
         """
         ch = _materialize_binary_matrix(cheap, "cheap", expected_M=self.M)
         N = len(ch)
@@ -574,9 +588,15 @@ class ConditionalBitTransitionModel:
                 c_sig = tuple(ch[i] for i in pos_list)
                 matched = by_cheap_sig.get(c_sig)
                 if matched:
-                    chosen_block = matched[rng.randrange(len(matched))]
-                    for idx_in_blk, row_idx in enumerate(pos_list):
-                        out_rows[row_idx] = chosen_block[idx_in_blk]
+                    n_matched = len(matched)
+                    p_emp = n_matched / (n_matched + self.prior_strength)
+                    if rng.random() < p_emp:
+                        chosen_block = matched[rng.randrange(n_matched)]
+                        for idx_in_blk, row_idx in enumerate(pos_list):
+                            out_rows[row_idx] = chosen_block[idx_in_blk]
+                    else:
+                        for row_idx in pos_list:
+                            out_rows[row_idx] = self._draw_from_dist(self.transitions[ch[row_idx]], rng)
                 else:
                     for row_idx in pos_list:
                         out_rows[row_idx] = self._draw_from_dist(self.transitions[ch[row_idx]], rng)
@@ -589,7 +609,10 @@ class ConditionalBitTransitionModel:
     ) -> Tuple[Tuple[Tuple[int, ...], ...], Optional[Tuple[str, ...]]]:
         """
         Sample an N x M synthetic cheap matrix. When `use_family_blocks=True` and dev family blocks
-        are present, requires `N` to be an exact multiple of 3 (never truncating an intact family!).
+        are present, requires `N` to be an exact multiple of 3 (never truncating an intact family!)
+        and draws each 3-variant family from the smoothed mixture: empirical dev family block with
+        probability n_dev_fams / (n_dev_fams + cheap_prior_total_mass), otherwise 3 rows from
+        `self.cheap_pattern_probs`.
         """
         if not _is_strict_int(N) or N < 1:
             raise ValueError(f"N must be positive strict int, got {N!r}.")
@@ -604,12 +627,19 @@ class ConditionalBitTransitionModel:
             rows: List[Tuple[int, ...]] = []
             fids: List[str] = []
             n_fams = N // APPWORLD_FAMILY_SIZE
+            n_dev_fams = len(self.dev_family_blocks)
+            p_emp_fam = n_dev_fams / (n_dev_fams + self.cheap_prior_total_mass)
             for fam_idx in range(n_fams):
-                blk = self.dev_family_blocks[rng.randrange(len(self.dev_family_blocks))]
                 fam_name = f"sim_fam_{fam_idx}"
-                for c_row, _ in blk:
-                    rows.append(c_row)
-                    fids.append(fam_name)
+                if rng.random() < p_emp_fam:
+                    blk = self.dev_family_blocks[rng.randrange(n_dev_fams)]
+                    for c_row, _ in blk:
+                        rows.append(c_row)
+                        fids.append(fam_name)
+                else:
+                    for _ in range(APPWORLD_FAMILY_SIZE):
+                        rows.append(self._draw_from_dist(self.cheap_pattern_probs, rng))
+                        fids.append(fam_name)
             return tuple(rows), tuple(fids)
         return tuple(self._draw_from_dist(self.cheap_pattern_probs, rng) for _ in range(N)), None
 
@@ -766,6 +796,8 @@ def fit_transition_model_from_dev(
         cheap_pattern_probs=cheap_probs,
         dev_family_blocks=tuple(fam_blocks),
         dev_fingerprint_sha256=dev_fp,
+        prior_strength=alpha,
+        cheap_prior_total_mass=c_mass,
     )
 
 

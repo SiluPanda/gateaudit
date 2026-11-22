@@ -398,3 +398,11 @@ def test_s1_r12_summarize_records_rejects_impossible_max_executed_batch():
     ok_rec = dict(bad_rec, paid_cells=7, paid_tasks=2, paid_waves=4, max_executed_batch=4)
     summary = summarize_records_direct([ok_rec])
     assert summary[(4, "r1", "row")]["mean_cells"] == Fr(7, 1)
+
+    # S1-R17 M1 regression: globally_determined=True contradicting winner != true_winner MUST raise!
+    with pytest.raises(ValueError, match="globally_determined"):
+        summarize_records_direct([{
+            "N": 4, "regime": "r1", "arm": "row", "winner": 1, "true_winner": 0,
+            "paid_cells": 8, "paid_tasks": 4, "paid_waves": 1,
+            "early_certificate": True, "used_completion": False, "globally_determined": True,
+        }])

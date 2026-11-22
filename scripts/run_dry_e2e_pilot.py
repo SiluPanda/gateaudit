@@ -97,6 +97,7 @@ def main() -> int:
     r_pls = run_pulse_ext(dev_cheap, make_matrix_oracle(dev_full, 57, 4), tr, budget_cells=80, seed=101)
     r_ucb = run_ucbe_fixed_budget(57, 4, make_matrix_oracle(dev_full, 57, 4), tr, budget_cells=80, seed=101)
     _require(r_row.winner == r_atm.winner == r_alp.winner == 0, "M1/M2 certified winner mismatch")
+    _require(r_pls.winner == 0 and r_ucb.winner == 0, f"M2 fixed-budget comparator winner mismatch (pulse={r_pls.winner}, ucbe={r_ucb.winner})")
     print(
         f"[M1/M2] dev 57x4: row_cells={r_row.paid_cells}, atom_cells={r_atm.paid_cells}, "
         f"alpha_cells={r_alp.paid_cells}, pulse_winner={r_pls.winner}, ucbe_winner={r_ucb.winner}"

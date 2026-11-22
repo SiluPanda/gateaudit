@@ -606,3 +606,83 @@ def test_s1_r9_roster_hash_step_status_replay_completion_tokens_and_late_branch_
         assert t_c1.eval_result.status == "timeout"
         assert t_c1.fork_replay_issued == 1 and t_c1.fork_replay_completed == 0 and t_c1.fork_replay_verified == 0
         assert len(t_c1.actions) == 1 and t_c1.tool_outputs == () and t_c1.step_statuses == ()
+
+        # S1-R17 M5 regressions:
+        #   1) Runtime LLM returning completion_tokens > max_generation_tokens MUST abort with ForkExecutionError
+        #      and retain incurred LLM usage in partial_receipt!
+        class OverCapLLM(MockDeterministicLLM):
+            def generate_from_token_ids(self, **kw):
+                kw["max_generation_tokens"] += 1
+                return super().generate_from_token_ids(**kw)
+
+        cap_h = h_pair[0].max_generation_tokens
+        with pytest.raises(ForkExecutionError) as exc_cap:
+            run_forked_full_task(
+                pool, task, h_pair, tok,
+                OverCapLLM(lambda *_: ("x" * (4 * (cap_h + 1)), None)),
+                experiment_prefix="r17_overcap",
+            )
+        assert exc_cap.value.partial_receipt.llm_calls_issued == 1
+        assert exc_cap.value.partial_receipt.llm_calls_failed == 1
+        assert exc_cap.value.partial_receipt.has_unknown_usage is True
+        assert exc_cap.value.partial_receipt.llm_simulated_or_wall_ms > 0.0
+
+        #   2) Bogus non-64-hex roster_sha256, missing collateral_intact=None under full-state digest,
+        #      over-cap completion_token_counts, AND matching zero C3 token billing with positive compaction_events rejected!
+        with pytest.raises(ValueError, match="64-hex"):
+            verify_fork_equivalence(
+                dataclasses.replace(ind_rep_ok, roster_sha256="bogus"),
+                dataclasses.replace(frk_rep_ok, roster_sha256="bogus"),
+            )
+        ind_nc = dataclasses.replace(
+            ind_rep_ok,
+            traces={**ind_rep_ok.traces, "C0": dataclasses.replace(
+                ind_rep_ok.traces["C0"], eval_result=dataclasses.replace(ind_rep_ok.traces["C0"].eval_result, collateral_intact=None)
+            )},
+        )
+        frk_nc = dataclasses.replace(
+            frk_rep_ok,
+            traces={**frk_rep_ok.traces, "C0": dataclasses.replace(
+                frk_rep_ok.traces["C0"], eval_result=dataclasses.replace(frk_rep_ok.traces["C0"].eval_result, collateral_intact=None)
+            )},
+        )
+        assert verify_fork_equivalence(ind_nc, frk_nc).verdict == "inconclusive"
+
+        ov_counts = (cap_h + 1,) + ind_rep_ok.traces["C0"].completion_token_counts[1:]
+        ind_ov = dataclasses.replace(
+            ind_rep_ok,
+            traces={**ind_rep_ok.traces, "C0": dataclasses.replace(
+                ind_rep_ok.traces["C0"], completion_token_counts=ov_counts, completion_tokens_total=sum(ov_counts)
+            )},
+        )
+        frk_ov = dataclasses.replace(
+            frk_rep_ok,
+            traces={**frk_rep_ok.traces, "C0": dataclasses.replace(
+                frk_rep_ok.traces["C0"], completion_token_counts=ov_counts, completion_tokens_total=sum(ov_counts)
+            )},
+        )
+        assert verify_fork_equivalence(ind_ov, frk_ov).verdict == "inconclusive"
+
+        h_c3_pair = (
+            HarnessConfig("C0_cmp", "full_history", max_steps=6, max_context_tokens=8000, max_generation_tokens=400),
+            HarnessConfig(
+                "C3_cmp", "working_memory", max_steps=6, max_context_tokens=8000, max_generation_tokens=400,
+                compaction_trigger_tokens=200, compaction_keep_recent=1, max_summarizer_input_tokens=4000,
+            ),
+        )
+        def c3_pol(tids, text, max_gen):
+            if "k3_done" not in text:
+                if "k2_done" in text:
+                    return "step3 " + ("a" * 300), "print('k3_done ' + 'z'*600); api_set('k3', 'v3')"
+                if "k1_done" in text:
+                    return "step2 " + ("a" * 300), "print('k2_done ' + 'y'*600); api_set('k2', 'v2')"
+                return "step1 " + ("a" * 300), "print('k1_done ' + 'x'*600); api_set('k1', 'v1')"
+            return "done", None
+        sums_r17 = {"C3_cmp": make_mock_test_summarizer(tok)}
+        ind_c3 = run_independent_full_task(pool, task, h_c3_pair, tok, MockDeterministicLLM(c3_pol), summarizers=sums_r17, experiment_prefix="r17_c3i")
+        frk_c3 = run_forked_full_task(pool, task, h_c3_pair, tok, MockDeterministicLLM(c3_pol), summarizers=sums_r17, experiment_prefix="r17_c3f")
+        assert verify_fork_equivalence(ind_c3, frk_c3).verdict == "equivalent"
+        assert len(ind_c3.traces["C3_cmp"].compaction_events) >= 1
+        ind_c3_z = dataclasses.replace(ind_c3, traces={**ind_c3.traces, "C3_cmp": dataclasses.replace(ind_c3.traces["C3_cmp"], summarizer_prompt_tokens=0, summarizer_completion_tokens=0)})
+        frk_c3_z = dataclasses.replace(frk_c3, traces={**frk_c3.traces, "C3_cmp": dataclasses.replace(frk_c3.traces["C3_cmp"], summarizer_prompt_tokens=0, summarizer_completion_tokens=0)})
+        assert verify_fork_equivalence(ind_c3_z, frk_c3_z).verdict == "inconclusive"

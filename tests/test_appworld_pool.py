@@ -331,9 +331,52 @@ def test_m3_3_m3_4_m3_7_parallel_isolation_timeout_error_accounting_and_transcri
             ws.execute("def f(): return 1\ndef g(): return 2\ns = {f, g}")
             ds, ks = ws.state_digest_with_kind()
             ws.close()
-            assert ks == LOCAL_STATE_DIGEST_VERSION
+            # Address-hashed >=2-element set deterministically downgrades to DB-only (never falsely claiming full-state identity!)
+            assert ks == LOCAL_DB_ONLY_DIGEST_VERSION
             set_digests.add(ds)
         assert len(set_digests) == 1
+
+        # S1-R17 M3 regressions:
+        #   1) set([0, 8]) vs set([8, 0]) have distinct deterministic iteration orders -> distinct full-state digests!
+        s08_w = LocalSQLiteWorld("dev_fam_000_1", "s08", tp / "f", tp / "w")
+        s08_w.execute("s = set([0, 8])")
+        d_s08, k_s08 = s08_w.state_digest_with_kind()
+        s08_w.close()
+        s80_w = LocalSQLiteWorld("dev_fam_000_1", "s80", tp / "f", tp / "w")
+        s80_w.execute("s = set([8, 0])")
+        d_s80, k_s80 = s80_w.state_digest_with_kind()
+        s80_w.close()
+        assert k_s08 == k_s80 == LOCAL_STATE_DIGEST_VERSION and d_s08 != d_s80
+
+        #   2) Equal-valued immutable aliases (`a is b` vs distinct objects for int/str/bytes) -> distinct digests!
+        ia_w = LocalSQLiteWorld("dev_fam_000_1", "ia", tp / "f", tp / "w")
+        ia_w.execute("a = int('1000000000000000001'); b = a")
+        d_ia, k_ia = ia_w.state_digest_with_kind()
+        ia_w.close()
+        ib_w = LocalSQLiteWorld("dev_fam_000_1", "ib", tp / "f", tp / "w")
+        ib_w.execute("a = int('1000000000000000001'); b = int('1000000000000000001')")
+        d_ib, k_ib = ib_w.state_digest_with_kind()
+        ib_w.close()
+        assert k_ia == k_ib == LOCAL_STATE_DIGEST_VERSION and d_ia != d_ib
+
+        #   3) Distinct IEEE-754 NaN sign/payload bits AND +0.0 vs -0.0 -> distinct full-state digests!
+        import struct
+        nan_digests = set()
+        for tag, fval in (
+            ("pnan", float("nan")),
+            ("nnan", float("-nan")),
+            ("nan1", struct.unpack("!d", bytes.fromhex("7ff8000000000001"))[0]),
+            ("nan2", struct.unpack("!d", bytes.fromhex("7ff8000000000002"))[0]),
+            ("pz", 0.0),
+            ("nz", -0.0),
+        ):
+            nw = LocalSQLiteWorld("dev_fam_000_1", tag, tp / "f", tp / "w")
+            nw.namespace["x"] = fval
+            dn, kn = nw.state_digest_with_kind()
+            nw.close()
+            assert kn == LOCAL_STATE_DIGEST_VERSION
+            nan_digests.add(dn)
+        assert len(nan_digests) == 6
 
         # S1-R13/R15 M3 digest regressions:
         #   a) Truly equal-key anonymous functions (identical code, line, linetable) in a set cleanly downgrade to DB-only (NEVER flaky!)

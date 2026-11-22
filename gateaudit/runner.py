@@ -1982,6 +1982,14 @@ class ResidencyInterventionResult:
                     "Contradictory ResidencyInterventionResult: full_matrix_invariance_verified=True "
                     "requires observed_path_invariance_verified=True, full_oracle_matrix scope, valid oracle SHA, and zero failures."
                 )
+            if (
+                self.policy_arm == "fixed_full_no_proxy"
+                and self.oracle_matrix_commitment_sha256 != self.warm_record.outcome_digest_sha256
+            ):
+                raise ValueError(
+                    "Contradictory ResidencyInterventionResult: oracle_matrix_commitment_sha256 disagrees "
+                    "with completed full-census warm_record.outcome_digest_sha256."
+                )
 
         if self.observed_path_invariance_verified:
             w_r = self.warm_record
@@ -2137,6 +2145,16 @@ class ResidencyInterventionResult:
                             "Contradictory ResidencyInterventionResult: ordered_batch_outcomes disagrees with "
                             "purchased_cells, counters, or warm_record.outcome_digest_sha256."
                         )
+                    if (
+                        self.full_matrix_invariance_verified
+                        and len(obs_cells) == w_r.n_tasks * w_r.n_candidates
+                        and self.oracle_matrix_commitment_sha256
+                        != _reconstruct_full_grid_digest(self.ordered_batch_outcomes, w_r.n_tasks, w_r.n_candidates)
+                    ):
+                        raise ValueError(
+                            "Contradictory ResidencyInterventionResult: oracle_matrix_commitment_sha256 disagrees "
+                            "with completed full-grid ordered_batch_outcomes."
+                        )
                 else:
                     if not isinstance(self.ordered_batch_coords, tuple) or not self.ordered_batch_coords:
                         raise ValueError(
@@ -2186,7 +2204,7 @@ def run_same_matrix_residency_intervention(
     harness_roster_sha256: str,
     warm_residency: float = 0.95,
     cold_residency: float = 0.0,
-    audit_seed: int = 4242,
+    audit_seed: Optional[int] = 4242,
     order_seed: int = 77,
     delta: Any = Fr(1, 20),
     b_cells: int = 16,
@@ -2206,8 +2224,14 @@ def run_same_matrix_residency_intervention(
     """
     if policy_arm not in ("fixed_lazy_row", "fixed_atomic_cell", "fixed_full_no_proxy"):
         raise ValueError(f"Same-matrix intervention supports fixed arms, got {policy_arm!r}.")
-    if not _is_strict_int(audit_seed) or audit_seed < 0 or not _is_strict_int(order_seed):
-        raise ValueError("audit_seed (>= 0) and order_seed must be strict ints.")
+    if not _is_strict_int(order_seed):
+        raise ValueError("order_seed must be a strict int.")
+    if policy_arm == "fixed_full_no_proxy":
+        if audit_seed is not None and (not _is_strict_int(audit_seed) or audit_seed < 0):
+            raise ValueError("audit_seed must be None or a nonnegative strict int for fixed_full_no_proxy.")
+    else:
+        if not _is_strict_int(audit_seed) or audit_seed < 0:
+            raise ValueError("audit_seed (>= 0) must be a strict int for lazy arms.")
     if not isinstance(backend, CohortExecutionBackend):
         raise ValueError("backend must be a CohortExecutionBackend.")
     if "A_same_oracle_deterministic" not in backend.supported_regimes:
@@ -2274,7 +2298,7 @@ def run_same_matrix_residency_intervention(
                 delta=delta,
                 b_cells=b_cells,
                 eta=eta,
-                audit_seed_provider=lambda _commit: audit_seed,
+                audit_seed_provider=(None if policy_arm == "fixed_full_no_proxy" else (lambda _commit: audit_seed)),
                 evaluate_reference=evaluate_reference,
                 blind_release_mode=blind_release_mode,
                 release_authorization=release_authorization,

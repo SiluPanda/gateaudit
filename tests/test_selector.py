@@ -211,10 +211,30 @@ def test_m6_5_m6_7_paired_comparison_occupancy_reversal_and_family_block_preserv
     assert tm_replaced.canonical_law_sha256 != tm_a.canonical_law_sha256
     assert ProspectiveSelectorModel(tm_replaced, m1.cost_model).model_fingerprint_sha256 != m1.model_fingerprint_sha256
 
-    rng = random.Random(7)
-    for _ in range(30):
-        sampled = tm_a.sample_full_matrix([(0, 0)] * 3, rng, family_ids=["test_f", "test_f", "test_f"])
-        assert len(set(sampled)) == 1
+    # S1-R17 M6 regression: family-block resampling MUST respect prior_strength AND cheap_prior_total_mass!
+    tm_sharp = fit_transition_model_from_dev(dev_ch, dev_fu, prior_strength=1e-4, dev_family_ids=fids_a)
+    rng_sharp = random.Random(7)
+    sharp_homog = sum(
+        1 for _ in range(50)
+        if len(set(tm_sharp.sample_full_matrix([(0, 0)] * 3, rng_sharp, family_ids=["test_f", "test_f", "test_f"]))) == 1
+    )
+    assert sharp_homog == 50  # With tiny prior_strength, matched family draws preserve exact empirical block correlation!
+
+    tm_smooth = fit_transition_model_from_dev(dev_ch, dev_fu, prior_strength=1000.0, dev_family_ids=fids_a)
+    rng_smooth = random.Random(7)
+    smooth_heterog = sum(
+        1 for _ in range(200)
+        if len(set(tm_smooth.sample_full_matrix([(0, 0)] * 3, rng_smooth, family_ids=["test_f", "test_f", "test_f"]))) > 1
+    )
+    assert smooth_heterog > 20  # High prior_strength continuously mixes matched family draws with smoothed transitions!
+
+    # Stage-0 cheap family-block sampling also mixes empirical dev families with smoothed cheap_pattern_probs!
+    tm_1fam = fit_transition_model_from_dev([(0, 0)] * 3, [(0, 0)] * 3, dev_family_ids=["f0"] * 3, cheap_prior_total_mass=1.0)
+    non_zero_cheap = sum(
+        1 for s_idx in range(100)
+        if tm_1fam.sample_cheap_matrix(3, random.Random(s_idx), use_family_blocks=True)[0] != ((0, 0),) * 3
+    )
+    assert non_zero_cheap > 0
 
     # Occupancy crossover on clean 64x4: warm -> atomic_cell, cold heavy -> lazy_row (while cell_count stays atomic_cell)
     ch64, fu64 = _make_clean_pair(64)

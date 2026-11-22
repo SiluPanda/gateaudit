@@ -70,6 +70,13 @@ class FixedBudgetResult:
             raise ValueError(f"Non-finite estimated_scores in result: {self.estimated_scores!r}.")
         if not _is_strict_int(self.winner) or not (0 <= self.winner < m_cur):
             raise ValueError(f"Out-of-range winner={self.winner!r} for M={m_cur}.")
+        scores_f = tuple(float(x) for x in self.estimated_scores)
+        max_score = max(scores_f)
+        if max_score - scores_f[self.winner] > 1e-12:
+            raise ValueError(
+                f"Contradictory FixedBudgetResult: winner={self.winner} has estimated_score={scores_f[self.winner]} "
+                f"< max(estimated_scores)={max_score}."
+            )
         if not _is_strict_bool(self.is_external_adaptation):
             raise ValueError("is_external_adaptation must be strict bool.")
         if self.seed is not None and not _is_strict_int(self.seed):
@@ -85,6 +92,31 @@ class FixedBudgetResult:
         ):
             if not _is_strict_int(fval) or fval < 0:
                 raise ValueError(f"Result field {fname} must be nonnegative strict int, got {fval!r}.")
+        if self.zero_denom_fallbacks > self.paid_cells:
+            raise ValueError(
+                f"Impossible FixedBudgetResult: zero_denom_fallbacks={self.zero_denom_fallbacks} "
+                f"> paid_cells={self.paid_cells}."
+            )
+        if self.method == "UCB-E":
+            if self.zero_denom_fallbacks != 0:
+                raise ValueError(
+                    f"Contradictory UCB-E FixedBudgetResult: zero_denom_fallbacks must be 0, "
+                    f"got {self.zero_denom_fallbacks}."
+                )
+            if self.is_external_adaptation:
+                raise ValueError("Contradictory UCB-E FixedBudgetResult: is_external_adaptation must be False.")
+            if any(not (0.0 <= s <= 1.0) for s in scores_f):
+                raise ValueError(
+                    f"Contradictory UCB-E FixedBudgetResult: empirical scores must lie in [0, 1], got {scores_f!r}."
+                )
+        elif self.method == "PULSE-ext":
+            if not self.is_external_adaptation:
+                raise ValueError("Contradictory PULSE-ext FixedBudgetResult: is_external_adaptation must be True.")
+        elif self.method == "Native-PULSE-adapted":
+            if self.is_external_adaptation:
+                raise ValueError(
+                    "Contradictory Native-PULSE-adapted FixedBudgetResult: is_external_adaptation must be False."
+                )
         if self.requested_budget_cells < 1:
             raise ValueError(f"Budget violation: requested_budget_cells must be >= 1, got {self.requested_budget_cells}.")
         if (

@@ -221,6 +221,7 @@ class BranchExecutionTrace:
     shared_worker_leader: Optional[str] = None
     prompt_token_counts: Tuple[int, ...] = ()
     terminal_prompt_token_hash: Optional[str] = None
+    max_generation_tokens: Optional[int] = None
 
     @property
     def fork_replay_steps(self) -> int:
@@ -487,12 +488,23 @@ def _run_subgroup_tree(
         # 3. Live lockstep step: prepare next prompt for every harness in active_group (idempotently cached!)
         rps = {h.name: builders[h.name].build_next_prompt() for h in active_group}
 
-        # Partition active_group into exact equivalence buckets by (is_terminal, terminal_reason, token_ids)
-        buckets_order: List[Tuple[bool, Optional[str], Tuple[int, ...]]] = []
-        buckets: Dict[Tuple[bool, Optional[str], Tuple[int, ...]], List[HarnessConfig]] = {}
+        # Partition active_group into exact equivalence buckets by (is_terminal, terminal_reason, token_ids, decode_cfg)
+        buckets_order: List[Tuple[Any, ...]] = []
+        buckets: Dict[Tuple[Any, ...], List[HarnessConfig]] = {}
         for h in active_group:
             rp = rps[h.name]
-            sig = (rp.is_terminal, rp.terminal_reason, rp.token_ids)
+            if rp.is_terminal:
+                sig: Tuple[Any, ...] = (True, rp.terminal_reason, rp.token_ids, None, None, None, None)
+            else:
+                sig = (
+                    False,
+                    None,
+                    rp.token_ids,
+                    h.max_generation_tokens,
+                    h.temperature,
+                    h.top_p,
+                    h.decode_seed,
+                )
             if sig not in buckets:
                 buckets_order.append(sig)
                 buckets[sig] = []
@@ -521,7 +533,9 @@ def _run_subgroup_tree(
 
         group_prompt_hashes.append(_hash_tokens(ref_rp.token_ids))
         group_prompt_counts.append(len(ref_rp.token_ids))
+        max_gen_cap = active_group[0].max_generation_tokens
         t_gen_start = time.perf_counter()
+        resp_reported_ms = 0.0
         with llm_lock:
             run_llm_calls_issued += 1
             active_llm_started_ts = t_gen_start
@@ -529,17 +543,28 @@ def _run_subgroup_tree(
             resp = llm.generate_from_token_ids(
                 token_ids=ref_rp.token_ids,
                 rendered_text=ref_rp.rendered_text,
-                max_generation_tokens=active_group[0].max_generation_tokens,
+                max_generation_tokens=max_gen_cap,
                 temperature=active_group[0].temperature,
                 top_p=active_group[0].top_p,
                 decode_seed=active_group[0].decode_seed,
             )
             if type(resp) is not LLMResponse:
                 raise ValueError(f"LLM client must return LLMResponse, got {type(resp).__name__}.")
+            resp_reported_ms = float(resp.simulated_or_wall_ms)
             if resp.prompt_tokens < len(ref_rp.token_ids):
                 raise ValueError(
                     f"LLM underbilled prompt tokens: reported prompt_tokens={resp.prompt_tokens} "
                     f"< rendered prompt length {len(ref_rp.token_ids)}."
+                )
+            if resp.completion_tokens < 1 or resp.completion_tokens > max_gen_cap:
+                raise ValueError(
+                    f"LLM violated frozen max_generation_tokens cap: reported completion_tokens={resp.completion_tokens} "
+                    f"outside [1, {max_gen_cap}]."
+                )
+            if resp.completion_token_ids is not None and len(resp.completion_token_ids) > max_gen_cap:
+                raise ValueError(
+                    f"LLM violated frozen max_generation_tokens cap: returned {len(resp.completion_token_ids)} "
+                    f"completion_token_ids > {max_gen_cap}."
                 )
             if resp.kv_cached_tokens > resp.prompt_tokens:
                 raise ValueError(
@@ -549,7 +574,7 @@ def _run_subgroup_tree(
             elapsed_fail_ms = (time.perf_counter() - t_gen_start) * 1000.0
             with llm_lock:
                 run_llm_calls_failed += 1
-                run_llm_ms += elapsed_fail_ms
+                run_llm_ms += max(elapsed_fail_ms, resp_reported_ms)
                 active_llm_started_ts = None
             raise
         with llm_lock:
@@ -750,6 +775,7 @@ def _run_subgroup_tree(
         summarizer_min_sent_prompt_tokens=lead_sum["min_sent_prompt_tokens"],
         prompt_token_counts=pcounts_t,
         terminal_prompt_token_hash=term_prompt_hash,
+        max_generation_tokens=active_group[0].max_generation_tokens,
     )
 
     # Any followers that remained 100% identical to active_group[0] through termination reuse the logical trace
@@ -798,6 +824,7 @@ def _run_subgroup_tree(
             shared_worker_leader=active_group[0].name,
             prompt_token_counts=pcounts_t,
             terminal_prompt_token_hash=term_prompt_hash,
+            max_generation_tokens=follower.max_generation_tokens,
         )
 
     # Recurse sequentially onto every forked sibling subgroup with their LIVE preserved builders!
@@ -1014,15 +1041,20 @@ def _reconstruct_expected_fork_tree(
 
         while True:
             idx = step - 1
-            buckets_order: List[Tuple[bool, Optional[str], Optional[str]]] = []
-            buckets: Dict[Tuple[bool, Optional[str], Optional[str]], List[str]] = {}
+            buckets_order: List[Tuple[bool, Optional[str], Optional[str], Optional[int]]] = []
+            buckets: Dict[Tuple[bool, Optional[str], Optional[str], Optional[int]], List[str]] = {}
             for nm in active:
                 tr = traces[nm]
                 if idx < len(tr.prompt_token_hashes):
-                    sig: Tuple[bool, Optional[str], Optional[str]] = (False, None, tr.prompt_token_hashes[idx])
+                    sig: Tuple[bool, Optional[str], Optional[str], Optional[int]] = (
+                        False,
+                        None,
+                        tr.prompt_token_hashes[idx],
+                        tr.max_generation_tokens,
+                    )
                 else:
-                    # Match runtime line 489 EXACTLY: terminal buckets also partition by terminal prompt token IDs!
-                    sig = (True, tr.terminal_reason, tr.terminal_prompt_token_hash)
+                    # Match runtime line 495 EXACTLY: terminal buckets also partition by terminal prompt token IDs!
+                    sig = (True, tr.terminal_reason, tr.terminal_prompt_token_hash, None)
                 if sig not in buckets:
                     buckets_order.append(sig)
                     buckets[sig] = []
@@ -1081,12 +1113,17 @@ def verify_fork_equivalence(
         raise ValueError(f"Expected (independent, forked) modes, got ({indep.mode!r}, {forked.mode!r}).")
     if len(indep.roster_names) < 2 or len(set(indep.roster_names)) != len(indep.roster_names):
         raise ValueError("verify_fork_equivalence requires a committed roster of >= 2 distinct harnesses.")
-    if not indep.roster_sha256 or indep.roster_sha256 != forked.roster_sha256 or indep.roster_names != forked.roster_names:
-        raise ValueError("Committed non-empty harness rosters differ between independent and forked summaries.")
+    _sha256_pat = re.compile(r"\A[0-9a-f]{64}\Z")
+    if (
+        type(indep.roster_sha256) is not str
+        or not _sha256_pat.match(indep.roster_sha256)
+        or indep.roster_sha256 != forked.roster_sha256
+        or indep.roster_names != forked.roster_names
+    ):
+        raise ValueError("Committed 64-hex harness rosters differ or are malformed between independent and forked summaries.")
 
     mismatches: List[str] = []
     inconclusive: List[str] = []
-    _sha256_pat = re.compile(r"\A[0-9a-f]{64}\Z")
 
     expected_names = set(indep.roster_names)
     if set(indep.traces.keys()) != expected_names or set(forked.traces.keys()) != expected_names:
@@ -1263,6 +1300,14 @@ def verify_fork_equivalence(
                 )
             if ti.eval_result.collateral_intact != tf.eval_result.collateral_intact:
                 mismatches.append(f"{name}: collateral_intact {ti.eval_result.collateral_intact} != {tf.eval_result.collateral_intact}")
+            elif require_full_state_digest and (
+                type(ti.eval_result.collateral_intact) is not bool
+                or type(tf.eval_result.collateral_intact) is not bool
+            ):
+                inconclusive.append(
+                    f"{name}: missing or non-boolean collateral_intact verdict under require_full_state_digest=True "
+                    f"(indep={ti.eval_result.collateral_intact!r}, forked={tf.eval_result.collateral_intact!r})"
+                )
             if ti.eval_result.digest_kind != tf.eval_result.digest_kind or ti.eval_result.digest != tf.eval_result.digest:
                 mismatches.append(f"{name}: digest mismatch")
             if ti.eval_result.attempted_steps != tf.eval_result.attempted_steps or ti.eval_result.completed_steps != tf.eval_result.completed_steps:
@@ -1407,6 +1452,23 @@ def verify_fork_equivalence(
                                 f"(prompt={tr_s.prompt_tokens_total} vs min={min_live_p}, "
                                 f"comp={tr_s.completion_tokens_total} vs exp={exp_live_c}, kv={tr_s.kv_cached_tokens_total})"
                             )
+                if type(tr_s.max_generation_tokens) is not int or tr_s.max_generation_tokens < 1:
+                    inconclusive.append(
+                        f"{name} ({side_lbl}): missing or invalid max_generation_tokens={tr_s.max_generation_tokens!r}"
+                    )
+                elif any(
+                    type(c) is not int or c < 1 or c > tr_s.max_generation_tokens
+                    for c in tr_s.completion_token_counts
+                ):
+                    inconclusive.append(
+                        f"{name} ({side_lbl}): completion_token_counts {tr_s.completion_token_counts} "
+                        f"violates frozen max_generation_tokens={tr_s.max_generation_tokens}"
+                    )
+                if tr_s.has_unknown_llm_usage or tr_s.has_unknown_summarizer_usage:
+                    inconclusive.append(
+                        f"{name} ({side_lbl}): unresolved unknown usage flags "
+                        f"(llm={tr_s.has_unknown_llm_usage}, summarizer={tr_s.has_unknown_summarizer_usage})"
+                    )
                 if (
                     tr_s.summarizer_calls != tr_s.summarizer_calls_issued
                     or tr_s.summarizer_calls_failed != 0
@@ -1417,6 +1479,37 @@ def verify_fork_equivalence(
                     inconclusive.append(
                         f"{name} ({side_lbl}): inconsistent summarizer counters vs compaction_events"
                     )
+                else:
+                    if any(
+                        type(ev.prompt_tokens) is not int
+                        or ev.prompt_tokens < 1
+                        or type(ev.completion_tokens) is not int
+                        or ev.completion_tokens < 1
+                        for ev in tr_s.compaction_events
+                    ):
+                        inconclusive.append(
+                            f"{name} ({side_lbl}): compaction_events contains non-positive or non-int token counts"
+                        )
+                    else:
+                        exp_sp = sum(ev.prompt_tokens for ev in tr_s.compaction_events)
+                        exp_sc_toks = sum(ev.completion_tokens for ev in tr_s.compaction_events)
+                        if (
+                            type(tr_s.summarizer_prompt_tokens) is not int
+                            or type(tr_s.summarizer_completion_tokens) is not int
+                            or tr_s.summarizer_prompt_tokens != exp_sp
+                            or tr_s.summarizer_completion_tokens != exp_sc_toks
+                            or tr_s.summarizer_prompt_tokens < tr_s.summarizer_min_sent_prompt_tokens
+                        ):
+                            inconclusive.append(
+                                f"{name} ({side_lbl}): contradictory summarizer token billing "
+                                f"(prompt={tr_s.summarizer_prompt_tokens} vs events={exp_sp} / min_sent={tr_s.summarizer_min_sent_prompt_tokens}, "
+                                f"comp={tr_s.summarizer_completion_tokens} vs events={exp_sc_toks})"
+                            )
+
+            if ti.max_generation_tokens != tf.max_generation_tokens:
+                mismatches.append(
+                    f"{name}: max_generation_tokens {ti.max_generation_tokens} != {tf.max_generation_tokens}"
+                )
 
             if ti.terminal_reason != tf.terminal_reason:
                 mismatches.append(f"{name}: terminal_reason {ti.terminal_reason} != {tf.terminal_reason}")
