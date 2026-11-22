@@ -363,7 +363,7 @@ def _format_recorded_assistant_turn(assistant_text: str, action_code: Optional[s
     if action_code is None:
         return assistant_text
     if (
-        assistant_text.strip() == action_code.strip()
+        assistant_text.strip("\r\n") == action_code.strip("\r\n")
         or f"```python\n{action_code}\n```" in assistant_text
         or f"```\n{action_code}\n```" in assistant_text
         or ("\n" not in action_code and action_code in assistant_text.splitlines())
@@ -1246,8 +1246,13 @@ class ForkEquivalenceReport:
         return self.verdict == "equivalent" and self.equivalence_scope == "canonical_python_db_state"
 
 
-def _logical_compaction_signature(events: Tuple[CompactionEvent, ...]) -> Tuple[Tuple[int, Tuple[int, ...], int, int], ...]:
-    return tuple((e.step_index, e.compacted_turn_indices, e.prompt_tokens, e.completion_tokens) for e in events)
+def _logical_compaction_signature(
+    events: Tuple[CompactionEvent, ...],
+) -> Tuple[Tuple[int, Tuple[int, ...], int, int, Optional[str]], ...]:
+    return tuple(
+        (e.step_index, e.compacted_turn_indices, e.prompt_tokens, e.completion_tokens, e.completion_token_hash)
+        for e in events
+    )
 
 
 def _reconstruct_expected_fork_tree(
@@ -1984,6 +1989,8 @@ def verify_fork_equivalence(
                             tr_s.summarizer_calls_failed,
                             tr_s.summarizer_calls_outstanding,
                             tr_s.summarizer_min_sent_prompt_tokens,
+                            tr_s.completed_summarizer_prompt_tokens,
+                            tr_s.completed_summarizer_completion_tokens,
                             tr_s.fork_replay_issued,
                             tr_s.fork_replay_completed,
                             tr_s.fork_replay_verified,
@@ -2024,6 +2031,14 @@ def verify_fork_equivalence(
                                 range(max_compacted_turn + 1, max_compacted_turn + 1 + len(ev.compacted_turn_indices))
                             )
                             or ev.compacted_turn_indices[-1] > (ev.step_index - 1) - cfg_h.compaction_keep_recent
+                            or (
+                                ev.completion_token_hash is not None
+                                and (
+                                    type(ev.completion_token_hash) is not str
+                                    or len(ev.completion_token_hash) != 64
+                                    or any(ch not in "0123456789abcdef" for ch in ev.completion_token_hash)
+                                )
+                            )
                         ):
                             ev_struct_bad = True
                             break
@@ -2055,6 +2070,8 @@ def verify_fork_equivalence(
                             or type(tr_s.summarizer_completion_tokens) is not int
                             or tr_s.summarizer_prompt_tokens != exp_sp
                             or tr_s.summarizer_completion_tokens != exp_sc_toks
+                            or tr_s.completed_summarizer_prompt_tokens != exp_sp
+                            or tr_s.completed_summarizer_completion_tokens != exp_sc_toks
                             or tr_s.summarizer_prompt_tokens < tr_s.summarizer_min_sent_prompt_tokens
                         ):
                             inconclusive.append(
@@ -2104,10 +2121,16 @@ def verify_fork_equivalence(
                 mismatches.append(f"{name}: prompt_token_counts differ")
             if _logical_compaction_signature(ti.compaction_events) != _logical_compaction_signature(tf.compaction_events):
                 mismatches.append(f"{name}: logical compaction_events differ")
+            elif any(ev.completion_token_hash is None for ev in ti.compaction_events) or any(
+                ev.completion_token_hash is None for ev in tf.compaction_events
+            ):
+                inconclusive.append(f"{name}: summarizer did not provide generated completion_token_ids")
             if (
                 ti.summarizer_calls != tf.summarizer_calls
                 or ti.summarizer_prompt_tokens != tf.summarizer_prompt_tokens
                 or ti.summarizer_completion_tokens != tf.summarizer_completion_tokens
+                or ti.completed_summarizer_prompt_tokens != tf.completed_summarizer_prompt_tokens
+                or ti.completed_summarizer_completion_tokens != tf.completed_summarizer_completion_tokens
             ):
                 mismatches.append(f"{name}: summarizer usage differs")
 

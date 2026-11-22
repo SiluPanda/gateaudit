@@ -417,25 +417,36 @@ def _float_matches_exact(fval: Any, exact: Fr) -> bool:
 
 def _positive_float_ratio_matches(num: float, den: float, expected_ratio: Fr) -> bool:
     """
-    Exact IEEE-754 binary64 rounding-interval ratio check (normal & subnormal, zero fixed abs_tol).
-    A positive float64 `x` represents a real value in [max(x - ulp(x)/2, x/2), x + ulp(x)/2], so
-    e.g. `num = den = 2^-1074` admits ratios in [1/3, 3] (up to 1e-7 relative margin), NEVER 100!
+    Exact IEEE-754 binary64 round-to-nearest-even pre-image ratio check (normal & subnormal, zero padding).
+    Uses `math.nextafter` to form the exact pre-image interval of `num` and `den` under `float(...)`,
+    honoring open vs closed round-to-even midpoints (e.g., `2^-1074 / 2^-1074` enforces strict `1/3 < r < 3`!).
     """
     if not (math.isfinite(num) and math.isfinite(den) and num > 0.0 and den > 0.0):
         return False
     if expected_ratio <= 0:
         return False
-    num_f = Fr(num)
-    den_f = Fr(den)
-    u_num = Fr(math.ulp(num)) / 2
-    u_den = Fr(math.ulp(den)) / 2
-    num_lo = max(num_f - u_num, num_f / 2)
-    num_hi = num_f + u_num
-    den_lo = max(den_f - u_den, den_f / 2)
-    den_hi = den_f + u_den
-    ratio_lo = (num_lo / den_hi) * Fr(9_999_999, 10_000_000)
-    ratio_hi = (num_hi / den_lo) * Fr(10_000_001, 10_000_000)
-    return ratio_lo <= expected_ratio <= ratio_hi
+
+    def _float_preimage(x: float) -> Tuple[Fr, bool, Fr, bool]:
+        x_prev = math.nextafter(x, 0.0)
+        lo = (Fr(x_prev) + Fr(x)) / 2
+        lo_closed = (lo > 0) and (float(lo) == x)
+        x_next = math.nextafter(x, math.inf)
+        if math.isfinite(x_next):
+            hi = (Fr(x) + Fr(x_next)) / 2
+            hi_closed = float(hi) == x
+        else:
+            # Largest finite binary64 (`sys.float_info.max`): finite inputs strictly < max + ulp/2 round to max
+            hi = Fr(x) + Fr(math.ulp(x)) / 2
+            hi_closed = False
+        return lo, lo_closed, hi, hi_closed
+
+    num_lo, num_lo_cl, num_hi, num_hi_cl = _float_preimage(num)
+    den_lo, den_lo_cl, den_hi, den_hi_cl = _float_preimage(den)
+    ratio_lo = num_lo / den_hi
+    ratio_hi = num_hi / den_lo
+    lo_ok = (expected_ratio >= ratio_lo) if (num_lo_cl and den_hi_cl) else (expected_ratio > ratio_lo)
+    hi_ok = (expected_ratio <= ratio_hi) if (num_hi_cl and den_lo_cl) else (expected_ratio < ratio_hi)
+    return lo_ok and hi_ok
 
 
 @dataclass(frozen=True)

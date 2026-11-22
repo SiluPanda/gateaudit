@@ -1061,6 +1061,16 @@ class SealedCohortRecord:
                     f"paid_cells >= {min_total_row_cells}, got paid_tasks={self.paid_tasks}, "
                     f"paid_cells={self.paid_cells}, paid_waves={self.paid_waves}, max_executed_batch={self.max_executed_batch}."
                 )
+            if not self.used_completion and (
+                self.paid_tasks > self.p1_wave1_positive_units
+                or self.paid_cells > self.p1_wave1_positive_units * self.n_candidates
+            ):
+                raise ValueError(
+                    f"Impossible SealedCohortRecord positive-support ceiling for final_action='lazy_row' "
+                    f"(used_completion=False, p1_pos_rows={self.p1_wave1_positive_units}, M={self.n_candidates}): "
+                    f"CPPS excludes zero-weight rows, so paid_tasks={self.paid_tasks} must be <= {self.p1_wave1_positive_units} "
+                    f"and paid_cells={self.paid_cells} <= {self.p1_wave1_positive_units * self.n_candidates}."
+                )
             if not self.used_completion and self.paid_waves >= 2 and fw_rows_full >= 1:
                 min_mid_cells = min((self.b_cells // s) * s for s in range(2, self.n_candidates + 1))
                 min_w_cells = fw_rows_full * self.n_candidates + (self.paid_waves - 2) * min_mid_cells + 2
@@ -1088,6 +1098,12 @@ class SealedCohortRecord:
                     f"p1_pos_cells={self.p1_wave1_positive_units}): Wave 1 buys {fw_cells} cells (>= {fw_min_tasks} tasks), "
                     f"got paid_tasks={self.paid_tasks}, paid_cells={self.paid_cells}, "
                     f"paid_waves={self.paid_waves}, max_executed_batch={self.max_executed_batch}."
+                )
+            if not self.used_completion and self.paid_cells > self.p1_wave1_positive_units:
+                raise ValueError(
+                    f"Impossible SealedCohortRecord positive-support ceiling for final_action='atomic_cell' "
+                    f"(used_completion=False, p1_pos_cells={self.p1_wave1_positive_units}): "
+                    f"CPPS excludes zero-weight cells, so paid_cells={self.paid_cells} must be <= {self.p1_wave1_positive_units}."
                 )
             if not self.used_completion:
                 exp_waves_nc = (self.paid_cells + self.b_cells - 1) // self.b_cells

@@ -28,10 +28,12 @@ import builtins
 import collections
 from dataclasses import dataclass
 import functools
+import gc
 import hashlib
 import json
 import math
 import multiprocessing as mp
+import operator
 import os
 import pathlib
 import queue as std_queue
@@ -206,6 +208,8 @@ def _deep_process_globals_digest(
     nodes_visited = 0
     max_nodes = 1_000_000
     def _push_instance_state(obj_in: Any, t_in: type, stack_in: List[Any]) -> None:
+        if t_in.__module__ != "builtins":
+            stack_in.append(t_in)
         obj_d = getattr(obj_in, "__dict__", None)
         if isinstance(obj_d, dict):
             stack_in.append(obj_d)
@@ -490,9 +494,38 @@ def _deep_process_globals_digest(
                 stack.append(obj.fget)
                 stack.append(obj.fset)
                 stack.append(obj.fdel)
+            elif isinstance(obj, random.Random):
+                h.update(b"RNG")
+                try:
+                    stack.append(obj.getstate())
+                except NotImplementedError:
+                    h.update(b"SYS")
+                _push_instance_state(obj, t, stack)
             else:
                 _push_instance_state(obj, t, stack)
     return h.hexdigest()
+
+
+def _snapshot_stdio_and_sqlite_process_state() -> Tuple[Any, ...]:
+    stdio_snap = tuple(
+        (
+            id(s),
+            type(s),
+            getattr(s, "encoding", None),
+            getattr(s, "errors", None),
+            getattr(s, "newlines", None),
+            getattr(s, "line_buffering", None),
+            getattr(s, "write_through", None),
+        )
+        for s in (sys.stdin, sys.stdout, sys.stderr)
+    )
+    mem_c = sqlite3.connect(":memory:")
+    try:
+        soft_hl = int(mem_c.execute("PRAGMA soft_heap_limit").fetchone()[0])
+        hard_hl = int(mem_c.execute("PRAGMA hard_heap_limit").fetchone()[0])
+    finally:
+        mem_c.close()
+    return stdio_snap, soft_hl, hard_hl
 
 
 def _capture_process_globals_baseline(
@@ -532,6 +565,7 @@ def _capture_process_globals_baseline(
         tuple(warnings.filters),
         random.getstate(),
         (sys.getrecursionlimit(), sys.get_int_max_str_digits(), sys.getswitchinterval()),
+        _snapshot_stdio_and_sqlite_process_state(),
         deep_dig,
         frozenset(baseline_set_ids),
     )
@@ -562,6 +596,7 @@ def _process_globals_drifted(
         warn_bl,
         rng_bl,
         sys_limits_bl,
+        stdio_sql_bl,
         deep_dig_bl,
         _baseline_set_ids,
     ) = baseline
@@ -596,6 +631,7 @@ def _process_globals_drifted(
         or tuple(warnings.filters) != warn_bl
         or random.getstate() != rng_bl
         or (sys.getrecursionlimit(), sys.get_int_max_str_digits(), sys.getswitchinterval()) != sys_limits_bl
+        or _snapshot_stdio_and_sqlite_process_state() != stdio_sql_bl
     ):
         return True
     # Check EVERY monitored module's __dict__ for attribute additions, deletions, or rebindings!
@@ -1340,6 +1376,7 @@ _UNBOUND_SET_MUTATORS = frozenset({
     set.intersection_update,
     set.symmetric_difference_update,
 })
+_UNBOUND_SET_MUTATOR_IDS: FrozenSet[int] = frozenset(id(_m) for _m in _UNBOUND_SET_MUTATORS)
 _SQLITE_HOOK_METHOD_NAMES: FrozenSet[str] = frozenset({
     "create_function",
     "create_aggregate",
@@ -1354,6 +1391,12 @@ _UNBOUND_SQLITE_HOOKS = frozenset(
     getattr(sqlite3.Connection, _nm)
     for _nm in _SQLITE_HOOK_METHOD_NAMES
     if hasattr(sqlite3.Connection, _nm)
+)
+_UNBOUND_SQLITE_HOOK_IDS: FrozenSet[int] = frozenset(id(_m) for _m in _UNBOUND_SQLITE_HOOKS)
+_SQLITE_LIMIT_CATEGORIES: Tuple[int, ...] = tuple(
+    getattr(sqlite3, _nm)
+    for _nm in sorted(dir(sqlite3))
+    if _nm.startswith("SQLITE_LIMIT_") and isinstance(getattr(sqlite3, _nm), int)
 )
 
 
@@ -1464,6 +1507,7 @@ class LocalSQLiteWorld:
                 r for r in self.conn.execute("PRAGMA function_list").fetchall() if r[0] != "like"
             )
             self._init_sqlite_collations = sorted(self.conn.execute("PRAGMA collation_list").fetchall())
+            self._init_conn_referent_count: int = len(gc.get_referents(self.conn))
             self._process_set_mutated: bool = False
             self._sqlite_hook_registered: bool = False
             self.namespace: Dict[str, Any] = {
@@ -1571,25 +1615,93 @@ class LocalSQLiteWorld:
 
         def _set_mutation_profiler(frame: Any, event: str, arg: Any) -> None:
             if event == "c_call":
-                slf = getattr(arg, "__self__", None)
-                aname = getattr(arg, "__name__", "")
-                if slf is not None:
+                aid = id(arg)
+                if aid in _UNBOUND_SET_MUTATOR_IDS:
+                    self._process_set_mutated = True
+                elif aid in _UNBOUND_SQLITE_HOOK_IDS:
+                    self._sqlite_hook_registered = True
+                elif isinstance(arg, (types.BuiltinMethodType, types.MethodType)):
+                    slf = arg.__self__
+                    aname = arg.__name__
                     if id(slf) in set_ids and aname in _SET_MUTATING_METHOD_NAMES:
                         self._process_set_mutated = True
                     elif isinstance(slf, sqlite3.Connection) and aname in _SQLITE_HOOK_METHOD_NAMES:
                         self._sqlite_hook_registered = True
-                elif arg in _UNBOUND_SET_MUTATORS:
-                    self._process_set_mutated = True
-                elif arg in _UNBOUND_SQLITE_HOOKS:
-                    self._sqlite_hook_registered = True
             if prev_prof is not None:
                 prev_prof(frame, event, arg)
 
         sys.setprofile(_set_mutation_profiler)
+        mon_tool_id: Optional[int] = None
+        mon_api = getattr(sys, "monitoring", None)
+        if mon_api is not None:
+            for cand_tid in (3, 4, 5):
+                try:
+                    mon_api.use_tool_id(cand_tid, "gateaudit_exec_guard")
+                    mon_tool_id = cand_tid
+                    break
+                except ValueError:
+                    continue
+            if mon_tool_id is None:
+                # Fail closed if no PEP 669 tool slot is available to monitor C-level higher-order dispatch!
+                self._sqlite_hook_registered = True
+            else:
+                def _mon_call(_code: Any, _off: int, func: Any, arg0: Any) -> None:
+                    fid = id(func)
+                    if fid in _UNBOUND_SET_MUTATOR_IDS:
+                        self._process_set_mutated = True
+                    elif fid in _UNBOUND_SQLITE_HOOK_IDS:
+                        self._sqlite_hook_registered = True
+                    elif isinstance(func, (types.BuiltinMethodType, types.MethodType)):
+                        slf_f = func.__self__
+                        nm_f = func.__name__
+                        if id(slf_f) in set_ids and nm_f in _SET_MUTATING_METHOD_NAMES:
+                            self._process_set_mutated = True
+                        elif isinstance(slf_f, sqlite3.Connection) and nm_f in _SQLITE_HOOK_METHOD_NAMES:
+                            self._sqlite_hook_registered = True
+                    aid = id(arg0)
+                    if aid in _UNBOUND_SQLITE_HOOK_IDS:
+                        self._sqlite_hook_registered = True
+                    elif aid in _UNBOUND_SET_MUTATOR_IDS:
+                        self._process_set_mutated = True
+                    elif isinstance(arg0, (types.BuiltinMethodType, types.MethodType)):
+                        slf_a = arg0.__self__
+                        nm_a = arg0.__name__
+                        if id(slf_a) in set_ids and nm_a in _SET_MUTATING_METHOD_NAMES:
+                            self._process_set_mutated = True
+                        elif isinstance(slf_a, sqlite3.Connection) and nm_a in _SQLITE_HOOK_METHOD_NAMES:
+                            self._sqlite_hook_registered = True
+                    elif (func is operator.methodcaller or func is operator.attrgetter) and type(arg0) is str:
+                        if arg0 in _SQLITE_HOOK_METHOD_NAMES:
+                            self._sqlite_hook_registered = True
+                        elif arg0 in _SET_MUTATING_METHOD_NAMES:
+                            self._process_set_mutated = True
+
+                mon_api.register_callback(mon_tool_id, mon_api.events.CALL, _mon_call)
+                mon_api.set_events(mon_tool_id, mon_api.events.CALL)
         try:
             # Unified globals/locals namespace so `a=2; def f(): return 2*a; print(f())` works natively!
             exec(compile(code, f"<step_{self.step_count + 1}>", "exec"), self.namespace, self.namespace)
         finally:
+            if mon_api is not None and mon_tool_id is not None:
+                try:
+                    if mon_api.get_events(mon_tool_id) != mon_api.events.CALL:
+                        self._process_set_mutated = True
+                        self._sqlite_hook_registered = True
+                except Exception:
+                    self._process_set_mutated = True
+                    self._sqlite_hook_registered = True
+                try:
+                    mon_api.set_events(mon_tool_id, 0)
+                except Exception:
+                    pass
+                try:
+                    mon_api.register_callback(mon_tool_id, mon_api.events.CALL, None)
+                except Exception:
+                    pass
+                try:
+                    mon_api.free_tool_id(mon_tool_id)
+                except Exception:
+                    pass
             if sys.getprofile() is not _set_mutation_profiler:
                 self._process_set_mutated = True
                 self._sqlite_hook_registered = True
@@ -1720,6 +1832,7 @@ class LocalSQLiteWorld:
                 int(self.conn.execute("SELECT ('a' = 'b' COLLATE NOCASE)").fetchone()[0]),
                 int(self.conn.execute("SELECT ('a' = 'A' COLLATE BINARY)").fetchone()[0]),
                 int(self.conn.execute("SELECT ('a ' = 'a' COLLATE RTRIM)").fetchone()[0]),
+                [int(self.conn.getlimit(cat)) for cat in _SQLITE_LIMIT_CATEGORIES],
                 self._canon_sql_val(conn_total_changes),
                 self._canon_sql_val(last_rowid),
                 self._canon_sql_val(last_changes),
@@ -1727,6 +1840,7 @@ class LocalSQLiteWorld:
             if (
                 self._sqlite_hook_registered
                 or getattr(self.conn, "_custom_hooks_registered", False)
+                or len(gc.get_referents(self.conn)) != self._init_conn_referent_count
                 or sorted(r for r in self.conn.execute("PRAGMA function_list").fetchall() if r[0] != "like") != self._init_sqlite_functions
                 or sorted(self.conn.execute("PRAGMA collation_list").fetchall()) != self._init_sqlite_collations
             ):
@@ -2550,6 +2664,7 @@ class IsolatedAppWorldPool:
         self._active_keys: Set[Tuple[str, str]] = set()
         self._leased_slots: Set[int] = set()
         self._outstanding_callbacks: List[Tuple[threading.Thread, str, str, float]] = []
+        self._active_gate_closers: Set[Callable[[], None]] = set()
         self._next_req_id = 1
         self._closed = False
         self.closed_with_outstanding_callbacks = 0
@@ -2651,6 +2766,14 @@ class IsolatedAppWorldPool:
             if self._closed:
                 return
             self._closed = True
+            active_closers = list(self._active_gate_closers)
+        # Synchronously close every active interactive dispatch gate BEFORE tearing down workers
+        # so paused callbacks cannot enter LLM or summarizer backends after pool.close()!
+        for closer in active_closers:
+            try:
+                closer()
+            except Exception:
+                pass
         try:
             # Drain for the full callback_drain_timeout_s (not truncated to 0.2s!) so normal
             # timed-out callbacks finish before close() returns; any truly hung callback stays
@@ -3025,6 +3148,22 @@ class IsolatedAppWorldPool:
         key = (experiment_name, task_id)
         self._reserve_slot_and_key(slot_index, key)
         slot = self._slots[slot_index]
+        session_gate_closer = (
+            getattr(on_callback_timeout, "close_gate", None)
+            if on_callback_timeout is not None
+            else None
+        )
+        if callable(session_gate_closer):
+            with self._lock:
+                if self._closed:
+                    try:
+                        session_gate_closer()
+                    except Exception:
+                        pass
+                    self._leased_slots.discard(slot_index)
+                    self._active_keys.discard(key)
+                    raise PoolClosedError("Cannot run interactive session on a closed IsolatedAppWorldPool.")
+                self._active_gate_closers.add(session_gate_closer)
         session_open = False
         t_wall_start = self._clock()
         task_deadline = (t_wall_start + task_budget_s) if task_budget_s is not None else None
@@ -3293,7 +3432,10 @@ class IsolatedAppWorldPool:
                             aborted_ok = not bool(ab_msg.get("worker_dirty"))
                     except Exception:
                         aborted_ok = False
-                    if not aborted_ok:
+                    if not aborted_ok and not self._closed:
                         self._safe_respawn_slot(slot)
             finally:
+                if callable(session_gate_closer):
+                    with self._lock:
+                        self._active_gate_closers.discard(session_gate_closer)
                 self._release_slot_and_key(slot_index, key)

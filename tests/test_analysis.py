@@ -1130,3 +1130,24 @@ def test_s1_r9_mixture_binding_cross_arm_intervention_pairing_and_sub_ulp_ni():
             per_arm_point_ratio={"fixed": 100.0},
             per_arm_simultaneous_ci={"fixed": (100.0, 100.0)},
         )
+    # 27. S1-R32 M8 closure regression: exact IEEE-754 round-to-even pre-image ratio rejects open endpoint 3
+    #     and 3.0000001 at 2^-1074 / 2^-1074 AND rejects 1 + 1e-8 at 1.0 / 1.0 (zero arbitrary padding!).
+    for bad_r32 in (Fr(3), Fr(30000001, 10000000)):
+        with pytest.raises(ValueError, match="mixture ratio"):
+            dataclasses.replace(
+                bf_sub_ok,
+                point_ratio=float(bad_r32), point_ratio_exact=bad_r32,
+                ci_low=float(bad_r32), ci_high=float(bad_r32), ci_low_exact=bad_r32, ci_high_exact=bad_r32,
+                per_arm_point_ratio={"fixed": float(bad_r32)},
+                per_arm_simultaneous_ci={"fixed": (float(bad_r32), float(bad_r32))},
+            )
+    bad_one32 = Fr(100000001, 100000000)
+    with pytest.raises(ValueError, match="mixture ratio"):
+        dataclasses.replace(
+            bf_sub_ok,
+            prospective_mixture_cost=1.0, best_fixed_mixture_cost=1.0, fixed_arm_mixture_costs={"fixed": 1.0},
+            point_ratio=float(bad_one32), point_ratio_exact=bad_one32,
+            ci_low=float(bad_one32), ci_high=float(bad_one32), ci_low_exact=bad_one32, ci_high_exact=bad_one32,
+            per_arm_point_ratio={"fixed": float(bad_one32)},
+            per_arm_simultaneous_ci={"fixed": (float(bad_one32), float(bad_one32))},
+        )

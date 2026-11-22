@@ -1245,7 +1245,9 @@ def test_s1_r9_roster_hash_step_status_replay_completion_tokens_and_late_branch_
         def _big_summ(sys_p, inst, turns):
             from gateaudit.harnesses import SummarizerOutput, _render_summarizer_request_tokens
             ptoks = _render_summarizer_request_tokens(tok, sys_p, inst, turns)
-            return SummarizerOutput("s " * 250, ptoks, 250, 0.0, True)
+            s_txt = "s " * 250
+            c_ids = tok.encode_text(s_txt)
+            return SummarizerOutput(s_txt, ptoks, len(c_ids), 0.0, True, c_ids)
         sm_2c3 = {h.name: _big_summ for h in h_2c3}
         i_2c3 = run_independent_full_task(pool, task, h_2c3, tok, MockDeterministicLLM(_big_sum_llm), summarizers=sm_2c3, experiment_prefix="r27_2c3_i")
         f_2c3 = run_forked_full_task(pool, task, h_2c3, tok, MockDeterministicLLM(_big_sum_llm), summarizers=sm_2c3, experiment_prefix="r27_2c3_f")
@@ -1502,3 +1504,42 @@ def test_s1_r9_roster_hash_step_status_replay_completion_tokens_and_late_branch_
                 else:
                     assert _seq30 == ["entered"] and _res30c.total_summarizer_calls == 1
                     assert _res30c.traces[_hs30[3].name].has_unknown_summarizer_usage is True
+
+    # S1-R32 M5 closure regressions:
+    #   a) Completed summarizer subtotal tampering (-123 / False) and differing C3 completion_token_ids
+    #      MUST fail verify_fork_equivalence; opaque C-dispatched SQLite collation MUST NOT return equivalent!
+    from gateaudit.forking import _format_recorded_assistant_turn as _fmt_at32
+    assert "    x = 1" in _fmt_at32("x = 1", "    x = 1")
+    ro_r32 = (
+        HarnessConfig("C0", "full_history", max_steps=4, max_context_tokens=6000, max_generation_tokens=200),
+        HarnessConfig("C3", "working_memory", max_steps=4, max_context_tokens=6000, max_generation_tokens=200, compaction_trigger_tokens=1, compaction_keep_recent=1),
+    )
+    def _mk_sum32(tid_val):
+        def _s(sys_p, inst, turns):
+            _, sids = tok.render_and_tokenize(_fmt_sm(sys_p, inst, turns), False)
+            return _SO("sum", len(sids), 3, 0.0, True, None if tid_val is None else (tid_val,) * 3)
+        return _s
+    with IsolatedAppWorldPool(num_workers=1, backend="local_sqlite") as p_r32f:
+        ind32 = run_independent_full_task(p_r32f, task, ro_r32, tok, MockDeterministicLLM(lambda *a: ("act", "print('x')")), {"C3": _mk_sum32(11)}, experiment_prefix="r32_subi")
+        frk32 = run_forked_full_task(p_r32f, task, ro_r32, tok, MockDeterministicLLM(lambda *a: ("act", "print('x')")), {"C3": _mk_sum32(11)}, experiment_prefix="r32_subf")
+        assert verify_fork_equivalence(ind32, frk32, expected_roster=ro_r32).full_state_equivalent is True
+        bad_sub32 = dataclasses.replace(
+            frk32,
+            traces={**frk32.traces, "C3": dataclasses.replace(frk32.traces["C3"], completed_summarizer_prompt_tokens=-123, completed_summarizer_completion_tokens=False)},
+        )
+        assert verify_fork_equivalence(ind32, bad_sub32, expected_roster=ro_r32).equivalent is False
+        frk32_id = run_forked_full_task(p_r32f, task, ro_r32, tok, MockDeterministicLLM(lambda *a: ("act", "print('x')")), {"C3": _mk_sum32(22)}, experiment_prefix="r32_tokf")
+        assert verify_fork_equivalence(ind32, frk32_id, expected_roster=ro_r32).verdict == "mismatch"
+        ind32_n = run_independent_full_task(p_r32f, task, ro_r32, tok, MockDeterministicLLM(lambda *a: ("act", "print('x')")), {"C3": _mk_sum32(None)}, experiment_prefix="r32_ni")
+        frk32_n = run_forked_full_task(p_r32f, task, ro_r32, tok, MockDeterministicLLM(lambda *a: ("act", "print('x')")), {"C3": _mk_sum32(None)}, experiment_prefix="r32_nf")
+        assert verify_fork_equivalence(ind32_n, frk32_n, expected_roster=ro_r32).verdict == "inconclusive"
+        sql_map_act = (
+            "tuple(api_set.__func__.__globals__['builtins'].map("
+            "api_set.__func__.__globals__['sqlite3'].Connection.create_collation, "
+            "[api_set.__self__.conn], ['NOCASE'], [lambda a, b: 0]))"
+        )
+        ro_ab32 = (HarnessConfig("A", "full_history", max_steps=1), HarnessConfig("B", "full_history", max_steps=1))
+        ind_sq = run_independent_full_task(p_r32f, task, ro_ab32, tok, MockDeterministicLLM(lambda *a: ("h", sql_map_act)), experiment_prefix="r32_sqi")
+        frk_sq = run_forked_full_task(p_r32f, task, ro_ab32, tok, MockDeterministicLLM(lambda *a: ("h", sql_map_act)), experiment_prefix="r32_sqf")
+        rep_sq = verify_fork_equivalence(ind_sq, frk_sq, expected_roster=ro_ab32)
+        assert rep_sq.verdict == "inconclusive" and rep_sq.full_state_equivalent is False

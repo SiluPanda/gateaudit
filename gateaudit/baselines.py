@@ -12,6 +12,7 @@ Competitive statistical comparators for GateAudit:
 """
 from __future__ import annotations
 
+import collections
 from dataclasses import dataclass
 from fractions import Fraction as Fr
 import math
@@ -695,8 +696,16 @@ def _ucbe_scores_jointly_feasible(
 
     # Exact IEEE-754 binary64 fraction uniqueness threshold: for denominators n <= 2^26 (67,108,864),
     # any two distinct reduced rationals differ by >= 1/2^52 > 0.5*ulp(s), so d_min | n_a is exact
-    # and mathematically necessary. Above 2^26, distinct denominators can round to the same binary64!
+    # and mathematically necessary. Above 2^26, distinct denominators can round to the same binary64,
+    # but every nonzero binary mean MUST still satisfy 1/n_max_arm <= s and every <1 mean <= (n_max_arm-1)/n_max_arm!
     if n_max_arm > 67_108_864:
+        min_pos = 1 / n_max_arm
+        max_lt1 = (n_max_arm - 1) / n_max_arm
+        for s in scores_f:
+            if s > 0.0 and s < min_pos:
+                return False
+            if s < 1.0 and s > max_lt1:
+                return False
         return True
 
     d_mins: List[int] = []
@@ -802,37 +811,74 @@ def _ucbe_scores_jointly_feasible(
                         if _check_bv_tuple(bvs_cand):
                             return True
                 return False
-            elif B >= m_cur and m_cur <= 16 and n_full <= 512:
-                q1, r1 = divmod(B, m_cur)
+            elif m_cur <= 16 and n_full <= 512:
+                # Unified exact bitmask DP over the exact 2- or 3-value `init_counts` multiset
+                # (handles BOTH B >= M and B < M for M <= 16, e.g. M=9..16 with B=2!).
+                val_cnts = collections.Counter(init_counts)
+                sorted_vs = sorted(val_cnts.keys())
+                base_v0 = sorted_vs[0]
+                other_vs = sorted_vs[1:]  # length 1 or 2
+                need_other = tuple(val_cnts[v] for v in other_vs)
                 need_t = 1 if tail > 0 else 0
                 mask_k = (1 << (n_full + 1)) - 1
-                dp: Dict[Tuple[int, int], int] = {(0, 0): 1}
-                for d_c in d_mins:
-                    nxt_dp: Dict[Tuple[int, int], int] = {}
-                    for (ur, ut), bits in dp.items():
-                        for dr in (0, 1):
-                            if ur + dr > r1:
-                                continue
-                            for dt in ((0, 1) if need_t else (0,)):
-                                if ut + dt > need_t:
+                if len(other_vs) == 1:
+                    v1 = other_vs[0]
+                    c1 = need_other[0]
+                    dp2: Dict[Tuple[int, int], int] = {(0, 0): 1}
+                    for d_c in d_mins:
+                        nxt2: Dict[Tuple[int, int], int] = {}
+                        for (u1, ut), bits in dp2.items():
+                            for d1, bv_base in ((0, base_v0), (1, v1)):
+                                if u1 + d1 > c1:
                                     continue
-                                bv = q1 + dr + (tail if dt else 0)
-                                k_cap = min(n_full, (paid_tasks - bv) // B)
-                                prog = _ucbe_wave_k_prog(bv, B, d_c, k_cap)
-                                if prog is None:
+                                for dt in ((0, 1) if need_t else (0,)):
+                                    if ut + dt > need_t:
+                                        continue
+                                    bv = bv_base + (tail if dt else 0)
+                                    k_cap = min(n_full, (paid_tasks - bv) // B)
+                                    prog = _ucbe_wave_k_prog(bv, B, d_c, k_cap)
+                                    if prog is None:
+                                        continue
+                                    k0, k_hi, st = prog
+                                    shifted = 0
+                                    for kv in range(k0, k_hi + 1, st):
+                                        shifted |= (bits << kv) & mask_k
+                                    if shifted:
+                                        key_st = (u1 + d1, ut + dt)
+                                        nxt2[key_st] = nxt2.get(key_st, 0) | shifted
+                        dp2 = nxt2
+                        if not dp2:
+                            return False
+                    return bool((dp2.get((c1, need_t), 0) >> n_full) & 1)
+                else:
+                    v1, v2 = other_vs[0], other_vs[1]
+                    c1, c2 = need_other[0], need_other[1]
+                    dp3: Dict[Tuple[int, int, int], int] = {(0, 0, 0): 1}
+                    for d_c in d_mins:
+                        nxt3: Dict[Tuple[int, int, int], int] = {}
+                        for (u1, u2, ut), bits in dp3.items():
+                            for d1, d2, bv_base in ((0, 0, base_v0), (1, 0, v1), (0, 1, v2)):
+                                if u1 + d1 > c1 or u2 + d2 > c2:
                                     continue
-                                k0, k_hi, st = prog
-                                shifted = 0
-                                for kv in range(k0, k_hi + 1, st):
-                                    shifted |= (bits << kv) & mask_k
-                                if shifted:
-                                    key_st = (ur + dr, ut + dt)
-                                    nxt_dp[key_st] = nxt_dp.get(key_st, 0) | shifted
-                    dp = nxt_dp
-                    if not dp:
-                        return False
-                if not ((dp.get((r1, need_t), 0) >> n_full) & 1):
-                    return False
+                                for dt in ((0, 1) if need_t else (0,)):
+                                    if ut + dt > need_t:
+                                        continue
+                                    bv = bv_base + (tail if dt else 0)
+                                    k_cap = min(n_full, (paid_tasks - bv) // B)
+                                    prog = _ucbe_wave_k_prog(bv, B, d_c, k_cap)
+                                    if prog is None:
+                                        continue
+                                    k0, k_hi, st = prog
+                                    shifted = 0
+                                    for kv in range(k0, k_hi + 1, st):
+                                        shifted |= (bits << kv) & mask_k
+                                    if shifted:
+                                        key_st3 = (u1 + d1, u2 + d2, ut + dt)
+                                        nxt3[key_st3] = nxt3.get(key_st3, 0) | shifted
+                        dp3 = nxt3
+                        if not dp3:
+                            return False
+                    return bool((dp3.get((c1, c2, need_t), 0) >> n_full) & 1)
 
     lows: List[int] = []
     highs: List[int] = []
@@ -2416,25 +2462,111 @@ def evaluate_fixed_budget_curve(
                                 f"max_batch={r_i.max_executed_batch}, N={expected_N}."
                             )
             if census_scores is not None and expected_method == "UCB-E":
-                # Exact binary64 endpoint checks (avoids float64 rounding loss of `1.0 * N` at N > 2^53!):
-                # For N < 2^54 (tested directly via `(N - 1) / N < 1.0`), census mean 1.0 guarantees all N
-                # tasks passed; for `1 / N > 0.0`, census mean 0.0 guarantees 0 tasks passed!
-                one_minus_eps_strict = ((expected_N - 1) / expected_N) < 1.0
-                zero_plus_eps_strict = (1 / expected_N) > 0.0
+                # Reconcile EVERY partial UCB-E point against the exact valid census success interval
+                # [k_lo_t, k_hi_t] for each arm (exact O(1) IEEE-754 binary64 pre-image on expected_N,
+                # valid both below and above 2^53 without loops or float overflow!), plus exact
+                # reduced-fraction pull-count bounds [n_lo_c, n_hi_c] and aggregate cell/task sums!
+                k_bounds: List[Tuple[int, int]] = []
+                for c_true in census_scores:
+                    if c_true == 0.0:
+                        k_lo_t = 0
+                        p_hi = (Fr(math.nextafter(0.0, 1.0)) / 2) * expected_N
+                        k_hi_t = min(expected_N, p_hi.numerator // p_hi.denominator)
+                    elif c_true == 1.0:
+                        p_lo = ((Fr(math.nextafter(1.0, 0.0)) + Fr(1)) / 2) * expected_N
+                        k_lo_t = max(0, (p_lo.numerator + p_lo.denominator - 1) // p_lo.denominator)
+                        k_hi_t = expected_N
+                    else:
+                        lo_r = (Fr(math.nextafter(c_true, 0.0)) + Fr(c_true)) / 2
+                        hi_r = (Fr(c_true) + Fr(math.nextafter(c_true, 1.0))) / 2
+                        lo_cl = float(lo_r) == c_true
+                        hi_cl = float(hi_r) == c_true
+                        p_lo = lo_r * expected_N
+                        p_hi = hi_r * expected_N
+                        k_lo_t = max(
+                            0,
+                            ((p_lo.numerator + p_lo.denominator - 1) // p_lo.denominator)
+                            if lo_cl
+                            else (p_lo.numerator // p_lo.denominator + 1),
+                        )
+                        k_hi_t = min(
+                            expected_N,
+                            (p_hi.numerator // p_hi.denominator)
+                            if hi_cl
+                            else ((p_hi.numerator - 1) // p_hi.denominator),
+                        )
+                    k_bounds.append((k_lo_t, k_hi_t))
+
                 for req_b_i, eff_b_i, grp_results in all_curve_points:
                     for r_i in grp_results:
+                        n_min_i = max(1, r_i.max_executed_batch // expected_M) if r_i.paid_cells >= expected_M else 0
+                        if n_min_i < 1:
+                            for c_idx, sc in enumerate(r_i.estimated_scores):
+                                _, k_hi_t = k_bounds[c_idx]
+                                if sc == 1.0 and k_hi_t < 1:
+                                    raise ValueError(
+                                        f"Inconsistent UCB-E curve scores at budget={req_b_i}, seed={r_i.seed}: "
+                                        f"arm {c_idx} observed 1.0 contradicting full-census mean 0.0."
+                                    )
+                            continue
+                        n_max_i = min(r_i.paid_tasks, r_i.paid_cells - (expected_M - 1) * n_min_i)
+                        n_lo_list: List[int] = []
+                        n_hi_list: List[int] = []
                         for c_idx, sc in enumerate(r_i.estimated_scores):
-                            c_true = census_scores[c_idx]
-                            if c_true == 0.0 and zero_plus_eps_strict and sc != 0.0:
+                            k_lo_t, k_hi_t = k_bounds[c_idx]
+                            max_succ_c = k_hi_t
+                            max_fail_c = expected_N - k_lo_t
+                            if sc == 0.0:
+                                n_lo_c = n_min_i
+                                p_z = (Fr(math.nextafter(0.0, 1.0)) / 2) * n_max_i
+                                if p_z < 1:
+                                    n_hi_c = min(n_max_i, max_fail_c)
+                                else:
+                                    n_hi_c = n_max_i
+                            elif sc == 1.0:
+                                n_lo_c = n_min_i
+                                if n_max_i <= (1 << 53):
+                                    n_hi_c = min(n_max_i, max_succ_c)
+                                else:
+                                    lo_1 = (Fr(math.nextafter(1.0, 0.0)) + Fr(1)) / 2
+                                    p_s1 = Fr(max_succ_c) / lo_1
+                                    n_hi_c = min(n_max_i, p_s1.numerator // p_s1.denominator)
+                            elif n_max_i <= 67_108_864:
+                                fr_u = Fr(sc).limit_denominator(n_max_i)
+                                p_u, q_u = fr_u.numerator, fr_u.denominator
+                                m_lo = (n_min_i + q_u - 1) // q_u
+                                m_hi = min(n_max_i // q_u, max_succ_c // p_u, max_fail_c // (q_u - p_u))
+                                n_lo_c = m_lo * q_u
+                                n_hi_c = m_hi * q_u
+                            else:
+                                sc_lo = (Fr(math.nextafter(sc, 0.0)) + Fr(sc)) / 2
+                                sc_hi = (Fr(sc) + Fr(math.nextafter(sc, 1.0))) / 2
+                                p_ns = Fr(max_succ_c) / sc_lo
+                                p_nf = Fr(max_fail_c) / (Fr(1) - sc_hi)
+                                n_lo_c = n_min_i
+                                n_hi_c = min(
+                                    n_max_i,
+                                    p_ns.numerator // p_ns.denominator,
+                                    p_nf.numerator // p_nf.denominator,
+                                )
+                            if n_lo_c > n_hi_c:
                                 raise ValueError(
                                     f"Inconsistent UCB-E curve scores at budget={req_b_i}, seed={r_i.seed}: "
-                                    f"arm {c_idx} has full-census mean 0.0 yet reported score {sc!r}."
+                                    f"arm {c_idx} score={sc!r} (pull bounds [{n_lo_c}, {n_hi_c}]) contradicts "
+                                    f"full-census mean {census_scores[c_idx]!r} (census passes in [{k_lo_t}, {k_hi_t}]/{expected_N})."
                                 )
-                            if c_true == 1.0 and one_minus_eps_strict and r_i.paid_cells >= expected_M and sc != 1.0:
-                                raise ValueError(
-                                    f"Inconsistent UCB-E curve scores at budget={req_b_i}, seed={r_i.seed}: "
-                                    f"arm {c_idx} has full-census mean 1.0 yet reported score {sc!r}."
-                                )
+                            n_lo_list.append(n_lo_c)
+                            n_hi_list.append(n_hi_c)
+                        if (
+                            sum(n_lo_list) > r_i.paid_cells
+                            or sum(n_hi_list) < r_i.paid_cells
+                            or max(n_hi_list) < r_i.paid_tasks
+                        ):
+                            raise ValueError(
+                                f"Inconsistent UCB-E curve scores at budget={req_b_i}, seed={r_i.seed}: "
+                                f"census-constrained arm pull bounds [{n_lo_list}, {n_hi_list}] cannot sum to "
+                                f"paid_cells={r_i.paid_cells} with max pull paid_tasks={r_i.paid_tasks}."
+                            )
         else:
             for req_b_i, eff_b_i, _ in all_curve_points:
                 if eff_b_i < min(req_b_i, min_observed_N * expected_M):

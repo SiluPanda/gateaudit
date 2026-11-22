@@ -427,6 +427,7 @@ class CompactionEvent:
     is_mock: bool
     observed_wall_ms: float = 0.0
     reported_wall_ms: float = 0.0
+    completion_token_hash: Optional[str] = None
 
 
 @dataclass(frozen=True)
@@ -933,6 +934,15 @@ class HarnessContextBuilder:
                     self.total_summarizer_observed_wall_ms += elapsed_sum_ms
                     self.total_summarizer_reported_wall_ms += rep_wall_ms
                     self._active_summarizer_started_ts = None
+                comp_tok_hash: Optional[str] = None
+                if s_out.completion_token_ids is not None:
+                    h_ct = hashlib.sha256()
+                    h_ct.update(len(s_out.completion_token_ids).to_bytes(8, "little"))
+                    for tok_i in s_out.completion_token_ids:
+                        hb = format(tok_i, "x").encode("ascii")
+                        h_ct.update(len(hb).to_bytes(4, "little"))
+                        h_ct.update(hb)
+                    comp_tok_hash = h_ct.hexdigest()
                 ev_id = f"{self.task_id}:{self.config.name}:step_{step_index}:compact_{len(self.compaction_events) + 1}"
                 comp_event = CompactionEvent(
                     event_id=ev_id,
@@ -944,6 +954,7 @@ class HarnessContextBuilder:
                     is_mock=s_out.is_mock,
                     observed_wall_ms=elapsed_sum_ms,
                     reported_wall_ms=rep_wall_ms,
+                    completion_token_hash=comp_tok_hash,
                 )
                 # Advance _compacted_count ONLY by turns actually summarized (unsummarized turns are retained!)
                 self._summary_text = s_out.summary_text

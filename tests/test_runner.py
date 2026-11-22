@@ -1253,3 +1253,21 @@ def test_s1_r9_runner_entropy_protected_challenge_phase2_auth_hex_and_full_censu
             "dev_rb_bad31", dev_c[:3], 2, [0, 1], "B_deployment_normal", "fixed_full_no_proxy",
             be_rb31, regime_b_config=cfg_bad31, harness_roster_sha256=ROSTER_SHA,
         )
+
+    # S1-R32 M7 closure regression: non-completion CPPS cannot purchase more units than initial positive support!
+    ch_a32 = [(1, 1, 1, 1)] * 9
+    rec_a32 = run_sealed_cohort_policy(
+        "dev_r32_supA", dev_9, 4, [0, 1, 2, 3], "A_same_oracle_deterministic", "fixed_atomic_cell",
+        SimulatedServingBackend(ch_a32, ch_a32, cm), harness_roster_sha256=ROSTER_SHA, b_cells=3, audit_seed_provider=lambda _: 1,
+    )
+    assert rec_a32.p1_wave1_positive_units == 9 and rec_a32.used_completion is False
+    with pytest.raises(ValueError, match="positive-support ceiling"):
+        replace(rec_a32, paid_cells=12, paid_waves=4)
+    ch_r32 = [(1, 0, 0, 0)] * 5 + [(0, 1, 1, 1)] * 4
+    rec_r32 = run_sealed_cohort_policy(
+        "dev_r32_supR", dev_9, 4, [0, 1, 2, 3], "A_same_oracle_deterministic", "fixed_lazy_row",
+        SimulatedServingBackend(ch_r32, ch_r32, cm), harness_roster_sha256=ROSTER_SHA, b_cells=4, audit_seed_provider=lambda _: 1,
+    )
+    assert rec_r32.p1_wave1_positive_units == 5 and rec_r32.used_completion is False
+    with pytest.raises(ValueError, match="positive-support ceiling"):
+        replace(rec_r32, paid_tasks=7, paid_cells=28, paid_waves=7)

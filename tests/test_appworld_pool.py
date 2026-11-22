@@ -1066,3 +1066,55 @@ def test_m3_3_m3_4_m3_7_parallel_isolation_timeout_error_accounting_and_transcri
             ]),
         ])
         assert r_coll[0].status == "ok" and r_coll[0].digest_kind == LOCAL_DB_ONLY_DIGEST_VERSION
+
+    # S1-R32 M3 regressions:
+    #   a) SQLite connection limits (SQLITE_LIMIT_VARIABLE_NUMBER 800 vs 900) distinguish full digests!
+    import sqlite3 as _sq32, random as _rnd32
+    with tempfile.TemporaryDirectory(dir="/tmp") as td32:
+        tp32 = pathlib.Path(td32)
+        wl8 = LocalSQLiteWorld("dev_fam_000_1", "r32_l8", tp32 / "f", tp32 / "w")
+        try:
+            wl8.conn.setlimit(_sq32.SQLITE_LIMIT_VARIABLE_NUMBER, 800)
+            dl8, kl8 = wl8.state_digest_with_kind()
+        finally:
+            wl8.close()
+        wl9 = LocalSQLiteWorld("dev_fam_000_1", "r32_l9", tp32 / "f", tp32 / "w")
+        try:
+            wl9.conn.setlimit(_sq32.SQLITE_LIMIT_VARIABLE_NUMBER, 900)
+            dl9, kl9 = wl9.state_digest_with_kind()
+        finally:
+            wl9.close()
+        assert kl8 == kl9 == LOCAL_STATE_DIGEST_VERSION and dl8 != dl9
+        #   b) C-level higher-order `builtins.map(sqlite3.Connection.create_collation, ...)` downgrades to DB-only!
+        wm32 = LocalSQLiteWorld("dev_fam_000_1", "r32_map", tp32 / "f", tp32 / "w")
+        try:
+            wm32.execute(
+                "tuple(api_set.__func__.__globals__['builtins'].map("
+                "api_set.__func__.__globals__['sqlite3'].Connection.create_collation, "
+                "[api_set.__self__.conn], ['NOCASE'], [lambda a, b: 0]))"
+            )
+            _, km32 = wm32.state_digest_with_kind()
+        finally:
+            wm32.close()
+        assert km32 == LOCAL_DB_ONLY_DIGEST_VERSION
+    #   c) Nested-only class attr, nested Random instance, process-global soft_heap_limit, and stdout.reconfigure drift!
+    _ap31._r32_box = type("_NestedCls32", (), {"flag": 0})()
+    _ap31._r32_rng = _rnd32.Random(1729)
+    try:
+        bl32 = _ap31._deep_process_globals_digest(include_main=False)
+        _ap31._r32_box.__class__.flag = 1
+        assert _ap31._deep_process_globals_digest(include_main=False) != bl32
+        _ap31._r32_box.__class__.flag = 0
+        _ap31._r32_rng.random()
+        assert _ap31._deep_process_globals_digest(include_main=False) != bl32
+    finally:
+        del _ap31._r32_box, _ap31._r32_rng
+    with IsolatedAppWorldPool(num_workers=1, backend="local_sqlite") as p_r32:
+        r_hl1, _ = p_r32.run_episodes_parallel([
+            ("dev_fam_000_1", "r32_hl1", ["api_set.__self__.conn.execute('PRAGMA soft_heap_limit=123456789')"]),
+        ])
+        assert r_hl1[0].status == "ok" and r_hl1[0].digest_kind == LOCAL_DB_ONLY_DIGEST_VERSION
+        r_hl2, _ = p_r32.run_episodes_parallel([
+            ("dev_fam_000_1", "r32_hl2", ["assert api_set.__self__.conn.execute('PRAGMA soft_heap_limit').fetchone()[0] == 0"]),
+        ])
+        assert r_hl2[0].status == "ok" and r_hl2[0].worker_pid != r_hl1[0].worker_pid

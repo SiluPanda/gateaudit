@@ -686,6 +686,51 @@ def test_m2_4_evaluate_fixed_budget_curve_immutable_and_validates():
             ),
         )
 
+    # S1-R32 M2 closure regressions:
+    #   a) Sub-minimum positive score (5e-324 < 1/n_max_arm) rejected even when n_max_arm > 2^26!
+    with pytest.raises(ValueError, match="empirical binary mean"):
+        FixedBudgetResult(
+            method="UCB-E", winner=0, requested_budget_cells=160_000_000, effective_budget_cells=160_000_000,
+            paid_cells=160_000_000, paid_tasks=80_000_001, paid_waves=80_000_000, max_executed_batch=2,
+            estimated_scores=(5e-324, 0.0), zero_denom_fallbacks=0, is_external_adaptation=False, seed=17, n_tasks=100_000_000,
+        )
+    #   b) M=9, B=2 (B < M, M > 8) exact 3-value init_counts bitmask DP rejects impossible two 0.5 scores!
+    with pytest.raises(ValueError, match="empirical binary mean"):
+        FixedBudgetResult(
+            method="UCB-E", winner=0, requested_budget_cells=132, effective_budget_cells=132,
+            paid_cells=132, paid_tasks=35, paid_waves=66, max_executed_batch=2,
+            estimated_scores=(0.5, 0.5) + (0.0,) * 7, zero_denom_fallbacks=0, is_external_adaptation=False, seed=17, n_tasks=57,
+        )
+    #   c) 57x4 UCB-E curve rejects 4/4 successes at budget 16 contradicting 1/57 at census,
+    #      reduced-fraction 3/4 contradicting 2/57 even at n_min=1, AND aggregate pull-sum contradictions!
+    with pytest.raises(ValueError, match="contradicts full-census mean"):
+        evaluate_fixed_budget_curve(
+            [16, 228], [17], true_winner=0,
+            runner_factory=lambda b_c, s_c: (
+                FixedBudgetResult("UCB-E", 0, 16, 4, 1, 16, 16, 16, (1.0, 0.0, 0.0, 0.0), False, 0, s_c, 57)
+                if b_c == 16
+                else FixedBudgetResult("UCB-E", 0, 228, 57, 15, 16, 228, 228, (1 / 57, 0.0, 0.0, 0.0), False, 0, s_c, 57)
+            ),
+        )
+    with pytest.raises(ValueError, match="contradicts full-census mean"):
+        evaluate_fixed_budget_curve(
+            [16, 228], [17], true_winner=0,
+            runner_factory=lambda b_c, s_c: (
+                FixedBudgetResult("UCB-E", 0, 16, 9, 4, 4, 16, 16, (0.8, 0.0, 0.0, 0.0), False, 0, s_c, 57)
+                if b_c == 16
+                else FixedBudgetResult("UCB-E", 0, 228, 57, 57, 4, 228, 228, (3 / 57, 0.0, 0.0, 0.0), False, 0, s_c, 57)
+            ),
+        )
+    with pytest.raises(ValueError, match="cannot sum to paid_cells"):
+        evaluate_fixed_budget_curve(
+            [16, 228], [17], true_winner=0,
+            runner_factory=lambda b_c, s_c: (
+                FixedBudgetResult("UCB-E", 0, 16, 13, 4, 4, 16, 16, (1.0, 1.0, 1.0, 1.0), False, 0, s_c, 57)
+                if b_c == 16
+                else FixedBudgetResult("UCB-E", 0, 228, 57, 57, 4, 228, 228, (1 / 57, 1 / 57, 1 / 57, 1 / 57), False, 0, s_c, 57)
+            ),
+        )
+
 
 def test_tie_broken_argmax_max_first_and_production_pulse_prefix_unbiasedness():
     # S1-R2 polish: [1.5e-12, 0.75e-12, 0.0] with ranks (2, 1, 0) must NOT pick candidate 2 (> eps below max!)
