@@ -748,7 +748,17 @@ class HarnessContextBuilder:
                         self.total_summarizer_completion_tokens = None
                     raise ValueError(f"Summarizer must return SummarizerOutput, got {type(s_out).__name__}.")
 
-                rendered_summary_tokens = len(self.tokenizer.encode_text(s_out.summary_text)) if s_out.summary_text else 0
+                try:
+                    rendered_summary_tokens = len(self.tokenizer.encode_text(s_out.summary_text)) if s_out.summary_text else 0
+                except BaseException:
+                    with self._summ_lock:
+                        self.total_summarizer_calls_failed += 1
+                        self.total_summarizer_wall_ms += max(float(s_out.wall_ms), elapsed_sum_ms)
+                        self._active_summarizer_started_ts = None
+                        self.has_unknown_summarizer_usage = True
+                        self.total_summarizer_prompt_tokens = None
+                        self.total_summarizer_completion_tokens = None
+                    raise
                 if (
                     s_out.prompt_tokens < rendered_req_tokens
                     or s_out.completion_tokens < rendered_summary_tokens

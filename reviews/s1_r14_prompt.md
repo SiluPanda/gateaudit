@@ -1,0 +1,30 @@
+You are performing a **brand-new, zero-history, completely blind adversarial engineering & scientific-integrity audit (Round S1-R14)** of the `GateAudit` Step-1 codebase at `HEAD = 3d9307d24e6417fb663fdccdeb6b714bf05adef7` in `/Users/silupanda/.gemini/antigravity/scratch/gateaudit`.
+
+## Strict Rules
+1. **ZERO HISTORY / ZERO CHEATING:** Do NOT read anything inside `reviews/` (nor git commit messages / git log). Audit solely from the current working tree (`docs/paper_spec_decaudit.md`, `gateaudit/`, `scripts/`, `tests/`).
+2. **READ-ONLY ON REPO:** Do NOT modify, create, or delete any file inside `/Users/silupanda/.gemini/antigravity/scratch/gateaudit`. Put any temporary probe scripts, fixtures, or logs strictly under `/tmp` and run Python with `PYTHONDONTWRITEBYTECODE=1` and pytest with `-o cache_dir=/tmp/pytest_cache_r14`.
+3. **HONEST ZERO-GPU SCOPE:** No GPU and no protected real AppWorld data are available here. Distinguish rigorously between verified local/synthetic properties and unmeasured live H100 / real AppWorld claims. Remember: `docs/paper_spec_decaudit.md` specifies Step 1 → Step 2 as a **bounded `1× H100 80GB` AppWorld `dev` bring-up & screening** (starting with the watchdog-capped dev-family integrity screen) while keeping **`test_normal` strictly on HOLD** and **`test_challenge` deferred**.
+
+## Required Checks
+Execute all four required repo commands first and record exact results:
+1. `PYTHONDONTWRITEBYTECODE=1 .venv/bin/pytest -v -o cache_dir=/tmp/pytest_cache_r14`
+2. `PYTHONDONTWRITEBYTECODE=1 .venv/bin/python scripts/run_dry_e2e_pilot.py`
+3. `PYTHONDONTWRITEBYTECODE=1 PYTHONOPTIMIZE=1 .venv/bin/python scripts/run_dry_e2e_pilot.py`
+4. `scripts/launch_h100_pilot.sh` (default dry-run)
+
+Then design and run your own **independent adversarial probes under `/tmp`** stress-testing EVERY module (`M1`–`M8`) plus Preflight & Smoke against `docs/paper_spec_decaudit.md`:
+- **M1 (`gateaudit/certifier.py`):** Exact-rational CPPS step, filtration measurability within waves, chunked survivor completion, Proposition 3 arithmetic (including negative mean rejection), and `summarize_records_direct` validation (impossible wave shapes, zero-cell flags, mutual exclusion of `early_certificate` and `used_completion`).
+- **M2 (`gateaudit/baselines.py`):** ALPHA, UCB-E, PULSE-ext, Native-PULSE predictability, order invariance, and `evaluate_fixed_budget_curve` validation (zero-purchase, zero-effective-budget, and under-spent fixed-budget receipts).
+- **M3 (`gateaudit/appworld_pool.py`):** Subprocess isolation, full-state digest fidelity & determinism (dunder vars, modified/deleted reserved keys/builtins, unordered sets `{f, g}`, equal-key sets cleanly downgrading, custom function `__globals__`, mutated `__doc__`, namespace insertion order), bounded cancellation hook under timeout, and cross-pool timeout draining / refusal (`close()` + fresh pool reopen while an earlier callback is still alive).
+- **M4 (`gateaudit/harnesses.py`):** Frozen C0–C3 & P1 specs, UTF-8 byte/line masking, C3 summarizer billing (over-cap rejection, prompt AND completion token underbilling rejection, exception/timeout unknown usage, noncallable summarizer upfront rejection), and HF tokenizer template-mutation detection (before, between, and after text/token renders).
+- **M5 (`gateaudit/forking.py`):** Recursive subgroup tree forking, chained compaction preservation, upfront builder/summarizer validation before spending compute, issued/completed/failed/outstanding LLM accounting under timeout & exception, and 3-way `verify_fork_equivalence` (missing digests, foreign traces, incomplete/unverified/fabricated replay counts such as `(2,1,1)`, `(2,2,0)`, `(0,0,0)`, `(1,0,99)`).
+- **M6 (`gateaudit/selector.py`):** Stage-0 split-sample MC & exact 2% tie margin, exact rational wave pricing, extreme-magnitude (`~2e20`) SE accuracy, and order-independent float64 CDF sampleability on extreme tiny priors (`5e-324`, `1e-300`).
+- **M7 (`gateaudit/runner.py`):** Protected-split HOLD, 100% manifest schema & hash parity between `Phase2ReleaseAuthorization.from_manifest_json` and `scripts/launch_h100_pilot.sh`, single-read immutable snapshotting of backend `Mapping` responses in `lazy_oracle`, exact rational `RegimeBConfig` margin storage/hashing, full-census vs. independent oracle commitment reconciliation, full-census record consistency on construction & export, and full purchased-cell `cell_trace_digests_sha256` coverage.
+- **M8 (`gateaudit/analysis.py`):** Scale invariance (`1`, `10^300`, `10^-320`), extreme-weight (`10^-100`) stratified bootstrap, boundary fidelity (`0.80 / 0.90 / 0.95 / -0.01`), cryptographic Hypothesis-X sign-plan binding, cryptographic `ordered_batch_outcomes` binding of `purchased_cells` & shared-cell scores/traces in `evaluate_hypothesis_X_from_interventions`, and internal self-consistency of all 4 result dataclasses + `evaluate_confirmatory_preregistered_decision` against stale/contradictory flags.
+- **Preflight & Smoke (`scripts/launch_h100_pilot.sh`, `scripts/run_dry_e2e_pilot.py`):** Launcher negative controls & intentional Step-1 stop; smoke negative controls (injected fork mismatch AND disabled C2 under `PYTHONOPTIMIZE=1`).
+
+## Required Output Format
+Keep your report crisp, concrete, and evidence-backed with exact `file:line` citations:
+1. **Execution summary** (table of the 4 required commands + concise summary of your independent probes and `/tmp` log location).
+2. **Module-by-module scorecard** (table: M1..M8 + Preflight + Smoke with score `/10`, **PASS / PASS WITH MINOR NITS / FAIL**, and concise evidence; cite any concrete counterexample you find).
+3. **Final Step 1 → Step 2 verdict:** Explicit **GO** or **NO-GO** for transitioning from Step 1 to Step 2 (bounded `1× H100 80GB` AppWorld `dev` bring-up & screening, starting with the watchdog-capped dev-family integrity screen, keeping `test_normal` strictly on HOLD and `test_challenge` deferred), listing any remaining blockers (if NO-GO) or non-blocking Step-2 engineering prerequisites (if GO).

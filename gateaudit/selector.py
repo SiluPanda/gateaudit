@@ -368,7 +368,17 @@ class ConditionalBitTransitionModel:
                 raise ValueError(f"transitions[{u}] must cover the complete {{0, 1}}^{self.M} target support.")
             if tot <= 0.0 or not math.isfinite(tot) or abs(tot - 1.0) > 1e-6:
                 raise ValueError(f"Transition probabilities for {u} must sum to 1.0, got {tot}.")
-            frozen_trans[u] = tuple((v, seen_targets[v] / tot) for v in all_pats)
+            norm_u = tuple((v, seen_targets[v] / tot) for v in all_pats)
+            acc_u = 0.0
+            for tv, prob in norm_u:
+                if prob > 0.0:
+                    next_acc = acc_u + prob
+                    if (1.0 + prob) <= 1.0 or next_acc <= acc_u:
+                        raise ValueError(
+                            f"transitions[{u}][{tv}] has unsampleable positive float64 probability {prob!r}."
+                        )
+                    acc_u = next_acc
+            frozen_trans[u] = norm_u
 
         # Validate complete {0,1}^M support for cheap_pattern_probs!
         if isinstance(self.cheap_pattern_probs, (str, bytes)):
@@ -390,6 +400,16 @@ class ConditionalBitTransitionModel:
             raise ValueError(f"cheap_pattern_probs must cover the complete {{0, 1}}^{self.M} support.")
         if cp_tot <= 0.0 or not math.isfinite(cp_tot) or abs(cp_tot - 1.0) > 1e-6:
             raise ValueError(f"cheap_pattern_probs must sum to 1.0, got {cp_tot}.")
+        norm_cp = tuple((u, seen_cp[u] / cp_tot) for u in all_pats)
+        acc_cp = 0.0
+        for pat_u, prob in norm_cp:
+            if prob > 0.0:
+                next_acc = acc_cp + prob
+                if (1.0 + prob) <= 1.0 or next_acc <= acc_cp:
+                    raise ValueError(
+                        f"cheap_pattern_probs[{pat_u}] has unsampleable positive float64 probability {prob!r}."
+                    )
+                acc_cp = next_acc
 
         # Validate & deeply freeze dev_family_blocks (strictly intact 3-variant AppWorld families!)
         if isinstance(self.dev_family_blocks, (str, bytes)) or not isinstance(self.dev_family_blocks, (tuple, list)):
@@ -605,8 +625,8 @@ def fit_transition_model_from_dev(
             next_acc = acc_p + prob
             if prob <= 0.0 or (1.0 + prob) <= 1.0 or next_acc <= acc_p:
                 raise ValueError(
-                    f"prior_diag={prior_diag!r} produces an unsampleable/underflowed prior CDF bin "
-                    f"in float64 for M={M}."
+                    f"Factorized transition prior for u={u} produces an unsampleable/underflowed "
+                    f"CDF bin in float64 (prob={prob!r}) for M={M}."
                 )
             acc_p = next_acc
 

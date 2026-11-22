@@ -500,7 +500,7 @@ def test_s1_r9_mixture_binding_cross_arm_intervention_pairing_and_sub_ulp_ni():
     r_partial_only = dataclasses.replace(
         r_int0, cell_trace_digests_sha256={(0, 0): next(iter(r_int0.cell_trace_digests_sha256.values()))}
     )
-    with pytest.raises(ValueError, match="incomplete per-cell trace coverage"):
+    with pytest.raises(ValueError, match="cell_trace_digests_sha256 envelope|incomplete per-cell trace coverage"):
         evaluate_hypothesis_X_from_interventions(
             [r_partial_only, r_int1], [a_int0_difftok, a_int1], {"c0": Fr(1, 2), "c1": Fr(1, 2)},
             prespecified_manifest_sha256=x_int_plan_sha, n_bootstrap=100,
@@ -552,8 +552,44 @@ def test_s1_r9_mixture_binding_cross_arm_intervention_pairing_and_sub_ulp_ni():
     swapped_ct[unpurchased] = "0" * 64
     r_swapped_cell = dataclasses.replace(r_int0, purchased_cells=swapped_pcells, cell_trace_digests_sha256=swapped_ct)
     a_int0_ok = run_same_matrix_residency_intervention("c0", dev_t[:12], 4, [3, 0, 1, 2], "fixed_atomic_cell", be12, harness_roster_sha256=roster_sha)
-    with pytest.raises(ValueError, match="tampered or incomplete"):
+    with pytest.raises(ValueError, match="cell_trace_digests_sha256 envelope|tampered or incomplete"):
         evaluate_hypothesis_X_from_interventions(
             [r_swapped_cell, r_int1], [a_int0_ok, a_int1], {"c0": Fr(1, 2), "c1": Fr(1, 2)},
+            prespecified_manifest_sha256=x_int_plan_sha, n_bootstrap=100,
+        )
+
+    # 11. S1-R14 M8 regressions:
+    #     a) Contradictory float vs exact summary fields (costs 200/160, ratio 1.25 vs forged Fr(3,4)) rejected!
+    bf_fail = evaluate_policy_vs_best_fixed(
+        c6, {c: 200 for c in c6}, {"fixed_lazy_row": {c: 160 for c in c6}, "fixed_atomic_cell": {c: 160 for c in c6}, "fixed_full_no_proxy": {c: 180 for c in c6}},
+        w_even, cohort_family_ids=fams6, cohort_strata=strata6,
+        regime="B_deployment_normal", timing_provenance="measured_wall", n_bootstrap=200, seed=10,
+    )
+    with pytest.raises(ValueError, match="Contradictory BestFixedComparisonResult"):
+        dataclasses.replace(bf_fail, point_ratio_exact=Fr(3, 4), ci_low_exact=Fr(3, 4), ci_high_exact=Fr(3, 4))
+    bf_forged = dataclasses.replace(bf_fail)
+    object.__setattr__(bf_forged, "point_ratio_exact", Fr(3, 4))
+    object.__setattr__(bf_forged, "ci_low_exact", Fr(3, 4))
+    object.__setattr__(bf_forged, "ci_high_exact", Fr(3, 4))
+    d_forged_bf = evaluate_confirmatory_preregistered_decision(ConfirmatoryStudyBundle(
+        regime_b_best_fixed=bf_forged, regime_b_utility=ut_ok, hypothesis_H=hh_full, hypothesis_X=xx,
+        required_fixed_menu=frozenset(full_menu.keys()), dev_screen_manifest_sha256=SHA_DUMMY,
+        integrity_invariance_passed=True, dev_separation_and_proxy_passed=True,
+        committed_regime_b_margin=0.01,
+    ))
+    assert d_forged_bf.precedence_row == 1 and "internally_contradictory_best_fixed_result" in d_forged_bf.hold_reasons
+
+    #     b) Intervention receipt with observed_path_invariance_verified=False / non-empty failures rejected!
+    with pytest.raises(ValueError, match="Contradictory ResidencyInterventionResult"):
+        dataclasses.replace(r_int0, observed_path_invariance_verified=False, invariance_failures=("explicit trace mismatch",))
+
+    #     c) Two-sided identical edit of a shared-cell trace digest leaving aggregate hashes unchanged rejected!
+    shared_k = next(iter(set(r_int0.cell_trace_digests_sha256.keys()).intersection(a_int0_ok.cell_trace_digests_sha256.keys())))
+    fake_d = "f" * 64
+    r_2edit = dataclasses.replace(r_int0, cell_trace_digests_sha256={**r_int0.cell_trace_digests_sha256, shared_k: fake_d})
+    a_2edit = dataclasses.replace(a_int0_ok, cell_trace_digests_sha256={**a_int0_ok.cell_trace_digests_sha256, shared_k: fake_d})
+    with pytest.raises(ValueError, match="cell_trace_digests_sha256 envelope"):
+        evaluate_hypothesis_X_from_interventions(
+            [r_2edit, r_int1], [a_2edit, a_int1], {"c0": Fr(1, 2), "c1": Fr(1, 2)},
             prespecified_manifest_sha256=x_int_plan_sha, n_bootstrap=100,
         )

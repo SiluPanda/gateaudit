@@ -1076,6 +1076,23 @@ def verify_fork_equivalence(
                     mismatches.append(
                         f"{name}: non-forked branch carries nonzero replay counters ({ri}, {rc}, {rv})"
                     )
+                root_name = indep.roster_names[0]
+                root_tf = forked.traces[root_name]
+                if name == root_name:
+                    if tf.shared_worker_leader is not None:
+                        mismatches.append(f"{name}: root branch cannot delegate shared_worker_leader={tf.shared_worker_leader!r}")
+                else:
+                    # Non-root branch with fork_step=None is ONLY valid if it never diverged from root!
+                    if (
+                        tf.shared_worker_leader != root_name
+                        or tf.prompt_token_hashes != root_tf.prompt_token_hashes
+                        or tf.terminal_reason != root_tf.terminal_reason
+                        or tf.actions != root_tf.actions
+                    ):
+                        inconclusive.append(
+                            f"{name}: missing fork/replay provenance (fork_step=None) on branch that "
+                            f"diverged from or did not share root worker {root_name!r}"
+                        )
             else:
                 if type(tf.fork_step) is not int or tf.fork_step < 1:
                     mismatches.append(f"{name}: invalid fork_step={tf.fork_step!r}")
@@ -1112,6 +1129,16 @@ def verify_fork_equivalence(
 
             if ti.eval_result.tgc_pass != tf.eval_result.tgc_pass:
                 mismatches.append(f"{name}: tgc_pass {ti.eval_result.tgc_pass} != {tf.eval_result.tgc_pass}")
+            elif (
+                type(ti.eval_result.tgc_pass) is not int
+                or ti.eval_result.tgc_pass not in (0, 1)
+                or type(tf.eval_result.tgc_pass) is not int
+                or tf.eval_result.tgc_pass not in (0, 1)
+            ):
+                inconclusive.append(
+                    f"{name}: missing or non-binary tgc_pass verdict "
+                    f"(indep={ti.eval_result.tgc_pass!r}, forked={tf.eval_result.tgc_pass!r})"
+                )
             if ti.eval_result.collateral_intact != tf.eval_result.collateral_intact:
                 mismatches.append(f"{name}: collateral_intact {ti.eval_result.collateral_intact} != {tf.eval_result.collateral_intact}")
             if ti.eval_result.digest_kind != tf.eval_result.digest_kind or ti.eval_result.digest != tf.eval_result.digest:
@@ -1141,6 +1168,27 @@ def verify_fork_equivalence(
                 mismatches.append(f"{name}: structured step_statuses differ")
             if ti.prompt_token_hashes != tf.prompt_token_hashes:
                 mismatches.append(f"{name}: prompt_token_hashes differ")
+            # Require complete, valid 64-hex prompt & completion token digests matching every generation!
+            for side_lbl, tr_s in (("indep", ti), ("forked", tf)):
+                n_gen = len(tr_s.assistant_outputs)
+                if (
+                    len(tr_s.completion_token_counts) != n_gen
+                    or len(tr_s.completion_token_hashes) != n_gen
+                    or len(tr_s.prompt_token_hashes) != n_gen
+                    or any(type(c) is not int or c < 1 for c in tr_s.completion_token_counts)
+                ):
+                    inconclusive.append(
+                        f"{name} ({side_lbl}): incomplete token-evidence lengths "
+                        f"(outputs={n_gen}, counts={len(tr_s.completion_token_counts)}, "
+                        f"comp_hashes={len(tr_s.completion_token_hashes)}, prompt_hashes={len(tr_s.prompt_token_hashes)})"
+                    )
+                else:
+                    if any(type(h) is not str or not _sha256_pat.match(h) for h in tr_s.prompt_token_hashes):
+                        inconclusive.append(f"{name} ({side_lbl}): missing or malformed 64-hex prompt_token_hashes")
+                    if any(type(h) is not str or not _sha256_pat.match(h) for h in tr_s.completion_token_hashes):
+                        inconclusive.append(f"{name} ({side_lbl}): missing or malformed 64-hex completion_token_hashes")
+                if len(tr_s.actions) > n_gen or len(tr_s.actions) != len(tr_s.tool_outputs) or len(tr_s.actions) != len(tr_s.step_statuses):
+                    inconclusive.append(f"{name} ({side_lbl}): inconsistent action/tool/status trajectory lengths")
             if ti.terminal_reason != tf.terminal_reason:
                 mismatches.append(f"{name}: terminal_reason {ti.terminal_reason} != {tf.terminal_reason}")
             if _logical_compaction_signature(ti.compaction_events) != _logical_compaction_signature(tf.compaction_events):

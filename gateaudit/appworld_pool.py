@@ -356,6 +356,44 @@ def _canonicalize_code(
     ]
 
 
+def _canonicalize_builtins_mapping(
+    b_map: Any,
+    ref_ids: Dict[int, int],
+    active: Set[int],
+    root_namespace: Optional[Dict[str, Any]] = None,
+) -> Any:
+    """Canonicalize a builtins dict/object preserving key insertion order and custom entries."""
+    root_b = root_namespace.get("__builtins__") if root_namespace is not None else None
+    if root_b is not None and b_map is root_b:
+        return ["root_builtins"]
+    if b_map is builtins.__dict__ or b_map is builtins:
+        return ["std_builtins"]
+    if type(b_map) is dict:
+        bid = id(b_map)
+        if bid in active:
+            return ["builtins_cycle", ref_ids[bid]]
+        if bid in ref_ids:
+            return ["builtins_alias", ref_ids[bid]]
+        b_rid = len(ref_ids)
+        ref_ids[bid] = b_rid
+        active.add(bid)
+        b_items: List[Any] = []
+        for bk, bv in b_map.items():
+            if type(bk) is str and (
+                (isinstance(root_b, dict) and bk in root_b and bv is root_b[bk])
+                or (bk in builtins.__dict__ and bv is builtins.__dict__[bk])
+            ):
+                b_items.append([["str", bk], ["std_builtin_ref", bk]])
+            else:
+                b_items.append([
+                    _canonicalize_value(bk, ref_ids, active, root_namespace),
+                    _canonicalize_value(bv, ref_ids, active, root_namespace),
+                ])
+        active.remove(bid)
+        return ["custom_builtins_dict", b_rid, b_items]
+    return _canonicalize_value(b_map, ref_ids, active, root_namespace)
+
+
 def _canonicalize_value(
     val: Any,
     ref_ids: Dict[int, int],
@@ -487,6 +525,9 @@ def _canonicalize_value(
                         ])
                 active.remove(gid)
                 fn_globals = ["custom_globals", g_rid, g_items]
+        fn_builtins = _canonicalize_builtins_mapping(
+            getattr(val, "__builtins__", None), ref_ids, active, root_namespace
+        )
         out = [
             "function",
             rid,
@@ -499,6 +540,7 @@ def _canonicalize_value(
             _canonicalize_value(val.__annotations__, ref_ids, active, root_namespace),
             _canonicalize_value(val.__dict__, ref_ids, active, root_namespace),
             fn_globals,
+            fn_builtins,
             closure_vals,
             _canonicalize_code(val.__code__, ref_ids, active, root_namespace),
         ]
@@ -606,6 +648,7 @@ class LocalSQLiteWorld:
             }
             self._initial_builtins_dict: Dict[str, Any] = self.namespace["__builtins__"]
             self._initial_builtins_snapshot: Dict[str, Any] = dict(self._initial_builtins_dict)
+            self._initial_builtins_keys: List[str] = list(self._initial_builtins_dict.keys())
             self._initial_reserved: Dict[str, Any] = {
                 k: self.namespace[k]
                 for k in ("TASK_ID", "CLOCK", "api_set", "api_get", "api_touch_protected", "api_sleep")
@@ -691,18 +734,25 @@ class LocalSQLiteWorld:
                 builtins_delta = ["deleted"]
             elif self.namespace["__builtins__"] is self._initial_builtins_dict:
                 cur_b = self.namespace["__builtins__"]
-                if cur_b != self._initial_builtins_snapshot:
+                cur_b_keys = list(cur_b.keys())
+                # Detect BOTH value/membership changes AND dict insertion-order changes!
+                if cur_b != self._initial_builtins_snapshot or cur_b_keys != self._initial_builtins_keys:
                     del_b = sorted(k for k in self._initial_builtins_snapshot if k not in cur_b)
                     mod_b = [
                         [k, _canonicalize_value(cur_b[k], ref_ids, active, self.namespace)]
-                        for k in cur_b.keys()
+                        for k in cur_b_keys
                         if k not in self._initial_builtins_snapshot or cur_b[k] is not self._initial_builtins_snapshot[k]
                     ]
-                    builtins_delta = ["mutated", del_b, mod_b]
+                    builtins_delta = ["mutated", cur_b_keys, del_b, mod_b]
             else:
                 builtins_delta = [
                     "replaced",
-                    _canonicalize_value(self.namespace["__builtins__"], ref_ids, active, self.namespace),
+                    _canonicalize_builtins_mapping(
+                        self.namespace["__builtins__"],
+                        ref_ids,
+                        active,
+                        {"__builtins__": self._initial_builtins_snapshot},
+                    ),
                 ]
 
             # Preserve EXACT Python 3.7+ namespace insertion order (observable via list(globals())!)

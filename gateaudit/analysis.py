@@ -394,6 +394,17 @@ def _exact_bootstrap_weighted_mean_ci(
     return _quantile_sorted_exact(reps_s, q_lo), _quantile_sorted_exact(reps_s, q_hi)
 
 
+def _float_matches_exact(fval: Any, exact: Fr) -> bool:
+    """Verify a displayed float summary matches its exact rational counterpart without drift."""
+    if type(fval) is bool or not isinstance(fval, (int, float)) or not math.isfinite(float(fval)):
+        return False
+    try:
+        exp_f = _fr_to_float_checked(exact, "exact")
+    except (ValueError, OverflowError):
+        return False
+    return math.isclose(float(fval), exp_f, rel_tol=1e-9, abs_tol=1e-12)
+
+
 @dataclass(frozen=True)
 class BestFixedComparisonResult:
     """
@@ -436,15 +447,71 @@ class BestFixedComparisonResult:
             raise TypeError("BestFixedComparisonResult subclasses are not permitted.")
         if not isinstance(self.cohort_ids, tuple) or self.n_cohorts != len(self.cohort_ids) or self.n_cohorts < 2:
             raise ValueError("Contradictory BestFixedComparisonResult cohort count.")
-        if not (isinstance(self.ci_low_exact, Fr) and isinstance(self.point_ratio_exact, Fr) and isinstance(self.ci_high_exact, Fr)):
-            raise ValueError("BestFixedComparisonResult exact ratio/CI fields must be Fraction.")
+        if not (
+            isinstance(self.ci_low_exact, Fr)
+            and isinstance(self.point_ratio_exact, Fr)
+            and isinstance(self.ci_high_exact, Fr)
+            and isinstance(self.alpha_exact, Fr)
+        ):
+            raise ValueError("BestFixedComparisonResult exact ratio/CI/alpha fields must be Fraction.")
         if not (Fr(0) < self.ci_low_exact <= self.point_ratio_exact <= self.ci_high_exact):
             raise ValueError(
                 f"Contradictory BestFixedComparisonResult bounds: "
                 f"ci_low={self.ci_low_exact}, point={self.point_ratio_exact}, ci_high={self.ci_high_exact}."
             )
-        if self.best_fixed_arm not in self.fixed_arm_mixture_costs:
-            raise ValueError(f"best_fixed_arm={self.best_fixed_arm!r} missing from fixed_arm_mixture_costs.")
+        if not (Fr(0) < self.alpha_exact < Fr(1)) or not _float_matches_exact(self.alpha, self.alpha_exact):
+            raise ValueError("Contradictory BestFixedComparisonResult alpha.")
+        if not (
+            _float_matches_exact(self.point_ratio, self.point_ratio_exact)
+            and _float_matches_exact(self.ci_low, self.ci_low_exact)
+            and _float_matches_exact(self.ci_high, self.ci_high_exact)
+        ):
+            raise ValueError("Contradictory BestFixedComparisonResult float vs exact ratio/CI summaries.")
+        if (
+            self.best_fixed_arm not in self.fixed_arm_mixture_costs
+            or set(self.fixed_arm_mixture_costs.keys()) != set(self.per_arm_point_ratio.keys())
+            or set(self.fixed_arm_mixture_costs.keys()) != set(self.per_arm_simultaneous_ci.keys())
+        ):
+            raise ValueError("Contradictory BestFixedComparisonResult arm keys across summary maps.")
+        if (
+            type(self.prospective_mixture_cost) is bool
+            or type(self.best_fixed_mixture_cost) is bool
+            or not math.isfinite(float(self.prospective_mixture_cost))
+            or not math.isfinite(float(self.best_fixed_mixture_cost))
+            or float(self.prospective_mixture_cost) < 0.0
+            or float(self.best_fixed_mixture_cost) < 0.0
+        ):
+            raise ValueError("Invalid mixture costs in BestFixedComparisonResult.")
+        min_arm_c = min(float(v) for v in self.fixed_arm_mixture_costs.values())
+        if not math.isclose(float(self.best_fixed_mixture_cost), min_arm_c, rel_tol=1e-9, abs_tol=1e-12):
+            raise ValueError("best_fixed_mixture_cost disagrees with min(fixed_arm_mixture_costs).")
+        if not math.isclose(
+            float(self.fixed_arm_mixture_costs[self.best_fixed_arm]),
+            float(self.best_fixed_mixture_cost),
+            rel_tol=1e-9,
+            abs_tol=1e-12,
+        ):
+            raise ValueError("fixed_arm_mixture_costs[best_fixed_arm] disagrees with best_fixed_mixture_cost.")
+        # Reconcile normal-range mixture costs ratio against point_ratio_exact!
+        if min(float(self.prospective_mixture_cost), float(self.best_fixed_mixture_cost)) >= 1e-300:
+            mix_ratio = float(self.prospective_mixture_cost) / float(self.best_fixed_mixture_cost)
+            if math.isfinite(mix_ratio) and not math.isclose(mix_ratio, float(self.point_ratio_exact), rel_tol=1e-7, abs_tol=1e-12):
+                raise ValueError(
+                    f"Contradictory BestFixedComparisonResult: prospective/best_fixed mixture ratio "
+                    f"{mix_ratio} disagrees with point_ratio_exact={float(self.point_ratio_exact)}."
+                )
+        max_arm_r = max(float(v) for v in self.per_arm_point_ratio.values())
+        if not math.isclose(max_arm_r, float(self.point_ratio_exact), rel_tol=1e-7, abs_tol=1e-12):
+            raise ValueError("Contradictory BestFixedComparisonResult: max(per_arm_point_ratio) disagrees with point_ratio_exact.")
+        if not math.isclose(float(self.per_arm_point_ratio[self.best_fixed_arm]), float(self.point_ratio_exact), rel_tol=1e-7, abs_tol=1e-12):
+            raise ValueError("Contradictory BestFixedComparisonResult: per_arm_point_ratio[best_fixed_arm] disagrees with point_ratio_exact.")
+        max_arm_lo = max(float(lo) for lo, _ in self.per_arm_simultaneous_ci.values())
+        max_arm_hi = max(float(hi) for _, hi in self.per_arm_simultaneous_ci.values())
+        if (
+            not math.isclose(max_arm_lo, float(self.ci_low_exact), rel_tol=1e-7, abs_tol=1e-12)
+            or not math.isclose(max_arm_hi, float(self.ci_high_exact), rel_tol=1e-7, abs_tol=1e-12)
+        ):
+            raise ValueError("Contradictory BestFixedComparisonResult: per_arm_simultaneous_ci disagrees with [ci_low, ci_high].")
 
 
 def evaluate_policy_vs_best_fixed(
@@ -821,13 +888,36 @@ class UtilityNoninferiorityResult:
         if not isinstance(self.cohort_ids, tuple) or self.n_cohorts != len(self.cohort_ids) or self.n_cohorts < 2:
             raise ValueError("Contradictory UtilityNoninferiorityResult cohort count.")
         if not (
-            isinstance(self.ci_low_exact, Fr)
+            isinstance(self.point_delta_exact, Fr)
+            and isinstance(self.ci_low_exact, Fr)
             and isinstance(self.ci_high_exact, Fr)
             and isinstance(self.noninferiority_margin_exact, Fr)
+            and isinstance(self.alpha_exact, Fr)
         ):
             raise ValueError("UtilityNoninferiorityResult exact fields must be Fraction.")
-        if self.ci_low_exact > self.ci_high_exact or self.noninferiority_margin_exact <= 0:
-            raise ValueError("Contradictory UtilityNoninferiorityResult CI or margin.")
+        if self.ci_low_exact > self.ci_high_exact or self.noninferiority_margin_exact <= 0 or not (Fr(0) < self.alpha_exact < Fr(1)):
+            raise ValueError("Contradictory UtilityNoninferiorityResult CI, margin, or alpha.")
+        if not (
+            _float_matches_exact(self.point_delta, self.point_delta_exact)
+            and _float_matches_exact(self.ci_low, self.ci_low_exact)
+            and _float_matches_exact(self.ci_high, self.ci_high_exact)
+            and _float_matches_exact(self.noninferiority_margin, self.noninferiority_margin_exact)
+            and _float_matches_exact(self.alpha, self.alpha_exact)
+        ):
+            raise ValueError("Contradictory UtilityNoninferiorityResult float vs exact summary fields.")
+        if (
+            type(self.prospective_mean_utility) is bool
+            or type(self.reference_mean_utility) is bool
+            or not (0.0 <= float(self.prospective_mean_utility) <= 1.0)
+            or not (0.0 <= float(self.reference_mean_utility) <= 1.0)
+            or not math.isclose(
+                float(self.prospective_mean_utility) - float(self.reference_mean_utility),
+                float(self.point_delta_exact),
+                rel_tol=1e-7,
+                abs_tol=1e-9,
+            )
+        ):
+            raise ValueError("Contradictory UtilityNoninferiorityResult mean utilities vs point_delta.")
         if type(self.passed) is not bool or self.passed != (self.ci_low_exact >= -self.noninferiority_margin_exact):
             raise ValueError(
                 f"Contradictory UtilityNoninferiorityResult: passed={self.passed} disagrees with "
@@ -976,13 +1066,54 @@ class HypothesisHResult:
             raise TypeError("HypothesisHResult subclasses are not permitted.")
         if not isinstance(self.cohort_ids, tuple) or self.n_cohorts != len(self.cohort_ids) or self.n_cohorts < 2:
             raise ValueError("Contradictory HypothesisHResult cohort count.")
-        if not isinstance(self.regret_diff_ci_high_exact, Fr) or not isinstance(self.min_relative_reduction_exact, Fr):
+        if not (
+            isinstance(self.regret_diff_ci_high_exact, Fr)
+            and isinstance(self.min_relative_reduction_exact, Fr)
+            and isinstance(self.alpha_exact, Fr)
+        ):
             raise ValueError("HypothesisHResult exact fields must be Fraction.")
         if self.regret_diff_ci_low_exact is not None:
             if not isinstance(self.regret_diff_ci_low_exact, Fr) or self.regret_diff_ci_low_exact > self.regret_diff_ci_high_exact:
                 raise ValueError("Contradictory HypothesisHResult regret CI bounds.")
-        if self.relative_regret_reduction_exact is not None and not isinstance(self.relative_regret_reduction_exact, Fr):
-            raise ValueError("relative_regret_reduction_exact must be None or Fraction.")
+            if not _float_matches_exact(self.regret_diff_ci_low_ms, self.regret_diff_ci_low_exact):
+                raise ValueError("Contradictory HypothesisHResult float vs exact regret_diff_ci_low.")
+        if not (
+            _float_matches_exact(self.regret_diff_ci_high_ms, self.regret_diff_ci_high_exact)
+            and _float_matches_exact(self.min_relative_reduction, self.min_relative_reduction_exact)
+            and _float_matches_exact(self.alpha, self.alpha_exact)
+        ):
+            raise ValueError("Contradictory HypothesisHResult float vs exact summary fields.")
+        if (
+            type(self.prospective_regret_ms) is bool
+            or type(self.naive_cell_only_regret_ms) is bool
+            or type(self.regret_diff_ms) is bool
+            or not math.isfinite(float(self.prospective_regret_ms))
+            or not math.isfinite(float(self.naive_cell_only_regret_ms))
+            or not math.isfinite(float(self.regret_diff_ms))
+            or float(self.prospective_regret_ms) < 0.0
+            or float(self.naive_cell_only_regret_ms) < 0.0
+        ):
+            raise ValueError("Invalid regret fields in HypothesisHResult.")
+        reg_scale = max(abs(float(self.prospective_regret_ms)), abs(float(self.naive_cell_only_regret_ms)), 1.0)
+        if not math.isclose(
+            float(self.prospective_regret_ms) - float(self.naive_cell_only_regret_ms),
+            float(self.regret_diff_ms),
+            rel_tol=1e-7,
+            abs_tol=1e-7 * reg_scale,
+        ):
+            raise ValueError("Contradictory HypothesisHResult regret_diff_ms vs prospective - naive regrets.")
+        if self.relative_regret_reduction_exact is None:
+            if self.relative_regret_reduction is not None or float(self.naive_cell_only_regret_ms) > 1e-300:
+                raise ValueError("Contradictory HypothesisHResult None relative_regret_reduction_exact.")
+        else:
+            if not isinstance(self.relative_regret_reduction_exact, Fr):
+                raise ValueError("relative_regret_reduction_exact must be None or Fraction.")
+            if not _float_matches_exact(self.relative_regret_reduction, self.relative_regret_reduction_exact):
+                raise ValueError("Contradictory HypothesisHResult float vs exact relative_regret_reduction.")
+            if float(self.naive_cell_only_regret_ms) >= 1e-300:
+                exp_rel = (float(self.naive_cell_only_regret_ms) - float(self.prospective_regret_ms)) / float(self.naive_cell_only_regret_ms)
+                if math.isfinite(exp_rel) and not math.isclose(exp_rel, float(self.relative_regret_reduction_exact), rel_tol=1e-6, abs_tol=1e-9):
+                    raise ValueError("Contradictory HypothesisHResult regrets vs relative_regret_reduction_exact.")
         exp_holds = (
             self.relative_regret_reduction_exact is not None
             and self.relative_regret_reduction_exact >= self.min_relative_reduction_exact
@@ -1211,14 +1342,34 @@ class HypothesisXResult:
         if self.evidence_kind == "native_regime_a":
             if set(self.row_wins_cohort_ids).intersection(set(self.atom_wins_cohort_ids)):
                 raise ValueError("Contradictory native_regime_a HypothesisXResult: overlapping cohort IDs.")
+        if not (
+            isinstance(self.row_side_rel_saving_exact, Fr)
+            and isinstance(self.atom_side_rel_saving_exact, Fr)
+            and isinstance(self.min_relative_effect_exact, Fr)
+            and isinstance(self.alpha_exact, Fr)
+        ):
+            raise ValueError("HypothesisXResult exact fields must be Fraction.")
+        if not (
+            _float_matches_exact(self.row_side_rel_saving, self.row_side_rel_saving_exact)
+            and _float_matches_exact(self.atom_side_rel_saving, self.atom_side_rel_saving_exact)
+            and _float_matches_exact(self.min_relative_effect, self.min_relative_effect_exact)
+            and _float_matches_exact(self.alpha, self.alpha_exact)
+        ):
+            raise ValueError("Contradictory HypothesisXResult float vs exact summary fields.")
+        if float(self.row_side_ci_low) > float(self.row_side_ci_high) or float(self.atom_side_ci_low) > float(self.atom_side_ci_high):
+            raise ValueError("Contradictory HypothesisXResult float CI ordering.")
         if self.row_side_ci_low_exact is not None and self.atom_side_ci_low_exact is not None:
             if (
                 not isinstance(self.row_side_ci_low_exact, Fr)
                 or not isinstance(self.atom_side_ci_low_exact, Fr)
                 or (self.row_side_ci_high_exact is not None and self.row_side_ci_low_exact > self.row_side_ci_high_exact)
                 or (self.atom_side_ci_high_exact is not None and self.atom_side_ci_low_exact > self.atom_side_ci_high_exact)
+                or not _float_matches_exact(self.row_side_ci_low, self.row_side_ci_low_exact)
+                or not _float_matches_exact(self.atom_side_ci_low, self.atom_side_ci_low_exact)
+                or (self.row_side_ci_high_exact is not None and not _float_matches_exact(self.row_side_ci_high, self.row_side_ci_high_exact))
+                or (self.atom_side_ci_high_exact is not None and not _float_matches_exact(self.atom_side_ci_high, self.atom_side_ci_high_exact))
             ):
-                raise ValueError("Contradictory HypothesisXResult exact CI bounds.")
+                raise ValueError("Contradictory HypothesisXResult exact vs float CI bounds.")
             exp_cross = (
                 self.row_side_rel_saving_exact >= self.min_relative_effect_exact
                 and self.row_side_ci_low_exact > 0
@@ -1458,6 +1609,7 @@ def evaluate_hypothesis_X_from_interventions(
     from gateaudit.runner import (
         ResidencyInterventionResult,
         _hash_revealed_outcomes,
+        compute_intervention_trace_envelope_sha256,
         verify_record_route_commit,
     )
 
@@ -1468,14 +1620,38 @@ def evaluate_hypothesis_X_from_interventions(
     def _verify_one_intervention(iv: Any, expected_arm: str) -> Dict[Tuple[int, int], int]:
         if type(iv) is not ResidencyInterventionResult or iv.policy_arm != expected_arm:
             raise ValueError(f"Expected {expected_arm} ResidencyInterventionResult instance.")
-        if not iv.full_matrix_invariance_verified or not iv.invariance_verified or iv.oracle_matrix_commitment_sha256 is None:
-            raise ValueError(f"{expected_arm} intervention on {iv.cohort_id!r} failed full-matrix invariance or lacks oracle commitment.")
-        if iv.execution_trace_digest_sha256 is None or not isinstance(iv.cell_trace_digests_sha256, Mapping) or not iv.cell_trace_digests_sha256:
-            raise ValueError(f"{expected_arm} intervention on {iv.cohort_id!r} lacks verified per-cell trace digests.")
+        iv.__post_init__()
+        if (
+            not iv.observed_path_invariance_verified
+            or not iv.full_matrix_invariance_verified
+            or not iv.invariance_verified
+            or iv.invariance_scope != "full_oracle_matrix"
+            or len(iv.invariance_failures) > 0
+            or iv.oracle_matrix_commitment_sha256 is None
+            or iv.warm_to_cold_delta_ms is None
+        ):
+            raise ValueError(
+                f"{expected_arm} intervention on {iv.cohort_id!r} failed invariance, reported failures "
+                f"({iv.invariance_failures!r}), or lacks oracle commitment."
+            )
+        if (
+            iv.execution_trace_digest_sha256 is None
+            or iv.backend_trace_digest_sha256 is None
+            or not isinstance(iv.cell_trace_digests_sha256, Mapping)
+            or not iv.cell_trace_digests_sha256
+        ):
+            raise ValueError(f"{expected_arm} intervention on {iv.cohort_id!r} lacks verified trace envelope / per-cell trace digests.")
         w_r, c_r = iv.warm_record, iv.cold_record
         if not verify_record_route_commit(w_r) or not verify_record_route_commit(c_r):
             raise ValueError(f"{expected_arm} intervention on {iv.cohort_id!r} failed route-commit verification.")
-        # Validate every per-cell trace key/digest and enforce complete purchased-cell coverage!
+        if not math.isclose(
+            float(iv.warm_to_cold_delta_ms),
+            float(c_r.total_critical_path_ms) - float(w_r.total_critical_path_ms),
+            rel_tol=1e-7,
+            abs_tol=1e-6,
+        ):
+            raise ValueError(f"{expected_arm} intervention on {iv.cohort_id!r} warm_to_cold_delta_ms disagrees with warm/cold records.")
+        # Validate every per-cell trace key/digest and verify cryptographic Merkle-envelope binding!
         for ck, cv in iv.cell_trace_digests_sha256.items():
             if not (
                 isinstance(ck, tuple)
@@ -1488,6 +1664,16 @@ def evaluate_hypothesis_X_from_interventions(
                 raise ValueError(f"{expected_arm} intervention on {iv.cohort_id!r} has invalid cell trace key {ck!r}.")
             if type(cv) is not str or not _SHA256_RE.match(cv):
                 raise ValueError(f"{expected_arm} intervention on {iv.cohort_id!r} has invalid 64-hex trace digest for {ck!r}.")
+        expected_env = compute_intervention_trace_envelope_sha256(
+            backend_trace_digest_sha256=iv.backend_trace_digest_sha256,
+            cell_trace_digests_sha256=iv.cell_trace_digests_sha256,
+            outcome_digest_sha256=w_r.outcome_digest_sha256,
+        )
+        if iv.execution_trace_digest_sha256 != expected_env:
+            raise ValueError(
+                f"{expected_arm} intervention on {iv.cohort_id!r}: execution_trace_digest_sha256 does not match "
+                f"cell_trace_digests_sha256 envelope (per-cell trace digests tampered!)."
+            )
         # Cryptographically bind purchased_cells to outcome_digest_sha256 via ordered_batch_outcomes!
         obs_batches = getattr(iv, "ordered_batch_outcomes", ())
         if not isinstance(obs_batches, tuple) or not obs_batches:

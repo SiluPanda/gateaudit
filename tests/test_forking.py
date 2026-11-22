@@ -474,6 +474,29 @@ def test_s1_r9_roster_hash_step_status_replay_completion_tokens_and_late_branch_
             rep_bad = verify_fork_equivalence(ind_rep_ok, bad_frk)
             assert rep_bad.verdict == exp_verdict and rep_bad.equivalent is False
 
+        # S1-R14 M5 regressions:
+        #   h) Matching absent/malformed completion hashes, absent prompt hashes, matching tgc_pass=None,
+        #      OR stripped fork_step=None on a diverged branch MUST NEVER certify equivalent!
+        for mut_fn in (
+            lambda tr: dataclasses.replace(tr, completion_token_hashes=()),
+            lambda tr: dataclasses.replace(tr, completion_token_hashes=("not_a_sha",) * len(tr.completion_token_hashes)),
+            lambda tr: dataclasses.replace(tr, prompt_token_hashes=()),
+            lambda tr: dataclasses.replace(tr, eval_result=dataclasses.replace(tr.eval_result, tgc_pass=None)),
+        ):
+            ind_m = dataclasses.replace(ind_rep_ok, traces={**ind_rep_ok.traces, "C1": mut_fn(ind_rep_ok.traces["C1"])})
+            frk_m = dataclasses.replace(frk_rep_ok, traces={**frk_rep_ok.traces, "C1": mut_fn(frk_rep_ok.traces["C1"])})
+            rep_m = verify_fork_equivalence(ind_m, frk_m)
+            assert rep_m.verdict == "inconclusive" and rep_m.equivalent is False
+
+        c1_nofork = dataclasses.replace(
+            c1_tr, fork_step=None, fork_replay_issued=0, fork_replay_completed=0, fork_replay_verified=0,
+            shared_worker_leader=None,
+        )
+        rep_nofork = verify_fork_equivalence(
+            ind_rep_ok, dataclasses.replace(frk_rep_ok, traces={**frk_rep_ok.traces, "C1": c1_nofork})
+        )
+        assert rep_nofork.verdict == "inconclusive" and rep_nofork.equivalent is False
+
         #    c) Timed-out prefix replay MUST NOT copy unexecuted expected prefix outputs/statuses!
         class TimeoutFirstReplayWrapper:
             def __init__(self, inner):

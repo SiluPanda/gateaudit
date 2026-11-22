@@ -114,6 +114,25 @@ def test_m6_3_m6_4_m6_6_immutability_numerical_stability_and_wave_occupancy():
         fit_transition_model_from_dev([[0, 0]], [[1, 1]], prior_strength=1e-300)
     with pytest.raises(ValueError, match="unsampleable/underflowed"):
         fit_transition_model_from_dev([[0, 0]], [[1, 1]], cheap_prior_total_mass=1e-300)
+    # S1-R14 M6 regressions: direct ConditionalBitTransitionModel rejects unsampleable 1e-300 bins
+    # even when dominant mass is FIRST, AND 8-candidate prior rejection raises ValueError (never NameError)!
+    tiny_dist = (((0, 0), 1.0 - 3e-300), ((0, 1), 1e-300), ((1, 0), 1e-300), ((1, 1), 1e-300))
+    with pytest.raises(ValueError, match="unsampleable"):
+        ConditionalBitTransitionModel(
+            M=2, n_dev_tasks=2,
+            transitions={u: tiny_dist for u in tm.transitions},
+            cheap_pattern_probs=tm.cheap_pattern_probs,
+            dev_family_blocks=(), dev_fingerprint_sha256="a" * 64,
+        )
+    with pytest.raises(ValueError, match="unsampleable"):
+        ConditionalBitTransitionModel(
+            M=2, n_dev_tasks=2,
+            transitions=dict(tm.transitions),
+            cheap_pattern_probs=tiny_dist,
+            dev_family_blocks=(), dev_fingerprint_sha256="a" * 64,
+        )
+    with pytest.raises(ValueError, match="Factorized transition prior"):
+        fit_transition_model_from_dev([[0] * 8] * 500, [[0] * 8] * 500)
     tm_tiny = fit_transition_model_from_dev([[0, 0]], [[1, 1]], prior_strength=1e-12)
     assert all(p > 0.0 for _, p in tm_tiny.transitions[(0, 0)])
     assert abs(sum(p for _, p in tm_tiny.transitions[(1, 1)]) - 1.0) < 1e-12

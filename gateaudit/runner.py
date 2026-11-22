@@ -149,6 +149,43 @@ def _hash_revealed_outcomes(ordered_batches: Sequence[Tuple[Tuple[Tuple[int, int
     return hashlib.sha256(json.dumps(payload, separators=(",", ":")).encode("utf-8")).hexdigest()
 
 
+def _reconstruct_full_grid_digest(
+    ordered_batches: Sequence[Tuple[Tuple[Tuple[int, int], int], ...]], N: int, M: int
+) -> Optional[str]:
+    """If revealed batches cover ALL N*M cells, return exact full-matrix SHA-256; else None."""
+    cell_vals: Dict[Tuple[int, int], int] = {}
+    for batch in ordered_batches:
+        for (coord, val) in batch:
+            cell_vals[coord] = val
+    if len(cell_vals) != N * M:
+        return None
+    full_mat = tuple(tuple(cell_vals[(i, c)] for c in range(M)) for i in range(N))
+    return _hash_binary_matrix(full_mat)
+
+
+def compute_intervention_trace_envelope_sha256(
+    *,
+    backend_trace_digest_sha256: str,
+    cell_trace_digests_sha256: Mapping[Tuple[int, int], str],
+    outcome_digest_sha256: str,
+) -> str:
+    """
+    Cryptographic Merkle-envelope binding the backend run-level trace digest, the complete sorted
+    per-cell trace digest map, and the sealed outcome digest into `execution_trace_digest_sha256`
+    so editing any cell trace digest (even identically on both arms) without recomputing the
+    envelope is cryptographically detected!
+    """
+    cell_rows = [[i, c, cell_trace_digests_sha256[(i, c)]] for (i, c) in sorted(cell_trace_digests_sha256.keys())]
+    cell_root = hashlib.sha256(json.dumps(cell_rows, separators=(",", ":"), allow_nan=False).encode("utf-8")).hexdigest()
+    payload = {
+        "envelope_version": "gateaudit_intervention_trace_v1",
+        "backend_trace_digest_sha256": backend_trace_digest_sha256,
+        "cell_traces_root_sha256": cell_root,
+        "outcome_digest_sha256": outcome_digest_sha256,
+    }
+    return hashlib.sha256(json.dumps(payload, sort_keys=True, separators=(",", ":"), allow_nan=False).encode("utf-8")).hexdigest()
+
+
 PHASE2_MANIFEST_ALLOWED_KEYS: FrozenSet[str] = frozenset({
     "split",
     "phase1_dev_gate_passed",
@@ -612,10 +649,14 @@ class SealedCohortRecord:
                     f"oracle_correct={self.oracle_correct_vs_cohort_winner}."
                 )
         elif is_full_grid:
-            if not self.globally_determined or self.oracle_correct_vs_cohort_winner is False:
+            if (
+                self.paid_tasks != self.n_tasks
+                or not self.globally_determined
+                or self.oracle_correct_vs_cohort_winner is False
+            ):
                 raise ValueError(
                     "Contradictory full-grid SealedCohortRecord: all N*M cells purchased requires "
-                    "globally_determined=True and oracle_correct_vs_cohort_winner != False."
+                    "paid_tasks==n_tasks, globally_determined=True, and oracle_correct_vs_cohort_winner != False."
                 )
         if self.paid_cells == 0:
             if self.paid_tasks != 0 or self.paid_waves != 0 or self.max_executed_batch != 0 or self.early_certificate or self.used_completion:
@@ -625,6 +666,7 @@ class SealedCohortRecord:
                 self.paid_tasks < 1
                 or self.paid_tasks > self.n_tasks
                 or self.paid_tasks > self.paid_cells
+                or self.paid_tasks * self.n_candidates < self.paid_cells
                 or self.paid_cells > self.n_tasks * self.n_candidates
                 or self.paid_waves < 1
                 or self.paid_waves > self.paid_cells
@@ -1187,6 +1229,7 @@ def _run_sealed_cohort_policy_internal(
     n_stage0_inner_eval: int = 4,
     n_stage1_mc: int = 16,
     use_family_blocks: bool = True,
+    _check_oracle_commitment: bool = True,
 ) -> Tuple[SealedCohortRecord, Tuple[Tuple[Tuple[Tuple[int, int], int], ...], ...]]:
     # --- 0. STRICT PREFLIGHT VALIDATION BEFORE SPENDING ANY COMPUTE! ---
     if regime not in VALID_REGIMES:
@@ -1557,6 +1600,25 @@ def _run_sealed_cohort_policy_internal(
     # Outer monotonic policy wall clock ends STRICTLY BEFORE any optional reference evaluation!
     controller_wall_ms = (time.perf_counter() - t_policy_start) * 1000.0
 
+    # Reconcile ANY observed full grid (explicit full census OR lazy run buying all N*M cells)
+    # against an available independent oracle commitment!
+    if _check_oracle_commitment:
+        obs_full_sha: Optional[str] = None
+        if final_action in ("full_forked_no_proxy", "complete_full"):
+            obs_full_sha = outcome_digest
+        elif p_cells == N * M:
+            obs_full_sha = _reconstruct_full_grid_digest(ordered_batch_outcomes, N, M)
+        if obs_full_sha is not None:
+            indep_ora = backend.oracle_matrix_commitment_sha256(task_snap)
+            if indep_ora is not None:
+                if type(indep_ora) is not str or not _SHA256_RE.match(indep_ora):
+                    raise ValueError("oracle_matrix_commitment_sha256 must return None or a 64-hex SHA-256 digest.")
+                if indep_ora != obs_full_sha:
+                    raise ValueError(
+                        "Observed full-grid matrix contradicts backend.oracle_matrix_commitment_sha256; "
+                        "refusing to emit a contradictory full-census SealedCohortRecord."
+                    )
+
     # --- 4. OPTIONAL SEPARATE REFERENCE EVALUATION (SEPARATELY TIMED & VALIDATED) ---
     agg_tgc: Optional[float] = None
     exact_match: Optional[bool] = None
@@ -1733,6 +1795,33 @@ class ResidencyInterventionResult:
     warm_to_cold_delta_ms: Optional[float]  # None whenever invariance_verified is False!
     purchased_cells: Tuple[Tuple[int, int], ...] = ()
     ordered_batch_outcomes: Tuple[Tuple[Tuple[Tuple[int, int], int], ...], ...] = ()
+    backend_trace_digest_sha256: Optional[str] = None
+
+    def __post_init__(self) -> None:
+        if type(self) is not ResidencyInterventionResult:
+            raise TypeError("ResidencyInterventionResult subclasses are not permitted.")
+        if self.invariance_verified:
+            if (
+                not self.observed_path_invariance_verified
+                or len(self.invariance_failures) > 0
+                or self.warm_to_cold_delta_ms is None
+                or self.execution_trace_digest_sha256 is None
+            ):
+                raise ValueError(
+                    "Contradictory ResidencyInterventionResult: invariance_verified=True cannot coexist "
+                    "with observed_path_invariance_verified=False, non-empty invariance_failures, or missing delta/trace."
+                )
+        if self.full_matrix_invariance_verified:
+            if (
+                not self.observed_path_invariance_verified
+                or self.invariance_scope != "full_oracle_matrix"
+                or self.oracle_matrix_commitment_sha256 is None
+                or len(self.invariance_failures) > 0
+            ):
+                raise ValueError(
+                    "Contradictory ResidencyInterventionResult: full_matrix_invariance_verified=True "
+                    "requires observed_path_invariance_verified=True, full_oracle_matrix scope, oracle SHA, and zero failures."
+                )
 
 
 def run_same_matrix_residency_intervention(
@@ -1838,6 +1927,7 @@ def run_same_matrix_residency_intervention(
                 evaluate_reference=evaluate_reference,
                 blind_release_mode=blind_release_mode,
                 release_authorization=release_authorization,
+                _check_oracle_commitment=False,
             )
             records[state_name] = rec
             batch_outcomes[state_name] = b_out
@@ -1966,27 +2056,38 @@ def run_same_matrix_residency_intervention(
             common_cell_traces = dict(cell_traces["warm"])
             has_complete_cell_traces = True
 
-    # Contradictory full-oracle commitments ALWAYS fail invariance (even when require_full_matrix_commitment=False!)
+    # Contradictory full-oracle commitments ALWAYS fail invariance (even when require_full_matrix_commitment=False!),
+    # regardless of whether the full N*M grid came from fixed_full_no_proxy OR a lazy arm buying all N*M cells!
     is_full_census = policy_arm == "fixed_full_no_proxy"
+    obs_full_grid_sha: Dict[str, Optional[str]] = {}
+    for st in ("warm", "cold"):
+        if is_full_census:
+            obs_full_grid_sha[st] = records[st].outcome_digest_sha256
+        elif len(purchased_cells_by_state[st]) == len(task_snap) * M:
+            obs_full_grid_sha[st] = _reconstruct_full_grid_digest(batch_outcomes[st], len(task_snap), M)
+        else:
+            obs_full_grid_sha[st] = None
+    both_observed_full_grid = (obs_full_grid_sha["warm"] is not None) and (obs_full_grid_sha["cold"] is not None)
+
     has_oracle_commits = (oracle_commits["warm"] is not None) and (oracle_commits["cold"] is not None)
     oracle_contradiction = has_oracle_commits and (oracle_commits["warm"] != oracle_commits["cold"])
     if oracle_contradiction:
         obs_failures.append(
             "independent full-oracle matrix commitment mismatch across residency states (contradictory underlying matrix)"
         )
-    if is_full_census:
-        if (oracle_commits["warm"] is not None and oracle_commits["warm"] != w_rec.outcome_digest_sha256) or (
-            oracle_commits["cold"] is not None and oracle_commits["cold"] != c_rec.outcome_digest_sha256
-        ):
-            oracle_contradiction = True
-            obs_failures.append(
-                "full-census outcome_digest_sha256 contradicts independent oracle_matrix_commitment_sha256"
-            )
+    if (
+        (obs_full_grid_sha["warm"] is not None and oracle_commits["warm"] is not None and oracle_commits["warm"] != obs_full_grid_sha["warm"])
+        or (obs_full_grid_sha["cold"] is not None and oracle_commits["cold"] is not None and oracle_commits["cold"] != obs_full_grid_sha["cold"])
+    ):
+        oracle_contradiction = True
+        obs_failures.append(
+            "full-census outcome_digest_sha256 contradicts independent oracle_matrix_commitment_sha256"
+        )
 
     obs_ok = len(obs_failures) == 0
     all_failures = list(obs_failures)
 
-    # Full-matrix commitment check (full census covers all cells; lazy audits require independent oracle digest!)
+    # Full-matrix commitment check (explicit or observed full grid covers all cells; partial lazy requires oracle digest!)
     common_oracle_sha: Optional[str] = None
     if not (has_trace_digests and has_complete_cell_traces):
         scope = "score_only_unverified_trace"
@@ -1994,11 +2095,15 @@ def run_same_matrix_residency_intervention(
     elif oracle_contradiction:
         scope = "full_oracle_matrix"
         full_ok = False
-    elif is_full_census or has_oracle_commits:
+    elif is_full_census or both_observed_full_grid or has_oracle_commits:
         scope = "full_oracle_matrix"
         full_ok = obs_ok
         if full_ok:
-            common_oracle_sha = oracle_commits["warm"] if has_oracle_commits else w_rec.outcome_digest_sha256
+            common_oracle_sha = (
+                oracle_commits["warm"]
+                if has_oracle_commits
+                else (obs_full_grid_sha["warm"] if both_observed_full_grid else w_rec.outcome_digest_sha256)
+            )
     else:
         scope = "observed_path_only"
         full_ok = False
@@ -2007,6 +2112,13 @@ def run_same_matrix_residency_intervention(
 
     inv_ok = (full_ok if require_full_matrix_commitment else obs_ok) and has_trace_digests and has_complete_cell_traces and (not oracle_contradiction)
     delta_ms = (c_rec.total_critical_path_ms - w_rec.total_critical_path_ms) if inv_ok else None
+    envelope_trace_sha: Optional[str] = None
+    if obs_ok and common_trace_sha is not None and has_complete_cell_traces:
+        envelope_trace_sha = compute_intervention_trace_envelope_sha256(
+            backend_trace_digest_sha256=common_trace_sha,
+            cell_trace_digests_sha256=common_cell_traces,
+            outcome_digest_sha256=w_rec.outcome_digest_sha256,
+        )
 
     return ResidencyInterventionResult(
         cohort_id=clean_cohort_id,
@@ -2019,7 +2131,7 @@ def run_same_matrix_residency_intervention(
         cold_record=c_rec,
         invariance_scope=scope,
         oracle_matrix_commitment_sha256=common_oracle_sha,
-        execution_trace_digest_sha256=common_trace_sha if obs_ok else None,
+        execution_trace_digest_sha256=envelope_trace_sha,
         cell_trace_digests_sha256=MappingProxyType(common_cell_traces if obs_ok else {}),
         observed_path_invariance_verified=obs_ok,
         full_matrix_invariance_verified=full_ok,
@@ -2028,6 +2140,7 @@ def run_same_matrix_residency_intervention(
         warm_to_cold_delta_ms=delta_ms,
         purchased_cells=tuple(sorted(purchased_cells_by_state["warm"])) if purchased_cells_by_state["warm"] == purchased_cells_by_state["cold"] else (),
         ordered_batch_outcomes=(batch_outcomes["warm"] if batch_outcomes["warm"] == batch_outcomes["cold"] else ()),
+        backend_trace_digest_sha256=common_trace_sha if obs_ok else None,
     )
 
 

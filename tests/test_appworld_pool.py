@@ -367,6 +367,17 @@ def test_m3_3_m3_4_m3_7_parallel_isolation_timeout_error_accounting_and_transcri
         do2, ko2 = _run_dig("b = 2\na = 1", "ord2")
         assert ko1 == ko2 == LOCAL_STATE_DIGEST_VERSION and do1 != do2
 
+        # S1-R14 M3 digest regressions:
+        #   a) Different live function-captured __builtins__ (Python 3.10+) distinguish digests!
+        fb1, kfb1 = _run_dig("def t(): return X\nf = t.__class__(t.__code__, {'__builtins__': {'X': 17}})\ndel t", "fb1")
+        fb2, kfb2 = _run_dig("def t(): return X\nf = t.__class__(t.__code__, {'__builtins__': {'X': 19}})\ndel t", "fb2")
+        assert kfb1 == kfb2 == LOCAL_STATE_DIGEST_VERSION and fb1 != fb2
+
+        #   b) Reordered initial __builtins__ keys (e.g. moving 'range' to end) distinguish digests!
+        bo1, kbo1 = _run_dig("x = 1", "bo1")
+        bo2, kbo2 = _run_dig("r = __builtins__['range']; del __builtins__['range']; __builtins__['range'] = r; del r; x = 1", "bo2")
+        assert kbo1 == kbo2 == LOCAL_STATE_DIGEST_VERSION and bo1 != bo2
+
     # S1-R13 M3 timeout regressions:
     #   a) Blocking on_callback_timeout MUST NOT delay timeout return past deadline!
     blk_cancel = threading.Event()

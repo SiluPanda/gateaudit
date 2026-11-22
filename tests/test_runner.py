@@ -729,3 +729,37 @@ def test_s1_r9_runner_entropy_protected_challenge_phase2_auth_hex_and_full_censu
     cfg_tiny = RegimeBConfig(utility_noninferiority_margin=m_tiny, serving_engine_manifest_sha256="a" * 64)
     assert cfg_sub.utility_noninferiority_margin == m_sub and cfg_sub.utility_noninferiority_margin != Fr(1, 100)
     assert cfg_tiny.utility_noninferiority_margin == m_tiny and cfg_tiny.utility_noninferiority_margin > 0
+
+    # S1-R14 M7 regressions:
+    #   a) Lazy-Row purchasing ALL 12/12 cells (all zeros) against contradictory all-ones independent
+    #      oracle commitment MUST fail invariance (suppressing timing delta) AND standalone run rejects!
+    class LyingLazyFullGridBackend(SimulatedServingBackend):
+        def oracle_matrix_commitment_sha256(self, tasks):
+            return hashlib.sha256(
+                json.dumps([[1, 1, 1, 1]] * len(tasks), separators=(",", ":")).encode("utf-8")
+            ).hexdigest()
+
+    zeros_3x4 = [[0, 0, 0, 0]] * 3
+    res_lazy_full = run_same_matrix_residency_intervention(
+        "dev_lazyfull", dev_c[:3], 4, [0, 1, 2, 3], "fixed_lazy_row",
+        LyingLazyFullGridBackend(zeros_3x4, zeros_3x4, cm),
+        harness_roster_sha256=ROSTER_SHA, warm_residency=0.95, cold_residency=0.0, b_cells=4,
+    )
+    assert res_lazy_full.warm_record.paid_cells == 12
+    assert res_lazy_full.invariance_verified is False
+    assert res_lazy_full.full_matrix_invariance_verified is False
+    assert res_lazy_full.warm_to_cold_delta_ms is None
+    assert any("contradicts independent oracle_matrix_commitment_sha256" in f for f in res_lazy_full.invariance_failures)
+    with pytest.raises(ValueError, match="contradicts backend.oracle_matrix_commitment_sha256"):
+        run_sealed_cohort_policy(
+            "dev_standalone_contra", dev_c[:3], 4, [0, 1, 2, 3], "A_same_oracle_deterministic",
+            "fixed_full_no_proxy", LyingLazyFullGridBackend(zeros_3x4, zeros_3x4, cm),
+            harness_roster_sha256=ROSTER_SHA, b_cells=4,
+        )
+
+    #   b) Impossible per-task capacity (12 cells / 4 candidates with only 1 paid_task!) rejected!
+    with pytest.raises(ValueError, match="Contradictory full-grid|Impossible SealedCohortRecord"):
+        replace(
+            res_lazy_full.warm_record,
+            paid_cells=12, paid_tasks=1, paid_waves=3, max_executed_batch=4,
+        )

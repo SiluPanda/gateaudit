@@ -242,6 +242,37 @@ def test_s1_r9_c3_rendered_summarizer_cap_and_pinned_hf_revision():
     with pytest.raises(RuntimeError, match="mutated"):
         mid_adapter.render_and_tokenize([("user", "hi")], enable_thinking=False)
 
+    # 3d. S1-R14 M4 nit regression: exception while encoding returned summary MUST clear active timer
+    #     so summarizer_usage_snapshot() reports outstanding==0, failed==1, and frozen wall_ms!
+    class _FailEncodeTokenizer(MockTestTokenizer):
+        def __init__(self):
+            super().__init__()
+            self.fail_on_summary = False
+
+        def encode_text(self, text: str):
+            if self.fail_on_summary and text == "BOOM_SUMMARY":
+                raise RuntimeError("tokenizer encode boom")
+            return super().encode_text(text)
+
+    tok_fe = _FailEncodeTokenizer()
+
+    def boom_summ(system, task_inst, turns):
+        _, r_ids = tok_fe.render_and_tokenize(format_summarizer_messages(system, task_inst, turns), enable_thinking=False)
+        tok_fe.fail_on_summary = True
+        return SummarizerOutput("BOOM_SUMMARY", len(r_ids), 12, 5.0, is_mock=True)
+
+    b_fe = HarnessContextBuilder(c3_tight, "t1", "Short task.", tok_fe, summarizer=boom_summ)
+    b_fe.build_next_prompt(); b_fe.record_turn(1, "act_1", "x" * 100)
+    b_fe.build_next_prompt(); b_fe.record_turn(2, "act_2", "x" * 100)
+    with pytest.raises(RuntimeError, match="tokenizer encode boom"):
+        b_fe.build_next_prompt()
+    snap_fe1 = b_fe.summarizer_usage_snapshot()
+    assert snap_fe1["outstanding"] == 0 and snap_fe1["failed"] == 1 and snap_fe1["has_unknown_usage"] is True
+    import time
+    time.sleep(0.02)
+    snap_fe2 = b_fe.summarizer_usage_snapshot()
+    assert snap_fe2["wall_ms"] == snap_fe1["wall_ms"]
+
     # 4. HuggingFaceChatTokenizerAdapter rejects unpinned "main", empty chat_template, AND post-init template mutation!
     class _DummyHF:
         chat_template = "{% for m in messages %}{{ m.content }}{% endfor %}"
