@@ -1577,3 +1577,36 @@ def test_s1_r9_roster_hash_step_status_replay_completion_tokens_and_late_branch_
         )
         rep35_ep = verify_fork_equivalence(ind32, frk35_empty_prompt, expected_roster=ro_r32)
         assert rep35_ep.verdict == "inconclusive" and rep35_ep.mismatches == ()
+
+        # S1-R36 M5 closure regression: empty-string / absent terminal_prompt_token_hash or C3 compaction
+        # completion_token_hash on ONE side MUST return verdict='inconclusive' with empty mismatches (NOT 'mismatch')!
+        ev36 = frk32.traces["C3"].compaction_events[0]
+        frk36_empty_sum = dataclasses.replace(
+            frk32,
+            traces={
+                **frk32.traces,
+                "C3": dataclasses.replace(
+                    frk32.traces["C3"],
+                    compaction_events=(dataclasses.replace(ev36, completion_token_hash=""),)
+                    + frk32.traces["C3"].compaction_events[1:],
+                ),
+            },
+        )
+        rep36_es = verify_fork_equivalence(ind32, frk36_empty_sum, expected_roster=ro_r32)
+        assert rep36_es.verdict == "inconclusive" and rep36_es.mismatches == ()
+        ind36_ov = dataclasses.replace(
+            ind32,
+            traces={
+                **ind32.traces,
+                "C0": dataclasses.replace(ind32.traces["C0"], terminal_prompt_token_hash="a" * 64),
+            },
+        )
+        frk36_ov_miss = dataclasses.replace(
+            frk32,
+            traces={
+                **frk32.traces,
+                "C0": dataclasses.replace(frk32.traces["C0"], terminal_prompt_token_hash=None),
+            },
+        )
+        rep36_tm = verify_fork_equivalence(ind36_ov, frk36_ov_miss, expected_roster=ro_r32)
+        assert rep36_tm.verdict == "inconclusive" and rep36_tm.mismatches == ()

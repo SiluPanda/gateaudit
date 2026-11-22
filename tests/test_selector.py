@@ -418,3 +418,8 @@ def test_s1_r9_exact_fraction_validation_and_pricing():
     # 10. S1-R25 M6 nit regression: non-str / mutable model_version rejected on direct ConditionalBitTransitionModel!
     with pytest.raises(ValueError, match="model_version"):
         replace(tm_2f, model_version=["mutable"])
+    # 11. S1-R36 M6 nit regression: predict_full_forked_wall_exact rejects surplus per_task_cold_setup_ms / residency!
+    with pytest.raises(ValueError, match="must equal N"):
+        cm.predict_full_forked_wall_exact(1, 2, 2, 0.5, per_task_cold_setup_ms=(10.0, 20.0))
+    with pytest.raises(ValueError, match="must equal N"):
+        cm.predict_full_forked_wall_exact(1, 2, 2, 0.5, per_task_residency=(0.5, 0.5))

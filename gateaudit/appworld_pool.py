@@ -605,6 +605,15 @@ def _deep_process_globals_digest(
                 h.update(repr(obj).encode("utf-8", "surrogatepass"))
                 if t is not itertools.count:
                     _push_instance_state(obj, t, stack)
+            elif isinstance(obj, range):
+                h.update(b"RG")
+                stack.append((obj.start, obj.stop, obj.step))
+            elif isinstance(obj, slice):
+                h.update(b"SL")
+                stack.append((obj.start, obj.stop, obj.step))
+            elif isinstance(obj, complex):
+                h.update(b"CX")
+                stack.append((obj.real, obj.imag))
             elif isinstance(obj, types.GeneratorType):
                 h.update(b"GN")
                 h.update(b"1" if obj.gi_running else b"0")
@@ -699,7 +708,20 @@ def _snapshot_stdio_and_sqlite_process_state() -> Tuple[Any, ...]:
         hard_hl = int(mem_c.execute("PRAGMA hard_heap_limit").fetchone()[0])
     finally:
         mem_c.close()
-    return stdio_snap, soft_hl, hard_hl
+    hooks_snap = (
+        id(sys.gettrace()),
+        id(sys.getprofile()),
+        id(threading.gettrace()),
+        id(threading.getprofile()),
+        gc.isenabled(),
+        gc.get_threshold(),
+        id(sys.excepthook),
+        id(sys.unraisablehook),
+        id(sys.displayhook),
+        id(warnings.showwarning),
+        id(warnings.formatwarning),
+    )
+    return stdio_snap, soft_hl, hard_hl, hooks_snap
 
 
 def _capture_process_globals_baseline(
@@ -1572,6 +1594,11 @@ _SQLITE_LIMIT_CATEGORIES: Tuple[int, ...] = tuple(
     for _nm in sorted(dir(sqlite3))
     if _nm.startswith("SQLITE_LIMIT_") and isinstance(getattr(sqlite3, _nm), int)
 )
+_SQLITE_DBCONFIG_OPS: Tuple[int, ...] = tuple(
+    getattr(sqlite3, _nm)
+    for _nm in sorted(dir(sqlite3))
+    if _nm.startswith("SQLITE_DBCONFIG_") and isinstance(getattr(sqlite3, _nm), int)
+)
 
 
 class _TrackedSQLiteConnection(sqlite3.Connection):
@@ -1820,32 +1847,58 @@ class LocalSQLiteWorld:
                 # Fail closed if no PEP 669 tool slot is available to monitor C-level higher-order dispatch!
                 self._sqlite_hook_registered = True
             else:
+                def _inspect_callable(c_obj: Any, target_arg: Any = None, depth: int = 0) -> None:
+                    if depth > 4:
+                        return
+                    cid = id(c_obj)
+                    if cid in _UNBOUND_SET_MUTATOR_IDS:
+                        self._process_set_mutated = True
+                    elif cid in _UNBOUND_SQLITE_HOOK_IDS:
+                        self._sqlite_hook_registered = True
+                    elif isinstance(c_obj, (types.BuiltinMethodType, types.MethodType)):
+                        slf_c = c_obj.__self__
+                        nm_c = c_obj.__name__
+                        if id(slf_c) in set_ids and nm_c in _SET_MUTATING_METHOD_NAMES:
+                            self._process_set_mutated = True
+                        elif isinstance(slf_c, sqlite3.Connection) and nm_c in _SQLITE_HOOK_METHOD_NAMES:
+                            self._sqlite_hook_registered = True
+                    elif isinstance(c_obj, (operator.methodcaller, operator.attrgetter)):
+                        if target_arg is not None:
+                            if id(target_arg) in set_ids:
+                                self._process_set_mutated = True
+                            elif isinstance(target_arg, sqlite3.Connection):
+                                self._sqlite_hook_registered = True
+                        try:
+                            red_m = c_obj.__reduce__()
+                            if isinstance(red_m, tuple) and len(red_m) >= 2 and isinstance(red_m[1], tuple):
+                                for attr_nm in red_m[1]:
+                                    if type(attr_nm) is str:
+                                        if attr_nm in _SET_MUTATING_METHOD_NAMES:
+                                            self._process_set_mutated = True
+                                        elif attr_nm in _SQLITE_HOOK_METHOD_NAMES:
+                                            self._sqlite_hook_registered = True
+                        except Exception:
+                            self._process_set_mutated = True
+                            self._sqlite_hook_registered = True
+                    elif isinstance(c_obj, functools.partial):
+                        if target_arg is not None:
+                            if id(target_arg) in set_ids:
+                                self._process_set_mutated = True
+                            elif isinstance(target_arg, sqlite3.Connection):
+                                self._sqlite_hook_registered = True
+                        _inspect_callable(c_obj.func, target_arg, depth + 1)
+                        for p_arg in c_obj.args:
+                            if id(p_arg) in set_ids:
+                                self._process_set_mutated = True
+                            elif isinstance(p_arg, sqlite3.Connection):
+                                self._sqlite_hook_registered = True
+                            elif isinstance(p_arg, (types.BuiltinMethodType, types.MethodType, operator.methodcaller, operator.attrgetter, functools.partial)):
+                                _inspect_callable(p_arg, None, depth + 1)
+
                 def _mon_call(_code: Any, _off: int, func: Any, arg0: Any) -> None:
-                    fid = id(func)
-                    if fid in _UNBOUND_SET_MUTATOR_IDS:
-                        self._process_set_mutated = True
-                    elif fid in _UNBOUND_SQLITE_HOOK_IDS:
-                        self._sqlite_hook_registered = True
-                    elif isinstance(func, (types.BuiltinMethodType, types.MethodType)):
-                        slf_f = func.__self__
-                        nm_f = func.__name__
-                        if id(slf_f) in set_ids and nm_f in _SET_MUTATING_METHOD_NAMES:
-                            self._process_set_mutated = True
-                        elif isinstance(slf_f, sqlite3.Connection) and nm_f in _SQLITE_HOOK_METHOD_NAMES:
-                            self._sqlite_hook_registered = True
-                    aid = id(arg0)
-                    if aid in _UNBOUND_SQLITE_HOOK_IDS:
-                        self._sqlite_hook_registered = True
-                    elif aid in _UNBOUND_SET_MUTATOR_IDS:
-                        self._process_set_mutated = True
-                    elif isinstance(arg0, (types.BuiltinMethodType, types.MethodType)):
-                        slf_a = arg0.__self__
-                        nm_a = arg0.__name__
-                        if id(slf_a) in set_ids and nm_a in _SET_MUTATING_METHOD_NAMES:
-                            self._process_set_mutated = True
-                        elif isinstance(slf_a, sqlite3.Connection) and nm_a in _SQLITE_HOOK_METHOD_NAMES:
-                            self._sqlite_hook_registered = True
-                    elif (func is operator.methodcaller or func is operator.attrgetter) and type(arg0) is str:
+                    _inspect_callable(func, arg0, 0)
+                    _inspect_callable(arg0, None, 0)
+                    if (func is operator.methodcaller or func is operator.attrgetter) and type(arg0) is str:
                         if arg0 in _SQLITE_HOOK_METHOD_NAMES:
                             self._sqlite_hook_registered = True
                         elif arg0 in _SET_MUTATING_METHOD_NAMES:
@@ -2021,8 +2074,10 @@ class LocalSQLiteWorld:
                     for _pr in _ALL_READABLE_SQLITE_PRAGMAS
                 ],
                 self._canon_sql_val(self.conn.isolation_level),
+                self._canon_sql_val(getattr(self.conn, "autocommit", None)),
                 int(self.conn.execute("SELECT ('a' LIKE 'A')").fetchone()[0]),
                 [int(self.conn.getlimit(cat)) for cat in _SQLITE_LIMIT_CATEGORIES],
+                [bool(self.conn.getconfig(op)) for op in _SQLITE_DBCONFIG_OPS] if hasattr(self.conn, "getconfig") else [],
                 self._canon_sql_val(conn_total_changes),
                 self._canon_sql_val(last_rowid),
                 self._canon_sql_val(last_changes),
@@ -2965,6 +3020,18 @@ class IsolatedAppWorldPool:
             self._closed = True
             active_closers = list(self._active_gate_closers)
             active_cbs = list(self._active_cb_threads.values())
+            # Atomically publish already-started active callback threads into BOTH local and
+            # process-wide registries BEFORE releasing self._lock so no replacement pool can
+            # ever observe 0 outstanding callbacks while an active callback is still running!
+            now_close = self._clock()
+            with _PROCESS_CB_LOCK:
+                for cb_t, exp_nm, tid, _cb_hook in active_cbs:
+                    if cb_t.is_alive():
+                        cb_entry = (cb_t, exp_nm, tid, now_close)
+                        if not any(e[0] is cb_t for e in _PROCESS_OUTSTANDING_CALLBACKS):
+                            _PROCESS_OUTSTANDING_CALLBACKS.append(cb_entry)
+                        if not any(e[0] is cb_t for e in self._outstanding_callbacks):
+                            self._outstanding_callbacks.append(cb_entry)
         # Synchronously close every active interactive dispatch gate BEFORE tearing down workers
         # so paused callbacks cannot enter LLM or summarizer backends after pool.close()!
         for closer in active_closers:
@@ -2972,18 +3039,9 @@ class IsolatedAppWorldPool:
                 closer()
             except Exception:
                 pass
-        # Register any already-dispatched in-flight callback threads atomically into BOTH local
-        # and process-wide outstanding registries AND invoke bounded cancellation hooks so a
-        # subsequent pool can NEVER overlap with a still-running callback from this closed pool!
+        # Invoke bounded cancellation hooks for any still-running callbacks registered above!
         for cb_t, exp_nm, tid, cb_hook in active_cbs:
             if cb_t.is_alive():
-                cb_entry = (cb_t, exp_nm, tid, self._clock())
-                with self._lock:
-                    with _PROCESS_CB_LOCK:
-                        if not any(e[0] is cb_t for e in _PROCESS_OUTSTANDING_CALLBACKS):
-                            _PROCESS_OUTSTANDING_CALLBACKS.append(cb_entry)
-                        if not any(e[0] is cb_t for e in self._outstanding_callbacks):
-                            self._outstanding_callbacks.append(cb_entry)
                 if cb_hook is not None:
                     def _run_close_cancel(hook: Callable[[], None] = cb_hook) -> None:
                         try:
@@ -3191,6 +3249,7 @@ class IsolatedAppWorldPool:
                     rid = self._alloc_req_id()
                     gen = slot.generation
                     t_sent = self._clock()
+                    t_sent_perf = time.perf_counter()
                     try:
                         self._send_if_no_outstanding_callbacks(slot, {
                             "cmd": "run_episode",
@@ -3218,7 +3277,7 @@ class IsolatedAppWorldPool:
                             worker_pid=bad_pid,
                         )
                     else:
-                        in_flight[slot_idx] = (next_ep, rid, gen, tid, exp, t_sent, t_sent + timeout_s)
+                        in_flight[slot_idx] = (next_ep, rid, gen, tid, exp, t_sent, t_sent + timeout_s, t_sent_perf)
                     next_ep += 1
 
                 if not in_flight:
@@ -3231,7 +3290,7 @@ class IsolatedAppWorldPool:
                 needs_respawn: List[Tuple[int, int, str, str, float, str, bool, str]] = []
 
                 for slot_idx in list(in_flight.keys()):
-                    ep_idx, rid, gen, tid, exp, t_sent, deadline = in_flight[slot_idx]
+                    ep_idx, rid, gen, tid, exp, t_sent, deadline, t_sent_perf = in_flight[slot_idx]
                     slot = self._slots[slot_idx]
                     try:
                         msg = slot.resp_q.get_nowait()
@@ -3257,10 +3316,16 @@ class IsolatedAppWorldPool:
 
                     t_recv = self._clock()
                     worker_fin = msg.get("worker_finished_ts") if isinstance(msg, dict) else None
-                    # Judge deadline using worker completion timestamp if strictly earlier than collection
-                    # (so controller GC/respawn lag doesn't falsely expire an already-finished reply),
-                    # while still rejecting replies truly completed past deadline!
-                    eff_finish = min(t_recv, float(worker_fin)) if isinstance(worker_fin, (int, float)) else t_recv
+                    # Convert worker completion into the controller's clock domain via elapsed perf_counter
+                    # duration (never comparing raw perf_counter timestamps against an offset custom clock!).
+                    if isinstance(worker_fin, (int, float)):
+                        if self._clock is time.perf_counter:
+                            eff_finish = min(t_recv, float(worker_fin))
+                        else:
+                            worker_elapsed = max(0.0, float(worker_fin) - t_sent_perf)
+                            eff_finish = min(t_recv, t_sent + worker_elapsed)
+                    else:
+                        eff_finish = t_recv
                     if eff_finish > deadline:
                         needs_respawn.append((
                             slot_idx, ep_idx, tid, exp, t_sent, "timeout", True,
@@ -3492,8 +3557,12 @@ class IsolatedAppWorldPool:
                                     pass
                         raise PoolClosedError("IsolatedAppWorldPool is closed.")
                     self._active_cb_threads[cb_tid] = (cb_thread, experiment_name, task_id, on_callback_timeout)
+                    try:
+                        cb_thread.start()
+                    except BaseException:
+                        self._active_cb_threads.pop(cb_tid, None)
+                        raise
                 try:
-                    cb_thread.start()
                     cb_thread.join(timeout=rem_cb_s)
                     # Ensure monotonic clock has strictly reached turn_deadline before deciding timeout
                     # (guards against OS join wake jitter so callback & controller share ONE exact boundary!).

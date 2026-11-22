@@ -1335,3 +1335,38 @@ def test_s1_r9_runner_entropy_protected_challenge_phase2_auth_hex_and_full_censu
                 used_completion=True, globally_determined=True, determined_among_survivors=True,
                 early_certificate=False, used_statistical_elimination=False,
             )
+
+    # S1-R36 M7 closure regressions:
+    #   a) Survivor deterministic floor (`determined_among_survivors=True`) rejects N=57, M=4 with 4 tasks/16 cells!
+    dev_57 = make_synthetic_appworld_split("dev")
+    for arm36 in ("fixed_row_poll", "fixed_lazy_row", "fixed_cell_poll", "fixed_atomic_cell"):
+        rec36 = run_sealed_cohort_policy(
+            f"dev_r36_{arm36}", dev_57, 4, [0, 1, 2, 3], "A_same_oracle_deterministic", arm36,
+            SimulatedServingBackend([(1, 0, 0, 0)] * 57, [(1, 0, 0, 0)] * 57, cm),
+            harness_roster_sha256=ROSTER_SHA, b_cells=16, audit_seed_provider=lambda _: 71,
+        )
+        with pytest.raises(ValueError, match="Impossible survivor deterministic certificate"):
+            replace(
+                rec36,
+                paid_cells=16, paid_tasks=4, paid_waves=1, max_executed_batch=16,
+                globally_determined=False, determined_among_survivors=True,
+                used_statistical_elimination=True, early_certificate=False, used_completion=False,
+            )
+    #   b) Exact non-completion row upper bound & O(1) k==2 DP jump rejects N=168, M=3, b=3, 132 waves, 133 tasks!
+    from gateaudit.appworld_pool import TaskDescriptor as _TD36
+    dev_168 = [
+        _TD36(f"dev_r36f{i // 3:03d}_{(i % 3) + 1}", f"dev_r36f{i // 3:03d}", "dev", (i % 3) + 1, "x")
+        for i in range(168)
+    ]
+    rec168 = run_sealed_cohort_policy(
+        "dev_r36_168", dev_168, 3, [0, 1, 2], "A_same_oracle_deterministic", "fixed_row_poll",
+        SimulatedServingBackend([(1, 0, 0)] * 168, [(1, 0, 0)] * 168, cm),
+        harness_roster_sha256=ROSTER_SHA, b_cells=3, audit_seed_provider=lambda _: 7,
+    )
+    with pytest.raises(ValueError, match="wave/task/survivor partition"):
+        replace(
+            rec168,
+            paid_cells=396, paid_tasks=133, paid_waves=132, max_executed_batch=3,
+            globally_determined=False, determined_among_survivors=False,
+            early_certificate=True, used_completion=False, used_statistical_elimination=True,
+        )

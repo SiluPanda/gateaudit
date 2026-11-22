@@ -805,6 +805,31 @@ def test_m2_4_evaluate_fixed_budget_curve_immutable_and_validates():
     #   c) O(M) closed-form zero-arm round-robin in _ucbe_reachable_states_bounded handles B=2^46 instantaneously!
     from gateaudit.baselines import _ucbe_reachable_states_bounded as _urb35
     assert _urb35(2, b35, 2 * b35, b35, max_states=16) == frozenset({(b35, b35)})
+    # S1-R36 M2 closure regressions:
+    #   a) Paid_cells < M (1-cell all-zero partial) contradicting all-ones full census on N=2, M=3 MUST be rejected!
+    with pytest.raises(ValueError, match="cannot be realized against full-census totals"):
+        evaluate_fixed_budget_curve(
+            [1, 6], [0], true_winner=0,
+            runner_factory=lambda b_c, s_c: (
+                FixedBudgetResult("UCB-E", 0, 1, 1, 1, 1, 1, 1, (0.0, 0.0, 0.0), False, 0, s_c, 2)
+                if b_c == 1
+                else FixedBudgetResult("UCB-E", 0, 6, 2, 6, 1, 6, 6, (1.0, 1.0, 1.0), False, 0, s_c, 2)
+            ),
+        )
+    #   b) 130-wave large-N UCB-E receipt whose only 2 feasible pull counts cannot round to reported means MUST fail!
+    b36 = 1_722_444
+    c36 = 130 * b36
+    s36 = 55575787 / 111097516
+    with pytest.raises(ValueError, match="empirical binary mean"):
+        FixedBudgetResult(
+            method="UCB-E", winner=0, requested_budget_cells=c36, effective_budget_cells=c36,
+            paid_cells=c36, paid_tasks=113_681_304, paid_waves=130, max_executed_batch=b36,
+            estimated_scores=(s36, s36), zero_denom_fallbacks=0, is_external_adaptation=False,
+            seed=0, n_tasks=113_681_305,
+        )
+    #   c) _mult_sum_feasible clamps hi bounds to hi_rem before ordering (rejects unreachable gap with ones=[0,65])!
+    from gateaudit.baselines import _mult_sum_feasible as _msf36
+    assert _msf36([(0, 5_000_015_000, 1_000_003), (0, 5_000_165_000, 1_000_033)], 1, 0, 65, 1_500_000) is False
 
 
 def test_tie_broken_argmax_max_first_and_production_pulse_prefix_unbiasedness():

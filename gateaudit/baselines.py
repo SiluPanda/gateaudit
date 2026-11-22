@@ -561,7 +561,11 @@ def _mult_sum_feasible(
         window = ((1 << (hi_rem - lo_rem + 1)) - 1) << lo_rem
         return (reach & window) != 0
     # Sparse exact partial-sum with exact suffix-capacity pruning + O(log d) 2-variable linear Diophantine leaf.
-    ordered = sorted(norm_steps, key=lambda item: (item[1] - item[0]) // item[2])
+    # Clamp every term's upper bound to `hi_rem` (any value > hi_rem is unreachable) before ordering!
+    clamped_steps: List[Tuple[int, int, int]] = [
+        (lo, lo + ((min(hi, hi_rem) - lo) // st) * st, st) for lo, hi, st in norm_steps
+    ]
+    ordered = sorted(clamped_steps, key=lambda item: (item[1] - item[0]) // item[2])
     prefix = ordered[:-2]
     (lo0, hi0, st0), (lo1, hi1, st1) = ordered[-2], ordered[-1]
     min_last2 = lo0 + lo1
@@ -603,19 +607,25 @@ def _mult_sum_feasible(
             return False
         # ones_count > 0: need x0 + x1 in [L_p, R_p] where L_p = lo_rem - p_sum, R_p = hi_rem - p_sum
         cnt0 = (hi0 - lo0) // st0 + 1
-        if cnt0 <= 4096:
+        cnt1 = (hi1 - lo1) // st1 + 1
+        if min(cnt0, cnt1) <= 65536:
+            if cnt1 < cnt0:
+                lo0, hi0, st0, lo1, hi1, st1 = lo1, hi1, st1, lo0, hi0, st0
             for p_sum in partial:
                 lp = max(lo0 + lo1, lo_rem - p_sum)
                 rp = min(hi0 + hi1, hi_rem - p_sum)
                 if lp > rp:
                     continue
-                for x0 in range(lo0, hi0 + 1, st0):
+                x0_lo = max(lo0, lp - hi1)
+                x0_lo = ((x0_lo + st0 - 1) // st0) * st0
+                x0_hi = min(hi0, rp - lo1)
+                for x0 in range(x0_lo, x0_hi + 1, st0):
                     l1 = max(lo1, lp - x0)
                     r1 = min(hi1, rp - x0)
                     if l1 <= r1 and ((l1 + st1 - 1) // st1) * st1 <= r1:
                         return True
             return False
-        if (hi_rem - lo_rem) <= 64:
+        if (hi_rem - lo_rem) <= 4096:
             for p_sum in partial:
                 lp = max(lo0 + lo1, lo_rem - p_sum)
                 rp = min(hi0 + hi1, hi_rem - p_sum)
@@ -951,8 +961,8 @@ def _ucbe_scores_jointly_feasible(
     arm_hi = tuple(arm_hi_mut)
 
     # 3. Exact reachable-state BFS whenever N is known and the wave-state graph fits within 4096 states
-    #    (governed by `max_states=4096`, covering small/dev/saturated M up to 16 including M=7/8!).
-    if eff_n_tasks is not None and m_cur <= 16 and paid_waves <= 128:
+    #    (governed by `max_states=4096`, covering small/dev/saturated M up to 16 including long 2-arm waves!).
+    if eff_n_tasks is not None and m_cur <= 16 and paid_waves <= 2048:
         reach = _ucbe_reachable_states_bounded(m_cur, eff_n_tasks, paid_cells, max_batch, max_states=4096)
         if reach is not None:
             for st in reach:
@@ -977,6 +987,7 @@ def _ucbe_scores_jointly_feasible(
         if max_init <= eff_n_tasks and (paid_tasks < eff_n_tasks or (max_init + rem_post) <= eff_n_tasks):
             def _check_bv_tuple(bvs: Tuple[int, ...]) -> bool:
                 arm_progs: List[Tuple[int, int, int]] = []
+                exact_k_sets: List[Optional[Tuple[int, ...]]] = []
                 for idx_a, (bv, d_c) in enumerate(zip(bvs, d_mins)):
                     hi_a = arm_hi[idx_a]
                     lo_a = arm_lo[idx_a]
@@ -987,7 +998,44 @@ def _ucbe_scores_jointly_feasible(
                     prog = _ucbe_wave_k_prog(bv, B, d_c, k_cap, k_min=k_min_a)
                     if prog is None:
                         return False
+                    # When hi_a > 2^26 fell back to d_c == 1 for a non-extremal score, filter exact
+                    # binary64 realizability whenever the arm's candidate wave-count span is bounded!
+                    if d_c == 1 and scores_f[idx_a] not in (0.0, 1.0) and (prog[1] - prog[0]) <= 4096:
+                        valid_ks = tuple(
+                            kc for kc in range(prog[0], prog[1] + 1)
+                            if _is_exact_binary_mean(scores_f[idx_a], bv + kc * B)
+                        )
+                        if not valid_ks:
+                            return False
+                        prog = (valid_ks[0], valid_ks[-1], 1)
+                        exact_k_sets.append(valid_ks)
+                    else:
+                        exact_k_sets.append(None)
                     arm_progs.append(prog)
+                if any(ks is not None for ks in exact_k_sets):
+                    # Exact subset-sum over filtered exact wave counts for small-span non-extremal arms
+                    if all(ks is not None or (p[1] - p[0]) // p[2] <= 4096 for ks, p in zip(exact_k_sets, arm_progs)):
+                        reach_k: Set[int] = {0}
+                        for idx_a, (ks, (k0, kh, st_k)) in enumerate(zip(exact_k_sets, arm_progs)):
+                            vals_a = ks if ks is not None else range(k0, kh + 1, st_k)
+                            nxt_rk: Set[int] = set()
+                            for acc_k in reach_k:
+                                for kv in vals_a:
+                                    nv = acc_k + kv
+                                    if nv <= n_full:
+                                        nxt_rk.add(nv)
+                                        if len(nxt_rk) > 65536:
+                                            break
+                                if len(nxt_rk) > 65536:
+                                    break
+                            if len(nxt_rk) > 65536:
+                                reach_k = set()
+                                break
+                            reach_k = nxt_rk
+                            if not reach_k:
+                                return False
+                        if reach_k:
+                            return n_full in reach_k
                 rem_k = n_full - sum(p[0] for p in arm_progs)
                 if rem_k < 0:
                     return False
@@ -2752,13 +2800,35 @@ def evaluate_fixed_budget_curve(
                     for r_i in grp_results:
                         n_min_i = max(1, r_i.max_executed_batch // expected_M) if r_i.paid_cells >= expected_M else 0
                         if n_min_i < 1:
+                            # paid_cells < M: `paid_cells` distinct arms were pulled once each (n_c in {0, 1}),
+                            # and unpulled arms report 0.0. An arm with score 1.0 MUST be pulled & have k_hi >= 1;
+                            # an arm with score 0.0 can be pulled ONLY IF k_lo < N (has at least one 0 cell!).
+                            must_pull = 0
+                            can_pull = 0
                             for c_idx, sc in enumerate(r_i.estimated_scores):
-                                _, k_hi_t = k_bounds[c_idx]
-                                if sc == 1.0 and k_hi_t < 1:
+                                k_lo_t, k_hi_t = k_bounds[c_idx]
+                                if sc == 1.0:
+                                    if k_hi_t < 1:
+                                        raise ValueError(
+                                            f"Inconsistent UCB-E curve scores at budget={req_b_i}, seed={r_i.seed}: "
+                                            f"arm {c_idx} observed 1.0 contradicting full-census mean 0.0."
+                                        )
+                                    must_pull += 1
+                                    can_pull += 1
+                                elif sc == 0.0:
+                                    if k_lo_t < expected_N:
+                                        can_pull += 1
+                                else:
                                     raise ValueError(
                                         f"Inconsistent UCB-E curve scores at budget={req_b_i}, seed={r_i.seed}: "
-                                        f"arm {c_idx} observed 1.0 contradicting full-census mean 0.0."
+                                        f"paid_cells={r_i.paid_cells} < M={expected_M} cannot yield score {sc}."
                                     )
+                            if not (must_pull <= r_i.paid_cells <= can_pull):
+                                raise ValueError(
+                                    f"Inconsistent UCB-E curve scores at budget={req_b_i}, seed={r_i.seed}: "
+                                    f"paid_cells={r_i.paid_cells} cannot be realized against full-census totals "
+                                    f"(must_pull={must_pull}, can_pull={can_pull})."
+                                )
                             continue
                         n_max_i = min(r_i.paid_tasks, r_i.paid_cells - (expected_M - 1) * n_min_i)
                         n_lo_list: List[int] = []

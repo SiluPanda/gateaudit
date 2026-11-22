@@ -2143,8 +2143,16 @@ def verify_fork_equivalence(
 
             if ti.terminal_reason != tf.terminal_reason:
                 mismatches.append(f"{name}: terminal_reason {ti.terminal_reason} != {tf.terminal_reason}")
-            if ti.terminal_prompt_token_hash != tf.terminal_prompt_token_hash:
-                mismatches.append(f"{name}: terminal_prompt_token_hash differs")
+            th_i, th_f = ti.terminal_prompt_token_hash, tf.terminal_prompt_token_hash
+            if th_i is None and th_f is None:
+                pass
+            elif _is_valid_sha256_tok(th_i) and _is_valid_sha256_tok(th_f):
+                if th_i != th_f:
+                    mismatches.append(f"{name}: terminal_prompt_token_hash differs")
+            else:
+                inconclusive.append(
+                    f"{name}: missing or malformed terminal_prompt_token_hash ({th_i!r} vs {th_f!r})"
+                )
             if ti.terminal_prompt_token_count != tf.terminal_prompt_token_count:
                 mismatches.append(
                     f"{name}: terminal_prompt_token_count {ti.terminal_prompt_token_count!r} != {tf.terminal_prompt_token_count!r}"
@@ -2162,14 +2170,16 @@ def verify_fork_equivalence(
                 has_unprovided_sum = False
                 has_conflicting_sum = False
                 for ev_i, ev_f in zip(ti.compaction_events, tf.compaction_events):
-                    if ev_i.completion_token_hash is None or ev_f.completion_token_hash is None:
+                    sh_i, sh_f = ev_i.completion_token_hash, ev_f.completion_token_hash
+                    if _is_valid_sha256_tok(sh_i) and _is_valid_sha256_tok(sh_f):
+                        if sh_i != sh_f:
+                            has_conflicting_sum = True
+                    else:
                         has_unprovided_sum = True
-                    elif ev_i.completion_token_hash != ev_f.completion_token_hash:
-                        has_conflicting_sum = True
                 if has_conflicting_sum:
                     mismatches.append(f"{name}: summarizer completion_token_hash differs")
                 if has_unprovided_sum:
-                    inconclusive.append(f"{name}: summarizer did not provide generated completion_token_ids")
+                    inconclusive.append(f"{name}: summarizer did not provide valid generated completion_token_ids")
             if (
                 ti.summarizer_calls != tf.summarizer_calls
                 or ti.summarizer_prompt_tokens != tf.summarizer_prompt_tokens

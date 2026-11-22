@@ -1179,7 +1179,7 @@ def test_s1_r9_mixture_binding_cross_arm_intervention_pairing_and_sub_ulp_ni():
         )
     # 29. S1-R34 M8 closure regressions:
     #     a) Top-level displayed point_ratio=1.0000000000000004 at 1.0/1.0 MUST be rejected!
-    with pytest.raises(ValueError, match="displayed point_ratio"):
+    with pytest.raises(ValueError, match="displayed point_ratio|float vs exact ratio/CI"):
         dataclasses.replace(
             bf_sub_ok,
             prospective_mixture_cost=1.0, best_fixed_mixture_cost=1.0, fixed_arm_mixture_costs={"fixed": 1.0},
@@ -1264,3 +1264,41 @@ def test_s1_r9_mixture_binding_cross_arm_intervention_pairing_and_sub_ulp_ni():
             ci_low_exact=Fr(1, 4), ci_high_exact=Fr(1, 4),
             passed=True,
         )
+    # 31. S1-R36 M8 closure regressions:
+    #     a) 5,001-digit integer in timing_provenance / regime on ALL FOUR components yields clean Row-1 HOLD!
+    huge_int36 = 10**5000
+    for attr_b36, field_b36 in (
+        ("regime_b_best_fixed", "regime"),
+        ("regime_b_best_fixed", "timing_provenance"),
+        ("regime_b_utility", "regime"),
+        ("regime_b_utility", "timing_provenance"),
+        ("hypothesis_H", "timing_provenance"),
+        ("hypothesis_X", "timing_provenance"),
+    ):
+        kw36 = dict(
+            integrity_invariance_passed=True, dev_separation_and_proxy_passed=True,
+            regime_b_best_fixed=_cp30a.copy(bf), regime_b_utility=_cp30a.copy(ut_ok),
+            hypothesis_H=_cp30a.copy(hh_ok), hypothesis_X=_cp30a.copy(xx),
+            dev_screen_manifest_sha256="a" * 64, committed_regime_b_margin=Fr(1, 100),
+            required_fixed_menu=frozenset({"fixed_lazy_row", "fixed_atomic_cell", "fixed_full_no_proxy"}),
+        )
+        object.__setattr__(kw36[attr_b36], field_b36, huge_int36)
+        dec36 = evaluate_confirmatory_preregistered_decision(ConfirmatoryStudyBundle(**kw36))
+        assert dec36.precedence_row == 1 and dec36.authorize_gpu_expansion is False
+    #     b) Exact displayed cost drift (6.000000003 vs exact Fr(6)) and unconditional alpha=0.30 CI ordering rejected!
+    bf36_ex = evaluate_policy_vs_best_fixed(
+        ("c0", "c1"), {"c0": 6, "c1": 6}, {"a": {"c0": 6, "c1": 6}, "b": {"c0": 12, "c1": 12}},
+        {"c0": Fr(1, 2), "c1": Fr(1, 2)}, n_bootstrap=100,
+    )
+    with pytest.raises(ValueError, match="exact mixture/arm metadata"):
+        dataclasses.replace(
+            bf36_ex,
+            prospective_mixture_cost=6.000000003, best_fixed_mixture_cost=6.000000003,
+            fixed_arm_mixture_costs={"a": 6.000000003, "b": 12.000000006},
+        )
+    ut36_a30 = check_regime_b_utility_noninferiority(
+        ("c0", "c1"), {"c0": 0.75, "c1": 0.75}, {"c0": 0.5, "c1": 0.5},
+        {"c0": Fr(1, 2), "c1": Fr(1, 2)}, alpha=Fr(3, 10), n_bootstrap=100,
+    )
+    with pytest.raises(ValueError, match="lies outside CI"):
+        dataclasses.replace(ut36_a30, ci_low=0.26, ci_high=0.27, ci_low_exact=Fr(26, 100), ci_high_exact=Fr(27, 100))

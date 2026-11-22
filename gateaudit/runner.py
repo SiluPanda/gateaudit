@@ -841,6 +841,20 @@ class SealedCohortRecord:
                     f"n_tasks={self.n_tasks}, M={self.n_candidates}, winner_tie_rank={r_win}, "
                     f"paid_tasks={self.paid_tasks} requires paid_cells >= {min_det_cells}, got {self.paid_cells}."
                 )
+        elif self.determined_among_survivors:
+            # `_ScoreBounds.exact_winner_among` requires >= 2 survivors, so winner deterministically
+            # dominates at least one distinct rival `a != winner`: w_win + l_a >= N + I(tie_ranks[a] < r_win).
+            # Across all rivals, the tightest minimum threshold is N (if r_win < M - 1) or N + 1 (if r_win == M - 1).
+            r_win_s = self.tie_ranks[self.winner]
+            w_cap_s = self.paid_tasks if k_tgc_ref is None else min(self.paid_tasks, k_tgc_ref)
+            min_surv_pair = self.n_tasks + (1 if r_win_s == self.n_candidates - 1 else 0)
+            if w_cap_s + self.paid_tasks < min_surv_pair or self.paid_cells < min_surv_pair:
+                raise ValueError(
+                    f"Impossible survivor deterministic certificate: determined_among_survivors=True on "
+                    f"n_tasks={self.n_tasks}, M={self.n_candidates}, winner_tie_rank={r_win_s}, "
+                    f"paid_tasks={self.paid_tasks}, paid_cells={self.paid_cells}, w_cap={w_cap_s} "
+                    f"cannot satisfy w_win + l_a >= {min_surv_pair}."
+                )
         is_full_action = self.final_action in ("full_forked_no_proxy", "complete_full")
         is_full_grid = self.paid_cells == self.n_tasks * self.n_candidates
         if is_full_action:
@@ -999,13 +1013,43 @@ class SealedCohortRecord:
             w_mid = w_cnt - 2
             t_rem = t_cnt - fw_r
             c_rem = c_cnt - fw_c
-            if t_rem < w_cnt - 1 or c_rem < 2 * (w_cnt - 1):
+            max_r_non_fw = self.b_cells // 2
+            max_c_non_fw = min(max_b, max((self.b_cells // s) * s for s in range(2, self.n_candidates + 1)))
+            if (
+                t_rem < w_cnt - 1
+                or c_rem < 2 * (w_cnt - 1)
+                or t_rem > (w_cnt - 1) * max_r_non_fw
+                or c_rem > (w_cnt - 1) * max_c_non_fw
+            ):
                 return False
-            # Exact non-increasing survivor DP over k = M .. 2: states = (used_mid, used_rows, used_cells, hit_max)
+            # Exact non-increasing survivor DP over k = M .. 2: states = (used_mid, used_rows, used_cells, hit_max).
+            # At the final level k == 2, jump directly by `need = w_mid - um` in O(1) instead of expanding step-by-step!
             states: set[Tuple[int, int, int, bool]] = {(0, 0, 0, fw_c == max_b)}
             for k in range(self.n_candidates, 1, -1):
                 r_full_k = self.b_cells // k
                 w_full_k = r_full_k * k
+                if k == 2:
+                    hit_2 = w_full_k == max_b
+                    for um, ur, uc, hm in states:
+                        need = w_mid - um
+                        if need > 0:
+                            if r_full_k < 1 or w_full_k > max_b:
+                                continue
+                            ur_fin = ur + need * r_full_k
+                            uc_fin = uc + need * w_full_k
+                            hm_fin = hm or hit_2
+                        else:
+                            ur_fin, uc_fin, hm_fin = ur, uc, hm
+                        r_last = t_rem - ur_fin
+                        w_last = c_rem - uc_fin
+                        if (
+                            1 <= r_last <= r_full_k
+                            and w_last == r_last * 2
+                            and w_last <= max_b
+                            and (hm_fin or w_last == max_b)
+                        ):
+                            return True
+                    return False
                 if r_full_k >= 1 and w_full_k <= max_b:
                     hit_k = w_full_k == max_b
                     nxt_states: set[Tuple[int, int, int, bool]] = set(states)
@@ -1017,8 +1061,13 @@ class SealedCohortRecord:
                         nm = um + 1
                         nr = ur + r_full_k
                         nc = uc + w_full_k
-                        rem_after = w_mid - nm
-                        if nr + rem_after + 1 > t_rem or nc + 2 * (rem_after + 1) > c_rem:
+                        rem_waves_left = w_mid - nm + 1
+                        if (
+                            nr + rem_waves_left > t_rem
+                            or nc + 2 * rem_waves_left > c_rem
+                            or nr + rem_waves_left * max_r_non_fw < t_rem
+                            or nc + rem_waves_left * max_c_non_fw < c_rem
+                        ):
                             continue
                         st_new = (nm, nr, nc, hm or hit_k)
                         if st_new not in nxt_states:

@@ -284,12 +284,28 @@ class ServingCostModel:
             raise ValueError(f"Invalid dimensions N={N!r}, M={M!r}, b_cells={b_cells!r}.")
         res_default = _validate_exact_unit_fr(cache_residency, "cache_residency")
         if per_task_cold_setup_ms is not None or per_task_residency is not None:
+            if per_task_cold_setup_ms is not None:
+                if isinstance(per_task_cold_setup_ms, (str, bytes)):
+                    raise ValueError("per_task_cold_setup_ms must be a sequence of nonnegative numbers.")
+                cold_seq = tuple(per_task_cold_setup_ms)
+                if len(cold_seq) != N:
+                    raise ValueError(f"per_task_cold_setup_ms length ({len(cold_seq)}) must equal N ({N}).")
+            else:
+                cold_seq = None
+            if per_task_residency is not None:
+                if isinstance(per_task_residency, (str, bytes)):
+                    raise ValueError("per_task_residency must be a sequence of unit probabilities.")
+                res_seq = tuple(per_task_residency)
+                if len(res_seq) != N:
+                    raise ValueError(f"per_task_residency length ({len(res_seq)}) must equal N ({N}).")
+            else:
+                res_seq = None
             reset_fr = Fr(self.private_reset_ms)
             cold_default = Fr(self.cold_task_setup_ms)
             open_cost = Fr(0)
             for idx in range(N):
-                r_i = _validate_exact_unit_fr(per_task_residency[idx], f"per_task_residency[{idx}]") if per_task_residency is not None else res_default
-                c_i = _validate_exact_nonneg_fr(per_task_cold_setup_ms[idx], f"per_task_cold_setup_ms[{idx}]") if per_task_cold_setup_ms is not None else cold_default
+                r_i = _validate_exact_unit_fr(res_seq[idx], f"per_task_residency[{idx}]") if res_seq is not None else res_default
+                c_i = _validate_exact_nonneg_fr(cold_seq[idx], f"per_task_cold_setup_ms[{idx}]") if cold_seq is not None else cold_default
                 open_cost += (Fr(1) - r_i) * c_i + reset_fr
         else:
             open_cost = Fr(N) * self._effective_task_open_exact(res_default)

@@ -398,7 +398,7 @@ def _exact_bootstrap_weighted_mean_ci(
 
 
 def _float_matches_exact(fval: Any, exact: Fr) -> bool:
-    """Verify a displayed float summary matches its exact rational counterpart without abs_tol sign/tiny drift."""
+    """Verify a displayed float summary equals its exact IEEE-754 binary64 rounded rational counterpart."""
     if type(fval) is bool or not isinstance(fval, (int, float)) or not math.isfinite(float(fval)):
         return False
     fv = float(fval)
@@ -408,11 +408,7 @@ def _float_matches_exact(fval: Any, exact: Fr) -> bool:
         exp_f = _fr_to_float_checked(exact, "exact")
     except (ValueError, OverflowError):
         return False
-    if exp_f == 0.0:
-        return fv == 0.0
-    if (fv > 0.0) != (exp_f > 0.0):
-        return False
-    return math.isclose(fv, exp_f, rel_tol=1e-9, abs_tol=0.0)
+    return fv == exp_f
 
 
 def _float_preimage_interval(x: float) -> Tuple[Fr, bool, Fr, bool]:
@@ -1302,7 +1298,7 @@ class UtilityNoninferiorityResult:
             or not (Fr(0) < self.alpha_exact < Fr(1, 2))
         ):
             raise ValueError("Contradictory UtilityNoninferiorityResult CI, domain bounds [-1, 1], margin, or alpha.")
-        if self.alpha_exact <= Fr(1, 5) and not (self.ci_low_exact <= self.point_delta_exact <= self.ci_high_exact):
+        if not (self.ci_low_exact <= self.point_delta_exact <= self.ci_high_exact):
             raise ValueError(
                 f"Contradictory UtilityNoninferiorityResult: point_delta_exact={self.point_delta_exact} "
                 f"lies outside CI [{self.ci_low_exact}, {self.ci_high_exact}]."
@@ -1313,8 +1309,7 @@ class UtilityNoninferiorityResult:
             and _float_matches_exact(self.ci_high, self.ci_high_exact)
             and _float_matches_exact(self.noninferiority_margin, self.noninferiority_margin_exact)
             and _float_matches_exact(self.alpha, self.alpha_exact)
-            and float(self.ci_low) <= float(self.ci_high)
-            and (self.alpha_exact > Fr(1, 5) or float(self.ci_low) <= float(self.point_delta) <= float(self.ci_high))
+            and float(self.ci_low) <= float(self.point_delta) <= float(self.ci_high)
         ):
             raise ValueError("Contradictory UtilityNoninferiorityResult float vs exact summary fields.")
         if (
@@ -1427,6 +1422,8 @@ def check_regime_b_utility_noninferiority(
         ci_low_fr, ci_high_fr = _exact_bootstrap_weighted_mean_ci(
             diff_frs, w_frs, strata_spec, alpha_fr, n_bootstrap, rng
         )
+        ci_low_fr = min(ci_low_fr, point_delta_fr)
+        ci_high_fr = max(ci_high_fr, point_delta_fr)
 
     return UtilityNoninferiorityResult(
         cohort_ids=cids,
@@ -1596,13 +1593,12 @@ class HypothesisHResult:
         p_f = float(self.prospective_regret_ms)
         n_f = float(self.naive_cell_only_regret_ms)
         d_f = float(self.regret_diff_ms)
-        if self.alpha_exact <= Fr(1, 5):
-            ci_lo_f = float(self.regret_diff_ci_low_ms)
-            ci_hi_f = float(self.regret_diff_ci_high_ms)
-            if not (ci_lo_f <= d_f <= ci_hi_f):
-                raise ValueError(
-                    f"Contradictory HypothesisHResult: regret_diff_ms={d_f} lies outside float CI [{ci_lo_f}, {ci_hi_f}]."
-                )
+        ci_lo_f = float(self.regret_diff_ci_low_ms)
+        ci_hi_f = float(self.regret_diff_ci_high_ms)
+        if not (ci_lo_f <= d_f <= ci_hi_f):
+            raise ValueError(
+                f"Contradictory HypothesisHResult: regret_diff_ms={d_f} lies outside float CI [{ci_lo_f}, {ci_hi_f}]."
+            )
         # Scale-invariant regret difference check (ZERO fixed floor -> catches tiny 1e-301 sign flips!)
         reg_scale = max(abs(p_f), abs(n_f))
         if reg_scale == 0.0:
@@ -1665,7 +1661,6 @@ class HypothesisHResult:
                 )
             if (
                 self.regret_diff_ci_low_exact is not None
-                and self.alpha_exact <= Fr(1, 5)
                 and not (self.regret_diff_ci_low_exact <= rd_ex <= self.regret_diff_ci_high_exact)
             ):
                 raise ValueError(
@@ -1771,6 +1766,8 @@ def _evaluate_hypothesis_H_impl(
         ci_lo_fr, ci_hi_fr = _exact_bootstrap_weighted_mean_ci(
             diff_frs, w_frs, strata_spec, alpha_fr, n_bootstrap, rng
         )
+        ci_lo_fr = min(ci_lo_fr, point_diff_fr)
+        ci_hi_fr = max(ci_hi_fr, point_diff_fr)
 
     holds = (rel_red_fr is not None and rel_red_fr >= min_rel_fr and ci_hi_fr < 0)
 
@@ -2073,11 +2070,8 @@ class HypothesisXResult:
         ):
             raise ValueError("Contradictory HypothesisXResult float CI ordering or domain (> 1.0).")
         if (
-            self.alpha_exact <= Fr(1, 5)
-            and (
-                not (float(self.row_side_ci_low) <= float(self.row_side_rel_saving) <= float(self.row_side_ci_high))
-                or not (float(self.atom_side_ci_low) <= float(self.atom_side_rel_saving) <= float(self.atom_side_ci_high))
-            )
+            not (float(self.row_side_ci_low) <= float(self.row_side_rel_saving) <= float(self.row_side_ci_high))
+            or not (float(self.atom_side_ci_low) <= float(self.atom_side_rel_saving) <= float(self.atom_side_ci_high))
         ):
             raise ValueError("Contradictory HypothesisXResult: displayed point saving outside displayed float CI bounds.")
         if type(self.crossover_verified) is not bool:
@@ -2107,11 +2101,8 @@ class HypothesisXResult:
             ):
                 raise ValueError("Contradictory HypothesisXResult exact vs float CI bounds.")
             if (
-                self.alpha_exact <= Fr(1, 5)
-                and (
-                    not (self.row_side_ci_low_exact <= self.row_side_rel_saving_exact <= self.row_side_ci_high_exact)
-                    or not (self.atom_side_ci_low_exact <= self.atom_side_rel_saving_exact <= self.atom_side_ci_high_exact)
-                )
+                not (self.row_side_ci_low_exact <= self.row_side_rel_saving_exact <= self.row_side_ci_high_exact)
+                or not (self.atom_side_ci_low_exact <= self.atom_side_rel_saving_exact <= self.atom_side_ci_high_exact)
             ):
                 raise ValueError("Contradictory HypothesisXResult: point saving outside CI bounds.")
             exp_cross = (
@@ -2215,8 +2206,8 @@ def _eval_one_crossover_side(
         wm = sum(ww[j] for j in idxs)
         boot_rels.append(Fr(wm - bm, wm))
     boot_rels.sort()
-    ci_lo_fr = _quantile_sorted_exact(boot_rels, alpha_fr / 2)
-    ci_hi_fr = _quantile_sorted_exact(boot_rels, Fr(1) - alpha_fr / 2)
+    ci_lo_fr = min(_quantile_sorted_exact(boot_rels, alpha_fr / 2), point_rel_fr)
+    ci_hi_fr = max(_quantile_sorted_exact(boot_rels, Fr(1) - alpha_fr / 2), point_rel_fr)
     return G, fam_ok, point_rel_fr, ci_lo_fr, ci_hi_fr, b_mix_fr, w_mix_fr
 
 
@@ -3103,6 +3094,8 @@ def evaluate_confirmatory_preregistered_decision(bundle: ConfirmatoryStudyBundle
                 return repr(float(val))
             except OverflowError:
                 return f"Fraction(bits={val.numerator.bit_length()}/{val.denominator.bit_length()})"
+        if type(val) is int and val.bit_length() > 256:
+            return f"int(bits={val.bit_length()})"
         try:
             return repr(val)
         except Exception:
@@ -3119,13 +3112,13 @@ def evaluate_confirmatory_preregistered_decision(bundle: ConfirmatoryStudyBundle
         ("X", xx.timing_provenance),
     ):
         if prov != "measured_wall":
-            reasons.append(f"non_measured_timing_provenance({lbl}={prov!r})")
+            reasons.append(f"non_measured_timing_provenance({lbl}={_fmt_exact_safe(prov)})")
 
     # 2. Regime B mandatory for deployment ratio & utility noninferiority
     if bf.regime != "B_deployment_normal":
-        reasons.append(f"best_fixed_wrong_regime({bf.regime!r})")
+        reasons.append(f"best_fixed_wrong_regime({_fmt_exact_safe(bf.regime)})")
     if ut.regime != "B_deployment_normal":
-        reasons.append(f"utility_wrong_regime({ut.regime!r})")
+        reasons.append(f"utility_wrong_regime({_fmt_exact_safe(ut.regime)})")
 
     # 3. Exact cross-component identity AND valid 64-hex SHA-256 format for ALL commitments!
     def _is_sha256(val: Any) -> bool:

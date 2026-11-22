@@ -1261,3 +1261,50 @@ def test_m3_3_m3_4_m3_7_parallel_isolation_timeout_error_accounting_and_transcri
         assert _ap31._deep_process_globals_digest(include_main=False) != bl35
     finally:
         del _ap31._r35_tee
+
+    # S1-R36 M3 regressions:
+    #   a) SQLITE_DBCONFIG_ENABLE_TRIGGER ON vs OFF distinguishes local_sqlite_state_v2 digests!
+    with tempfile.TemporaryDirectory(dir="/tmp") as td36:
+        tp36 = pathlib.Path(td36)
+        w36_on = LocalSQLiteWorld("dev_fam_000_1", "r36_trg_on", tp36 / "f", tp36 / "w")
+        try:
+            w36_on.conn.setconfig(_sq32.SQLITE_DBCONFIG_ENABLE_TRIGGER, True)
+            d36_on, k36_on = w36_on.state_digest_with_kind()
+        finally:
+            w36_on.close()
+        w36_off = LocalSQLiteWorld("dev_fam_000_1", "r36_trg_off", tp36 / "f", tp36 / "w")
+        try:
+            w36_off.conn.setconfig(_sq32.SQLITE_DBCONFIG_ENABLE_TRIGGER, False)
+            d36_off, k36_off = w36_off.state_digest_with_kind()
+        finally:
+            w36_off.close()
+        assert k36_on == k36_off == LOCAL_STATE_DIGEST_VERSION and d36_on != d36_off
+    #   b) Delegated `yield from range(10)` generator advancement detected via explicit range encoding!
+    def _gen36():
+        yield from range(10)
+    _g36 = _gen36()
+    assert next(_g36) == 0
+    _ap31._r36_rg = _g36
+    try:
+        bl36 = _ap31._deep_process_globals_digest(include_main=False)
+        assert _ap31._deep_process_globals_digest(include_main=False) == bl36
+        assert next(_g36) == 1
+        assert _ap31._deep_process_globals_digest(include_main=False) != bl36
+    finally:
+        del _ap31._r36_rg
+    #   c) Retained sys.settrace hook downgrades to DB-only & respawns; offset clock rejects late worker reply!
+    with IsolatedAppWorldPool(num_workers=1, backend="local_sqlite") as p36_tr:
+        r36_t, _ = p36_tr.run_episodes_parallel([
+            ("dev_fam_000_1", "r36_tr", ["api_set.__func__.__globals__['sys'].settrace(lambda f, e, a: None)"]),
+        ])
+        assert r36_t[0].status == "ok" and r36_t[0].digest_kind == LOCAL_DB_ONLY_DIGEST_VERSION
+    with IsolatedAppWorldPool(
+        num_workers=1, backend="local_sqlite", clock=lambda: time.perf_counter() + 10_000_000.0
+    ) as p36_clk:
+        real_send36 = p36_clk._send_if_no_outstanding_callbacks
+        def _delayed_send36(slot, req):
+            real_send36(slot, req)
+            time.sleep(0.15)
+        p36_clk._send_if_no_outstanding_callbacks = _delayed_send36
+        r36_clk, _ = p36_clk.run_episodes_parallel([("dev_fam_000_1", "r36_clk", ["api_sleep(0.08)"])], episode_timeout_s=0.04)
+        assert r36_clk[0].status == "timeout" and r36_clk[0].timed_out is True
