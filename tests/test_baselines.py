@@ -865,6 +865,37 @@ def test_m2_4_evaluate_fixed_budget_curve_immutable_and_validates():
             lambda b, s: _part37 if b == _c37 else _full37,
         )
 
+    # S1-R38 M2 closure regressions:
+    #   a) Exact O(m) convex/concave count bounds reject impossible clustered-denominator UCB-E receipts
+    #      even above 65,536 sparse states (q=65536, 70000) while accepting the adjacent C-1 positive control!
+    _k38 = 1_000_003
+    for _q38 in (65_536, 70_000):
+        _d38 = (_k38, _k38 + 1, _k38 + 2)
+        _t38 = (_q38 + 1) * (_k38 + 2)
+        _c38 = (_q38 + 3) * _k38 + 2 * _q38 + 4
+        assert _msf36([(0, _q38 * d, d) for d in _d38], 0, 0, 0, _q38 * _k38 + 2 * _q38 + 1) is False
+        with pytest.raises(ValueError, match="not jointly realizable"):
+            FixedBudgetResult(
+                "UCB-E", 0, _c38, _t38, _c38, 1, _c38, _c38, tuple(1 / d for d in _d38), False, 0, 0, _t38 + 1
+            )
+        _ok38 = FixedBudgetResult(
+            "UCB-E", 0, _c38 - 1, _t38, _c38 - 1, 1, _c38 - 1, _c38 - 1, tuple(1 / d for d in _d38), False, 0, 0, _t38 + 1
+        )
+        assert _ok38.paid_cells == _c38 - 1
+    #   b) Exact O(log Q) AP binary64 realizability rejects impossible wide-wave score nextafter(0.5, 1.0)
+    #      under n == 2 (mod 4), while accepting valid 0.5!
+    import math as _m38
+    _s38_bad = _m38.nextafter(0.5, 1.0)
+    _c38_w, _t38_w, _b38_w = 8_000_000_000_000_000, 5_000_000_000_000_000, 4
+    assert FixedBudgetResult(
+        "UCB-E", 0, _c38_w, _t38_w, _c38_w // _b38_w, _b38_w, _c38_w, _c38_w, (0.5, 0.5), False, 0, 0, _t38_w + 1
+    ).winner == 0
+    with pytest.raises(ValueError, match="not jointly realizable"):
+        FixedBudgetResult(
+            "UCB-E", 0, _c38_w, _t38_w, _c38_w // _b38_w, _b38_w, _c38_w, _c38_w,
+            (_s38_bad, _s38_bad), False, 0, 0, _t38_w + 1,
+        )
+
 
 def test_tie_broken_argmax_max_first_and_production_pulse_prefix_unbiasedness():
     # S1-R2 polish: [1.5e-12, 0.75e-12, 0.0] with ranks (2, 1, 0) must NOT pick candidate 2 (> eps below max!)

@@ -1401,3 +1401,37 @@ def test_s1_r9_runner_entropy_protected_challenge_phase2_auth_hex_and_full_censu
                 used_completion=False, globally_determined=False, determined_among_survivors=True,
                 used_statistical_elimination=True, early_certificate=False,
             )
+
+    # S1-R38 M7 closure regressions:
+    #   a) row_poll exact final-wave rule: on N=9, M=4, b_cells=16, paid_tasks=5 < N=9 cannot take a 1-row wave 2!
+    rec38_rp = run_sealed_cohort_policy(
+        "dev_r38_rp", dev_9, 4, [0, 1, 2, 3], "A_same_oracle_deterministic", "fixed_row_poll",
+        SimulatedServingBackend(((1, 0, 0, 0),) * 5 + ((0, 1, 1, 1),) * 2 + ((1, 0, 0, 0),) * 2,
+                                ((1, 0, 0, 0),) * 5 + ((0, 1, 1, 1),) * 2 + ((1, 0, 0, 0),) * 2, cm),
+        harness_roster_sha256=ROSTER_SHA, b_cells=16, audit_seed_provider=lambda _: 3,
+    )
+    assert (rec38_rp.paid_waves, rec38_rp.paid_tasks, rec38_rp.paid_cells) == (2, 8, 32)
+    with pytest.raises(ValueError, match="2-wave partition"):
+        replace(rec38_rp, paid_tasks=5, paid_cells=20)
+    #   b) 8-arm N=81 convex-hull + bitset DP (no 8192 fail-open cap): lazy_row accepts 228 & rejects 227/203;
+    #      row_poll accepts 231 & rejects 228/203!
+    _base38 = dict(
+        n_tasks=81, n_families=27, n_candidates=8, tie_ranks=tuple(range(8)), b_cells=8,
+        paid_tasks=80, paid_waves=37, max_executed_batch=8,
+        early_certificate=True, used_completion=False, globally_determined=False,
+        determined_among_survivors=False, used_statistical_elimination=True, winner=0,
+        winner_cohort_tgc=None, oracle_correct_vs_cohort_winner=None, reference_eval_wall_ms=None,
+    )
+    _lr38_kw = dict(
+        **_base38, policy_arm="fixed_lazy_row", final_action="lazy_row",
+        p1_matrix_sha256="1" * 64, p1_wave1_positive_units=81,
+        post_p1_cache=CacheResidencySnapshot("post_p1", 0.0, 0, 0, 0),
+    )
+    assert replace(rec38_rp, **_lr38_kw, paid_cells=228).paid_cells == 228
+    for _bad_c38 in (227, 203):
+        with pytest.raises(ValueError, match="wave/task/survivor partition"):
+            replace(rec38_rp, **_lr38_kw, paid_cells=_bad_c38)
+    assert replace(rec38_rp, **_base38, policy_arm="fixed_row_poll", final_action="row_poll", paid_cells=231).paid_cells == 231
+    for _bad_rp38 in (228, 203):
+        with pytest.raises(ValueError, match="wave/task/survivor partition"):
+            replace(rec38_rp, **_base38, policy_arm="fixed_row_poll", final_action="row_poll", paid_cells=_bad_rp38)

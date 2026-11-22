@@ -1721,8 +1721,14 @@ def verify_fork_equivalence(
                         f"digest_kind=({ti.eval_result.digest_kind!r}, {tf.eval_result.digest_kind!r}), "
                         f"indep={ti.eval_result.collateral_intact!r}, forked={tf.eval_result.collateral_intact!r})"
                     )
-            if ti.eval_result.digest_kind != tf.eval_result.digest_kind or ti.eval_result.digest != tf.eval_result.digest:
-                mismatches.append(f"{name}: digest mismatch")
+            if i_dig_ok and f_dig_ok and i_kind_ok and f_kind_ok:
+                if ti.eval_result.digest_kind != tf.eval_result.digest_kind:
+                    inconclusive.append(
+                        f"{name}: incomparable state digest scopes "
+                        f"({ti.eval_result.digest_kind!r} vs {tf.eval_result.digest_kind!r})"
+                    )
+                elif ti.eval_result.digest != tf.eval_result.digest:
+                    mismatches.append(f"{name}: digest mismatch")
             if ti.eval_result.attempted_steps != tf.eval_result.attempted_steps or ti.eval_result.completed_steps != tf.eval_result.completed_steps:
                 mismatches.append(
                     f"{name}: step counts ({ti.eval_result.attempted_steps}/{ti.eval_result.completed_steps} "
@@ -1744,6 +1750,13 @@ def verify_fork_equivalence(
             tf_ch = getattr(tf, "completion_token_hashes", _MISSING_HASH_ATTR)
             if not isinstance(ti_ch, tuple) or not isinstance(tf_ch, tuple):
                 inconclusive.append(f"{name}: missing or non-tuple completion_token_hashes")
+            elif len(ti_ch) != len(ti.assistant_outputs) or len(tf_ch) != len(tf.assistant_outputs):
+                # Do NOT compare position-shifted hash vectors when either side is missing entries;
+                # incomplete evidence is strictly inconclusive, never a spurious token mismatch.
+                inconclusive.append(
+                    f"{name}: incomplete generated completion_token_hashes length "
+                    f"(indep={len(ti_ch)}/{len(ti.assistant_outputs)}, forked={len(tf_ch)}/{len(tf.assistant_outputs)})"
+                )
             else:
                 has_unprovided_tok = False
                 has_conflicting_tok = False
@@ -1757,11 +1770,6 @@ def verify_fork_equivalence(
                     mismatches.append(f"{name}: generated completion_token_hashes differ")
                 if has_unprovided_tok:
                     inconclusive.append(f"{name}: LLM client did not provide valid generated completion_token_ids")
-                elif len(ti_ch) != len(tf_ch):
-                    inconclusive.append(
-                        f"{name}: missing generated completion_token_hashes on one side "
-                        f"({len(ti_ch)} vs {len(tf_ch)})"
-                    )
             if ti.actions != tf.actions:
                 mismatches.append(f"{name}: actions differ")
             if ti.tool_outputs != tf.tool_outputs:
@@ -1772,6 +1780,12 @@ def verify_fork_equivalence(
             tf_ph_v = getattr(tf, "prompt_token_hashes", _MISSING_HASH_ATTR)
             if not isinstance(ti_ph, tuple) or not isinstance(tf_ph_v, tuple):
                 inconclusive.append(f"{name}: missing or non-tuple prompt_token_hashes")
+            elif len(ti_ph) != len(ti.assistant_outputs) or len(tf_ph_v) != len(tf.assistant_outputs):
+                # Do NOT compare position-shifted prompt hash vectors when either side is missing entries.
+                inconclusive.append(
+                    f"{name}: incomplete prompt_token_hashes length "
+                    f"(indep={len(ti_ph)}/{len(ti.assistant_outputs)}, forked={len(tf_ph_v)}/{len(tf.assistant_outputs)})"
+                )
             else:
                 has_unprovided_prompt_tok = False
                 has_conflicting_prompt_tok = False
@@ -1785,11 +1799,6 @@ def verify_fork_equivalence(
                     mismatches.append(f"{name}: prompt_token_hashes differ")
                 if has_unprovided_prompt_tok:
                     inconclusive.append(f"{name}: missing or malformed prompt_token_hashes")
-                elif len(ti_ph) != len(tf_ph_v):
-                    inconclusive.append(
-                        f"{name}: missing prompt_token_hashes on one side "
-                        f"({len(ti_ph)} vs {len(tf_ph_v)})"
-                    )
 
             # Require complete, valid 64-hex prompt & completion token digests AND reconcile
             # trajectory lengths against world step counts, terminal_reason, and physical LLM counters!

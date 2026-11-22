@@ -377,3 +377,15 @@ def test_m4_7_divergence_step_alignment_and_censoring_distinction():
     snap2 = b_r30.summarizer_usage_snapshot()
     assert snap2["has_unknown_usage"] is True and snap2["prompt_tokens"] is None
     assert snap2["completed_prompt_tokens"] == snap1["completed_prompt_tokens"] and snap2["completed_completion_tokens"] == 6
+
+    # S1-R38 M4 nit regression: C3 summarizer-input overflow sets first_intervention_step alongside intervention_active=True!
+    cfg_r38 = HarnessConfig(
+        "C3_r38", "working_memory", max_steps=6, max_context_tokens=400, max_generation_tokens=20,
+        compaction_trigger_tokens=120, compaction_keep_recent=1, max_summarizer_input_tokens=110,
+    )
+    b_r38 = HarnessContextBuilder(cfg_r38, "dev_fam_000_1", "inst", tok_r30, summarizer=_flaky_sum)
+    b_r38.record_turn(1, "a1", "payload " * 25)
+    b_r38.record_turn(2, "a2", "ok")
+    rp_r38 = b_r38.build_next_prompt()
+    assert rp_r38.is_terminal is True and rp_r38.terminal_reason == "compaction_overflow"
+    assert rp_r38.intervention_active is True and b_r38.first_intervention_step == rp_r38.step_index == 3

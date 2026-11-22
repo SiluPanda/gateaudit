@@ -1328,3 +1328,41 @@ def test_s1_r9_mixture_binding_cross_arm_intervention_pairing_and_sub_ulp_ni():
         object.__setattr__(kw37[_attr37], _fld37, _rmv37)
         dec37 = evaluate_confirmatory_preregistered_decision(ConfirmatoryStudyBundle(**kw37))
         assert dec37.precedence_row == 1 and dec37.authorize_gpu_expansion is False
+
+    # 33. S1-R38 M8 closure regressions:
+    #     a) Exact binary64 per-arm ratio monotonicity rejects float-only arm ratio 1.0000000000000002 > exact 1!
+    import math as _m38a
+    _bf38 = evaluate_policy_vs_best_fixed(
+        ("c0", "c1"), {"c0": 1, "c1": 1},
+        {"A": {"c0": 1, "c1": 1}, "B": {"c0": 1, "c1": 1}},
+        {"c0": Fr(1, 2), "c1": Fr(1, 2)}, n_bootstrap=100,
+    )
+    _hi38 = _m38a.nextafter(1.0, _m38a.inf)
+    _oth38 = "B" if _bf38.best_fixed_arm == "A" else "A"
+    with pytest.raises(ValueError, match="max\\(per_arm_point_ratio\\)"):
+        dataclasses.replace(
+            _bf38,
+            prospective_mixture_cost_exact=None, best_fixed_mixture_cost_exact=None,
+            fixed_arm_mixture_costs_exact=None, per_arm_point_ratio_exact=None,
+            per_arm_simultaneous_ci_exact=None,
+            per_arm_point_ratio=dict(_bf38.per_arm_point_ratio) | {_oth38: _hi38},
+            per_arm_simultaneous_ci=dict(_bf38.per_arm_simultaneous_ci) | {_oth38: (_hi38, _hi38)},
+        )
+    #     b) Deleting ANY required field from ANY of the 4 confirmatory components returns clean Row-1 HOLD!
+    for _comp38, _del_fields38 in (
+        ("regime_b_best_fixed", ("cohort_ids", "regime", "timing_provenance", "weights_sha256", "ci_low_exact")),
+        ("regime_b_utility", ("cohort_ids", "regime", "timing_provenance", "passed")),
+        ("hypothesis_H", ("cohort_ids", "timing_provenance", "oracle_derived_from_menu", "holds")),
+        ("hypothesis_X", ("timing_provenance", "evidence_kind", "prespecified_signs_committed", "is_constructed_only")),
+    ):
+        for _df38 in _del_fields38:
+            _kw38 = dict(
+                integrity_invariance_passed=True, dev_separation_and_proxy_passed=True,
+                regime_b_best_fixed=_cp30a.copy(bf), regime_b_utility=_cp30a.copy(ut_ok),
+                hypothesis_H=_cp30a.copy(hh_ok), hypothesis_X=_cp30a.copy(xx),
+                dev_screen_manifest_sha256="a" * 64, committed_regime_b_margin=Fr(1, 100),
+                required_fixed_menu=frozenset({"fixed_lazy_row", "fixed_atomic_cell", "fixed_full_no_proxy"}),
+            )
+            object.__delattr__(_kw38[_comp38], _df38)
+            _dec38 = evaluate_confirmatory_preregistered_decision(ConfirmatoryStudyBundle(**_kw38))
+            assert _dec38.precedence_row == 1 and _dec38.authorize_gpu_expansion is False

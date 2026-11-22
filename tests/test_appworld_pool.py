@@ -1423,3 +1423,117 @@ def test_m3_3_m3_4_m3_7_parallel_isolation_timeout_error_accounting_and_transcri
             _rel_cb37.set()
             _t_sess37.join(timeout=3.0)
             p37_a.drain_outstanding_callbacks(2.0)
+
+    # S1-R38 M3 closure regressions:
+    #   a) sys.addaudithook downgrades & respawns worker (preventing hook leak to next episode),
+    #      while consecutive clean episodes reuse worker PID and keep local_sqlite_state_v2!
+    with IsolatedAppWorldPool(num_workers=1, backend="local_sqlite") as p38_au:
+        r38_a1, _ = p38_au.run_episodes_parallel([
+            ("dev_fam_000_1", "r38_ac1", ["api_set.__func__.__globals__['sys'].audit('r38_probe')"]),
+        ])
+        r38_a2, _ = p38_au.run_episodes_parallel([
+            ("dev_fam_000_1", "r38_ac2", ["api_set.__func__.__globals__['sys'].audit('r38_probe')"]),
+        ])
+        assert r38_a1[0].digest_kind == LOCAL_STATE_DIGEST_VERSION
+        assert r38_a2[0].digest_kind == LOCAL_STATE_DIGEST_VERSION
+        assert r38_a1[0].worker_pid == r38_a2[0].worker_pid
+        r38_ai, _ = p38_au.run_episodes_parallel([
+            ("dev_fam_000_1", "r38_ai", ["api_set.__func__.__globals__['sys'].addaudithook(lambda e, a: 1/0 if e == 'r38_probe' else None)"]),
+        ])
+        assert r38_ai[0].status == "ok" and r38_ai[0].digest_kind == LOCAL_DB_ONLY_DIGEST_VERSION
+        r38_an, _ = p38_au.run_episodes_parallel([
+            ("dev_fam_000_1", "r38_an", ["api_set.__func__.__globals__['sys'].audit('r38_probe')"]),
+        ])
+        assert r38_an[0].status == "ok" and r38_an[0].error is None
+        assert r38_an[0].digest_kind == LOCAL_STATE_DIGEST_VERSION and r38_an[0].worker_pid != r38_ai[0].worker_pid
+    #   b) Uninspectable process-global sqlite3.Cursor fails closed; transitively reached metaclass state,
+    #      dict.__sizeof__(), ContextVar mutable object, and delegated yield-from operand-stack iterator detected!
+    import contextvars as _cv38, sys as _sys38, types as _ty38
+    class _Meta38(type):
+        vals = [1]
+    class _Cls38(metaclass=_Meta38):
+        pass
+    def _inner38():
+        for _item38 in (1, 1, 2, 3):
+            yield _item38
+    def _outer38():
+        yield from _inner38()
+    _m38 = _ty38.ModuleType("_r38_probe_mod")
+    _m38.inst = _Cls38()
+    _m38.gen = _outer38()
+    assert next(_m38.gen) == 1
+    _m38.dcap = {str(k): k for k in range(120)}
+    for _k38 in list(_m38.dcap):
+        if _k38 != "0":
+            del _m38.dcap[_k38]
+    _cv_var38 = _cv38.ContextVar("_r38_cv")
+    _cv_tok38 = _cv_var38.set([10, 20])
+    _sys38.modules[_m38.__name__] = _m38
+    try:
+        _bl38 = _ap31._capture_process_globals_baseline(include_main=False)
+        assert not _ap31._process_globals_drifted(_bl38)
+        _Meta38.vals.append(2)
+        assert _ap31._process_globals_drifted(_bl38)
+        _bl38_2 = _ap31._capture_process_globals_baseline(include_main=False)
+        assert not _ap31._process_globals_drifted(_bl38_2)
+        assert next(_m38.gen) == 1
+        assert _ap31._process_globals_drifted(_bl38_2)
+        _bl38_3 = _ap31._capture_process_globals_baseline(include_main=False)
+        _cv_var38.get().append(30)
+        assert _ap31._process_globals_drifted(_bl38_3)
+        _bl38_4 = _ap31._capture_process_globals_baseline(include_main=False)
+        _m38.dcap.clear()
+        _m38.dcap.update({"0": 0})
+        assert _ap31._process_globals_drifted(_bl38_4)
+        _c38_conn = _sq32.connect(":memory:")
+        _m38.cur = _c38_conn.execute("SELECT 11 UNION ALL SELECT 22")
+        try:
+            _bl38_5 = _ap31._capture_process_globals_baseline(include_main=False)
+            assert _ap31._process_globals_drifted(_bl38_5) is True
+        finally:
+            _c38_conn.close()
+    finally:
+        _cv_var38.reset(_cv_tok38)
+        del _sys38.modules[_m38.__name__]
+    #   c) sqlite_schema (rowid, rootpage) distinguishes opposite creation order AND PRAGMA-denying authorizer
+    #      cleanly downgrades to DB-only digest without raising DatabaseError!
+    with tempfile.TemporaryDirectory(dir="/tmp") as td38:
+        tp38 = pathlib.Path(td38)
+        w38_ab = LocalSQLiteWorld("dev_fam_000_1", "r38_ab", tp38 / "f", tp38 / "w")
+        try:
+            w38_ab.conn.executescript("CREATE TABLE alpha(v INT); CREATE TABLE beta(v INT);")
+            d38_ab, k38_ab = w38_ab.state_digest_with_kind()
+        finally:
+            w38_ab.close()
+        w38_ba = LocalSQLiteWorld("dev_fam_000_1", "r38_ba", tp38 / "f", tp38 / "w")
+        try:
+            w38_ba.conn.executescript("CREATE TABLE beta(v INT); CREATE TABLE alpha(v INT);")
+            d38_ba, k38_ba = w38_ba.state_digest_with_kind()
+        finally:
+            w38_ba.close()
+        assert k38_ab == k38_ba == LOCAL_STATE_DIGEST_VERSION and d38_ab != d38_ba
+        w38_au = LocalSQLiteWorld("dev_fam_000_1", "r38_au", tp38 / "f", tp38 / "w")
+        try:
+            w38_au.conn.set_authorizer(
+                lambda op, *_: _sq32.SQLITE_DENY if op == _sq32.SQLITE_PRAGMA else _sq32.SQLITE_OK
+            )
+            _d38_au, k38_au = w38_au.state_digest_with_kind()
+            assert k38_au == LOCAL_DB_ONLY_DIGEST_VERSION
+        finally:
+            w38_au.close()
+    #   d) Second-dispatch PoolUnavailableError in run_episodes_parallel propagates cleanly AND releases leases/keys!
+    with IsolatedAppWorldPool(num_workers=2, backend="local_sqlite") as p38_cf:
+        _orig_send38 = p38_cf._send_if_no_outstanding_callbacks
+        _cnt38 = [0]
+        def _fault_second38(slot, req):
+            _cnt38[0] += 1
+            if _cnt38[0] == 2:
+                raise PoolUnavailableError("injected second dispatch refusal")
+            return _orig_send38(slot, req)
+        p38_cf._send_if_no_outstanding_callbacks = _fault_second38
+        with pytest.raises(PoolUnavailableError, match="injected second dispatch refusal"):
+            p38_cf.run_episodes_parallel([
+                ("dev_fam_000_1", "r38_f1", ["x = 1"]),
+                ("dev_fam_000_1", "r38_f2", ["x = 2"]),
+            ])
+        assert len(p38_cf._leased_slots) == 0 and len(p38_cf._active_keys) == 0

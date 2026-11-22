@@ -1645,3 +1645,27 @@ def test_s1_r9_roster_hash_step_status_replay_completion_tokens_and_late_branch_
         object.__delattr__(tr37_del, "prompt_token_hashes")
         frk37_del = dataclasses.replace(frk32, traces={**frk32.traces, "C0": tr37_del})
         assert verify_fork_equivalence(ind32, frk37_del, expected_roster=ro_r32).verdict == "inconclusive"
+
+        # S1-R38 M5 closure regressions:
+        #   a) Deleting ONLY the leading (first) prompt or completion hash from a 2-turn trace returns
+        #      verdict='inconclusive' with empty mismatches (never position-shifted 'mismatch')!
+        ro_2step38 = (
+            HarnessConfig("A38", "full_history", max_steps=3, max_context_tokens=4096, max_generation_tokens=50),
+            HarnessConfig("B38", "full_history", max_steps=3, max_context_tokens=4096, max_generation_tokens=50),
+        )
+        _pol38 = lambda ids, pr, s: ("run", "print('r38_done')") if "r38_done" not in pr else ("done", None)
+        ind38 = run_independent_full_task(p_r32f, task, ro_2step38, tok, MockDeterministicLLM(_pol38), experiment_prefix="r38_i")
+        frk38 = run_forked_full_task(p_r32f, task, ro_2step38, tok, MockDeterministicLLM(_pol38), experiment_prefix="r38_f")
+        assert verify_fork_equivalence(ind38, frk38, expected_roster=ro_2step38).verdict == "equivalent"
+        _b38 = frk38.traces["B38"]
+        assert len(_b38.prompt_token_hashes) == 2 and len(_b38.completion_token_hashes) == 2
+        for _kw38 in (
+            dict(completion_token_hashes=_b38.completion_token_hashes[1:]),
+            dict(prompt_token_hashes=_b38.prompt_token_hashes[1:]),
+            dict(eval_result=dataclasses.replace(_b38.eval_result, digest="")),
+            dict(eval_result=dataclasses.replace(_b38.eval_result, digest=[])),
+            dict(eval_result=dataclasses.replace(_b38.eval_result, digest_kind="none")),
+        ):
+            _frk38_m = dataclasses.replace(frk38, traces={**frk38.traces, "B38": dataclasses.replace(_b38, **_kw38)})
+            _rep38_m = verify_fork_equivalence(ind38, _frk38_m, expected_roster=ro_2step38)
+            assert _rep38_m.verdict == "inconclusive" and _rep38_m.mismatches == ()

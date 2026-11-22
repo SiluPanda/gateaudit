@@ -17,6 +17,7 @@ from dataclasses import dataclass
 from fractions import Fraction as Fr
 import math
 import random
+import struct
 from typing import Any, Callable, Dict, List, Optional, Sequence, Set, Tuple
 
 from gateaudit.certifier import (
@@ -619,16 +620,92 @@ def _mult_sum_feasible(
                 pw <<= 1
         window = ((1 << (hi_rem - lo_rem + 1)) - 1) << lo_rem
         return (reach & window) != 0
-    # Sparse exact partial-sum with exact suffix-capacity pruning + O(log d) 2-variable linear Diophantine leaf.
-    # Clamp every term's upper bound to `hi_rem` (any value > hi_rem is unreachable) before ordering!
+    # Exact O(m) convex/concave total-count bounds S = sum(x_i) where n_i = x_i * st_i, 0 <= x_i <= U_i:
+    # f_max(S) (greedy descending st_i) is concave and f_min(S) (greedy ascending st_i) is convex.
+    # A solution exists ONLY IF S_low_exact <= S_high_exact, and if either greedy boundary hits [lo_rem, hi_rem]
+    # we immediately have an explicit feasible integer allocation!
     clamped_steps: List[Tuple[int, int, int]] = [
         (lo, lo + ((min(hi, hi_rem) - lo) // st) * st, st) for lo, hi, st in norm_steps
     ]
+    caps_desc = sorted(((st, (hi - lo) // st) for lo, hi, st in clamped_steps), reverse=True)
+    caps_asc = list(reversed(caps_desc))
+    # Minimum S such that f_max(S) >= lo_rem:
+    rem_need_lo = lo_rem
+    s_low_exact = 0
+    f_max_at_s_low = 0
+    for st_v, u_v in caps_desc:
+        if rem_need_lo <= 0:
+            break
+        take_u = min(u_v, (rem_need_lo + st_v - 1) // st_v)
+        s_low_exact += take_u
+        f_max_at_s_low += take_u * st_v
+        rem_need_lo -= take_u * st_v
+    if rem_need_lo > 0:
+        return False
+    if lo_rem <= f_max_at_s_low <= hi_rem:
+        return True
+    # Maximum S such that f_min(S) <= hi_rem:
+    rem_allow_hi = hi_rem
+    s_high_exact = 0
+    f_min_at_s_high = 0
+    for st_v, u_v in caps_asc:
+        if rem_allow_hi < st_v:
+            break
+        take_u = min(u_v, rem_allow_hi // st_v)
+        s_high_exact += take_u
+        f_min_at_s_high += take_u * st_v
+        rem_allow_hi -= take_u * st_v
+    if lo_rem <= f_min_at_s_high <= hi_rem:
+        return True
+    if s_low_exact > s_high_exact:
+        return False
+    # Exact shifted-residual congruence check when S is tightly constrained (e.g. clustered denominators K, K+1, K+2...):
+    if (s_high_exact - s_low_exact) <= 64:
+        st_min_c = caps_asc[0][0]
+        g_shift = 0
+        for st_v, _ in caps_asc:
+            g_shift = math.gcd(g_shift, st_v - st_min_c)
+        any_s_congruent = False
+        if g_shift > 0:
+            for s_cand in range(s_low_exact, s_high_exact + 1):
+                r_lo_s = lo_rem - s_cand * st_min_c
+                r_hi_s = hi_rem - s_cand * st_min_c
+                if r_hi_s < 0:
+                    continue
+                r_lo_pos = max(0, r_lo_s)
+                first_mult = ((r_lo_pos + g_shift - 1) // g_shift) * g_shift
+                if first_mult <= r_hi_s:
+                    any_s_congruent = True
+                    break
+            if not any_s_congruent:
+                return False
+    # Sparse exact partial-sum with exact suffix-capacity pruning + O(log d) 2-variable linear Diophantine leaf.
     ordered = sorted(clamped_steps, key=lambda item: (item[1] - item[0]) // item[2])
     prefix = ordered[:-2]
     (lo0, hi0, st0), (lo1, hi1, st1) = ordered[-2], ordered[-1]
     min_last2 = lo0 + lo1
     max_last2 = hi0 + hi1
+    # Fast zero-memory exact streaming for m == 3 terms (len(prefix) == 1):
+    if len(prefix) == 1:
+        p_lo, p_hi, p_st = prefix[0]
+        val_lo = max(p_lo, lo_rem - max_last2)
+        val_lo = ((val_lo + p_st - 1) // p_st) * p_st
+        val_hi = min(p_hi, hi_rem - min_last2)
+        if val_lo > val_hi:
+            return False
+        n_stream = (val_hi - val_lo) // p_st + 1
+        if n_stream <= 262_144:
+            if ones_count == 0:
+                for val in range(val_lo, val_hi + 1, p_st):
+                    if _two_var_diophantine_feasible(lo0, hi0, st0, lo1, hi1, st1, lo_rem - val):
+                        return True
+                return False
+            for val in range(val_lo, val_hi + 1, p_st):
+                lp = max(lo0 + lo1, lo_rem - val)
+                rp = min(hi0 + hi1, hi_rem - val)
+                if lp <= rp and _two_var_interval_diophantine_feasible(lo0, hi0, st0, lo1, hi1, st1, lp, rp):
+                    return True
+            return False
     # Suffix capacities for exact pruning of unreachable partial sums in prefix:
     suf_max: List[int] = [0] * (len(prefix) + 1)
     suf_max[len(prefix)] = max_last2
@@ -648,7 +725,7 @@ def _mult_sum_feasible(
                 continue
             for val in range(val_lo, val_hi + 1, st):
                 nxt_p.add(base_s + val)
-                if len(nxt_p) > 65536:
+                if len(nxt_p) > 131_072:
                     sparse_exact = False
                     break
             if not sparse_exact:
@@ -671,6 +748,92 @@ def _mult_sum_feasible(
             if lp <= rp and _two_var_interval_diophantine_feasible(lo0, hi0, st0, lo1, hi1, st1, lp, rp):
                 return True
         return False
+    return True
+
+
+def _min_k_in_mod_range(a: int, Q: int, cur_r: int, r_lo: int, r_cap: int) -> Optional[int]:
+    """Return smallest dj >= 0 with (cur_r + dj * a) % Q in [r_lo, r_cap], or None."""
+    if r_lo > r_cap:
+        return None
+    if r_lo <= cur_r <= r_cap:
+        return 0
+    lo_sh = (r_lo - cur_r) % Q
+    hi_sh = (r_cap - cur_r) % Q
+    if lo_sh <= hi_sh:
+        return _min_k_mod_interval(a, Q, lo_sh, hi_sh)
+    k1 = _min_k_mod_interval(a, Q, lo_sh, Q - 1)
+    k2 = _min_k_mod_interval(a, Q, 0, hi_sh)
+    if k1 is None:
+        return k2
+    if k2 is None:
+        return k1
+    return min(k1, k2)
+
+
+def _has_exact_binary_mean_in_ap(score: float, bv: int, step: int, k_min: int, k_max: int) -> bool:
+    """
+    Exact O(log Q) check whether there exists k in [k_min, k_max] such that
+    `score` is an exact binary64-rounded mean `m / (bv + k * step)` for some integer `0 <= m <= n`.
+    Handles arbitrarily wide wave-count spans (e.g. k_max - k_min ~ 10^15) without enumeration!
+    """
+    if k_min > k_max or step <= 0:
+        return False
+    n_lo = bv + k_min * step
+    n_hi = bv + k_max * step
+    if n_hi < 1:
+        return False
+    if score == 0.0 or score == 1.0:
+        return True
+    if _is_exact_binary_mean(score, n_hi) or _is_exact_binary_mean(score, n_lo):
+        return True
+    s_fr = Fr(score)
+    lo_I = (Fr(math.nextafter(score, 0.0)) + s_fr) / 2
+    hi_I = (s_fr + Fr(math.nextafter(score, 1.0))) / 2
+    # Exact IEEE-754 round-to-nearest-even tie-parity (valid for both normal and subnormal binary64):
+    raw_bits = struct.unpack(">Q", struct.pack(">d", score))[0]
+    even_sig = (raw_bits & 1) == 0
+    Q = max(lo_I.denominator, hi_I.denominator)
+    L_num = int(lo_I * Q)
+    H_num = int(hi_I * Q)
+    dW = H_num - L_num
+    if n_hi * dW > Q:
+        return True
+    K = k_max - k_min
+    a = (step * L_num) % Q
+    c0 = (-n_hi * L_num) % Q
+    r_lo = 0 if even_sig else 1
+    eps = 0 if even_sig else 1
+    j_cur = 0
+    r_cap = n_hi * dW - eps
+    prev_j: Optional[int] = None
+    prev_r: Optional[int] = None
+    for _ in range(512):
+        if j_cur > K or r_cap < r_lo:
+            return False
+        cur_r = (c0 + j_cur * a) % Q
+        dj = _min_k_in_mod_range(a, Q, cur_r, r_lo, r_cap)
+        if dj is None or j_cur + dj > K:
+            return False
+        j_hit = j_cur + dj
+        n_hit = n_hi - j_hit * step
+        if _is_exact_binary_mean(score, n_hit):
+            return True
+        r_hit = (c0 + j_hit * a) % Q
+        if prev_j is not None and prev_r is not None and r_hit < prev_r:
+            step_j = j_hit - prev_j
+            step_r = prev_r - r_hit
+            step_w = step_j * step * dW
+            if step_r > step_w:
+                deficit = r_hit - (n_hit * dW - eps)
+                t_need = (deficit + (step_r - step_w) - 1) // (step_r - step_w)
+                t_max = min((K - j_hit) // step_j, (r_hit - r_lo) // step_r)
+                if t_need <= t_max:
+                    j_try = j_hit + t_need * step_j
+                    if _is_exact_binary_mean(score, n_hi - j_try * step):
+                        return True
+        prev_j, prev_r = j_hit, r_hit
+        j_cur = j_hit + 1
+        r_cap = min(r_cap, (n_hit - step) * dW - eps)
     return True
 
 
@@ -1037,16 +1200,24 @@ def _ucbe_scores_jointly_feasible(
                     if prog is None:
                         return False
                     # When hi_a > 2^26 fell back to d_c == 1 for a non-extremal score, filter exact
-                    # binary64 realizability whenever the arm's candidate wave-count span is bounded!
-                    if d_c == 1 and scores_f[idx_a] not in (0.0, 1.0) and (prog[1] - prog[0]) <= 4096:
-                        valid_ks = tuple(
-                            kc for kc in range(prog[0], prog[1] + 1)
-                            if _is_exact_binary_mean(scores_f[idx_a], bv + kc * B)
-                        )
-                        if not valid_ks:
-                            return False
-                        prog = (valid_ks[0], valid_ks[-1], 1)
-                        exact_k_sets.append(valid_ks)
+                    # binary64 realizability: exact enumeration for bounded spans, AND exact O(log Q)
+                    # AP feasibility check (`_has_exact_binary_mean_in_ap`) for arbitrarily wide spans!
+                    if d_c == 1 and scores_f[idx_a] not in (0.0, 1.0):
+                        if (prog[1] - prog[0]) <= 4096:
+                            valid_ks = tuple(
+                                kc for kc in range(prog[0], prog[1] + 1)
+                                if _is_exact_binary_mean(scores_f[idx_a], bv + kc * B)
+                            )
+                            if not valid_ks:
+                                return False
+                            prog = (valid_ks[0], valid_ks[-1], 1)
+                            exact_k_sets.append(valid_ks)
+                        else:
+                            if not _has_exact_binary_mean_in_ap(
+                                scores_f[idx_a], bv + prog[0] * B, prog[2] * B, 0, (prog[1] - prog[0]) // prog[2]
+                            ):
+                                return False
+                            exact_k_sets.append(None)
                     else:
                         exact_k_sets.append(None)
                     arm_progs.append(prog)
@@ -1091,9 +1262,9 @@ def _ucbe_scores_jointly_feasible(
                 base_val = distinct_init_vals[0]
                 if tail == 0:
                     return _check_bv_tuple((base_val,) * m_cur)
-                tried_sig: Set[Tuple[int, int, int]] = set()
+                tried_sig: Set[Tuple[int, int, int, float]] = set()
                 for idx_t, d_t in enumerate(d_mins):
-                    sig_t = (d_t, arm_lo[idx_t], arm_hi[idx_t])
+                    sig_t = (d_t, arm_lo[idx_t], arm_hi[idx_t], scores_f[idx_t])
                     if sig_t in tried_sig:
                         continue
                     tried_sig.add(sig_t)
@@ -1103,7 +1274,7 @@ def _ucbe_scores_jointly_feasible(
                 return False
             elif m_cur <= 8:
                 init_mult = sorted(init_counts)
-                seen_sigs: Set[Tuple[Tuple[int, int, int, int], ...]] = set()
+                seen_sigs: Set[Tuple[Tuple[int, int, int, int, float], ...]] = set()
 
                 def _gen_unique_perms(rem_counts: Tuple[int, ...]) -> List[Tuple[int, ...]]:
                     if not rem_counts:
@@ -1125,7 +1296,7 @@ def _ucbe_scores_jointly_feasible(
                         bvs_cand = tuple(
                             perm[j] + (tail if j == idx_t else 0) for j in range(m_cur)
                         )
-                        sig = tuple(sorted(zip(bvs_cand, d_mins, arm_lo, arm_hi)))
+                        sig = tuple(sorted(zip(bvs_cand, d_mins, arm_lo, arm_hi, scores_f)))
                         if sig in seen_sigs:
                             continue
                         seen_sigs.add(sig)
@@ -1134,7 +1305,7 @@ def _ucbe_scores_jointly_feasible(
                 return False
             elif m_cur <= 64 and n_full <= 512:
                 # Unified exact bitmask DP over the exact 2- or 3-value `init_counts` multiset
-                # (handles BOTH B >= M and B < M for M <= 16, e.g. M=9..16 with B=2!).
+                # (handles BOTH B >= M and B < M for M <= 64!).
                 val_cnts = collections.Counter(init_counts)
                 sorted_vs = sorted(val_cnts.keys())
                 base_v0 = sorted_vs[0]
@@ -1149,6 +1320,7 @@ def _ucbe_scores_jointly_feasible(
                     for idx_a, d_c in enumerate(d_mins):
                         hi_a = arm_hi[idx_a]
                         lo_a = arm_lo[idx_a]
+                        need_exact_flt = d_c == 1 and scores_f[idx_a] not in (0.0, 1.0)
                         nxt2: Dict[Tuple[int, int], int] = {}
                         for (u1, ut), bits in dp2.items():
                             for d1, bv_base in ((0, base_v0), (1, v1)):
@@ -1168,6 +1340,8 @@ def _ucbe_scores_jointly_feasible(
                                     k0, k_hi, st = prog
                                     shifted = 0
                                     for kv in range(k0, k_hi + 1, st):
+                                        if need_exact_flt and not _is_exact_binary_mean(scores_f[idx_a], bv + kv * B):
+                                            continue
                                         shifted |= (bits << kv) & mask_k
                                     if shifted:
                                         key_st = (u1 + d1, ut + dt)
@@ -1183,6 +1357,7 @@ def _ucbe_scores_jointly_feasible(
                     for idx_a, d_c in enumerate(d_mins):
                         hi_a = arm_hi[idx_a]
                         lo_a = arm_lo[idx_a]
+                        need_exact_flt = d_c == 1 and scores_f[idx_a] not in (0.0, 1.0)
                         nxt3: Dict[Tuple[int, int, int], int] = {}
                         for (u1, u2, ut), bits in dp3.items():
                             for d1, d2, bv_base in ((0, 0, base_v0), (1, 0, v1), (0, 1, v2)):
@@ -1202,6 +1377,8 @@ def _ucbe_scores_jointly_feasible(
                                     k0, k_hi, st = prog
                                     shifted = 0
                                     for kv in range(k0, k_hi + 1, st):
+                                        if need_exact_flt and not _is_exact_binary_mean(scores_f[idx_a], bv + kv * B):
+                                            continue
                                         shifted |= (bits << kv) & mask_k
                                     if shifted:
                                         key_st3 = (u1 + d1, u2 + d2, ut + dt)

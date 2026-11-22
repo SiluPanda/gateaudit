@@ -610,6 +610,7 @@ class ConditionalBitTransitionModel:
         payload = json.dumps(
             {
                 "version": "canonical_law_v2",
+                "model_version": self.model_version,
                 "M": self.M,
                 "n_dev_tasks": self.n_dev_tasks,
                 "prior_strength": _exact_rational_str(self.prior_strength),

@@ -435,3 +435,7 @@ def test_s1_r9_exact_fraction_validation_and_pricing():
         cm.predict_wave_sequence_wall_exact(
             (1,), 1, 0.0, opened_task_indices=(0,), per_task_residency=(0.5, 1.5),
         )
+    # 13. S1-R38 M6 nit regression: changing model_version updates canonical_law_sha256 & model_fingerprint_sha256!
+    tm_v99 = replace(tm_2f, model_version="cond_bit_v99")
+    assert tm_v99.canonical_law_sha256 != tm_2f.canonical_law_sha256
+    assert ProspectiveSelectorModel(tm_v99, cm).model_fingerprint_sha256 != ProspectiveSelectorModel(tm_2f, cm).model_fingerprint_sha256

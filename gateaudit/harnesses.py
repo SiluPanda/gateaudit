@@ -725,6 +725,8 @@ class HarnessContextBuilder:
                 if not actual_compacted:
                     self._terminated = True
                     self._terminal_reason = "compaction_overflow"
+                    if self.first_intervention_step is None:
+                        self.first_intervention_step = step_index
                     rendered, tok_ids = self._render_strict(msgs)
                     rp = RenderedPrompt(
                         step_index=step_index,

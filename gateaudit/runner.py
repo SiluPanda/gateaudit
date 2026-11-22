@@ -1025,19 +1025,52 @@ class SealedCohortRecord:
         def _row_noncompletion_waves_feasible(
             w_cnt: int, t_cnt: int, c_cnt: int, max_b: int, fw_r: int, fw_c: int
         ) -> bool:
+            is_row_poll = self.final_action == "row_poll"
+            is_lazy_row = self.final_action == "lazy_row"
+            # Exact final-wave rule (certifier.py:523-526, 878-882):
+            # - row_poll draws batch = order[pos : pos + b_cells//k] from all N rows, so a short
+            #   final wave (< b_cells//k) is ONLY possible when all N tasks are exhausted (t_cnt == N)!
+            # - lazy_row draws from positive-weight rows for live rivals; when k_last == M (all M-1
+            #   rivals still live), the positive support still has size p1_wave1_positive_units, so
+            #   a short final wave at k_last == M is ONLY possible when t_cnt == p1_wave1_positive_units!
+            def _valid_last_rows(k_last: int, r_last: int) -> bool:
+                r_full = self.b_cells // k_last
+                if r_full < 1 or not (1 <= r_last <= r_full):
+                    return False
+                if is_row_poll and t_cnt < self.n_tasks:
+                    return r_last == r_full
+                if (
+                    is_lazy_row
+                    and k_last == self.n_candidates
+                    and self.p1_wave1_positive_units is not None
+                    and t_cnt < self.p1_wave1_positive_units
+                ):
+                    return r_last == r_full
+                return True
+
             if w_cnt == 2:
                 r2 = t_cnt - fw_r
                 w2 = c_cnt - fw_c
                 if r2 < 1 or w2 % r2 != 0:
                     return False
                 k2 = w2 // r2
-                if not (2 <= k2 <= self.n_candidates) or r2 > (self.b_cells // k2):
+                if not (2 <= k2 <= self.n_candidates) or not _valid_last_rows(k2, r2):
                     return False
                 return max_b == max(fw_c, w2)
+
             w_mid = w_cnt - 2
             t_rem = t_cnt - fw_r
             c_rem = c_cnt - fw_c
-            max_r_non_fw = self.b_cells // 2
+            valid_levels: List[Tuple[int, int, int]] = []
+            for k in range(self.n_candidates, 1, -1):
+                r_fk = self.b_cells // k
+                w_fk = r_fk * k
+                if r_fk >= 1 and w_fk <= max_b:
+                    valid_levels.append((k, r_fk, w_fk))
+            if not valid_levels:
+                return False
+
+            max_r_non_fw = max(self.b_cells // k for k in range(2, self.n_candidates + 1))
             max_c_non_fw = min(max_b, max((self.b_cells // s) * s for s in range(2, self.n_candidates + 1)))
             if (
                 t_rem < w_cnt - 1
@@ -1046,72 +1079,188 @@ class SealedCohortRecord:
                 or c_rem > (w_cnt - 1) * max_c_non_fw
             ):
                 return False
-            # Exact non-increasing survivor DP over k = M .. 2: states = (used_mid, used_rows, used_cells, hit_max).
-            # At the final level k == 2, jump directly by `need = w_mid - um` in O(1) instead of expanding step-by-step!
-            states: set[Tuple[int, int, int, bool]] = {(0, 0, 0, fw_c == max_b)}
-            for k in range(self.n_candidates, 1, -1):
+
+            # Exact O(M) 2D integer convex-hull necessary condition for middle-wave combinations:
+            # For every candidate final wave (k_last, r_last), (t_mid, c_mid) = (t_rem - r_last,
+            # c_rem - k_last * r_last) must lie inside w_mid * conv({(r_j, w_j) : j >= k_last}).
+            def _point_in_scaled_hull(pts: List[Tuple[int, int]], scale: int, tx: int, ty: int) -> bool:
+                uniq = sorted(set(pts))
+                if not uniq:
+                    return False
+                if len(uniq) == 1:
+                    return tx == scale * uniq[0][0] and ty == scale * uniq[0][1]
+                # Cross product (b - a) x (c - a)
+                def _cross(a: Tuple[int, int], b: Tuple[int, int], c: Tuple[int, int]) -> int:
+                    return (b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0])
+                lower: List[Tuple[int, int]] = []
+                for p in uniq:
+                    while len(lower) >= 2 and _cross(lower[-2], lower[-1], p) <= 0:
+                        lower.pop()
+                    lower.append(p)
+                upper: List[Tuple[int, int]] = []
+                for p in reversed(uniq):
+                    while len(upper) >= 2 and _cross(upper[-2], upper[-1], p) <= 0:
+                        upper.pop()
+                    upper.append(p)
+                hull = lower[:-1] + upper[:-1]
+                if len(hull) == 2:
+                    a, b = hull[0], hull[1]
+                    if (b[0] - a[0]) * (ty - scale * a[1]) != (b[1] - a[1]) * (tx - scale * a[0]):
+                        return False
+                    return (
+                        min(scale * a[0], scale * b[0]) <= tx <= max(scale * a[0], scale * b[0])
+                        and min(scale * a[1], scale * b[1]) <= ty <= max(scale * a[1], scale * b[1])
+                    )
+                nh = len(hull)
+                for idx_h in range(nh):
+                    a = hull[idx_h]
+                    b = hull[(idx_h + 1) % nh]
+                    # For CCW hull, point (tx, ty) lies inside/on edge iff (b - a) x ((tx, ty) - scale*a) >= 0
+                    if (b[0] - a[0]) * (ty - scale * a[1]) - (b[1] - a[1]) * (tx - scale * a[0]) < 0:
+                        return False
+                return True
+
+            hull_feasible_k: Set[int] = set()
+            for k_last in range(2, self.n_candidates + 1):
+                r_fl = self.b_cells // k_last
+                if r_fl < 1:
+                    continue
+                mid_pts = [(r_j, w_j) for j, r_j, w_j in valid_levels if j >= k_last]
+                if not mid_pts:
+                    continue
+                r_candidates = (
+                    (r_fl,)
+                    if (
+                        (is_row_poll and t_cnt < self.n_tasks)
+                        or (
+                            is_lazy_row
+                            and k_last == self.n_candidates
+                            and self.p1_wave1_positive_units is not None
+                            and t_cnt < self.p1_wave1_positive_units
+                        )
+                    )
+                    else range(1, r_fl + 1)
+                )
+                for r_last in r_candidates:
+                    w_last = r_last * k_last
+                    if w_last > max_b:
+                        continue
+                    t_mid = t_rem - r_last
+                    c_mid = c_rem - w_last
+                    if t_mid < 0 or c_mid < 0:
+                        continue
+                    if _point_in_scaled_hull(mid_pts, w_mid, t_mid, c_mid):
+                        hull_feasible_k.add(k_last)
+                        break
+            if not hull_feasible_k:
+                return False
+
+            # Exact non-increasing survivor bitset DP over k = M .. 2:
+            # Map (used_mid, used_rows, hit_max) -> Python int bitmask of reachable used_cells.
+            # Every transition is a single C-speed integer bitshift with exact suffix bounds!
+            c_clip_mask = (1 << (c_rem + 1)) - 1
+            # Precompute exact suffix bounds for levels <= k (including remaining middle waves + final wave):
+            suffix_r_min: Dict[int, int] = {}
+            suffix_r_max: Dict[int, int] = {}
+            suffix_g_min: Dict[int, int] = {}
+            suffix_g_max: Dict[int, int] = {}
+            for k in range(2, self.n_candidates + 1):
+                lv = [(r_j, w_j) for j, r_j, w_j in valid_levels if j <= k]
+                if lv:
+                    suffix_r_min[k] = min(r_j for r_j, _ in lv)
+                    suffix_r_max[k] = max(r_j for r_j, _ in lv)
+                    suffix_g_min[k] = min(w_j - r_j for r_j, w_j in lv)
+                    suffix_g_max[k] = max(w_j - r_j for r_j, w_j in lv)
+                else:
+                    suffix_r_min[k] = 1
+                    suffix_r_max[k] = self.b_cells // 2
+                    suffix_g_min[k] = 1
+                    suffix_g_max[k] = max_b
+
+            min_k_target = min(hull_feasible_k)
+            states: Dict[Tuple[int, int, bool], int] = {(0, 0, fw_c == max_b): 1}
+            for k in range(self.n_candidates, min_k_target - 1, -1):
                 r_full_k = self.b_cells // k
                 w_full_k = r_full_k * k
                 if k == 2:
                     hit_2 = w_full_k == max_b
-                    for um, ur, uc, hm in states:
+                    for (um, ur, hm), mask in states.items():
                         need = w_mid - um
                         if need > 0:
                             if r_full_k < 1 or w_full_k > max_b:
                                 continue
                             ur_fin = ur + need * r_full_k
-                            uc_fin = uc + need * w_full_k
+                            uc_shift = need * w_full_k
                             hm_fin = hm or hit_2
                         else:
-                            ur_fin, uc_fin, hm_fin = ur, uc, hm
+                            ur_fin = ur
+                            uc_shift = 0
+                            hm_fin = hm
                         r_last = t_rem - ur_fin
-                        w_last = c_rem - uc_fin
-                        if (
-                            1 <= r_last <= r_full_k
-                            and w_last == r_last * 2
-                            and w_last <= max_b
-                            and (hm_fin or w_last == max_b)
-                        ):
+                        if not _valid_last_rows(2, r_last):
+                            continue
+                        w_last = r_last * 2
+                        if w_last > max_b or not (hm_fin or w_last == max_b):
+                            continue
+                        need_uc = c_rem - w_last - uc_shift
+                        if need_uc >= 0 and ((mask >> need_uc) & 1):
                             return True
                     return False
+
                 if r_full_k >= 1 and w_full_k <= max_b:
                     hit_k = w_full_k == max_b
-                    nxt_states: set[Tuple[int, int, int, bool]] = set(states)
-                    frontier: List[Tuple[int, int, int, bool]] = list(states)
-                    while frontier:
-                        um, ur, uc, hm = frontier.pop()
-                        if um >= w_mid:
+                    r_lo_s = suffix_r_min[k]
+                    r_hi_s = suffix_r_max[k]
+                    # Ascending-nm unbounded transition: each (um, ur, hm) is expanded once!
+                    by_um: Dict[int, List[Tuple[int, bool]]] = {}
+                    for um, ur, hm in states:
+                        by_um.setdefault(um, []).append((ur, hm))
+                    for um in range(w_mid):
+                        layer = by_um.get(um)
+                        if not layer:
                             continue
+                        rem_mid_after = w_mid - (um + 1)
+                        # Remaining tasks must fit rem_mid_after middle waves from <=k plus 1 final wave in [1, b//2]
+                        nr_min_allowed = t_rem - rem_mid_after * r_hi_s - max_r_non_fw
+                        nr_max_allowed = t_rem - rem_mid_after * r_lo_s - 1
                         nm = um + 1
-                        nr = ur + r_full_k
-                        nc = uc + w_full_k
-                        rem_waves_left = w_mid - nm + 1
-                        if (
-                            nr + rem_waves_left > t_rem
-                            or nc + 2 * rem_waves_left > c_rem
-                            or nr + rem_waves_left * max_r_non_fw < t_rem
-                            or nc + rem_waves_left * max_c_non_fw < c_rem
-                        ):
+                        idx_l = 0
+                        while idx_l < len(layer):
+                            ur, hm = layer[idx_l]
+                            idx_l += 1
+                            mask = states.get((um, ur, hm), 0)
+                            if not mask:
+                                continue
+                            nr = ur + r_full_k
+                            if nr < nr_min_allowed or nr > nr_max_allowed:
+                                continue
+                            shifted = (mask << w_full_k) & c_clip_mask
+                            if not shifted:
+                                continue
+                            nhm = hm or hit_k
+                            nkey = (nm, nr, nhm)
+                            prev_m = states.get(nkey, 0)
+                            merged = prev_m | shifted
+                            if merged != prev_m:
+                                states[nkey] = merged
+                                if prev_m == 0:
+                                    by_um.setdefault(nm, []).append((nr, nhm))
+                                    if len(states) > 250_000:
+                                        return True
+
+                if k in hull_feasible_k:
+                    for (um, ur, hm), mask in states.items():
+                        if um != w_mid:
                             continue
-                        st_new = (nm, nr, nc, hm or hit_k)
-                        if st_new not in nxt_states:
-                            nxt_states.add(st_new)
-                            if len(nxt_states) > 8192:
-                                return True
-                            frontier.append(st_new)
-                    states = nxt_states
-                for um, ur, uc, hm in states:
-                    if um != w_mid:
-                        continue
-                    r_last = t_rem - ur
-                    w_last = c_rem - uc
-                    if (
-                        1 <= r_last <= r_full_k
-                        and w_last == r_last * k
-                        and w_last <= max_b
-                        and (hm or w_last == max_b)
-                    ):
-                        return True
+                        r_last = t_rem - ur
+                        if not _valid_last_rows(k, r_last):
+                            continue
+                        w_last = r_last * k
+                        if w_last > max_b or not (hm or w_last == max_b):
+                            continue
+                        need_uc = c_rem - w_last
+                        if need_uc >= 0 and ((mask >> need_uc) & 1):
+                            return True
             return False
 
         def _validate_completion_wave_capacity(

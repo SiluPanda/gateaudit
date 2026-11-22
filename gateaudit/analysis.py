@@ -710,18 +710,27 @@ class BestFixedComparisonResult:
                         f"disagrees with prospective/arm mixture cost ({prosp_f}/{ac_f})."
                     )
 
+        pr_f = float(self.point_ratio_exact)
+        cl_f = float(self.ci_low_exact)
+        ch_f = float(self.ci_high_exact)
         max_arm_r = max(arm_ratios_f.values())
-        if not math.isclose(max_arm_r, float(self.point_ratio_exact), rel_tol=1e-7, abs_tol=0.0):
-            raise ValueError("Contradictory BestFixedComparisonResult: max(per_arm_point_ratio) disagrees with point_ratio_exact.")
-        if not math.isclose(arm_ratios_f[self.best_fixed_arm], float(self.point_ratio_exact), rel_tol=1e-7, abs_tol=0.0):
-            raise ValueError("Contradictory BestFixedComparisonResult: per_arm_point_ratio[best_fixed_arm] disagrees with point_ratio_exact.")
+        if max_arm_r != pr_f:
+            raise ValueError(
+                f"Contradictory BestFixedComparisonResult: max(per_arm_point_ratio)={max_arm_r!r} "
+                f"disagrees with point_ratio_exact ({pr_f!r})."
+            )
+        if arm_ratios_f[self.best_fixed_arm] != pr_f:
+            raise ValueError(
+                f"Contradictory BestFixedComparisonResult: per_arm_point_ratio[best_fixed_arm]="
+                f"{arm_ratios_f[self.best_fixed_arm]!r} disagrees with point_ratio_exact ({pr_f!r})."
+            )
         max_arm_lo = max(lo for lo, _ in arm_cis_f.values())
         max_arm_hi = max(hi for _, hi in arm_cis_f.values())
-        if (
-            not math.isclose(max_arm_lo, float(self.ci_low_exact), rel_tol=1e-7, abs_tol=0.0)
-            or not math.isclose(max_arm_hi, float(self.ci_high_exact), rel_tol=1e-7, abs_tol=0.0)
-        ):
-            raise ValueError("Contradictory BestFixedComparisonResult: per_arm_simultaneous_ci disagrees with [ci_low, ci_high].")
+        if max_arm_lo != cl_f or max_arm_hi != ch_f:
+            raise ValueError(
+                f"Contradictory BestFixedComparisonResult: per_arm_simultaneous_ci max "
+                f"({max_arm_lo!r}, {max_arm_hi!r}) disagrees with [ci_low, ci_high]=({cl_f!r}, {ch_f!r})."
+            )
         if (
             self.ci_low_exact < self.ci_high_exact
             or any(lo < hi for lo, hi in arm_cis_f.values())
@@ -3062,10 +3071,15 @@ def evaluate_confirmatory_preregistered_decision(bundle: ConfirmatoryStudyBundle
     if type(bundle) is not ConfirmatoryStudyBundle:
         raise TypeError(f"Expected ConfirmatoryStudyBundle, got {type(bundle).__name__}.")
 
-    bf = bundle.regime_b_best_fixed
-    ut = bundle.regime_b_utility
-    hh = bundle.hypothesis_H
-    xx = bundle.hypothesis_X
+    _MISSING = object()
+
+    def _ga(obj: Any, attr: str) -> Any:
+        return getattr(obj, attr, _MISSING)
+
+    bf = _ga(bundle, "regime_b_best_fixed")
+    ut = _ga(bundle, "regime_b_utility")
+    hh = _ga(bundle, "hypothesis_H")
+    xx = _ga(bundle, "hypothesis_X")
 
     reasons: List[str] = []
     if type(bf) is not BestFixedComparisonResult:
@@ -3080,7 +3094,8 @@ def evaluate_confirmatory_preregistered_decision(bundle: ConfirmatoryStudyBundle
         return _evaluate_decision_precedence_internal(extra_hold_reasons=reasons, confirmatory_eligible=False)
 
     # 0. Re-verify internal self-consistency of ALL FOUR receipts upfront (never throwing on post-init
-    #    corrupted attributes), then run defensive cross-component checks so all hold reasons are surfaced!
+    #    corrupted or deleted attributes), then run defensive cross-component checks via _ga() so all
+    #    hold reasons are surfaced without ever raising AttributeError!
     for lbl, obj in (("best_fixed", bf), ("utility", ut), ("H", hh), ("X", xx)):
         try:
             obj.__post_init__()
@@ -3088,6 +3103,8 @@ def evaluate_confirmatory_preregistered_decision(bundle: ConfirmatoryStudyBundle
             reasons.append(f"internally_contradictory_{lbl}_result")
 
     def _fmt_exact_safe(val: Any) -> str:
+        if val is _MISSING:
+            return "<missing>"
         if isinstance(val, Fr):
             try:
                 return repr(float(val))
@@ -3105,228 +3122,272 @@ def evaluate_confirmatory_preregistered_decision(bundle: ConfirmatoryStudyBundle
 
     # 1. Measured wall-clock provenance mandatory across ALL confirmatory evidence
     for lbl, prov in (
-        ("best_fixed", bf.timing_provenance),
-        ("utility", ut.timing_provenance),
-        ("H", hh.timing_provenance),
-        ("X", xx.timing_provenance),
+        ("best_fixed", _ga(bf, "timing_provenance")),
+        ("utility", _ga(ut, "timing_provenance")),
+        ("H", _ga(hh, "timing_provenance")),
+        ("X", _ga(xx, "timing_provenance")),
     ):
         if prov != "measured_wall":
             reasons.append(f"non_measured_timing_provenance({lbl}={_fmt_exact_safe(prov)})")
 
     # 2. Regime B mandatory for deployment ratio & utility noninferiority
-    if bf.regime != "B_deployment_normal":
-        reasons.append(f"best_fixed_wrong_regime({_fmt_exact_safe(bf.regime)})")
-    if ut.regime != "B_deployment_normal":
-        reasons.append(f"utility_wrong_regime({_fmt_exact_safe(ut.regime)})")
+    bf_regime = _ga(bf, "regime")
+    ut_regime = _ga(ut, "regime")
+    if bf_regime != "B_deployment_normal":
+        reasons.append(f"best_fixed_wrong_regime({_fmt_exact_safe(bf_regime)})")
+    if ut_regime != "B_deployment_normal":
+        reasons.append(f"utility_wrong_regime({_fmt_exact_safe(ut_regime)})")
 
     # 3. Exact cross-component identity AND valid 64-hex SHA-256 format for ALL commitments!
     def _is_sha256(val: Any) -> bool:
         return type(val) is str and bool(_SHA256_RE.match(val))
 
+    bf_cids = _ga(bf, "cohort_ids")
+    ut_cids = _ga(ut, "cohort_ids")
+    hh_cids = _ga(hh, "cohort_ids")
     if (
-        not _is_str_tuple(bf.cohort_ids)
-        or not _is_str_tuple(ut.cohort_ids)
-        or not _is_str_tuple(hh.cohort_ids)
-        or bf.cohort_ids != ut.cohort_ids
-        or bf.cohort_ids != hh.cohort_ids
+        not _is_str_tuple(bf_cids)
+        or not _is_str_tuple(ut_cids)
+        or not _is_str_tuple(hh_cids)
+        or bf_cids != ut_cids
+        or bf_cids != hh_cids
     ):
         reasons.append("mismatched_cohort_sets_across_best_fixed_utility_H")
+    bf_rd = _ga(bf, "resampling_design")
+    ut_rd = _ga(ut, "resampling_design")
+    hh_rd = _ga(hh, "resampling_design")
     if (
-        type(bf.resampling_design) is not str
-        or type(ut.resampling_design) is not str
-        or type(hh.resampling_design) is not str
-        or bf.resampling_design not in VALID_RESAMPLING_DESIGNS
-        or ut.resampling_design not in VALID_RESAMPLING_DESIGNS
-        or hh.resampling_design not in VALID_RESAMPLING_DESIGNS
-        or bf.resampling_design != ut.resampling_design
-        or bf.resampling_design != hh.resampling_design
+        type(bf_rd) is not str
+        or type(ut_rd) is not str
+        or type(hh_rd) is not str
+        or bf_rd not in VALID_RESAMPLING_DESIGNS
+        or ut_rd not in VALID_RESAMPLING_DESIGNS
+        or hh_rd not in VALID_RESAMPLING_DESIGNS
+        or bf_rd != ut_rd
+        or bf_rd != hh_rd
     ):
         reasons.append("mismatched_or_invalid_resampling_design_across_best_fixed_utility_H")
-    if not (_is_sha256(bf.weights_sha256) and _is_sha256(ut.weights_sha256) and _is_sha256(hh.weights_sha256)):
+    bf_wsha, ut_wsha, hh_wsha = _ga(bf, "weights_sha256"), _ga(ut, "weights_sha256"), _ga(hh, "weights_sha256")
+    if not (_is_sha256(bf_wsha) and _is_sha256(ut_wsha) and _is_sha256(hh_wsha)):
         reasons.append("invalid_locked_weights_digest_across_best_fixed_utility_H")
-    elif bf.weights_sha256 != ut.weights_sha256 or bf.weights_sha256 != hh.weights_sha256:
+    elif bf_wsha != ut_wsha or bf_wsha != hh_wsha:
         reasons.append("mismatched_locked_weights_across_best_fixed_utility_H")
-    if not (_is_sha256(bf.strata_sha256) and _is_sha256(ut.strata_sha256) and _is_sha256(hh.strata_sha256)):
+    bf_ssha, ut_ssha, hh_ssha = _ga(bf, "strata_sha256"), _ga(ut, "strata_sha256"), _ga(hh, "strata_sha256")
+    if not (_is_sha256(bf_ssha) and _is_sha256(ut_ssha) and _is_sha256(hh_ssha)):
         reasons.append("invalid_strata_digest_across_best_fixed_utility_H")
-    elif bf.strata_sha256 != ut.strata_sha256 or bf.strata_sha256 != hh.strata_sha256:
+    elif bf_ssha != ut_ssha or bf_ssha != hh_ssha:
         reasons.append("mismatched_strata_across_best_fixed_utility_H")
+    bf_fsha, ut_fsha, hh_fsha = (
+        _ga(bf, "family_partition_sha256"),
+        _ga(ut, "family_partition_sha256"),
+        _ga(hh, "family_partition_sha256"),
+    )
     if (
-        bf.family_disjointness_verified is not True
-        or ut.family_disjointness_verified is not True
-        or hh.family_disjointness_verified is not True
+        _ga(bf, "family_disjointness_verified") is not True
+        or _ga(ut, "family_disjointness_verified") is not True
+        or _ga(hh, "family_disjointness_verified") is not True
     ):
         reasons.append("unverified_family_disjointness")
-    elif not (
-        _is_sha256(bf.family_partition_sha256)
-        and _is_sha256(ut.family_partition_sha256)
-        and _is_sha256(hh.family_partition_sha256)
-    ):
+    elif not (_is_sha256(bf_fsha) and _is_sha256(ut_fsha) and _is_sha256(hh_fsha)):
         reasons.append("invalid_family_partition_digest_across_best_fixed_utility_H")
-    elif (
-        bf.family_partition_sha256 != ut.family_partition_sha256
-        or bf.family_partition_sha256 != hh.family_partition_sha256
-    ):
+    elif bf_fsha != ut_fsha or bf_fsha != hh_fsha:
         reasons.append("mismatched_family_partition_across_best_fixed_utility_H")
-    if not (_is_sha256(bf.prospective_costs_sha256) and _is_sha256(hh.prospective_costs_sha256)):
+    bf_pcsha, hh_pcsha = _ga(bf, "prospective_costs_sha256"), _ga(hh, "prospective_costs_sha256")
+    if not (_is_sha256(bf_pcsha) and _is_sha256(hh_pcsha)):
         reasons.append("invalid_prospective_costs_digest_between_best_fixed_and_H")
-    elif bf.prospective_costs_sha256 != hh.prospective_costs_sha256:
+    elif bf_pcsha != hh_pcsha:
         reasons.append("mismatched_prospective_costs_between_best_fixed_and_H")
-    if not (_is_sha256(bf.locked_menu_sha256) and _is_sha256(hh.locked_menu_sha256)):
-        if hh.locked_menu_sha256 is None:
+    bf_lmsha, hh_lmsha = _ga(bf, "locked_menu_sha256"), _ga(hh, "locked_menu_sha256")
+    if not (_is_sha256(bf_lmsha) and _is_sha256(hh_lmsha)):
+        if hh_lmsha is None:
             reasons.append("mismatched_locked_menu_between_best_fixed_and_H")
         else:
             reasons.append("invalid_locked_menu_digest_between_best_fixed_and_H")
-    elif bf.locked_menu_sha256 != hh.locked_menu_sha256:
+    elif bf_lmsha != hh_lmsha:
         reasons.append("mismatched_locked_menu_between_best_fixed_and_H")
-    if xx.evidence_kind == "native_regime_a":
-        if xx.family_disjointness_verified is not True:
+    xx_ev = _ga(xx, "evidence_kind")
+    xx_row_cids = _ga(xx, "row_wins_cohort_ids")
+    xx_atom_cids = _ga(xx, "atom_wins_cohort_ids")
+    bf_fdigs = _ga(bf, "cohort_family_digests")
+    xx_fdigs = _ga(xx, "cohort_family_digests")
+    if xx_ev == "native_regime_a":
+        if _ga(xx, "family_disjointness_verified") is not True:
             reasons.append("unverified_family_disjointness_on_native_X")
         if (
-            not _is_str_tuple(xx.row_wins_cohort_ids)
-            or not _is_str_tuple(xx.atom_wins_cohort_ids)
-            or not _is_str_tuple(bf.cohort_ids)
-            or not isinstance(bf.cohort_family_digests, Mapping)
-            or not isinstance(xx.cohort_family_digests, Mapping)
+            not _is_str_tuple(xx_row_cids)
+            or not _is_str_tuple(xx_atom_cids)
+            or not _is_str_tuple(bf_cids)
+            or not isinstance(bf_fdigs, Mapping)
+            or not isinstance(xx_fdigs, Mapping)
         ):
             reasons.append("invalid_native_X_cohort_or_family_metadata")
         else:
-            x_cids = set(xx.row_wins_cohort_ids) | set(xx.atom_wins_cohort_ids)
-            study_cids = set(bf.cohort_ids)
+            x_cids = set(xx_row_cids) | set(xx_atom_cids)
+            study_cids = set(bf_cids)
             if not x_cids.issubset(study_cids):
                 reasons.append(f"native_X_cohorts_outside_locked_study(extra={sorted(x_cids - study_cids)})")
             else:
                 for xc in sorted(x_cids):
-                    if xc not in bf.cohort_family_digests or xx.cohort_family_digests.get(xc) != bf.cohort_family_digests[xc]:
+                    if xc not in bf_fdigs or xx_fdigs.get(xc, _MISSING) != bf_fdigs[xc]:
                         reasons.append(f"native_X_family_partition_mismatch_on_cohort({xc})")
                         break
 
     # 4. Complete CANONICAL locked fixed comparator menu (MUST include fixed_full_no_proxy + row + atomic!)
+    req_menu = _ga(bundle, "required_fixed_menu")
+    bf_fmc = _ga(bf, "fixed_arm_mixture_costs")
     if (
-        not isinstance(bundle.required_fixed_menu, frozenset)
-        or any(type(arm_name) is not str or not arm_name for arm_name in bundle.required_fixed_menu)
-        or len(bundle.required_fixed_menu) < len(CANONICAL_REQUIRED_FIXED_ARMS)
+        not isinstance(req_menu, frozenset)
+        or any(type(arm_name) is not str or not arm_name for arm_name in req_menu)
+        or len(req_menu) < len(CANONICAL_REQUIRED_FIXED_ARMS)
     ):
         reasons.append(f"invalid_required_fixed_menu(must_include={sorted(CANONICAL_REQUIRED_FIXED_ARMS)})")
-    elif not isinstance(bf.fixed_arm_mixture_costs, Mapping):
+    elif not isinstance(bf_fmc, Mapping):
         reasons.append("invalid_fixed_arm_mixture_costs_mapping")
     else:
-        missing_canonical_req = CANONICAL_REQUIRED_FIXED_ARMS - bundle.required_fixed_menu
+        missing_canonical_req = CANONICAL_REQUIRED_FIXED_ARMS - req_menu
         if missing_canonical_req:
             reasons.append(f"required_menu_omits_canonical_arms(missing={sorted(missing_canonical_req)})")
-        missing_arms = (bundle.required_fixed_menu | CANONICAL_REQUIRED_FIXED_ARMS) - set(bf.fixed_arm_mixture_costs.keys())
+        missing_arms = (req_menu | CANONICAL_REQUIRED_FIXED_ARMS) - set(bf_fmc.keys())
         if missing_arms:
             reasons.append(f"incomplete_fixed_comparator_menu(missing={sorted(missing_arms)})")
 
     # 5. Locked preregistered thresholds & mandatory committed Regime-B margin match
-    for lbl, a_ex in (("best_fixed", bf.alpha_exact), ("utility", ut.alpha_exact), ("H", hh.alpha_exact), ("X", xx.alpha_exact)):
+    for lbl, a_ex in (
+        ("best_fixed", _ga(bf, "alpha_exact")),
+        ("utility", _ga(ut, "alpha_exact")),
+        ("H", _ga(hh, "alpha_exact")),
+        ("X", _ga(xx, "alpha_exact")),
+    ):
         if not isinstance(a_ex, Fr) or a_ex != PREREGISTERED_ALPHA:
             reasons.append(f"non_preregistered_alpha({lbl}={_fmt_exact_safe(a_ex)})")
-    if not isinstance(ut.noninferiority_margin_exact, Fr) or ut.noninferiority_margin_exact > MAX_PREREGISTERED_UTILITY_MARGIN:
-        reasons.append(f"relaxed_utility_margin({_fmt_exact_safe(ut.noninferiority_margin_exact)}>0.01)")
-    if bundle.committed_regime_b_margin is None:
+    ut_margin_ex = _ga(ut, "noninferiority_margin_exact")
+    if not isinstance(ut_margin_ex, Fr) or ut_margin_ex > MAX_PREREGISTERED_UTILITY_MARGIN:
+        reasons.append(f"relaxed_utility_margin({_fmt_exact_safe(ut_margin_ex)}>0.01)")
+    comm_margin_raw = _ga(bundle, "committed_regime_b_margin")
+    if comm_margin_raw is None or comm_margin_raw is _MISSING:
         reasons.append("missing_committed_regime_b_margin")
     else:
-        comm_m = _try_exact_pos_fr(bundle.committed_regime_b_margin)
+        comm_m = _try_exact_pos_fr(comm_margin_raw)
         if comm_m is None or comm_m > MAX_PREREGISTERED_UTILITY_MARGIN:
             reasons.append("invalid_committed_regime_b_margin")
-        elif not isinstance(ut.noninferiority_margin_exact, Fr) or ut.noninferiority_margin_exact != comm_m:
+        elif not isinstance(ut_margin_ex, Fr) or ut_margin_ex != comm_m:
             reasons.append(
-                f"utility_margin_mismatch_vs_committed_regime_b({_fmt_exact_safe(ut.noninferiority_margin_exact)}!={_fmt_exact_safe(comm_m)})"
+                f"utility_margin_mismatch_vs_committed_regime_b({_fmt_exact_safe(ut_margin_ex)}!={_fmt_exact_safe(comm_m)})"
             )
-    if not isinstance(hh.min_relative_reduction_exact, Fr) or hh.min_relative_reduction_exact < PREREGISTERED_MIN_EFFECT:
-        reasons.append(f"relaxed_H_threshold({_fmt_exact_safe(hh.min_relative_reduction_exact)}<0.05)")
-    if not isinstance(xx.min_relative_effect_exact, Fr) or xx.min_relative_effect_exact < PREREGISTERED_MIN_EFFECT:
-        reasons.append(f"relaxed_X_threshold({_fmt_exact_safe(xx.min_relative_effect_exact)}<0.05)")
+    hh_min_red = _ga(hh, "min_relative_reduction_exact")
+    if not isinstance(hh_min_red, Fr) or hh_min_red < PREREGISTERED_MIN_EFFECT:
+        reasons.append(f"relaxed_H_threshold({_fmt_exact_safe(hh_min_red)}<0.05)")
+    xx_min_eff = _ga(xx, "min_relative_effect_exact")
+    if not isinstance(xx_min_eff, Fr) or xx_min_eff < PREREGISTERED_MIN_EFFECT:
+        reasons.append(f"relaxed_X_threshold({_fmt_exact_safe(xx_min_eff)}<0.05)")
 
     # 6. Provenance of H, X, dev screen manifest, and exact receipt attachment!
-    if (
-        bf.prospective_mixture_cost_exact is None
-        or bf.best_fixed_mixture_cost_exact is None
-        or bf.fixed_arm_mixture_costs_exact is None
-        or bf.per_arm_point_ratio_exact is None
-        or bf.per_arm_simultaneous_ci_exact is None
+    if any(
+        _ga(bf, f) is None or _ga(bf, f) is _MISSING
+        for f in (
+            "prospective_mixture_cost_exact",
+            "best_fixed_mixture_cost_exact",
+            "fixed_arm_mixture_costs_exact",
+            "per_arm_point_ratio_exact",
+            "per_arm_simultaneous_ci_exact",
+        )
     ):
         reasons.append("best_fixed_missing_exact_mixture_receipts")
-    if ut.prospective_mean_utility_exact is None or ut.reference_mean_utility_exact is None:
+    if any(
+        _ga(ut, f) is None or _ga(ut, f) is _MISSING
+        for f in ("prospective_mean_utility_exact", "reference_mean_utility_exact")
+    ):
         reasons.append("utility_missing_exact_mean_receipts")
-    if (
-        hh.regret_diff_ci_low_exact is None
-        or hh.prospective_regret_exact is None
-        or hh.naive_cell_only_regret_exact is None
-        or hh.regret_diff_exact is None
+    if any(
+        _ga(hh, f) is None or _ga(hh, f) is _MISSING
+        for f in (
+            "regret_diff_ci_low_exact",
+            "prospective_regret_exact",
+            "naive_cell_only_regret_exact",
+            "regret_diff_exact",
+        )
     ):
         reasons.append("H_missing_exact_regret_or_ci_receipts")
-    if (
-        xx.row_side_ci_low_exact is None
-        or xx.row_side_ci_high_exact is None
-        or xx.atom_side_ci_low_exact is None
-        or xx.atom_side_ci_high_exact is None
-        or xx.row_side_lazy_row_cost_exact is None
-        or xx.row_side_atomic_cell_cost_exact is None
-        or xx.atom_side_lazy_row_cost_exact is None
-        or xx.atom_side_atomic_cell_cost_exact is None
+    if any(
+        _ga(xx, f) is None or _ga(xx, f) is _MISSING
+        for f in (
+            "row_side_ci_low_exact",
+            "row_side_ci_high_exact",
+            "atom_side_ci_low_exact",
+            "atom_side_ci_high_exact",
+            "row_side_lazy_row_cost_exact",
+            "row_side_atomic_cell_cost_exact",
+            "atom_side_lazy_row_cost_exact",
+            "atom_side_atomic_cell_cost_exact",
+        )
     ):
         reasons.append("X_missing_exact_side_cost_or_ci_receipts")
-    if hh.oracle_derived_from_menu is not True:
+    if _ga(hh, "oracle_derived_from_menu") is not True:
         reasons.append("H_oracle_not_derived_from_locked_menu")
+    bf_lmo = _ga(bf, "locked_menu_oracle_min_sha256")
+    hh_ocs = _ga(hh, "oracle_costs_sha256")
     if (
-        type(bf.locked_menu_oracle_min_sha256) is not str
-        or not _SHA256_RE.match(bf.locked_menu_oracle_min_sha256)
-        or type(hh.oracle_costs_sha256) is not str
-        or not _SHA256_RE.match(hh.oracle_costs_sha256)
-        or bf.locked_menu_oracle_min_sha256 != hh.oracle_costs_sha256
+        type(bf_lmo) is not str
+        or not _SHA256_RE.match(bf_lmo)
+        or type(hh_ocs) is not str
+        or not _SHA256_RE.match(hh_ocs)
+        or bf_lmo != hh_ocs
     ):
         reasons.append("H_oracle_costs_mismatch_locked_menu_minima")
-    if xx.prespecified_signs_committed is not True or xx.prespecified_manifest_sha256 is None:
+    xx_pmsha = _ga(xx, "prespecified_manifest_sha256")
+    if _ga(xx, "prespecified_signs_committed") is not True or xx_pmsha is None or xx_pmsha is _MISSING:
         reasons.append("X_signs_not_precommitted")
     else:
         try:
-            exp_x_plan = compute_x_sign_plan_sha256(
-                xx.evidence_kind, xx.row_wins_cohort_ids, xx.atom_wins_cohort_ids
-            )
-            if xx.prespecified_manifest_sha256 != exp_x_plan:
+            exp_x_plan = compute_x_sign_plan_sha256(xx_ev, xx_row_cids, xx_atom_cids)
+            if xx_pmsha != exp_x_plan:
                 reasons.append("X_sign_plan_hash_mismatch")
         except Exception:
             reasons.append("X_sign_plan_invalid")
-    if xx.evidence_kind == "same_matrix_intervention" and (
-        xx.intervention_receipts_verified is not True
-        or type(xx.intervention_receipts_digest_sha256) is not str
-        or not _SHA256_RE.match(xx.intervention_receipts_digest_sha256)
+    xx_ird = _ga(xx, "intervention_receipts_digest_sha256")
+    if xx_ev == "same_matrix_intervention" and (
+        _ga(xx, "intervention_receipts_verified") is not True
+        or type(xx_ird) is not str
+        or not _SHA256_RE.match(xx_ird)
     ):
         reasons.append("same_matrix_X_missing_verified_intervention_receipts")
-    if type(bundle.dev_screen_manifest_sha256) is not str or not _SHA256_RE.match(bundle.dev_screen_manifest_sha256):
+    dev_msha = _ga(bundle, "dev_screen_manifest_sha256")
+    if type(dev_msha) is not str or not _SHA256_RE.match(dev_msha):
         reasons.append("missing_or_invalid_dev_screen_manifest_sha256")
-    distinct_bf_cids: Optional[set[str]] = set(bf.cohort_ids) if _is_str_tuple(bf.cohort_ids) else None
+    distinct_bf_cids: Optional[set[str]] = set(bf_cids) if _is_str_tuple(bf_cids) else None
     if (
         distinct_bf_cids is None
-        or not _is_str_tuple(ut.cohort_ids)
-        or not _is_str_tuple(hh.cohort_ids)
-        or not _is_str_tuple(xx.row_wins_cohort_ids)
-        or not _is_str_tuple(xx.atom_wins_cohort_ids)
+        or not _is_str_tuple(ut_cids)
+        or not _is_str_tuple(hh_cids)
+        or not _is_str_tuple(xx_row_cids)
+        or not _is_str_tuple(xx_atom_cids)
     ):
         reasons.append("invalid_cohort_ids_in_study_receipts")
     elif (
-        len(distinct_bf_cids) != len(bf.cohort_ids)
-        or len(set(ut.cohort_ids)) != len(ut.cohort_ids)
-        or len(set(hh.cohort_ids)) != len(hh.cohort_ids)
-        or len(set(xx.row_wins_cohort_ids)) != len(xx.row_wins_cohort_ids)
-        or len(set(xx.atom_wins_cohort_ids)) != len(xx.atom_wins_cohort_ids)
+        len(distinct_bf_cids) != len(bf_cids)
+        or len(set(ut_cids)) != len(ut_cids)
+        or len(set(hh_cids)) != len(hh_cids)
+        or len(set(xx_row_cids)) != len(xx_row_cids)
+        or len(set(xx_atom_cids)) != len(xx_atom_cids)
     ):
         reasons.append("duplicate_cohort_ids_in_study_receipts")
 
     conf_eligible = len(reasons) == 0
 
+    def _safe_or_none(val: Any) -> Any:
+        return None if val is _MISSING else val
+
     return _evaluate_decision_precedence_internal(
-        L_B=bf.ci_low_exact,
-        U_B=bf.ci_high_exact,
-        H_holds=hh.holds,
-        native_X_holds=xx.native_X_holds,
-        same_oracle_X_holds=xx.same_oracle_X_holds,
-        integrity_invariance_passed=bundle.integrity_invariance_passed,
-        regime_b_utility_matched=ut.passed,
-        dev_separation_and_proxy_passed=bundle.dev_separation_and_proxy_passed,
+        L_B=_safe_or_none(_ga(bf, "ci_low_exact")),
+        U_B=_safe_or_none(_ga(bf, "ci_high_exact")),
+        H_holds=_safe_or_none(_ga(hh, "holds")),
+        native_X_holds=_safe_or_none(_ga(xx, "native_X_holds")),
+        same_oracle_X_holds=_safe_or_none(_ga(xx, "same_oracle_X_holds")),
+        integrity_invariance_passed=_safe_or_none(_ga(bundle, "integrity_invariance_passed")),
+        regime_b_utility_matched=_safe_or_none(_ga(ut, "passed")),
+        dev_separation_and_proxy_passed=_safe_or_none(_ga(bundle, "dev_separation_and_proxy_passed")),
         n_independent_cohorts=len(distinct_bf_cids) if distinct_bf_cids is not None else None,
-        constructed_only_X=xx.is_constructed_only,
+        constructed_only_X=_safe_or_none(_ga(xx, "is_constructed_only")),
         confirmatory_eligible=conf_eligible,
         extra_hold_reasons=reasons,
     )
