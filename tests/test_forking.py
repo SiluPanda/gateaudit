@@ -1176,3 +1176,82 @@ def test_s1_r9_roster_hash_step_status_replay_completion_tokens_and_late_branch_
             assert r_gap.traces[h_pair[0].name].eval_result.status == "timeout"
             assert gen_called[0] == 0
             assert r_gap.total_llm_calls_issued == 0
+
+        # S1-R27 M5 regressions:
+        #   a) Synchronous controller close_gate() closes dispatch BEFORE async _run_cancel even starts!
+        import sys as _sys
+        import inspect as _insp2
+        import gateaudit.appworld_pool as _ap_mod
+        import gateaudit.forking as _fk_mod2
+        fk_l, fk_s = _insp2.getsourcelines(_fk_mod2._run_subgroup_tree)
+        disp_ln = next(fk_s + i for i, ln in enumerate(fk_l) if not ln.lstrip().startswith("#") and "call_results = tuple(" in ln)
+        ap_l, ap_s = _insp2.getsourcelines(_ap_mod.IsolatedAppWorldPool.run_interactive_session)
+        canc_ln = next(ap_s + i for i, ln in enumerate(ap_l) if "on_callback_timeout()" in ln)
+        at_d = _thr.Event()
+        rel_c = _thr.Event()
+        hit_c = _thr.Event()
+        gen_c27 = [0]
+
+        class _SyncGateLLM:
+            def cancel_active(self):
+                pass
+            def generate_from_token_ids(self, **kw):
+                gen_c27[0] += 1
+                return LLMResponse("done", None, len(kw["token_ids"]), 1, 0, 0.0, (1,))
+
+        def _sync_trace(frame, event, arg):
+            if event != "line":
+                return _sync_trace
+            if frame.f_code.co_name == "step_cb" and frame.f_lineno == disp_ln:
+                at_d.set()
+                rel_c.wait(2.0)
+            elif frame.f_code.co_name == "_run_cancel" and frame.f_lineno == canc_ln:
+                hit_c.set()
+                rel_c.set()
+                _t.sleep(0.04)
+            return _sync_trace
+
+        _thr.settrace(_sync_trace)
+        old_tr = _sys.gettrace()
+        _sys.settrace(_sync_trace)
+        try:
+            r_sg = run_forked_full_task(
+                pool, task, h_pair, tok, _SyncGateLLM(),
+                experiment_prefix="r27_sync_gate", step_timeout_s=0.08, task_timeout_s=3.0,
+            )
+        finally:
+            _sys.settrace(old_tr)
+            _thr.settrace(None)
+            rel_c.set()
+        pool.drain_outstanding_callbacks(2.0)
+        assert at_d.is_set() and hit_c.is_set()
+        assert gen_c27[0] == 0 and r_sg.total_llm_calls_issued == 0
+
+        #   b) Multi-C3 roster with distinct max_summarizer_input_tokens preserves each harness's own
+        #      terminal_summarizer_overflow_input_tokens and verifies equivalent!
+        h_2c3 = (
+            HarnessConfig(
+                "C3_low", "working_memory", max_steps=6, max_context_tokens=8000, max_generation_tokens=200,
+                compaction_trigger_tokens=150, compaction_keep_recent=1, max_summarizer_input_tokens=300,
+            ),
+            HarnessConfig(
+                "C3_high", "working_memory", max_steps=6, max_context_tokens=8000, max_generation_tokens=200,
+                compaction_trigger_tokens=150, compaction_keep_recent=1, max_summarizer_input_tokens=600,
+            ),
+        )
+        # First turn triggers compaction (<300), second turn overflows C3_low (<300) AND C3_high (<600) with distinct counts
+        def _big_sum_llm(ids, prompt, seed):
+            return "step", "print('z ' * 240)"
+        def _big_summ(sys_p, inst, turns):
+            from gateaudit.harnesses import SummarizerOutput, _render_summarizer_request_tokens
+            ptoks = _render_summarizer_request_tokens(tok, sys_p, inst, turns)
+            return SummarizerOutput("s " * 250, ptoks, 250, 0.0, True)
+        sm_2c3 = {h.name: _big_summ for h in h_2c3}
+        i_2c3 = run_independent_full_task(pool, task, h_2c3, tok, MockDeterministicLLM(_big_sum_llm), summarizers=sm_2c3, experiment_prefix="r27_2c3_i")
+        f_2c3 = run_forked_full_task(pool, task, h_2c3, tok, MockDeterministicLLM(_big_sum_llm), summarizers=sm_2c3, experiment_prefix="r27_2c3_f")
+        rep_2c3 = verify_fork_equivalence(i_2c3, f_2c3, expected_roster=h_2c3)
+        assert rep_2c3.verdict == "equivalent" and rep_2c3.full_state_equivalent
+        assert (
+            i_2c3.traces["C3_high"].terminal_summarizer_overflow_input_tokens
+            == f_2c3.traces["C3_high"].terminal_summarizer_overflow_input_tokens
+        )

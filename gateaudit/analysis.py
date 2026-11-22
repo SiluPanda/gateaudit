@@ -880,13 +880,31 @@ def evaluate_policy_vs_best_fixed(
 
     max_gap_digits = _min_gap_digits(norm_prosp_frs)
     max_thresh_digits = 0
+    p_ref_mag = _mag10_pos_fr(max(norm_prosp_frs))
     for arm in arm_names:
         if not is_const_arm[arm]:
+            av = norm_arm_frs[arm]
+            r_mix = point_ratios_fr[arm]
+            res_vals = [norm_prosp_frs[i] - r_mix * av[i] for i in range(G)]
             max_gap_digits = max(
                 max_gap_digits,
-                _min_gap_digits(norm_arm_frs[arm]),
-                _min_gap_digits([norm_prosp_frs[i] / norm_arm_frs[arm][i] for i in range(G)]),
+                _min_gap_digits(av),
+                _min_gap_digits([norm_prosp_frs[i] / av[i] for i in range(G)]),
             )
+            if strata_spec is None:
+                res_nz = [abs(x) for x in res_vals if x != 0]
+                if res_nz:
+                    max_gap_digits = max(
+                        max_gap_digits,
+                        max(0, p_ref_mag - _mag10_pos_fr(min(res_nz))) + 8,
+                    )
+            else:
+                for _, s_idxs, _, s_mass in strata_spec:
+                    s_res = sorted(set(res_vals[i] for i in s_idxs))
+                    if len(s_res) >= 2:
+                        min_s_gap = min(s_res[k + 1] - s_res[k] for k in range(len(s_res) - 1))
+                        sig_mag = _mag10_pos_fr(s_mass * min_s_gap)
+                        max_gap_digits = max(max_gap_digits, max(0, p_ref_mag - sig_mag) + 8)
         pr = point_ratios_fr[arm]
         for thresh in (Fr(4, 5), Fr(9, 10), Fr(19, 20)):
             if pr != thresh:
@@ -954,22 +972,25 @@ def evaluate_policy_vs_best_fixed(
             var_d = sum(((x - mu_d) ** 2 for x in vals_d), Decimal(0)) / d_nm1
             arm_sd_dec[arm] = var_d.sqrt() if var_d > 0 else Decimal(0)
 
-        # Safety net: if a non-constant arm somehow still produced arm_sd_dec == 0, replay its exact
-        # rational bootstrap distribution from `seed`; if real variation exists, escalate ctx.prec
-        # and include it in the SAME unified joint sup-t distribution (never splitting alpha!).
-        zero_sd_nonconst = [
+        # Safety net: if ANY non-constant arm produced arm_sd_dec == 0 OR dangerously close to the
+        # Decimal rounding floor (within half the working precision), replay its EXACT rational
+        # bootstrap distribution from `seed` to separate genuine identical-sample draws (SD == 0)
+        # from near-constant cancellation, and escalate ctx.prec so every variable arm has 60+ clean digits!
+        arm_prec: Dict[str, int] = {arm: dynamic_prec for arm in arm_names}
+        noise_floor_dec = Decimal(10) ** (-(max(20, (ctx.prec // 2) - 20)))
+        suspect_nonconst = [
             arm for arm in arm_names
-            if (not is_const_arm[arm]) and arm_sd_dec[arm] == 0
+            if (not is_const_arm[arm]) and arm_sd_dec[arm] < noise_floor_dec
         ]
-        if zero_sd_nonconst:
+        if suspect_nonconst:
             rng_check = random.Random(seed)
-            for arm in zero_sd_nonconst:
+            for arm in suspect_nonconst:
                 boot_ratios_exact[arm] = []
             if strata_spec is None:
                 for _ in range(n_bootstrap):
                     idxs = [rng_check.randrange(G) for _ in range(G)]
                     p_num = sum(wp_int[j] for j in idxs)
-                    for arm in zero_sd_nonconst:
+                    for arm in suspect_nonconst:
                         a_num = sum(wa_int[arm][j] for j in idxs)
                         boot_ratios_exact[arm].append(Fr(p_num, a_num))
             else:
@@ -983,7 +1004,7 @@ def evaluate_policy_vs_best_fixed(
                         (strata_spec[k][3] * Fr(sum(wp_int[j] for j in draws), sw_list[k]) for k, draws in enumerate(per_s_draws)),
                         Fr(0),
                     )
-                    for arm in zero_sd_nonconst:
+                    for arm in suspect_nonconst:
                         wa_cur = wa_int[arm]
                         a_mix_fr = sum(
                             (strata_spec[k][3] * Fr(sum(wa_cur[j] for j in draws), sw_list[k]) for k, draws in enumerate(per_s_draws)),
@@ -992,16 +1013,20 @@ def evaluate_policy_vs_best_fixed(
                         boot_ratios_exact[arm].append(p_mix_fr / a_mix_fr)
             needed_prec = ctx.prec
             varying_escalated: List[str] = []
-            for arm in zero_sd_nonconst:
-                r_lo = min(boot_ratios_exact[arm])
-                r_hi = max(boot_ratios_exact[arm])
-                if r_lo < r_hi:
+            for arm in suspect_nonconst:
+                uniq_r = sorted(set(boot_ratios_exact[arm]))
+                if len(uniq_r) < 2:
+                    arm_sd_dec[arm] = Decimal(0)
+                else:
                     varying_escalated.append(arm)
-                    span_dig = max(0, _mag10_pos_fr(r_hi) - _mag10_pos_fr(r_hi - r_lo)) + 16
+                    r_hi = uniq_r[-1]
+                    min_r_gap = min(uniq_r[k + 1] - uniq_r[k] for k in range(len(uniq_r) - 1))
+                    span_dig = max(0, _mag10_pos_fr(r_hi) - _mag10_pos_fr(min_r_gap)) + 16
                     needed_prec = max(needed_prec, 2 * span_dig + 120)
             if varying_escalated:
                 ctx.prec = needed_prec
                 for arm in varying_escalated:
+                    arm_prec[arm] = needed_prec
                     point_log_dec[arm] = (
                         Decimal(point_ratios_fr[arm].numerator) / Decimal(point_ratios_fr[arm].denominator)
                     ).ln()
@@ -1028,8 +1053,8 @@ def evaluate_policy_vs_best_fixed(
         crit = float(crit_dec)
         per_arm_ci_fr: Dict[str, Tuple[Fr, Fr]] = {}
         per_arm_ci_f: Dict[str, Tuple[float, float]] = {}
-        outward_eps = Decimal(10) ** (-(ctx.prec - 20))
         for arm in arm_names:
+            outward_eps = Decimal(10) ** (-(arm_prec[arm] - 20))
             if is_const_arm[arm]:
                 exact_r = point_ratios_fr[arm]
                 rf = _fr_to_float_checked(exact_r, f"ratio[{arm}]")

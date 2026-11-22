@@ -724,3 +724,53 @@ def test_m3_3_m3_4_m3_7_parallel_isolation_timeout_error_accounting_and_transcri
         w_t2.close()
         assert k_t0 == k_t1 == k_t2 == LOCAL_STATE_DIGEST_VERSION
         assert len({d_t0, d_t1, d_t2}) == 3
+
+        # S1-R27 M3 regressions:
+        #   a) PRAGMA query_only, PRAGMA user_version, sqlite_sequence AUTOINCREMENT counter, and RootDict subclass!
+        w_qo0 = LocalSQLiteWorld("dev_fam_000_1", "r27_qo0", tp_t / "f", tp_t / "w")
+        d_qo0, k_qo0 = w_qo0.state_digest_with_kind()
+        w_qo0.close()
+        w_qo1 = LocalSQLiteWorld("dev_fam_000_1", "r27_qo1", tp_t / "f", tp_t / "w")
+        w_qo1.conn.execute("PRAGMA query_only = ON")
+        d_qo1, k_qo1 = w_qo1.state_digest_with_kind()
+        w_qo1.close()
+        assert k_qo0 == k_qo1 == LOCAL_STATE_DIGEST_VERSION and d_qo0 != d_qo1
+
+        w_seq1 = LocalSQLiteWorld("dev_fam_000_1", "r27_seq1", tp_t / "f", tp_t / "w")
+        w_seq1.conn.executescript("CREATE TABLE items(id INTEGER PRIMARY KEY AUTOINCREMENT, v TEXT); INSERT INTO items VALUES(1,'a'); DELETE FROM items;")
+        d_seq1, k_seq1 = w_seq1.state_digest_with_kind()
+        w_seq1.close()
+        w_seq2 = LocalSQLiteWorld("dev_fam_000_1", "r27_seq2", tp_t / "f", tp_t / "w")
+        w_seq2.conn.executescript("CREATE TABLE items(id INTEGER PRIMARY KEY AUTOINCREMENT, v TEXT); INSERT INTO items VALUES(2,'a'); DELETE FROM items;")
+        d_seq2, k_seq2 = w_seq2.state_digest_with_kind()
+        w_seq2.close()
+        assert k_seq1 == k_seq2 == LOCAL_STATE_DIGEST_VERSION and d_seq1 != d_seq2
+
+        class _RootSub(dict):
+            __slots__ = ()
+            def __missing__(self, key):
+                return 907
+
+        w_rs = LocalSQLiteWorld("dev_fam_000_1", "r27_rs", tp_t / "f", tp_t / "w")
+        w_rs.namespace = _RootSub(w_rs.namespace)
+        _, k_rs = w_rs.state_digest_with_kind()
+        w_rs.close()
+        assert k_rs == LOCAL_DB_ONLY_DIGEST_VERSION
+
+    #   b) Process-global random RNG state, arbitrary loaded-class method attrs, and method __doc__ drift
+    #      MUST all downgrade to DB-only AND trigger automatic worker subprocess respawn!
+    with IsolatedAppWorldPool(num_workers=1, backend="local_sqlite") as p_r27:
+        for tag, mut_code, chk_code in (
+            ("rng", "api_set.__func__.__globals__['random'].seed(2718)", "assert api_set.__func__.__globals__['random'].random() != 0.21721655885204882"),
+            ("cls_m", "api_set.__func__.__globals__['TaskDescriptor'].__init__.r27_m = 17", "assert 'r27_m' not in api_set.__func__.__globals__['TaskDescriptor'].__init__.__dict__"),
+            ("doc", "api_set.__func__.__doc__ = 'r27_doc_mut'", "assert api_set.__func__.__doc__ != 'r27_doc_mut'"),
+        ):
+            r_m, _ = p_r27.run_episodes_parallel([("dev_fam_000_1", f"r27_m_{tag}", [mut_code])])
+            assert r_m[0].status == "ok" and r_m[0].digest_kind == LOCAL_DB_ONLY_DIGEST_VERSION
+            r_c, _ = p_r27.run_episodes_parallel([("dev_fam_000_1", f"r27_c_{tag}", [chk_code])])
+            assert r_c[0].status == "ok" and r_c[0].worker_pid != r_m[0].worker_pid
+            if tag != "rng":
+                assert r_c[0].digest_kind == LOCAL_STATE_DIGEST_VERSION
+            else:
+                # Calling random.random() itself mutates RNG state, so r_c also cleanly downgrades!
+                assert r_c[0].digest_kind == LOCAL_DB_ONLY_DIGEST_VERSION

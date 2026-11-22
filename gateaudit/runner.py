@@ -423,7 +423,7 @@ class CacheResidencySnapshot:
             raise TypeError("CacheResidencySnapshot subclasses are not permitted.")
         if self.phase not in ("pre_p1", "post_p1", "post_exec"):
             raise ValueError(f"Unknown cache snapshot phase {self.phase!r}.")
-        f_res = _validate_unit_float(self.estimated_task_residency, "estimated_task_residency")
+        f_res = _validate_unit_float(self.estimated_task_residency, "estimated_task_residency", allow_fraction=False)
         object.__setattr__(self, "estimated_task_residency", float(f_res))
         for fn in ("global_prefix_hit_tokens", "task_specific_hit_tokens", "task_specific_miss_tokens"):
             v = getattr(self, fn)
@@ -454,7 +454,7 @@ class FullExecutionReceipt:
             raise ValueError(f"wave_sizes must contain positive strict ints, got {self.wave_sizes!r}.")
         if not _is_strict_int(self.paid_tasks) or self.paid_tasks < 1:
             raise ValueError(f"paid_tasks must be positive strict int, got {self.paid_tasks!r}.")
-        _validate_finite_nonneg(self.reported_elapsed_ms, "reported_elapsed_ms")
+        _validate_finite_nonneg(self.reported_elapsed_ms, "reported_elapsed_ms", allow_fraction=False)
         if type(self.post_exec_cache) is not CacheResidencySnapshot or self.post_exec_cache.phase != "post_exec":
             raise ValueError("post_exec_cache must be CacheResidencySnapshot with phase='post_exec'.")
         if type(self.outcome_digest_sha256) is not str or not _SHA256_RE.match(self.outcome_digest_sha256):
@@ -1380,9 +1380,12 @@ def _build_committed_route(
 
 
 def _strict_json_unit_float(val: Any) -> Optional[float]:
-    if type(val) is bool or not isinstance(val, (int, float)):
+    if type(val) not in (int, float):
         return None
-    f = float(val)
+    try:
+        f = float(val)
+    except OverflowError:
+        return None
     if not math.isfinite(f) or f < 0.0 or f > 1.0:
         return None
     return f
@@ -2314,8 +2317,8 @@ class ResidencyInterventionResult:
             raise ValueError(
                 "Contradictory ResidencyInterventionResult: warm_record and cold_record model_fingerprint_sha256 disagree."
             )
-        _validate_unit_float(self.achieved_warm_residency, "achieved_warm_residency")
-        _validate_unit_float(self.achieved_cold_residency, "achieved_cold_residency")
+        _validate_unit_float(self.achieved_warm_residency, "achieved_warm_residency", allow_fraction=False)
+        _validate_unit_float(self.achieved_cold_residency, "achieved_cold_residency", allow_fraction=False)
         # Reconcile claimed achieved residency directly against sealed cache observations!
         rec_warm_cache = (
             self.warm_record.post_p1_cache
@@ -2379,14 +2382,18 @@ class ResidencyInterventionResult:
                     "Contradictory ResidencyInterventionResult: invariance_verified=True cannot coexist "
                     "with observed_path_invariance_verified=False, non-empty invariance_failures, or missing delta/trace."
                 )
-            if (
-                type(self.warm_to_cold_delta_ms) is bool
-                or not isinstance(self.warm_to_cold_delta_ms, (int, float))
-                or not math.isfinite(float(self.warm_to_cold_delta_ms))
-            ):
+            if type(self.warm_to_cold_delta_ms) not in (int, float):
+                raise ValueError(f"warm_to_cold_delta_ms must be strict finite int/float, got {self.warm_to_cold_delta_ms!r}.")
+            try:
+                delta_f = float(self.warm_to_cold_delta_ms)
+            except OverflowError as exc:
+                raise ValueError(
+                    f"warm_to_cold_delta_ms overflows float range, got {self.warm_to_cold_delta_ms!r}."
+                ) from exc
+            if not math.isfinite(delta_f):
                 raise ValueError(f"warm_to_cold_delta_ms must be finite float, got {self.warm_to_cold_delta_ms!r}.")
             exp_delta = self.cold_record.total_critical_path_ms - self.warm_record.total_critical_path_ms
-            if not math.isclose(float(self.warm_to_cold_delta_ms), float(exp_delta), rel_tol=1e-9, abs_tol=1e-9):
+            if not math.isclose(delta_f, float(exp_delta), rel_tol=1e-9, abs_tol=1e-9):
                 raise ValueError(
                     f"Contradictory ResidencyInterventionResult: warm_to_cold_delta_ms={self.warm_to_cold_delta_ms} "
                     f"disagrees with cold - warm critical path ({exp_delta})."

@@ -1098,3 +1098,15 @@ def test_s1_r9_runner_entropy_protected_challenge_phase2_auth_hex_and_full_censu
                 harness_roster_sha256=ROSTER_SHA,
             )
         assert spy_meta.touches == 0
+
+    # S1-R27 M7 regressions:
+    #   a) Nested CacheResidencySnapshot Fraction(0) MUST fail serialized mapping verifier!
+    raw_nested_fr = _serialize_sealed_record_allowlist(clean_iv.warm_record)
+    raw_nested_fr["pre_p1_cache"]["estimated_task_residency"] = Fr(0)
+    assert verify_serialized_record_route_commit(raw_nested_fr) is False
+    raw_nested_fr2 = _serialize_sealed_record_allowlist(clean_iv.warm_record)
+    raw_nested_fr2["post_exec_cache"]["estimated_task_residency"] = Fr(0)
+    assert verify_serialized_record_route_commit(raw_nested_fr2) is False
+    #   b) Huge int warm_to_cold_delta_ms (10**1000) MUST raise ValueError (never OverflowError)!
+    with pytest.raises(ValueError, match="overflows float range"):
+        replace(clean_iv, warm_to_cold_delta_ms=10**1000)

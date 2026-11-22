@@ -479,7 +479,8 @@ class FixedBudgetResult:
             )
         # Census-cap identity: effective_budget_cells = min(requested_budget_cells, N * M).
         # Whenever effective < requested, the run MUST have hit the full N*M census cap, which
-        # purchases every cell of every task => effective_budget_cells == paid_tasks * M!
+        # purchases every cell of every task => effective_budget_cells == paid_tasks * M and N == paid_tasks!
+        eff_n_tasks: Optional[int] = self.n_tasks
         if self.effective_budget_cells < self.requested_budget_cells:
             if self.effective_budget_cells != self.paid_tasks * m_cur:
                 raise ValueError(
@@ -487,6 +488,8 @@ class FixedBudgetResult:
                     f"requested_budget_cells={self.requested_budget_cells} is only possible at the full "
                     f"census cap paid_tasks*M={self.paid_tasks * m_cur} (paid_tasks={self.paid_tasks}, M={m_cur})."
                 )
+            if eff_n_tasks is None:
+                eff_n_tasks = self.paid_tasks
         if self.n_tasks is not None:
             if not _is_strict_int(self.n_tasks) or self.n_tasks < 1:
                 raise ValueError(f"n_tasks must be positive strict int or None, got {self.n_tasks!r}.")
@@ -514,17 +517,17 @@ class FixedBudgetResult:
                 raise ValueError(
                     f"Contradictory UCB-E FixedBudgetResult: with paid_tasks=1, empirical binary means must be 0.0 or 1.0, got {scores_f!r}."
                 )
-            if self.n_tasks is not None and self.paid_cells == self.n_tasks * m_cur:
+            if eff_n_tasks is not None and self.paid_cells == eff_n_tasks * m_cur:
                 for s in scores_f:
                     try:
-                        k_s = round(s * self.n_tasks)
-                        grid_s = k_s / self.n_tasks
+                        k_s = round(s * eff_n_tasks)
+                        grid_s = k_s / eff_n_tasks
                     except OverflowError as exc:
-                        raise ValueError(f"Overflow verifying UCB-E census grid for n_tasks={self.n_tasks!r}.") from exc
-                    if not (0 <= k_s <= self.n_tasks) or s != grid_s:
+                        raise ValueError(f"Overflow verifying UCB-E census grid for n_tasks={eff_n_tasks!r}.") from exc
+                    if not (0 <= k_s <= eff_n_tasks) or s != grid_s:
                         raise ValueError(
                             f"Contradictory full-census UCB-E FixedBudgetResult: score {s!r} is not an exact binary "
-                            f"mean k/{self.n_tasks} ({grid_s!r})."
+                            f"mean k/{eff_n_tasks} ({grid_s!r})."
                         )
             exp_waves = (self.paid_cells + self.max_executed_batch - 1) // self.max_executed_batch
             if self.paid_waves != exp_waves:
@@ -532,13 +535,13 @@ class FixedBudgetResult:
                     f"Contradictory UCB-E FixedBudgetResult wave partition: paid_waves={self.paid_waves} != "
                     f"ceil(paid_cells={self.paid_cells} / max_batch={self.max_executed_batch})={exp_waves}."
                 )
-            if self.n_tasks is not None:
-                min_tasks = _min_single_loop_max_arm(self.paid_cells, m_cur, self.max_executed_batch, self.n_tasks)
+            if eff_n_tasks is not None:
+                min_tasks = _min_single_loop_max_arm(self.paid_cells, m_cur, self.max_executed_batch, eff_n_tasks)
                 if self.paid_tasks < min_tasks:
                     raise ValueError(
                         f"Contradictory UCB-E FixedBudgetResult allocation: paid_tasks={self.paid_tasks} < "
                         f"minimum reachable max-arm pulls {min_tasks} for paid_cells={self.paid_cells}, "
-                        f"M={m_cur}, max_batch={self.max_executed_batch}, N={self.n_tasks}."
+                        f"M={m_cur}, max_batch={self.max_executed_batch}, N={eff_n_tasks}."
                     )
         elif self.method == "PULSE-ext":
             if not self.is_external_adaptation:
@@ -549,22 +552,22 @@ class FixedBudgetResult:
                     f"Contradictory PULSE-ext FixedBudgetResult wave partition: paid_waves={self.paid_waves} != "
                     f"ceil(paid_cells={self.paid_cells} / max_batch={self.max_executed_batch})={exp_waves}."
                 )
-            if self.n_tasks is not None:
-                min_tasks = _min_single_loop_max_arm(self.paid_cells, m_cur, self.max_executed_batch, self.n_tasks)
+            if eff_n_tasks is not None:
+                min_tasks = _min_single_loop_max_arm(self.paid_cells, m_cur, self.max_executed_batch, eff_n_tasks)
                 if self.paid_tasks < min_tasks:
                     raise ValueError(
                         f"Contradictory PULSE-ext FixedBudgetResult allocation: paid_tasks={self.paid_tasks} < "
                         f"minimum reachable max-arm pulls {min_tasks} for paid_cells={self.paid_cells}, "
-                        f"M={m_cur}, max_batch={self.max_executed_batch}, N={self.n_tasks}."
+                        f"M={m_cur}, max_batch={self.max_executed_batch}, N={eff_n_tasks}."
                     )
             min_pulse_fb = _pulse_ext_min_unavoidable_fallbacks(
-                self.paid_cells, m_cur, self.paid_tasks, self.max_executed_batch, self.n_tasks
+                self.paid_cells, m_cur, self.paid_tasks, self.max_executed_batch, eff_n_tasks
             )
             if self.zero_denom_fallbacks < min_pulse_fb:
                 raise ValueError(
                     f"Contradictory PULSE-ext FixedBudgetResult: zero_denom_fallbacks={self.zero_denom_fallbacks} "
                     f"< minimum unavoidable n<2 fallbacks {min_pulse_fb} for paid_cells={self.paid_cells}, "
-                    f"M={m_cur}, paid_tasks={self.paid_tasks}, max_batch={self.max_executed_batch}, N={self.n_tasks}."
+                    f"M={m_cur}, paid_tasks={self.paid_tasks}, max_batch={self.max_executed_batch}, N={eff_n_tasks}."
                 )
         elif self.method == "Native-PULSE-adapted":
             if self.is_external_adaptation:
@@ -591,13 +594,13 @@ class FixedBudgetResult:
                 self.paid_waves,
                 self.max_executed_batch,
                 self.zero_denom_fallbacks,
-                self.n_tasks,
+                eff_n_tasks,
             ):
                 raise ValueError(
                     f"Contradictory Native-PULSE-adapted FixedBudgetResult: zero_denom_fallbacks="
                     f"{self.zero_denom_fallbacks}, paid_waves={self.paid_waves}, max_batch={self.max_executed_batch}, "
                     f"paid_tasks={self.paid_tasks} are mathematically infeasible for any equal warmup w>=1 with "
-                    f"paid_cells={self.paid_cells}, M={m_cur}, N={self.n_tasks}."
+                    f"paid_cells={self.paid_cells}, M={m_cur}, N={eff_n_tasks}."
                 )
 
     @property
@@ -1870,6 +1873,25 @@ def evaluate_fixed_budget_curve(
                         f"Budget violation across curve: requested={req_b_i} reported effective={eff_b_i} != "
                         f"min(requested, N*M={expected_N * expected_M})."
                     )
+                for r_i in grp_results:
+                    if r_i.n_tasks is None:
+                        # Revalidate earlier n_tasks=None receipts with now-established pool size expected_N
+                        # (enforcing full-census UCB-E binary means, wave-block fallbacks, and min max-arm pulls!).
+                        FixedBudgetResult(
+                            method=r_i.method,
+                            winner=r_i.winner,
+                            paid_cells=r_i.paid_cells,
+                            paid_tasks=r_i.paid_tasks,
+                            paid_waves=r_i.paid_waves,
+                            max_executed_batch=r_i.max_executed_batch,
+                            requested_budget_cells=r_i.requested_budget_cells,
+                            effective_budget_cells=r_i.effective_budget_cells,
+                            estimated_scores=r_i.estimated_scores,
+                            is_external_adaptation=r_i.is_external_adaptation,
+                            zero_denom_fallbacks=r_i.zero_denom_fallbacks,
+                            seed=r_i.seed,
+                            n_tasks=expected_N,
+                        )
                 if eff_b_i == expected_N * expected_M and expected_method in ("UCB-E", "PULSE-ext", "Native-PULSE-adapted"):
                     for r_i in grp_results:
                         if r_i.winner != true_winner:

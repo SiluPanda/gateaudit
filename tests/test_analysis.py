@@ -1032,3 +1032,27 @@ def test_s1_r9_mixture_binding_cross_arm_intervention_pairing_and_sub_ulp_ni():
         prespecified_manifest_sha256=plan_once, n_bootstrap=100, seed=1,
     )
     assert s_xr.iters == 1 and s_xa.iters == 1
+
+    # 22. S1-R27 M8 regression: near-constant arm with tiny 10^-210 within-stratum residual variation
+    #     alongside an ordinary arm MUST NOT inject Decimal rounding noise into joint sup-t calibration!
+    eps_r27 = Fr(1, 10**210)
+    names_r27 = tuple(str(i) for i in range(6))
+    w_r27 = {k: Fr(1, 6) for k in names_r27}
+    st_r27 = {str(i): ("A" if i < 3 else "B") for i in range(6)}
+    a_near = [10, 14, 18, 21, 24, 29]
+    p_r27 = [Fr(4, 5) * x + (1 if i < 3 else -1) + [1, -1, 0, -1, 0, 1][i] * eps_r27 for i, x in enumerate(a_near)]
+    a_ord = [Fr(11, 10) * x for x in [11, 23, 25, 13, 12, 17]]
+    a_const = [2 * x for x in p_r27]
+    bf_r27 = evaluate_policy_vs_best_fixed(
+        names_r27,
+        dict(zip(names_r27, p_r27)),
+        {"near": dict(zip(names_r27, a_near)), "ordinary": dict(zip(names_r27, a_ord)), "constant": dict(zip(names_r27, a_const))},
+        w_r27,
+        cohort_strata=st_r27,
+        seed=13,
+        n_bootstrap=200,
+    )
+    assert bf_r27.simultaneous_critical_value > 2.06  # true high-precision crit ~2.0655 (NOT 1.7538!)
+    assert bf_r27.ci_high_exact > Fr(19, 20)  # true global upper ~0.9584 > 0.95 (NOT 0.9387!)
+    near_lo, near_hi = bf_r27.per_arm_simultaneous_ci_exact["near"]
+    assert float(near_hi - near_lo) < 1e-210  # true near-arm CI width ~7.2e-212 (NOT 1.6e-98!)

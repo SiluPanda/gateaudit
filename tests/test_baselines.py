@@ -535,6 +535,25 @@ def test_m2_4_evaluate_fixed_budget_curve_immutable_and_validates():
             estimated_scores=(0.875, 0.125), zero_denom_fallbacks=0,
             is_external_adaptation=False, seed=0, n_tasks=1,
         )
+    # S1-R27 M2 regressions: UCB-E census-inferred N (requested > effective with n_tasks=None) AND
+    # curve post-pass revalidation when a later point establishes N MUST reject non-binary census means!
+    with pytest.raises(ValueError, match="exact binary mean"):
+        FixedBudgetResult(
+            method="UCB-E", winner=0, requested_budget_cells=7, effective_budget_cells=6,
+            paid_cells=6, paid_tasks=3, paid_waves=2, max_executed_batch=3,
+            estimated_scores=(0.875, 0.0), zero_denom_fallbacks=0,
+            is_external_adaptation=False, seed=0, n_tasks=None,
+        )
+    with pytest.raises(ValueError, match="exact binary mean"):
+        evaluate_fixed_budget_curve(
+            [6, 7], [0], true_winner=0,
+            runner_factory=lambda b, s: FixedBudgetResult(
+                method="UCB-E", winner=0, requested_budget_cells=b, effective_budget_cells=6,
+                paid_cells=6, paid_tasks=3, paid_waves=2, max_executed_batch=3,
+                estimated_scores=((0.875, 0.0) if b == 6 else (1.0, 0.0)),
+                zero_denom_fallbacks=0, is_external_adaptation=False, seed=s, n_tasks=None,
+            ),
+        )
 
 
 def test_tie_broken_argmax_max_first_and_production_pulse_prefix_unbiasedness():

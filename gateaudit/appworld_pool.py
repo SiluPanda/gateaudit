@@ -106,11 +106,38 @@ def _snapshot_monitored_modules_and_classes(
 ) -> Tuple[
     Tuple[Tuple[str, Any, Tuple[Tuple[Any, Any], ...]], ...],
     Tuple[Tuple[type, Tuple[Tuple[Any, Any], ...]], ...],
-    Tuple[Tuple[Any, Tuple[Tuple[Any, Any], ...], Any, Any, Tuple[Tuple[Any, Any], ...]], ...],
+    Tuple[Tuple[Any, Tuple[Tuple[Any, Any], ...], Any, Any, Any, Tuple[Tuple[Any, Any], ...], Any, Any, Any], ...],
 ]:
     mod_snaps: List[Tuple[str, Any, Tuple[Tuple[Any, Any], ...]]] = []
     seen_cls_ids: Set[int] = set()
     cls_snaps: List[Tuple[type, Tuple[Tuple[Any, Any], ...]]] = []
+    seen_fn_ids: Set[int] = set()
+    fn_snaps: List[Tuple[Any, Tuple[Tuple[Any, Any], ...], Any, Any, Any, Tuple[Tuple[Any, Any], ...], Any, Any, Any]] = []
+
+    def _record_fn(obj: Any) -> None:
+        if isinstance(obj, (staticmethod, classmethod)):
+            obj = obj.__func__
+        elif isinstance(obj, property):
+            for sub in (obj.fget, obj.fset, obj.fdel):
+                if isinstance(sub, types.FunctionType):
+                    _record_fn(sub)
+            return
+        if isinstance(obj, types.FunctionType):
+            fid = id(obj)
+            if fid not in seen_fn_ids:
+                seen_fn_ids.add(fid)
+                fn_snaps.append((
+                    obj,
+                    tuple(obj.__dict__.items()),
+                    obj.__doc__,
+                    obj.__defaults__,
+                    tuple(obj.__kwdefaults__.items()) if isinstance(obj.__kwdefaults__, dict) else obj.__kwdefaults__,
+                    tuple(obj.__annotations__.items()) if isinstance(obj.__annotations__, dict) else (),
+                    obj.__code__,
+                    obj.__name__,
+                    obj.__qualname__,
+                ))
+
     for mname, mod in list(sys.modules.items()):
         if not isinstance(mod, types.ModuleType) or not _should_monitor_module(mname, include_main=include_main):
             continue
@@ -127,35 +154,22 @@ def _snapshot_monitored_modules_and_classes(
                 cid = id(v)
                 if cid not in seen_cls_ids:
                     seen_cls_ids.add(cid)
-                    cls_snaps.append((v, tuple(v.__dict__.items())))
-    # Also snapshot LocalSQLiteWorld method attributes/defaults/annotations once defined
-    fn_snaps: List[Tuple[Any, Tuple[Tuple[Any, Any], ...], Any, Any, Tuple[Tuple[Any, Any], ...]]] = []
+                    citems = tuple(v.__dict__.items())
+                    cls_snaps.append((v, citems))
+                    for _ak, av in citems:
+                        _record_fn(av)
+            else:
+                _record_fn(v)
     lsw = globals().get("LocalSQLiteWorld")
     if isinstance(lsw, type):
         for cls_mro in lsw.__mro__:
             cid = id(cls_mro)
             if cid not in seen_cls_ids:
                 seen_cls_ids.add(cid)
-                cls_snaps.append((cls_mro, tuple(cls_mro.__dict__.items())))
-        for mname_fn in (
-            "_api_set",
-            "_api_get",
-            "_api_touch_protected",
-            "execute",
-            "evaluate",
-            "state_digest_with_kind",
-            "state_digest",
-            "close",
-        ):
-            fn = lsw.__dict__.get(mname_fn)
-            if isinstance(fn, types.FunctionType):
-                fn_snaps.append((
-                    fn,
-                    tuple(fn.__dict__.items()),
-                    fn.__defaults__,
-                    tuple(fn.__kwdefaults__.items()) if isinstance(fn.__kwdefaults__, dict) else fn.__kwdefaults__,
-                    tuple(fn.__annotations__.items()) if isinstance(fn.__annotations__, dict) else (),
-                ))
+                citems = tuple(cls_mro.__dict__.items())
+                cls_snaps.append((cls_mro, citems))
+                for _ak, av in citems:
+                    _record_fn(av)
     return tuple(mod_snaps), tuple(cls_snaps), tuple(fn_snaps)
 
 
@@ -184,6 +198,8 @@ def _capture_process_globals_baseline(*, include_main: bool = False) -> Tuple[An
         tuple(sqlite3.converters.items()),
         tuple(sqlite3.adapters.items()),
         tuple(warnings.filters),
+        random.getstate(),
+        (sys.getrecursionlimit(), sys.get_int_max_str_digits(), sys.getswitchinterval()),
     )
 
 
@@ -206,6 +222,8 @@ def _process_globals_drifted(baseline: Tuple[Any, ...]) -> bool:
         sql_conv_bl,
         sql_adap_bl,
         warn_bl,
+        rng_bl,
+        sys_limits_bl,
     ) = baseline
     mod_dict = sys.modules[__name__].__dict__
     if _dict_items_drifted(builtins.__dict__, b_bl, ignore_keys=frozenset({"_"})):
@@ -236,6 +254,8 @@ def _process_globals_drifted(baseline: Tuple[Any, ...]) -> bool:
         or tuple(sqlite3.converters.items()) != sql_conv_bl
         or tuple(sqlite3.adapters.items()) != sql_adap_bl
         or tuple(warnings.filters) != warn_bl
+        or random.getstate() != rng_bl
+        or (sys.getrecursionlimit(), sys.get_int_max_str_digits(), sys.getswitchinterval()) != sys_limits_bl
     ):
         return True
     # Check EVERY monitored module's __dict__ for attribute additions, deletions, or rebindings!
@@ -254,11 +274,17 @@ def _process_globals_drifted(baseline: Tuple[Any, ...]) -> bool:
     for cls_obj, orig_cls_items in cls_snaps:
         if _dict_items_drifted(cls_obj.__dict__, orig_cls_items):
             return True
-    # Check LocalSQLiteWorld method __dict__ / defaults / kwdefaults / annotations!
-    for fn_obj, orig_fdict, orig_defs, orig_kwdefs, orig_ann in fn_snaps:
+    # Check EVERY monitored module/class function & method for metadata/dict/doc/defaults/code mutations!
+    for fn_obj, orig_fdict, orig_doc, orig_defs, orig_kwdefs, orig_ann, orig_code, orig_name, orig_qname in fn_snaps:
         if _dict_items_drifted(fn_obj.__dict__, orig_fdict):
             return True
-        if fn_obj.__defaults__ is not orig_defs:
+        if (
+            fn_obj.__doc__ is not orig_doc
+            or fn_obj.__defaults__ is not orig_defs
+            or fn_obj.__code__ is not orig_code
+            or fn_obj.__name__ is not orig_name
+            or fn_obj.__qualname__ is not orig_qname
+        ):
             return True
         cur_kw = tuple(fn_obj.__kwdefaults__.items()) if isinstance(fn_obj.__kwdefaults__, dict) else fn_obj.__kwdefaults__
         if cur_kw != orig_kwdefs:
@@ -1142,6 +1168,12 @@ class LocalSQLiteWorld:
             int(self.conn.execute("PRAGMA recursive_triggers").fetchone()[0]),
             int(self.conn.execute("PRAGMA ignore_check_constraints").fetchone()[0]),
             int(self.conn.execute("PRAGMA defer_foreign_keys").fetchone()[0]),
+            int(self.conn.execute("PRAGMA query_only").fetchone()[0]),
+            int(self.conn.execute("PRAGMA user_version").fetchone()[0]),
+            int(self.conn.execute("PRAGMA application_id").fetchone()[0]),
+            int(self.conn.execute("PRAGMA legacy_alter_table").fetchone()[0]),
+            int(self.conn.execute("PRAGMA trusted_schema").fetchone()[0]),
+            int(self.conn.execute("PRAGMA cell_size_check").fetchone()[0]),
         ]
         extra_tables: List[Any] = []
         for scope_name, raw_rows in (("main", schema_rows_raw), ("temp", temp_schema_rows_raw)):
@@ -1149,7 +1181,7 @@ class LocalSQLiteWorld:
                 if (
                     obj_type == "table"
                     and isinstance(obj_name, str)
-                    and not obj_name.startswith("sqlite_")
+                    and (not obj_name.startswith("sqlite_") or obj_name == "sqlite_sequence" or obj_name.startswith("sqlite_stat"))
                     and not (scope_name == "main" and obj_name in ("kv_store", "protected_audit"))
                 ):
                     quoted_tbl = '"' + obj_name.replace('"', '""') + '"'
@@ -1172,7 +1204,8 @@ class LocalSQLiteWorld:
         in_tx = bool(self.conn.in_transaction)
         try:
             if (
-                self.conn is not self._init_conn
+                type(self.namespace) is not dict
+                or self.conn is not self._init_conn
                 or bool(unexpected_attached_dbs)
                 or _process_globals_drifted(self._init_globals_baseline)
                 or not set(self.__dict__.keys()).issubset(self._expected_self_attrs)
@@ -2427,6 +2460,16 @@ class IsolatedAppWorldPool:
                 cb_thread.start()
                 cb_thread.join(timeout=rem_cb_s)
                 if cb_thread.is_alive() or self._clock() >= turn_deadline:
+                    # Synchronously close any O(1) non-blocking dispatch gate on the controller thread
+                    # THE INSTANT timeout is decided (before spawning the async cancel_active() thread),
+                    # eliminating any scheduling gap between controller timeout and gate closure!
+                    if on_callback_timeout is not None:
+                        gate_closer = getattr(on_callback_timeout, "close_gate", None)
+                        if callable(gate_closer):
+                            try:
+                                gate_closer()
+                            except Exception:
+                                pass
                     still_running = cb_thread.is_alive()
                     if still_running and on_callback_timeout is not None:
                         # Bound cancellation hook on a daemon thread so a blocking cancel_active()

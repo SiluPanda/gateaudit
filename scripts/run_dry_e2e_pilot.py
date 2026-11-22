@@ -103,25 +103,19 @@ def main() -> int:
         f"alpha_cells={r_alp.paid_cells}, pulse_winner={r_pls.winner}, ucbe_winner={r_ucb.winner}"
     )
 
-    # 2. M3 + M4 + M5 fork equivalence across ALL FOUR strategies (C0, C1, C2, C3!) WITH genuine
-    # post-divergence forking, verified action replay, AND active C3 working-memory compaction!
-    roster = (
-        HarnessConfig("C0_full_history", "full_history", max_steps=6, max_context_tokens=8000, max_generation_tokens=200),
-        HarnessConfig("C1_sliding_window", "sliding_window", max_steps=6, max_context_tokens=8000, max_generation_tokens=200, window_turns=2),
-        HarnessConfig("C2_observation_masking", "observation_masking", max_steps=6, max_context_tokens=8000, max_generation_tokens=200, mask_keep_recent=2),
-        HarnessConfig(
-            "C3_working_memory", "working_memory", max_steps=6, max_context_tokens=8000, max_generation_tokens=200,
-            compaction_trigger_tokens=700, compaction_keep_recent=1, max_summarizer_input_tokens=2000,
-        ),
-    )
-    roster_sha = compute_harness_roster_sha256(make_default_full_harnesses())
+    # 2. M3 + M4 + M5 fork equivalence across the ACTUAL UNMODIFIED frozen default C0..C3 roster
+    #    WITH genuine post-divergence forking, verified action replay, AND active C3 working-memory compaction!
+    roster = make_default_full_harnesses()
+    roster_sha = compute_harness_roster_sha256(roster)
     tok = MockTestTokenizer()
     summ_map = {h.name: make_mock_test_summarizer(tok) for h in roster if h.strategy == "working_memory"}
 
     def det_policy(ids, prompt, seed):
         step_markers = prompt.count("STEP_DONE_")
-        if step_markers < 4 and "[OBSERVATION_MASKED" not in prompt and "[WORKING_MEMORY_SUMMARY]" not in prompt:
-            return f"Step {step_markers + 1}", f"print('STEP_DONE_{step_markers + 1}:' + 'v' * 120)"
+        if step_markers < 13 and "[OBSERVATION_MASKED" not in prompt and "[WORKING_MEMORY_SUMMARY]" not in prompt:
+            # ~1,360 mock tokens per turn: C2 masks after turn 6, C1 slides after turn 12,
+            # and C3 hits its 16,384-token compaction trigger by turn 13!
+            return f"Step {step_markers + 1}", f"print('STEP_DONE_{step_markers + 1} ' + 'w ' * 1350)"
         return "Done", f"api_set('status', 'done:{dev_tasks[0].task_id}')"
 
     with IsolatedAppWorldPool(num_workers=2, backend="local_sqlite") as pool:

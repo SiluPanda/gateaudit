@@ -480,6 +480,7 @@ def _run_subgroup_tree(
     term_prompt_hash: Optional[str] = None
     term_prompt_count: Optional[int] = None
     term_sum_overflow_count: Optional[int] = None
+    term_meta_by_name: Dict[str, Tuple[str, str, int, Optional[int]]] = {}
     cb_cancelled = threading.Event()
     cb_cancelled_box: List[bool] = [False]
     dispatch_slots: List[Tuple[Callable[[], Any], ...]] = []
@@ -562,7 +563,15 @@ def _run_subgroup_tree(
         for h in active_group:
             rp = rps[h.name]
             if rp.is_terminal:
-                sig: Tuple[Any, ...] = (True, rp.terminal_reason, rp.token_ids, None, None, None, None)
+                sig: Tuple[Any, ...] = (
+                    True,
+                    rp.terminal_reason,
+                    rp.token_ids,
+                    rp.token_count,
+                    rp.summarizer_overflow_input_tokens,
+                    None,
+                    None,
+                )
             else:
                 sig = (
                     False,
@@ -599,6 +608,14 @@ def _run_subgroup_tree(
             term_prompt_hash = _hash_tokens(ref_rp.token_ids)
             term_prompt_count = ref_rp.token_count
             term_sum_overflow_count = ref_rp.summarizer_overflow_input_tokens
+            for h_t in active_group:
+                rp_t = rps[h_t.name]
+                term_meta_by_name[h_t.name] = (
+                    rp_t.terminal_reason or "step_limit_reached",
+                    _hash_tokens(rp_t.token_ids),
+                    rp_t.token_count,
+                    rp_t.summarizer_overflow_input_tokens,
+                )
             return None
 
         max_gen_cap = active_group[0].max_generation_tokens
@@ -698,6 +715,10 @@ def _run_subgroup_tree(
         _cancel_dispatch_gate()
         if callable(cancel_fn):
             cancel_fn()
+
+    # Expose O(1) non-blocking gate closure so IsolatedAppWorldPool can close the dispatch gate
+    # SYNCHRONOUSLY on the controller thread the instant timeout is decided (before spawning cancel_thr)!
+    setattr(_on_cb_timeout, "close_gate", _cancel_dispatch_gate)
 
     session_kwargs: Dict[str, Any] = {
         "slot_index": slot_idx,
@@ -909,6 +930,11 @@ def _run_subgroup_tree(
     for follower in active_group[1:]:
         b_f = builders[follower.name]
         f_sum = b_f.summarizer_usage_snapshot()
+        f_tm = term_meta_by_name.get(follower.name)
+        f_term_reason = f_tm[0] if (f_tm is not None and eval_res.status == "ok" and replay_mismatch_msg is None) else term_reason
+        f_term_hash = f_tm[1] if (f_tm is not None and eval_res.status == "ok" and replay_mismatch_msg is None) else term_prompt_hash
+        f_term_count = f_tm[2] if (f_tm is not None and eval_res.status == "ok" and replay_mismatch_msg is None) else term_prompt_count
+        f_term_sum_ov = f_tm[3] if (f_tm is not None and eval_res.status == "ok" and replay_mismatch_msg is None) else term_sum_overflow_count
         traces_out[follower.name] = BranchExecutionTrace(
             harness_name=follower.name,
             task_id=task.task_id,
@@ -920,7 +946,7 @@ def _run_subgroup_tree(
             actions=actions_t,
             tool_outputs=tool_outs_t,
             step_statuses=statuses_t,
-            terminal_reason=term_reason,
+            terminal_reason=f_term_reason,
             llm_calls_attributed=0,
             prompt_tokens_total=None if unknown_llm else 0,
             completion_tokens_total=None if unknown_llm else 0,
@@ -950,9 +976,9 @@ def _run_subgroup_tree(
             summarizer_min_sent_prompt_tokens=f_sum["min_sent_prompt_tokens"],
             shared_worker_leader=active_group[0].name,
             prompt_token_counts=pcounts_t,
-            terminal_prompt_token_hash=term_prompt_hash,
-            terminal_prompt_token_count=term_prompt_count,
-            terminal_summarizer_overflow_input_tokens=term_sum_overflow_count,
+            terminal_prompt_token_hash=f_term_hash,
+            terminal_prompt_token_count=f_term_count,
+            terminal_summarizer_overflow_input_tokens=f_term_sum_ov,
             max_generation_tokens=follower.max_generation_tokens,
         )
 
