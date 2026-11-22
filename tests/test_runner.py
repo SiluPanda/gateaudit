@@ -1295,3 +1295,14 @@ def test_s1_r9_runner_entropy_protected_challenge_phase2_auth_hex_and_full_censu
         assert rec33.used_completion is False and rec33.max_executed_batch == 4
         with pytest.raises(ValueError, match="not divisible by any valid survivor count"):
             replace(rec33, max_executed_batch=5)
+
+    # S1-R34 M7 closure regression: N=9, M=3, b_cells=4 forces wave1=3; 2 waves / 5 cells forces wave2=2 -> max=3 (reject 4)!
+    for arm34 in ("fixed_row_poll", "fixed_lazy_row"):
+        rec34 = run_sealed_cohort_policy(
+            f"dev_r34_{arm34}", dev_9, 3, [0, 1, 2], "A_same_oracle_deterministic", arm34,
+            SimulatedServingBackend([(1, 0, 0)] * 9, [(1, 0, 0)] * 9, cm),
+            harness_roster_sha256=ROSTER_SHA, b_cells=4, audit_seed_provider=lambda _: 1,
+        )
+        assert rec34.used_completion is False
+        with pytest.raises(ValueError, match="2-wave partition"):
+            replace(rec34, paid_cells=5, paid_tasks=2, paid_waves=2, max_executed_batch=4)

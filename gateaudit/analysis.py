@@ -612,6 +612,7 @@ class BestFixedComparisonResult:
             _float_matches_exact(self.point_ratio, self.point_ratio_exact)
             and _float_matches_exact(self.ci_low, self.ci_low_exact)
             and _float_matches_exact(self.ci_high, self.ci_high_exact)
+            and float(self.ci_low) <= float(self.point_ratio) <= float(self.ci_high)
         ):
             raise ValueError("Contradictory BestFixedComparisonResult float vs exact ratio/CI summaries.")
         if (
@@ -689,11 +690,16 @@ class BestFixedComparisonResult:
                     f"Contradictory BestFixedComparisonResult: prospective/best_fixed mixture ratio "
                     f"({prosp_f}/{best_f}) disagrees with point_ratio_exact={float(self.point_ratio_exact)}."
                 )
+            if not _positive_float_rounded_ratio_matches(prosp_f, best_f, float(self.point_ratio)):
+                raise ValueError(
+                    f"Contradictory BestFixedComparisonResult: displayed point_ratio={float(self.point_ratio)} "
+                    f"disagrees with prospective/best_fixed mixture cost ({prosp_f}/{best_f})."
+                )
         for arm, ac_f in arm_costs_f.items():
             if prosp_f > 0.0 and ac_f > 0.0:
                 if (
                     self.per_arm_point_ratio_exact is not None
-                    and isinstance(self.per_arm_point_ratio_exact, dict)
+                    and isinstance(self.per_arm_point_ratio_exact, Mapping)
                     and arm in self.per_arm_point_ratio_exact
                     and isinstance(self.per_arm_point_ratio_exact[arm], Fr)
                 ):
@@ -3166,24 +3172,29 @@ def evaluate_confirmatory_preregistered_decision(bundle: ConfirmatoryStudyBundle
 
     # 5. Locked preregistered thresholds & mandatory committed Regime-B margin match
     for lbl, a_ex in (("best_fixed", bf.alpha_exact), ("utility", ut.alpha_exact), ("H", hh.alpha_exact), ("X", xx.alpha_exact)):
-        if a_ex != PREREGISTERED_ALPHA:
-            reasons.append(f"non_preregistered_alpha({lbl}={float(a_ex)})")
-    if ut.noninferiority_margin_exact > MAX_PREREGISTERED_UTILITY_MARGIN:
-        reasons.append(f"relaxed_utility_margin({float(ut.noninferiority_margin_exact)}>0.01)")
+        if not isinstance(a_ex, Fr) or a_ex != PREREGISTERED_ALPHA:
+            a_repr = float(a_ex) if isinstance(a_ex, Fr) else repr(a_ex)
+            reasons.append(f"non_preregistered_alpha({lbl}={a_repr})")
+    if not isinstance(ut.noninferiority_margin_exact, Fr) or ut.noninferiority_margin_exact > MAX_PREREGISTERED_UTILITY_MARGIN:
+        m_repr = float(ut.noninferiority_margin_exact) if isinstance(ut.noninferiority_margin_exact, Fr) else repr(ut.noninferiority_margin_exact)
+        reasons.append(f"relaxed_utility_margin({m_repr}>0.01)")
     if bundle.committed_regime_b_margin is None:
         reasons.append("missing_committed_regime_b_margin")
     else:
         comm_m = _try_exact_pos_fr(bundle.committed_regime_b_margin)
         if comm_m is None or comm_m > MAX_PREREGISTERED_UTILITY_MARGIN:
             reasons.append("invalid_committed_regime_b_margin")
-        elif ut.noninferiority_margin_exact != comm_m:
+        elif not isinstance(ut.noninferiority_margin_exact, Fr) or ut.noninferiority_margin_exact != comm_m:
+            m_repr = float(ut.noninferiority_margin_exact) if isinstance(ut.noninferiority_margin_exact, Fr) else repr(ut.noninferiority_margin_exact)
             reasons.append(
-                f"utility_margin_mismatch_vs_committed_regime_b({float(ut.noninferiority_margin_exact)}!={float(comm_m)})"
+                f"utility_margin_mismatch_vs_committed_regime_b({m_repr}!={float(comm_m)})"
             )
-    if hh.min_relative_reduction_exact < PREREGISTERED_MIN_EFFECT:
-        reasons.append(f"relaxed_H_threshold({float(hh.min_relative_reduction_exact)}<0.05)")
-    if xx.min_relative_effect_exact < PREREGISTERED_MIN_EFFECT:
-        reasons.append(f"relaxed_X_threshold({float(xx.min_relative_effect_exact)}<0.05)")
+    if not isinstance(hh.min_relative_reduction_exact, Fr) or hh.min_relative_reduction_exact < PREREGISTERED_MIN_EFFECT:
+        h_repr = float(hh.min_relative_reduction_exact) if isinstance(hh.min_relative_reduction_exact, Fr) else repr(hh.min_relative_reduction_exact)
+        reasons.append(f"relaxed_H_threshold({h_repr}<0.05)")
+    if not isinstance(xx.min_relative_effect_exact, Fr) or xx.min_relative_effect_exact < PREREGISTERED_MIN_EFFECT:
+        x_repr = float(xx.min_relative_effect_exact) if isinstance(xx.min_relative_effect_exact, Fr) else repr(xx.min_relative_effect_exact)
+        reasons.append(f"relaxed_X_threshold({x_repr}<0.05)")
 
     # 6. Provenance of H, X, dev screen manifest, AND internal self-consistency of all 4 result receipts!
     for lbl, obj in (("best_fixed", bf), ("utility", ut), ("H", hh), ("X", xx)):

@@ -1177,3 +1177,47 @@ def test_s1_r9_mixture_binding_cross_arm_intervention_pairing_and_sub_ulp_ni():
             per_arm_point_ratio={"fixed": r_too_far},
             per_arm_simultaneous_ci={"fixed": (r_too_far, r_too_far)},
         )
+    # 29. S1-R34 M8 closure regressions:
+    #     a) Top-level displayed point_ratio=1.0000000000000004 at 1.0/1.0 MUST be rejected!
+    with pytest.raises(ValueError, match="displayed point_ratio"):
+        dataclasses.replace(
+            bf_sub_ok,
+            prospective_mixture_cost=1.0, best_fixed_mixture_cost=1.0, fixed_arm_mixture_costs={"fixed": 1.0},
+            point_ratio=r_too_far, point_ratio_exact=Fr(1),
+            ci_low=1.0, ci_high=r_too_far, ci_low_exact=Fr(1), ci_high_exact=Fr(r_too_far),
+            simultaneous_critical_value=1.0,
+            per_arm_point_ratio={"fixed": 1.0},
+            per_arm_simultaneous_ci={"fixed": (1.0, 1.0)},
+        )
+    #     b) Displayed point_ratio > displayed ci_high MUST be rejected!
+    with pytest.raises(ValueError, match="float vs exact ratio/CI"):
+        dataclasses.replace(
+            bf_sub_ok,
+            prospective_mixture_cost=27.0, best_fixed_mixture_cost=65.0, fixed_arm_mixture_costs={"fixed": 65.0},
+            point_ratio=float(Fr(27, 65)) + 1e-12, point_ratio_exact=Fr(27, 65),
+            ci_low=float(Fr(27, 65)), ci_high=float(Fr(27, 65)), ci_low_exact=Fr(27, 65), ci_high_exact=Fr(27, 65),
+            per_arm_point_ratio={"fixed": float(Fr(27, 65))},
+            per_arm_simultaneous_ci={"fixed": (float(Fr(27, 65)), float(Fr(27, 65)))},
+        )
+    #     c) Impossible non-best-arm exact ratio inside MappingProxyType MUST be rejected!
+    from types import MappingProxyType as _MP34
+    with pytest.raises(ValueError, match="per_arm_point_ratio_exact"):
+        dataclasses.replace(
+            bf_r33_ex,
+            fixed_arm_mixture_costs=_MP34({"arm": 1.0, "b": 1.0}),
+            per_arm_point_ratio=_MP34({"arm": 1.0000000000000002, "b": 1.0}),
+            per_arm_simultaneous_ci=_MP34({"arm": (1.0000000000000002, 1.0000000000000002), "b": (1.0, 1.0)}),
+            prospective_mixture_cost_exact=None, best_fixed_mixture_cost_exact=None,
+            fixed_arm_mixture_costs_exact=None, per_arm_simultaneous_ci_exact=None,
+            per_arm_point_ratio_exact=_MP34({"arm": p_r33 / a_r33, "b": Fr(2251799813685248, 2251799813685249)}),
+        )
+    #     d) Mutated alpha_exact=None on BestFixedComparisonResult yields clean Row 1 HOLD (no uncaught TypeError)!
+    bf_none_a34 = _cp30a.copy(bf)
+    object.__setattr__(bf_none_a34, "alpha_exact", None)
+    dec_a34 = evaluate_confirmatory_preregistered_decision(ConfirmatoryStudyBundle(
+        integrity_invariance_passed=True, dev_separation_and_proxy_passed=True,
+        regime_b_best_fixed=bf_none_a34, regime_b_utility=ut_ok, hypothesis_H=hh_ok, hypothesis_X=xx,
+        dev_screen_manifest_sha256="a" * 64, committed_regime_b_margin=Fr(1, 100),
+        required_fixed_menu=frozenset({"fixed_lazy_row", "fixed_atomic_cell", "fixed_full_no_proxy"}),
+    ))
+    assert dec_a34.precedence_row == 1 and dec_a34.authorize_gpu_expansion is False

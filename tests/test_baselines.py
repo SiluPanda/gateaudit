@@ -746,6 +746,41 @@ def test_m2_4_evaluate_fixed_budget_curve_immutable_and_validates():
             paid_cells=160_000_000, paid_tasks=80_000_001, paid_waves=80_000_000, max_executed_batch=2,
             estimated_scores=(0.5, 0.5), zero_denom_fallbacks=0, is_external_adaptation=False, seed=0, n_tasks=100_000_000,
         )
+    # S1-R34 M2 closure regressions:
+    #   a) Joint reachable-wave + census reconciliation: N=5, M=B=2, C=4 forces (3,1)/(1,3), so (1,1) contradicts census (2/5,2/5)!
+    with pytest.raises(ValueError, match="no reachable UCB-E wave allocation"):
+        evaluate_fixed_budget_curve(
+            [4, 10], [0], true_winner=0,
+            runner_factory=lambda b_c, s_c: (
+                FixedBudgetResult("UCB-E", 0, 4, 3, 2, 2, 4, 4, (1.0, 1.0), False, 0, s_c, 5)
+                if b_c == 4
+                else FixedBudgetResult("UCB-E", 0, 10, 5, 5, 2, 10, 10, (2 / 5, 2 / 5), False, 0, s_c, 5)
+            ),
+        )
+    #   b) Stern-Brocot min-denominator check above 2^26 rejects impossible nextafter(0.5,+inf) at T=67,108,865!
+    import math as _m34
+    with pytest.raises(ValueError, match="empirical binary mean"):
+        FixedBudgetResult(
+            method="UCB-E", winner=0, requested_budget_cells=134_217_730, effective_budget_cells=134_217_730,
+            paid_cells=134_217_730, paid_tasks=67_108_865, paid_waves=134_217_730, max_executed_batch=1,
+            estimated_scores=(_m34.nextafter(0.5, _m34.inf), 0.0), zero_denom_fallbacks=0,
+            is_external_adaptation=False, seed=0, n_tasks=134_217_730,
+        )
+    #   c) Equal-step merging + CRT modular elimination rejects impossible C=10,000,200,000 while accepting C+-1!
+    sc_mod34 = (1 / 100_000, 1 / 100_000, 1 / 100_001)
+    with pytest.raises(ValueError, match="empirical binary mean"):
+        FixedBudgetResult(
+            method="UCB-E", winner=0, requested_budget_cells=10_000_200_000, effective_budget_cells=10_000_200_000,
+            paid_cells=10_000_200_000, paid_tasks=10_000_199_998, paid_waves=10_000_200_000, max_executed_batch=1,
+            estimated_scores=sc_mod34, zero_denom_fallbacks=0, is_external_adaptation=False, seed=0, n_tasks=10_000_200_001,
+        )
+    for ok_c34 in (10_000_200_001, 10_000_199_999):
+        ok_r34 = FixedBudgetResult(
+            method="UCB-E", winner=0, requested_budget_cells=ok_c34, effective_budget_cells=ok_c34,
+            paid_cells=ok_c34, paid_tasks=10_000_199_998, paid_waves=ok_c34, max_executed_batch=1,
+            estimated_scores=sc_mod34, zero_denom_fallbacks=0, is_external_adaptation=False, seed=0, n_tasks=10_000_200_001,
+        )
+        assert ok_r34.paid_cells == ok_c34
 
 
 def test_tie_broken_argmax_max_first_and_production_pulse_prefix_unbiasedness():

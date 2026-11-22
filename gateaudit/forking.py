@@ -1248,9 +1248,9 @@ class ForkEquivalenceReport:
 
 def _logical_compaction_signature(
     events: Tuple[CompactionEvent, ...],
-) -> Tuple[Tuple[int, Tuple[int, ...], int, int, Optional[str]], ...]:
+) -> Tuple[Tuple[int, Tuple[int, ...], int, int], ...]:
     return tuple(
-        (e.step_index, e.compacted_turn_indices, e.prompt_tokens, e.completion_tokens, e.completion_token_hash)
+        (e.step_index, e.compacted_turn_indices, e.prompt_tokens, e.completion_tokens)
         for e in events
     )
 
@@ -1699,10 +1699,20 @@ def verify_fork_equivalence(
                 mismatches.append(
                     f"{name}: per-step completion_token_counts differ ({ti.completion_token_counts} vs {tf.completion_token_counts})"
                 )
-            if ti.completion_token_hashes != tf.completion_token_hashes:
-                mismatches.append(f"{name}: generated completion_token_hashes differ")
-            elif ("unprovided_tokens" in ti.completion_token_hashes) or ("unprovided_tokens" in tf.completion_token_hashes):
-                inconclusive.append(f"{name}: LLM client did not provide generated completion_token_ids")
+            if len(ti.completion_token_hashes) != len(tf.completion_token_hashes):
+                mismatches.append(f"{name}: generated completion_token_hashes lengths differ")
+            else:
+                has_unprovided_tok = False
+                has_conflicting_tok = False
+                for h_i, h_f in zip(ti.completion_token_hashes, tf.completion_token_hashes):
+                    if h_i == "unprovided_tokens" or h_f == "unprovided_tokens":
+                        has_unprovided_tok = True
+                    elif h_i != h_f:
+                        has_conflicting_tok = True
+                if has_conflicting_tok:
+                    mismatches.append(f"{name}: generated completion_token_hashes differ")
+                if has_unprovided_tok:
+                    inconclusive.append(f"{name}: LLM client did not provide generated completion_token_ids")
             if ti.actions != tf.actions:
                 mismatches.append(f"{name}: actions differ")
             if ti.tool_outputs != tf.tool_outputs:
@@ -2127,10 +2137,18 @@ def verify_fork_equivalence(
                 mismatches.append(f"{name}: prompt_token_counts differ")
             if _logical_compaction_signature(ti.compaction_events) != _logical_compaction_signature(tf.compaction_events):
                 mismatches.append(f"{name}: logical compaction_events differ")
-            elif any(ev.completion_token_hash is None for ev in ti.compaction_events) or any(
-                ev.completion_token_hash is None for ev in tf.compaction_events
-            ):
-                inconclusive.append(f"{name}: summarizer did not provide generated completion_token_ids")
+            else:
+                has_unprovided_sum = False
+                has_conflicting_sum = False
+                for ev_i, ev_f in zip(ti.compaction_events, tf.compaction_events):
+                    if ev_i.completion_token_hash is None or ev_f.completion_token_hash is None:
+                        has_unprovided_sum = True
+                    elif ev_i.completion_token_hash != ev_f.completion_token_hash:
+                        has_conflicting_sum = True
+                if has_conflicting_sum:
+                    mismatches.append(f"{name}: summarizer completion_token_hash differs")
+                if has_unprovided_sum:
+                    inconclusive.append(f"{name}: summarizer did not provide generated completion_token_ids")
             if (
                 ti.summarizer_calls != tf.summarizer_calls
                 or ti.summarizer_prompt_tokens != tf.summarizer_prompt_tokens

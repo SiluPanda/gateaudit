@@ -614,6 +614,26 @@ def _deep_process_globals_digest(
                     h.update(int(gf.f_lasti).to_bytes(8, "little", signed=True))
                     stack.append(gf.f_locals)
                 stack.append(obj.gi_code)
+                stack.append(obj.gi_yieldfrom)
+            elif isinstance(obj, types.CoroutineType):
+                h.update(b"CR")
+                h.update(b"1" if obj.cr_running else b"0")
+                h.update(b"1" if obj.cr_suspended else b"0")
+                cf = obj.cr_frame
+                if cf is not None:
+                    h.update(int(cf.f_lasti).to_bytes(8, "little", signed=True))
+                    stack.append(cf.f_locals)
+                stack.append(obj.cr_code)
+                stack.append(obj.cr_await)
+            elif isinstance(obj, types.AsyncGeneratorType):
+                h.update(b"AG")
+                h.update(b"1" if obj.ag_running else b"0")
+                h.update(b"1" if obj.ag_suspended else b"0")
+                af = obj.ag_frame
+                if af is not None:
+                    h.update(int(af.f_lasti).to_bytes(8, "little", signed=True))
+                    stack.append(af.f_locals)
+                stack.append(obj.ag_code)
             elif isinstance(obj, collections.abc.Iterator) and not isinstance(obj, io.IOBase):
                 h.update(b"IT")
                 reduced_ok = False
@@ -1967,6 +1987,25 @@ class LocalSQLiteWorld:
                 int(self.conn.execute("PRAGMA page_size").fetchone()[0]),
                 int(self.conn.execute("PRAGMA main.schema_version").fetchone()[0]),
                 int(self.conn.execute("PRAGMA temp.schema_version").fetchone()[0]),
+                [
+                    [self._canon_sql_val(v) for row in self.conn.execute(f"PRAGMA temp.{_tp}").fetchall() for v in row]
+                    for _tp in (
+                        "application_id",
+                        "auto_vacuum",
+                        "cache_size",
+                        "default_cache_size",
+                        "journal_mode",
+                        "journal_size_limit",
+                        "locking_mode",
+                        "max_page_count",
+                        "mmap_size",
+                        "page_size",
+                        "secure_delete",
+                        "synchronous",
+                        "user_version",
+                        "wal_autocheckpoint",
+                    )
+                ],
                 int(self.conn.execute("PRAGMA threads").fetchone()[0]),
                 int(self.conn.execute("PRAGMA wal_autocheckpoint").fetchone()[0]),
                 int(self.conn.execute("PRAGMA analysis_limit").fetchone()[0]),
@@ -2812,6 +2851,9 @@ class IsolatedAppWorldPool:
         self._leased_slots: Set[int] = set()
         self._outstanding_callbacks: List[Tuple[threading.Thread, str, str, float]] = []
         self._active_gate_closers: Set[Callable[[], None]] = set()
+        self._active_cb_threads: Dict[
+            int, Tuple[threading.Thread, str, str, Optional[Callable[[], None]]]
+        ] = {}
         self._next_req_id = 1
         self._closed = False
         self.closed_with_outstanding_callbacks = 0
@@ -2914,6 +2956,7 @@ class IsolatedAppWorldPool:
                 return
             self._closed = True
             active_closers = list(self._active_gate_closers)
+            active_cbs = list(self._active_cb_threads.values())
         # Synchronously close every active interactive dispatch gate BEFORE tearing down workers
         # so paused callbacks cannot enter LLM or summarizer backends after pool.close()!
         for closer in active_closers:
@@ -2921,6 +2964,34 @@ class IsolatedAppWorldPool:
                 closer()
             except Exception:
                 pass
+        # Register any already-dispatched in-flight callback threads atomically into BOTH local
+        # and process-wide outstanding registries AND invoke bounded cancellation hooks so a
+        # subsequent pool can NEVER overlap with a still-running callback from this closed pool!
+        for cb_t, exp_nm, tid, cb_hook in active_cbs:
+            if cb_t.is_alive():
+                cb_entry = (cb_t, exp_nm, tid, self._clock())
+                with self._lock:
+                    with _PROCESS_CB_LOCK:
+                        if not any(e[0] is cb_t for e in _PROCESS_OUTSTANDING_CALLBACKS):
+                            _PROCESS_OUTSTANDING_CALLBACKS.append(cb_entry)
+                        if not any(e[0] is cb_t for e in self._outstanding_callbacks):
+                            self._outstanding_callbacks.append(cb_entry)
+                if cb_hook is not None:
+                    def _run_close_cancel(hook: Callable[[], None] = cb_hook) -> None:
+                        try:
+                            hook()
+                        except Exception:
+                            pass
+
+                    c_thr = threading.Thread(target=_run_close_cancel, daemon=True)
+                    c_thr.start()
+                    c_thr.join(timeout=0.01)
+                    if c_thr.is_alive():
+                        c_entry = (c_thr, exp_nm, tid, self._clock())
+                        with self._lock:
+                            with _PROCESS_CB_LOCK:
+                                _PROCESS_OUTSTANDING_CALLBACKS.append(c_entry)
+                                self._outstanding_callbacks.append(c_entry)
         try:
             # Drain for the full callback_drain_timeout_s (not truncated to 0.2s!) so normal
             # timed-out callbacks finish before close() returns; any truly hung callback stays
@@ -3401,67 +3472,85 @@ class IsolatedAppWorldPool:
                             pass
 
                 cb_thread = threading.Thread(target=_run_cb, daemon=True)
-                cb_thread.start()
-                cb_thread.join(timeout=rem_cb_s)
-                # Ensure monotonic clock has strictly reached turn_deadline before deciding timeout
-                # (guards against OS join wake jitter so callback & controller share ONE exact boundary!).
-                while cb_thread.is_alive() and self._clock() < turn_deadline:
-                    rem_wait = turn_deadline - self._clock()
-                    if rem_wait <= 0.0:
-                        break
-                    cb_thread.join(timeout=rem_wait)
-                if cb_thread.is_alive() or self._clock() >= turn_deadline:
-                    # Synchronously close any O(1) non-blocking dispatch gate on the controller thread
-                    # THE INSTANT timeout is decided (before spawning the async cancel_active() thread),
-                    # eliminating any scheduling gap between controller timeout and gate closure!
-                    if on_callback_timeout is not None:
-                        gate_closer = getattr(on_callback_timeout, "close_gate", None)
-                        if callable(gate_closer):
-                            try:
-                                gate_closer()
-                            except Exception:
-                                pass
-                    still_running = cb_thread.is_alive()
-                    if still_running:
-                        # Atomically publish the timed-out callback into BOTH process-wide AND local
-                        # registries under _PROCESS_CB_LOCK BEFORE running bounded cancel hooks so another
-                        # pool can NEVER observe local_pending=1 while global_pending=0!
-                        cb_entry = (cb_thread, experiment_name, task_id, self._clock())
-                        with self._lock:
-                            with _PROCESS_CB_LOCK:
-                                _PROCESS_OUTSTANDING_CALLBACKS.append(cb_entry)
-                                self._outstanding_callbacks.append(cb_entry)
-                    if still_running and on_callback_timeout is not None:
-                        # Bound cancellation hook on a daemon thread so a blocking cancel_active()
-                        # can NEVER prevent the timeout receipt from returning promptly on deadline!
-                        def _run_cancel() -> None:
-                            try:
-                                on_callback_timeout()
-                            except Exception:
-                                pass
-
-                        cancel_thr = threading.Thread(target=_run_cancel, daemon=True)
-                        cancel_thr.start()
-                        cancel_thr.join(timeout=0.01)
-                        if cancel_thr.is_alive():
-                            cancel_entry = (cancel_thr, experiment_name, task_id, self._clock())
+                cb_tid = id(cb_thread)
+                with self._lock:
+                    if self._closed:
+                        if on_callback_timeout is not None:
+                            gate_closer_pre = getattr(on_callback_timeout, "close_gate", None)
+                            if callable(gate_closer_pre):
+                                try:
+                                    gate_closer_pre()
+                                except Exception:
+                                    pass
+                        raise PoolClosedError("IsolatedAppWorldPool is closed.")
+                    self._active_cb_threads[cb_tid] = (cb_thread, experiment_name, task_id, on_callback_timeout)
+                try:
+                    cb_thread.start()
+                    cb_thread.join(timeout=rem_cb_s)
+                    # Ensure monotonic clock has strictly reached turn_deadline before deciding timeout
+                    # (guards against OS join wake jitter so callback & controller share ONE exact boundary!).
+                    while cb_thread.is_alive() and self._clock() < turn_deadline:
+                        rem_wait = turn_deadline - self._clock()
+                        if rem_wait <= 0.0:
+                            break
+                        cb_thread.join(timeout=rem_wait)
+                    if cb_thread.is_alive() or self._clock() >= turn_deadline:
+                        # Synchronously close any O(1) non-blocking dispatch gate on the controller thread
+                        # THE INSTANT timeout is decided (before spawning the async cancel_active() thread),
+                        # eliminating any scheduling gap between controller timeout and gate closure!
+                        if on_callback_timeout is not None:
+                            gate_closer = getattr(on_callback_timeout, "close_gate", None)
+                            if callable(gate_closer):
+                                try:
+                                    gate_closer()
+                                except Exception:
+                                    pass
+                        still_running = cb_thread.is_alive()
+                        if still_running:
+                            # Atomically publish the timed-out callback into BOTH process-wide AND local
+                            # registries under _PROCESS_CB_LOCK BEFORE running bounded cancel hooks so another
+                            # pool can NEVER observe local_pending=1 while global_pending=0!
+                            cb_entry = (cb_thread, experiment_name, task_id, self._clock())
                             with self._lock:
                                 with _PROCESS_CB_LOCK:
-                                    _PROCESS_OUTSTANDING_CALLBACKS.append(cancel_entry)
-                                    self._outstanding_callbacks.append(cancel_entry)
-                        cb_thread.join(timeout=0.005)
-                        still_running = cb_thread.is_alive()
-                    return WorldEvalResult(
-                        task_id, experiment_name, "timeout", None, None, "", "none",
-                        attempted, completed, tuple(rec_errors), True,
-                        f"step {step_idx} turn/task timeout exceeded during callback.",
-                        WorldTimingBreakdown(
-                            fixture_ms, reset_ms, tool_ms if attempted > 0 else None, None, None,
-                            (self._clock() - t_wall_start) * 1000.0,
-                        ),
-                        slot.pid,
-                        callback_still_running=still_running,
-                    )
+                                    if not any(e[0] is cb_thread for e in _PROCESS_OUTSTANDING_CALLBACKS):
+                                        _PROCESS_OUTSTANDING_CALLBACKS.append(cb_entry)
+                                    if not any(e[0] is cb_thread for e in self._outstanding_callbacks):
+                                        self._outstanding_callbacks.append(cb_entry)
+                        if still_running and on_callback_timeout is not None:
+                            # Bound cancellation hook on a daemon thread so a blocking cancel_active()
+                            # can NEVER prevent the timeout receipt from returning promptly on deadline!
+                            def _run_cancel() -> None:
+                                try:
+                                    on_callback_timeout()
+                                except Exception:
+                                    pass
+
+                            cancel_thr = threading.Thread(target=_run_cancel, daemon=True)
+                            cancel_thr.start()
+                            cancel_thr.join(timeout=0.01)
+                            if cancel_thr.is_alive():
+                                cancel_entry = (cancel_thr, experiment_name, task_id, self._clock())
+                                with self._lock:
+                                    with _PROCESS_CB_LOCK:
+                                        _PROCESS_OUTSTANDING_CALLBACKS.append(cancel_entry)
+                                        self._outstanding_callbacks.append(cancel_entry)
+                            cb_thread.join(timeout=0.005)
+                            still_running = cb_thread.is_alive()
+                        return WorldEvalResult(
+                            task_id, experiment_name, "timeout", None, None, "", "none",
+                            attempted, completed, tuple(rec_errors), True,
+                            f"step {step_idx} turn/task timeout exceeded during callback.",
+                            WorldTimingBreakdown(
+                                fixture_ms, reset_ms, tool_ms if attempted > 0 else None, None, None,
+                                (self._clock() - t_wall_start) * 1000.0,
+                            ),
+                            slot.pid,
+                            callback_still_running=still_running,
+                        )
+                finally:
+                    with self._lock:
+                        self._active_cb_threads.pop(cb_tid, None)
                 if cb_exc:
                     raise cb_exc[0]
                 code = cb_result[0]
@@ -3471,6 +3560,8 @@ class IsolatedAppWorldPool:
                     raise ValueError(f"step_callback must return str or None, got {type(code).__name__}.")
                 attempted += 1
                 rid_step = self._alloc_req_id()
+                if self._closed or slot.req_q is None:
+                    raise PoolClosedError("IsolatedAppWorldPool was closed during interactive session.")
                 slot.req_q.put({
                     "cmd": "step_session", "req_id": rid_step,
                     "task_id": task_id, "experiment_name": experiment_name, "code": code,
@@ -3520,6 +3611,8 @@ class IsolatedAppWorldPool:
                     slot.pid,
                 )
             rid_eval = self._alloc_req_id()
+            if self._closed or slot.req_q is None:
+                raise PoolClosedError("IsolatedAppWorldPool was closed during interactive session.")
             slot.req_q.put({
                 "cmd": "eval_and_close_session", "req_id": rid_eval,
                 "task_id": task_id, "experiment_name": experiment_name,

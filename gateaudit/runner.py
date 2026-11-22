@@ -1018,11 +1018,40 @@ class SealedCohortRecord:
                 min_w_rows = (self.paid_waves - 1) * fw_rows_full + 1
                 if fw_rows < fw_rows_full or self.paid_cells < min_w_cells or self.paid_tasks < min_w_rows:
                     raise ValueError(
-                        f"Impossible SealedCohortRecord wave capacity for final_action='row_poll' "
+                        f"Impossible SealedCohortRecord wave capacity for final_action={self.final_action!r} "
                         f"(N={self.n_tasks}, M={self.n_candidates}, b_cells={self.b_cells}, used_completion=False): "
                         f"paid_waves={self.paid_waves} requires paid_cells >= {min_w_cells} and paid_tasks >= {min_w_rows}, "
                         f"got paid_cells={self.paid_cells}, paid_tasks={self.paid_tasks}."
                     )
+                if self.paid_waves == 2:
+                    w2_cells = self.paid_cells - fw_cells
+                    if self.max_executed_batch != max(fw_cells, w2_cells) or not any(
+                        w2_cells % k == 0 for k in range(2, self.n_candidates + 1)
+                    ):
+                        raise ValueError(
+                            f"Impossible SealedCohortRecord 2-wave partition for final_action={self.final_action!r} "
+                            f"(fw_cells={fw_cells}, w2_cells={w2_cells}, M={self.n_candidates}): "
+                            f"requires max_executed_batch == max({fw_cells}, {w2_cells})={max(fw_cells, w2_cells)} "
+                            f"and w2_cells divisible by some k in 2..{self.n_candidates}, got max_executed_batch={self.max_executed_batch}."
+                        )
+                else:
+                    if fw_cells + (self.paid_waves - 1) * self.max_executed_batch < self.paid_cells:
+                        raise ValueError(
+                            f"Impossible SealedCohortRecord wave upper bound for final_action={self.final_action!r}: "
+                            f"fw_cells={fw_cells} + {self.paid_waves - 1}*{self.max_executed_batch} < paid_cells={self.paid_cells}."
+                        )
+                    if self.max_executed_batch > fw_cells:
+                        min_other_cells = (self.paid_waves - 3) * min_mid_cells + 2
+                        min_max_rows = (self.max_executed_batch + self.n_candidates - 1) // self.n_candidates
+                        if (
+                            fw_cells + self.max_executed_batch + min_other_cells > self.paid_cells
+                            or fw_rows + min_max_rows + (self.paid_waves - 2) > self.paid_tasks
+                        ):
+                            raise ValueError(
+                                f"Impossible SealedCohortRecord max_executed_batch={self.max_executed_batch} for "
+                                f"final_action={self.final_action!r} (fw_cells={fw_cells}, paid_cells={self.paid_cells}, "
+                                f"paid_tasks={self.paid_tasks}, paid_waves={self.paid_waves})."
+                            )
         elif self.final_action == "cell_poll":
             fw_cells = min(self.b_cells, self.n_tasks * self.n_candidates)
             fw_min_tasks = (fw_cells + self.n_candidates - 1) // self.n_candidates
@@ -1091,11 +1120,40 @@ class SealedCohortRecord:
                 min_w_rows = (self.paid_waves - 1) * fw_rows_full + 1
                 if fw_rows < fw_rows_full or self.paid_cells < min_w_cells or self.paid_tasks < min_w_rows:
                     raise ValueError(
-                        f"Impossible SealedCohortRecord wave capacity for final_action='lazy_row' "
+                        f"Impossible SealedCohortRecord wave capacity for final_action={self.final_action!r} "
                         f"(N={self.n_tasks}, M={self.n_candidates}, b_cells={self.b_cells}, used_completion=False): "
                         f"paid_waves={self.paid_waves} requires paid_cells >= {min_w_cells} and paid_tasks >= {min_w_rows}, "
                         f"got paid_cells={self.paid_cells}, paid_tasks={self.paid_tasks}."
                     )
+                if self.paid_waves == 2:
+                    w2_cells = self.paid_cells - fw_cells
+                    if self.max_executed_batch != max(fw_cells, w2_cells) or not any(
+                        w2_cells % k == 0 for k in range(2, self.n_candidates + 1)
+                    ):
+                        raise ValueError(
+                            f"Impossible SealedCohortRecord 2-wave partition for final_action={self.final_action!r} "
+                            f"(fw_cells={fw_cells}, w2_cells={w2_cells}, M={self.n_candidates}): "
+                            f"requires max_executed_batch == max({fw_cells}, {w2_cells})={max(fw_cells, w2_cells)} "
+                            f"and w2_cells divisible by some k in 2..{self.n_candidates}, got max_executed_batch={self.max_executed_batch}."
+                        )
+                else:
+                    if fw_cells + (self.paid_waves - 1) * self.max_executed_batch < self.paid_cells:
+                        raise ValueError(
+                            f"Impossible SealedCohortRecord wave upper bound for final_action={self.final_action!r}: "
+                            f"fw_cells={fw_cells} + {self.paid_waves - 1}*{self.max_executed_batch} < paid_cells={self.paid_cells}."
+                        )
+                    if self.max_executed_batch > fw_cells:
+                        min_other_cells = (self.paid_waves - 3) * min_mid_cells + 2
+                        min_max_rows = (self.max_executed_batch + self.n_candidates - 1) // self.n_candidates
+                        if (
+                            fw_cells + self.max_executed_batch + min_other_cells > self.paid_cells
+                            or fw_rows + min_max_rows + (self.paid_waves - 2) > self.paid_tasks
+                        ):
+                            raise ValueError(
+                                f"Impossible SealedCohortRecord max_executed_batch={self.max_executed_batch} for "
+                                f"final_action={self.final_action!r} (fw_cells={fw_cells}, paid_cells={self.paid_cells}, "
+                                f"paid_tasks={self.paid_tasks}, paid_waves={self.paid_waves})."
+                            )
         elif self.final_action == "atomic_cell":
             assert self.p1_wave1_positive_units is not None
             fw_cells = min(self.b_cells, self.p1_wave1_positive_units)

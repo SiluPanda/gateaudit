@@ -428,40 +428,100 @@ def _mult_sum_feasible(
     """
     Check if there exist integers x_i in [lo_i, hi_i] (x_i % step_i == 0) for each (lo_i, hi_i, step_i)
     in `steps`, plus `ones_count` integers in [one_lo, one_hi], summing to `target`.
-    Uses O(1) exact modular / Linear Diophantine checks for <= 2 non-unit steps (ANY target size!)
-    and exact bitmask DP for target <= 4096.
+    Performs exact equal-step merging + iterative CRT modular elimination, O(log d) exact 2-variable
+    Linear Diophantine solving, exact bitmask DP for target <= 65536, and sparse partial-sum + 2-var leaf.
     """
     min_ones = ones_count * one_lo
     max_ones = ones_count * one_hi
     if not steps:
         return min_ones <= target <= max_ones
-    lo_non = sum(lo for lo, _, _ in steps)
-    hi_non = sum(hi for _, hi, _ in steps)
-    if lo_non + min_ones > target or hi_non + max_ones < target:
-        return False
-    if ones_count == 0:
-        g_all = math.gcd(*(st for _, _, st in steps))
-        if target % g_all != 0:
+    # Exact equal-step merging: sums of multiples of the same step `st` form an exact contiguous progression.
+    by_step: Dict[int, List[int]] = {}
+    for lo, hi, st in steps:
+        if lo > hi:
             return False
-    if len(steps) == 1:
-        lo0, hi0, st0 = steps[0]
-        L = max(lo0, target - max_ones)
-        R = min(hi0, target - min_ones)
+        if st in by_step:
+            by_step[st][0] += lo
+            by_step[st][1] += hi
+        else:
+            by_step[st] = [lo, hi]
+    merged: List[Tuple[int, int, int]] = [(lh[0], lh[1], st) for st, lh in by_step.items()]
+    shift = sum(lo for lo, _, _ in merged)
+    adj_target = target - shift
+    cur_terms: List[Tuple[int, int]] = [(hi - lo, st) for lo, hi, st in merged]  # x'_i in [0, ub_i], st | x'_i
+    if adj_target < min_ones or sum(ub for ub, _ in cur_terms) + max_ones < adj_target:
+        return False
+
+    # Iterative CRT modular elimination when ones_count == 0: for each term j, g_other = gcd(other steps)
+    # forces x'_j ≡ adj_target (mod g_other) and st_j | x'_j -> tightens [0, ub_j] and increases step to lcm!
+    if ones_count == 0:
+        changed = True
+        while changed and len(cur_terms) >= 2:
+            changed = False
+            g_all = math.gcd(*(st for _, st in cur_terms))
+            if adj_target % g_all != 0:
+                return False
+            next_terms: List[Tuple[int, int]] = []
+            for idx_j, (ub_j, st_j) in enumerate(cur_terms):
+                g_other = math.gcd(*(cur_terms[idx_k][1] for idx_k in range(len(cur_terms)) if idx_k != idx_j))
+                if g_other > 1:
+                    g_j = math.gcd(st_j, g_other)
+                    if adj_target % g_j != 0:
+                        return False
+                    mod_q = g_other // g_j
+                    if mod_q > 1:
+                        st_red = st_j // g_j
+                        t_red = (adj_target // g_j) % mod_q
+                        k0 = (t_red * pow(st_red, -1, mod_q)) % mod_q
+                        x0 = k0 * st_j
+                        new_st = st_j * mod_q
+                        if x0 > ub_j:
+                            return False
+                        new_ub = ((ub_j - x0) // new_st) * new_st
+                        adj_target -= x0
+                        if adj_target < 0:
+                            return False
+                        changed = True
+                        if new_ub > 0:
+                            next_terms.append((new_ub, new_st))
+                        continue
+                if ub_j > 0:
+                    next_terms.append((ub_j, st_j))
+            # Re-merge any equal steps produced by CRT lifting
+            if changed:
+                re_by: Dict[int, int] = {}
+                for ub_m, st_m in next_terms:
+                    re_by[st_m] = re_by.get(st_m, 0) + ub_m
+                cur_terms = [(ub_m, st_m) for st_m, ub_m in re_by.items() if ub_m > 0]
+                if adj_target < 0 or sum(ub_m for ub_m, _ in cur_terms) < adj_target:
+                    return False
+
+    if not cur_terms:
+        return min_ones <= adj_target <= max_ones
+    norm_steps: List[Tuple[int, int, int]] = [(0, ub, st) for ub, st in cur_terms]
+    if ones_count == 0:
+        g_all = math.gcd(*(st for _, _, st in norm_steps))
+        if adj_target % g_all != 0:
+            return False
+    if len(norm_steps) == 1:
+        lo0, hi0, st0 = norm_steps[0]
+        L = max(lo0, adj_target - max_ones)
+        R = min(hi0, adj_target - min_ones)
         if L > R:
             return False
         first_x = ((L + st0 - 1) // st0) * st0
         return first_x <= R
-    if len(steps) == 2 and ones_count == 0:
-        (lo0, hi0, st0), (lo1, hi1, st1) = steps
-        return _two_var_diophantine_feasible(lo0, hi0, st0, lo1, hi1, st1, target)
-    lo_rem = max(0, target - max_ones)
-    hi_rem = target - min_ones
+    if len(norm_steps) == 2 and ones_count == 0:
+        (lo0, hi0, st0), (lo1, hi1, st1) = norm_steps
+        return _two_var_diophantine_feasible(lo0, hi0, st0, lo1, hi1, st1, adj_target)
+    lo_rem = max(0, adj_target - max_ones)
+    hi_rem = adj_target - min_ones
     if hi_rem < lo_rem:
         return False
-    if target <= 65536:
-        mask = (1 << (target + 1)) - 1
+    if adj_target <= 65536:
+        mask = (1 << (adj_target + 1)) - 1
         reach = 1
-        for lo, hi, st in steps:
+        for lo, hi, st in norm_steps:
             nxt = 0
             for val in range(lo, hi + 1, st):
                 nxt |= (reach << val) & mask
@@ -471,8 +531,8 @@ def _mult_sum_feasible(
         window = ((1 << (hi_rem - lo_rem + 1)) - 1) << lo_rem
         return (reach & window) != 0
     # Sparse exact partial-sum + O(log d) 2-variable linear Diophantine leaf (handles arbitrary target sizes
-    # whenever the first len(steps)-2 arms have <= 65536 reachable partial sums!).
-    ordered = sorted(steps, key=lambda item: (item[1] - item[0]) // item[2])
+    # whenever the first len(norm_steps)-2 arms have <= 65536 reachable partial sums!).
+    ordered = sorted(norm_steps, key=lambda item: (item[1] - item[0]) // item[2])
     prefix = ordered[:-2]
     (lo0, hi0, st0), (lo1, hi1, st1) = ordered[-2], ordered[-1]
     min_last2 = lo0 + lo1
@@ -499,7 +559,7 @@ def _mult_sum_feasible(
     if sparse_exact:
         if ones_count == 0:
             for p_sum in partial:
-                if _two_var_diophantine_feasible(lo0, hi0, st0, lo1, hi1, st1, target - p_sum):
+                if _two_var_diophantine_feasible(lo0, hi0, st0, lo1, hi1, st1, adj_target - p_sum):
                     return True
             return False
         # ones_count > 0: need x0 + x1 in [L_p, R_p] where L_p = lo_rem - p_sum, R_p = hi_rem - p_sum
@@ -527,19 +587,64 @@ def _mult_sum_feasible(
     return True
 
 
-def _ucbe_wave_k_prog(base_val: int, B: int, d_c: int, k_cap: int) -> Optional[Tuple[int, int, int]]:
-    """Return (k0, k_hi, step_k) for valid k in [0, k_cap] with (base_val + k*B) % d_c == 0, or None."""
-    if k_cap < 0:
+def _ucbe_wave_k_prog(
+    base_val: int, B: int, d_c: int, k_cap: int, k_min: int = 0
+) -> Optional[Tuple[int, int, int]]:
+    """Return (k0, k_hi, step_k) for valid k in [k_min, k_cap] with (base_val + k*B) % d_c == 0, or None."""
+    if k_cap < k_min:
         return None
     g = math.gcd(B, d_c)
     if base_val % g != 0:
         return None
     step_k = d_c // g
     k0 = ((-base_val // g) * pow(B // g, -1, step_k)) % step_k
+    if k0 < k_min:
+        k0 += ((k_min - k0 + step_k - 1) // step_k) * step_k
     if k0 > k_cap:
         return None
     k_hi = k0 + ((k_cap - k0) // step_k) * step_k
     return k0, k_hi, step_k
+
+
+def _min_denom_fraction_in_interval(
+    lo: Fr, lo_closed: bool, hi: Fr, hi_closed: bool
+) -> Optional[Tuple[int, int]]:
+    """
+    Exact O(log denom) Stern-Brocot / continued-fraction simplest fraction (p, q) with minimum
+    possible denominator `q >= 1` inside interval `I` defined by `(lo, lo_closed, hi, hi_closed)` (`0 <= lo <= hi`).
+    """
+    if lo > hi:
+        return None
+    if lo == hi:
+        return (lo.numerator, lo.denominator) if (lo_closed and hi_closed) else None
+    # Exact simplest fraction strictly inside open interval (a, b) with 0 <= a < b:
+    n1, d1 = lo.numerator, lo.denominator
+    n2, d2 = hi.numerator, hi.denominator
+    cf_digits: List[int] = []
+    while True:
+        q = n1 // d1
+        r1 = n1 - q * d1
+        r2 = n2 - q * d2
+        if r2 > d2:
+            # Strict integer q + 1 lies inside (n1/d1, n2/d2)
+            p_open, q_open = q + 1, 1
+            break
+        if r1 == 0:
+            # 0 == r1/d1 < r2/d2 <= 1 -> simplest strictly in (0, r2/d2) is 1 / (d2 // r2 + 1)
+            m = (d2 // r2) + 1
+            p_open, q_open = q * m + 1, m
+            break
+        cf_digits.append(q)
+        # Invert (r1/d1, r2/d2) -> (d2/r2, d1/r1)
+        n1, d1, n2, d2 = d2, r2, d1, r1
+    for dig in reversed(cf_digits):
+        p_open, q_open = dig * p_open + q_open, p_open
+    best_p, best_q = p_open, q_open
+    if lo_closed and lo.denominator < best_q:
+        best_p, best_q = lo.numerator, lo.denominator
+    if hi_closed and hi.denominator < best_q:
+        best_p, best_q = hi.numerator, hi.denominator
+    return best_p, best_q
 
 
 def _is_exact_binary_mean(s: float, denom: int) -> bool:
@@ -559,14 +664,29 @@ def _is_exact_binary_mean(s: float, denom: int) -> bool:
     return False
 
 
-def _bipartite_divisible_matching(counts: Tuple[int, ...], d_mins: Sequence[int]) -> bool:
-    """Exact Kuhn augmenting-path matching: can `counts` be permuted so counts[p[i]] > 0 and counts[p[i]] % d_mins[i] == 0?"""
+def _bipartite_divisible_matching(
+    counts: Tuple[int, ...],
+    d_mins: Sequence[int],
+    min_pulls: Optional[Sequence[int]] = None,
+    max_pulls: Optional[Sequence[int]] = None,
+) -> bool:
+    """
+    Exact Kuhn augmenting-path matching: can `counts` be permuted so for every arm i,
+    counts[p[i]] > 0, counts[p[i]] % d_mins[i] == 0, and (when provided)
+    min_pulls[i] <= counts[p[i]] <= max_pulls[i]?
+    """
     m_cur = len(d_mins)
     if any(n <= 0 for n in counts):
         return False
     adj: List[List[int]] = [
-        [j for j, n in enumerate(counts) if n % d_c == 0]
-        for d_c in d_mins
+        [
+            j
+            for j, n in enumerate(counts)
+            if n % d_c == 0
+            and (min_pulls is None or n >= min_pulls[i_arm])
+            and (max_pulls is None or n <= max_pulls[i_arm])
+        ]
+        for i_arm, d_c in enumerate(d_mins)
     ]
     if any(not edges for edges in adj):
         return False
@@ -650,18 +770,22 @@ def _ucbe_scores_jointly_feasible(
     paid_waves: int,
     max_batch: int,
     eff_n_tasks: Optional[int] = None,
+    per_arm_min_pulls: Optional[Sequence[int]] = None,
+    per_arm_max_pulls: Optional[Sequence[int]] = None,
 ) -> bool:
     """
-    Exact joint empirical-mean realizability check for UCB-E receipts:
+    Exact joint empirical-mean realizability check for UCB-E receipts (optionally intersected with
+    per-arm census pull bounds `[per_arm_min_pulls[i], per_arm_max_pulls[i]]` on the EXACT SAME allocation):
       1. Every score must lie in [0, 1] and equal exact k_a / n_a for an integer pull count n_a
-         with max(1, max_batch // M) <= n_a <= paid_tasks (exact Fraction arithmetic; handles N > 2^53).
+         with max(1, max_batch // M) <= n_a <= paid_tasks (exact Stern-Brocot min-denominator test
+         for ANY N including N > 2^26 and N > 2^53!).
       2. For paid_waves == 1, wave-1 round-robin forces counts in {floor(C/M), ceil(C/M)}.
       3. When `eff_n_tasks` is known and exact reachable-state BFS fits within `max_states=4096`
          (covering ALL small/moderate/dev-wave cases, INCLUDING full saturation spillover!), verify
-         exact bipartite divisibility against the exact reachable pull-count states.
+         exact bipartite divisibility + per-arm bounds against the exact reachable pull-count states.
       4. Whenever saturation spillover is impossible (`paid_tasks < N` OR `max_init + rem_post <= N`),
          apply the unified exact analytic wave-block allocation solver for BOTH `B >= M` and `B < M`
-         across arbitrary `paid_cells` / `n_full` (including O(log d) linear Diophantine for M=2).
+         across arbitrary `paid_cells` / `n_full` (with equal-step merging + CRT elimination + O(log d) Diophantine).
       5. Otherwise fall back to general integer-sum feasibility.
     """
     m_cur = len(scores_f)
@@ -673,19 +797,37 @@ def _ucbe_scores_jointly_feasible(
     n_max_arm = min(paid_tasks, paid_cells - (m_cur - 1) * n_min_arm)
     if n_max_arm < n_min_arm:
         return False
+    arm_lo: Tuple[int, ...] = tuple(
+        max(n_min_arm, per_arm_min_pulls[i]) if per_arm_min_pulls is not None else n_min_arm
+        for i in range(m_cur)
+    )
+    arm_hi: Tuple[int, ...] = tuple(
+        min(n_max_arm, per_arm_max_pulls[i]) if per_arm_max_pulls is not None else n_max_arm
+        for i in range(m_cur)
+    )
+    if any(arm_lo[i] > arm_hi[i] for i in range(m_cur)):
+        return False
+    if sum(arm_lo) > paid_cells or sum(arm_hi) < paid_cells:
+        return False
 
     if eff_n_tasks is not None and paid_cells == eff_n_tasks * m_cur:
-        return all(_is_exact_binary_mean(s, eff_n_tasks) for s in scores_f)
+        return all(
+            arm_lo[i] <= eff_n_tasks <= arm_hi[i] and _is_exact_binary_mean(s, eff_n_tasks)
+            for i, s in enumerate(scores_f)
+        )
 
     if paid_waves == 1:
         q_w, r_w = divmod(paid_cells, m_cur)
         if r_w == 0:
-            return all(_is_exact_binary_mean(s, q_w) for s in scores_f)
+            return all(
+                arm_lo[i] <= q_w <= arm_hi[i] and _is_exact_binary_mean(s, q_w)
+                for i, s in enumerate(scores_f)
+            )
         must_q1 = 0
         can_q1_cnt = 0
-        for s in scores_f:
-            can_q = _is_exact_binary_mean(s, q_w)
-            can_q1 = _is_exact_binary_mean(s, q_w + 1)
+        for i, s in enumerate(scores_f):
+            can_q = (arm_lo[i] <= q_w <= arm_hi[i]) and _is_exact_binary_mean(s, q_w)
+            can_q1 = (arm_lo[i] <= q_w + 1 <= arm_hi[i]) and _is_exact_binary_mean(s, q_w + 1)
             if not (can_q or can_q1):
                 return False
             if not can_q:
@@ -694,44 +836,48 @@ def _ucbe_scores_jointly_feasible(
                 can_q1_cnt += 1
         return must_q1 <= r_w <= can_q1_cnt
 
-    # Exact IEEE-754 binary64 fraction uniqueness:
+    # Exact IEEE-754 binary64 fraction realizability & uniqueness:
     # - For denominators n <= 2^26 (67,108,864), any two distinct reduced rationals differ by >= 1/2^52 > ulp(s)/2,
     #   so `d_min | n_a` is always exact and mathematically necessary.
-    # - Above 2^26, check exact IEEE-754 preimage endpoint bounds `[1/n_max_arm, (n_max_arm-1)/n_max_arm]` (overflow-safe)
-    #   AND apply exact Farey separation: if `1 / (n_max_arm * d_cand) > (hi_s - lo_s)`, NO other rational with
-    #   denominator <= n_max_arm can round to `s`, so `d_cand | n_a` STILL holds strictly (e.g. s=0.5 -> d=2 up to 2^52)!
+    # - Above 2^26, compute the EXACT Stern-Brocot minimum-denominator fraction `(p_min, q_min)` inside `s`'s
+    #   binary64 pre-image interval `[lo_s, hi_s]`: if `q_min > arm_hi[i]`, NO integer fraction with
+    #   denominator <= arm_hi[i] can round to `s` (rejects impossible floats like nextafter(0.5,+inf) at 2^26+1!).
+    #   Furthermore, if `arm_lo[i] == arm_hi[i]`, verify exact `_is_exact_binary_mean(s, arm_hi[i])` directly;
+    #   and if `1 / (arm_hi[i] * q_min) > (hi_s - lo_s)`, `q_min | n_a` STILL holds strictly by Farey separation!
     d_mins: List[int] = []
-    if n_max_arm > 67_108_864:
-        min_pos_f = Fr(1, n_max_arm)
-        max_lt1_f = Fr(n_max_arm - 1, n_max_arm)
-        for s in scores_f:
-            if s == 0.0 or s == 1.0:
-                d_mins.append(1)
-                continue
+    for i_sc, s in enumerate(scores_f):
+        hi_i = arm_hi[i_sc]
+        lo_i = arm_lo[i_sc]
+        if lo_i == hi_i and not _is_exact_binary_mean(s, hi_i):
+            return False
+        if s == 0.0 or s == 1.0:
+            d_mins.append(1)
+            continue
+        if hi_i <= 67_108_864:
+            q = Fr(s).limit_denominator(hi_i)
+            d = q.denominator
+            if d < 1 or d > hi_i or not _is_exact_binary_mean(s, d):
+                return False
+            d_mins.append(d)
+        else:
             lo_s = (Fr(math.nextafter(s, 0.0)) + Fr(s)) / 2
             hi_s = (Fr(s) + Fr(math.nextafter(s, 1.0))) / 2
             lo_cl = float(lo_s) == s
             hi_cl = float(hi_s) == s
+            min_pos_f = Fr(1, hi_i)
+            max_lt1_f = Fr(hi_i - 1, hi_i)
             if (min_pos_f > hi_s) or (min_pos_f == hi_s and not hi_cl):
                 return False
             if (max_lt1_f < lo_s) or (max_lt1_f == lo_s and not lo_cl):
                 return False
-            q_cand = Fr(s).limit_denominator(67_108_864)
-            d_cand = q_cand.denominator
-            if _is_exact_binary_mean(s, d_cand) and Fr(1, n_max_arm * d_cand) > (hi_s - lo_s):
+            simp = _min_denom_fraction_in_interval(lo_s, lo_cl, hi_s, hi_cl)
+            if simp is None or simp[1] > hi_i:
+                return False
+            d_cand = simp[1]
+            if Fr(1, hi_i * d_cand) > (hi_s - lo_s):
                 d_mins.append(d_cand)
             else:
                 d_mins.append(1)
-    else:
-        for s in scores_f:
-            if s == 0.0 or s == 1.0:
-                d_mins.append(1)
-            else:
-                q = Fr(s).limit_denominator(n_max_arm)
-                d = q.denominator
-                if d < 1 or d > n_max_arm or not _is_exact_binary_mean(s, d):
-                    return False
-                d_mins.append(d)
 
     # 3. Exact reachable-state BFS whenever N is known and the wave-state graph fits within 4096 states
     #    (governed by `max_states=4096`, covering small/dev/saturated M up to 16 including M=7/8!).
@@ -739,7 +885,7 @@ def _ucbe_scores_jointly_feasible(
         reach = _ucbe_reachable_states_bounded(m_cur, eff_n_tasks, paid_cells, max_batch, max_states=4096)
         if reach is not None:
             for st in reach:
-                if max(st) <= paid_tasks and _bipartite_divisible_matching(st, d_mins):
+                if max(st) <= paid_tasks and _bipartite_divisible_matching(st, d_mins, arm_lo, arm_hi):
                     return True
             return False
 
@@ -760,11 +906,14 @@ def _ucbe_scores_jointly_feasible(
         if max_init <= eff_n_tasks and (paid_tasks < eff_n_tasks or (max_init + rem_post) <= eff_n_tasks):
             def _check_bv_tuple(bvs: Tuple[int, ...]) -> bool:
                 arm_progs: List[Tuple[int, int, int]] = []
-                for bv, d_c in zip(bvs, d_mins):
-                    if bv > paid_tasks:
+                for idx_a, (bv, d_c) in enumerate(zip(bvs, d_mins)):
+                    hi_a = arm_hi[idx_a]
+                    lo_a = arm_lo[idx_a]
+                    if bv > hi_a:
                         return False
-                    k_cap = min(n_full, (paid_tasks - bv) // B)
-                    prog = _ucbe_wave_k_prog(bv, B, d_c, k_cap)
+                    k_cap = min(n_full, (hi_a - bv) // B)
+                    k_min_a = max(0, (lo_a - bv + B - 1) // B)
+                    prog = _ucbe_wave_k_prog(bv, B, d_c, k_cap, k_min=k_min_a)
                     if prog is None:
                         return False
                     arm_progs.append(prog)
@@ -785,18 +934,19 @@ def _ucbe_scores_jointly_feasible(
                 base_val = distinct_init_vals[0]
                 if tail == 0:
                     return _check_bv_tuple((base_val,) * m_cur)
-                tried_d: Set[int] = set()
+                tried_sig: Set[Tuple[int, int, int]] = set()
                 for idx_t, d_t in enumerate(d_mins):
-                    if d_t in tried_d:
+                    sig_t = (d_t, arm_lo[idx_t], arm_hi[idx_t])
+                    if sig_t in tried_sig:
                         continue
-                    tried_d.add(d_t)
+                    tried_sig.add(sig_t)
                     bvs_t = tuple(base_val + (tail if j == idx_t else 0) for j in range(m_cur))
                     if _check_bv_tuple(bvs_t):
                         return True
                 return False
             elif m_cur <= 8:
                 init_mult = sorted(init_counts)
-                seen_sigs: Set[Tuple[Tuple[int, int], ...]] = set()
+                seen_sigs: Set[Tuple[Tuple[int, int, int, int], ...]] = set()
 
                 def _gen_unique_perms(rem_counts: Tuple[int, ...]) -> List[Tuple[int, ...]]:
                     if not rem_counts:
@@ -818,7 +968,7 @@ def _ucbe_scores_jointly_feasible(
                         bvs_cand = tuple(
                             perm[j] + (tail if j == idx_t else 0) for j in range(m_cur)
                         )
-                        sig = tuple(sorted(zip(bvs_cand, d_mins)))
+                        sig = tuple(sorted(zip(bvs_cand, d_mins, arm_lo, arm_hi)))
                         if sig in seen_sigs:
                             continue
                         seen_sigs.add(sig)
@@ -839,7 +989,9 @@ def _ucbe_scores_jointly_feasible(
                     v1 = other_vs[0]
                     c1 = need_other[0]
                     dp2: Dict[Tuple[int, int], int] = {(0, 0): 1}
-                    for d_c in d_mins:
+                    for idx_a, d_c in enumerate(d_mins):
+                        hi_a = arm_hi[idx_a]
+                        lo_a = arm_lo[idx_a]
                         nxt2: Dict[Tuple[int, int], int] = {}
                         for (u1, ut), bits in dp2.items():
                             for d1, bv_base in ((0, base_v0), (1, v1)):
@@ -849,8 +1001,11 @@ def _ucbe_scores_jointly_feasible(
                                     if ut + dt > need_t:
                                         continue
                                     bv = bv_base + (tail if dt else 0)
-                                    k_cap = min(n_full, (paid_tasks - bv) // B)
-                                    prog = _ucbe_wave_k_prog(bv, B, d_c, k_cap)
+                                    if bv > hi_a:
+                                        continue
+                                    k_cap = min(n_full, (hi_a - bv) // B)
+                                    k_min_a = max(0, (lo_a - bv + B - 1) // B)
+                                    prog = _ucbe_wave_k_prog(bv, B, d_c, k_cap, k_min=k_min_a)
                                     if prog is None:
                                         continue
                                     k0, k_hi, st = prog
@@ -868,7 +1023,9 @@ def _ucbe_scores_jointly_feasible(
                     v1, v2 = other_vs[0], other_vs[1]
                     c1, c2 = need_other[0], need_other[1]
                     dp3: Dict[Tuple[int, int, int], int] = {(0, 0, 0): 1}
-                    for d_c in d_mins:
+                    for idx_a, d_c in enumerate(d_mins):
+                        hi_a = arm_hi[idx_a]
+                        lo_a = arm_lo[idx_a]
                         nxt3: Dict[Tuple[int, int, int], int] = {}
                         for (u1, u2, ut), bits in dp3.items():
                             for d1, d2, bv_base in ((0, 0, base_v0), (1, 0, v1), (0, 1, v2)):
@@ -878,8 +1035,11 @@ def _ucbe_scores_jointly_feasible(
                                     if ut + dt > need_t:
                                         continue
                                     bv = bv_base + (tail if dt else 0)
-                                    k_cap = min(n_full, (paid_tasks - bv) // B)
-                                    prog = _ucbe_wave_k_prog(bv, B, d_c, k_cap)
+                                    if bv > hi_a:
+                                        continue
+                                    k_cap = min(n_full, (hi_a - bv) // B)
+                                    k_min_a = max(0, (lo_a - bv + B - 1) // B)
+                                    prog = _ucbe_wave_k_prog(bv, B, d_c, k_cap, k_min=k_min_a)
                                     if prog is None:
                                         continue
                                     k0, k_hi, st = prog
@@ -894,18 +1054,24 @@ def _ucbe_scores_jointly_feasible(
                             return False
                     return bool((dp3.get((c1, c2, need_t), 0) >> n_full) & 1)
 
-    lows: List[int] = []
-    highs: List[int] = []
-    for d in d_mins:
-        lo = ((n_min_arm + d - 1) // d) * d
-        hi = (n_max_arm // d) * d
+    non_ones: List[Tuple[int, int, int]] = []
+    one_lo_sum = 0
+    one_hi_sum = 0
+    ones = 0
+    for idx_a, d in enumerate(d_mins):
+        lo = ((arm_lo[idx_a] + d - 1) // d) * d
+        hi = (arm_hi[idx_a] // d) * d
         if lo > hi:
             return False
-        lows.append(lo)
-        highs.append(hi)
-    ones = sum(1 for d in d_mins if d == 1)
-    non_ones = [(lo, hi, d) for lo, hi, d in zip(lows, highs, d_mins) if d >= 2]
-    return _mult_sum_feasible(non_ones, ones, n_min_arm, n_max_arm, paid_cells)
+        if d == 1:
+            ones += 1
+            one_lo_sum += lo
+            one_hi_sum += hi
+        else:
+            non_ones.append((lo, hi, d))
+    if ones == 0:
+        return _mult_sum_feasible(non_ones, 0, 0, 0, paid_cells)
+    return _mult_sum_feasible(non_ones, 1, one_lo_sum, one_hi_sum, paid_cells)
 
 
 @dataclass(frozen=True)
@@ -2576,6 +2742,21 @@ def evaluate_fixed_budget_curve(
                                 f"Inconsistent UCB-E curve scores at budget={req_b_i}, seed={r_i.seed}: "
                                 f"census-constrained arm pull bounds [{n_lo_list}, {n_hi_list}] cannot sum to "
                                 f"paid_cells={r_i.paid_cells}."
+                            )
+                        if not _ucbe_scores_jointly_feasible(
+                            r_i.estimated_scores,
+                            r_i.paid_cells,
+                            r_i.paid_tasks,
+                            r_i.paid_waves,
+                            r_i.max_executed_batch,
+                            expected_N,
+                            per_arm_min_pulls=n_lo_list,
+                            per_arm_max_pulls=n_hi_list,
+                        ):
+                            raise ValueError(
+                                f"Inconsistent UCB-E curve scores at budget={req_b_i}, seed={r_i.seed}: "
+                                f"no reachable UCB-E wave allocation simultaneously satisfies partial scores "
+                                f"{r_i.estimated_scores!r} and full-census pull bounds [{n_lo_list}, {n_hi_list}]."
                             )
         else:
             for req_b_i, eff_b_i, _ in all_curve_points:

@@ -1165,3 +1165,70 @@ def test_m3_3_m3_4_m3_7_parallel_isolation_timeout_error_accounting_and_transcri
         assert _ap31._deep_process_globals_digest(include_main=False) != bl33
     finally:
         del _ap31._r33_mv, _ap31._r33_cnt
+
+    # S1-R34 M3 regressions:
+    #   a) Schema-qualified temp.* SQLite PRAGMAs (temp.cache_size / temp.user_version / temp.application_id) distinguish digests!
+    with tempfile.TemporaryDirectory(dir="/tmp") as td34:
+        tp34 = pathlib.Path(td34)
+        for t_nm, sq1, sq2 in (
+            ("tcs", "PRAGMA temp.cache_size=123", "PRAGMA temp.cache_size=987"),
+            ("tuv", "PRAGMA temp.user_version=12", "PRAGMA temp.user_version=98"),
+            ("tai", "PRAGMA temp.application_id=212", "PRAGMA temp.application_id=298"),
+        ):
+            w1 = LocalSQLiteWorld("dev_fam_000_1", f"r34_{t_nm}_a", tp34 / "f", tp34 / "w")
+            try:
+                w1.conn.execute(sq1)
+                d1, k1 = w1.state_digest_with_kind()
+            finally:
+                w1.close()
+            w2 = LocalSQLiteWorld("dev_fam_000_1", f"r34_{t_nm}_b", tp34 / "f", tp34 / "w")
+            try:
+                w2.conn.execute(sq2)
+                d2, k2 = w2.state_digest_with_kind()
+            finally:
+                w2.close()
+            assert k1 == k2 == LOCAL_STATE_DIGEST_VERSION and d1 != d2
+    #   b) Delegated `yield from` generator advancement detected via gi_yieldfrom in deep globals!
+    def _inner34():
+        yield 1
+        yield 2
+    def _outer34():
+        yield from _inner34()
+    _g34 = _outer34()
+    assert next(_g34) == 1
+    _ap31._r34_gen = _g34
+    try:
+        bl34 = _ap31._deep_process_globals_digest(include_main=False)
+        assert _ap31._deep_process_globals_digest(include_main=False) == bl34
+        assert next(_g34) == 2
+        assert _ap31._deep_process_globals_digest(include_main=False) != bl34
+    finally:
+        del _ap31._r34_gen
+    #   c) Closing pool while an interactive callback is ALREADY in-flight registers it globally so a fresh pool refuses!
+    import threading as _thr34
+    from gateaudit.appworld_pool import PoolClosedError as _PCE34, PoolUnavailableError as _PUE34
+    in_cb34 = _thr34.Event()
+    rel_cb34 = _thr34.Event()
+    p34_a = IsolatedAppWorldPool(num_workers=1, backend="local_sqlite", callback_drain_timeout_s=0.02)
+    def _block_cb34(step_idx, last_out):
+        in_cb34.set()
+        rel_cb34.wait(3.0)
+        return None
+    def _run_sess34():
+        try:
+            p34_a.run_interactive_session(0, "dev_fam_000_1", "r34_cls", _block_cb34, max_steps=1, step_timeout_s=2.0)
+        except _PCE34:
+            pass
+    t_run34 = _thr34.Thread(target=_run_sess34, daemon=True)
+    t_run34.start()
+    assert in_cb34.wait(2.0)
+    try:
+        p34_a.close()
+        assert p34_a.closed_with_outstanding_callbacks >= 1
+        with IsolatedAppWorldPool(num_workers=1, backend="local_sqlite", callback_drain_timeout_s=0.02) as p34_b:
+            with pytest.raises(_PUE34, match="timed-out callback"):
+                p34_b.run_interactive_session(0, "dev_fam_000_1", "r34_new", lambda s, o: None, max_steps=1, step_timeout_s=1.0)
+    finally:
+        rel_cb34.set()
+        t_run34.join(timeout=3.0)
+        p34_a.drain_outstanding_callbacks(2.0)

@@ -1550,3 +1550,15 @@ def test_s1_r9_roster_hash_step_status_replay_completion_tokens_and_late_branch_
         assert ro_int33 == ro_r32 and compute_harness_roster_sha256(ro_int33) != frk32.roster_sha256
         with pytest.raises(ValueError, match="roster_sha256"):
             verify_fork_equivalence(ind32, dataclasses.replace(frk32, roster_configs=ro_int33), expected_roster=ro_r32)
+
+        # S1-R34 M5 closure regression: absent completion token hash on ONE side only (main LLM or C3 summarizer)
+        # MUST return verdict='inconclusive' with empty mismatches (NOT 'mismatch')!
+        rep_one_sum34 = verify_fork_equivalence(ind32, frk32_n, expected_roster=ro_r32)
+        assert rep_one_sum34.verdict == "inconclusive" and rep_one_sum34.mismatches == ()
+        _ct34 = ind32.traces["C0"].completion_token_counts[0]
+        class _NoIdLLM34:
+            def generate_from_token_ids(self, token_ids, rendered_text, max_generation_tokens, temperature, top_p, decode_seed):
+                return LLMResponse("act", "print('x')", len(token_ids), _ct34, 0, 0.0, None)
+        frk34_noid = run_forked_full_task(p_r32f, task, ro_r32, tok, _NoIdLLM34(), {"C3": _mk_sum32(11)}, experiment_prefix="r34_noid")
+        rep_one_llm34 = verify_fork_equivalence(ind32, frk34_noid, expected_roster=ro_r32)
+        assert rep_one_llm34.verdict == "inconclusive" and rep_one_llm34.mismatches == ()
