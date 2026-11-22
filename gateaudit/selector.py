@@ -179,13 +179,47 @@ class ServingCostModel:
         tasks_fr = _validate_exact_nonneg_fr(paid_tasks, "paid_tasks")
         rm_fr = _validate_exact_nonneg_fr(rollout_multiplier, "rollout_multiplier")
         res_default = _validate_exact_unit_fr(cache_residency, "cache_residency")
-        if opened_task_indices is not None and (per_task_cold_setup_ms is not None or per_task_residency is not None):
+        if opened_task_indices is not None:
+            if isinstance(opened_task_indices, (str, bytes)):
+                raise ValueError("opened_task_indices must be a sequence of unique non-negative strict ints.")
+            idx_tuple = tuple(opened_task_indices)
+            if any(not _is_strict_int(idx) or idx < 0 for idx in idx_tuple):
+                raise ValueError(f"opened_task_indices must contain non-negative strict ints, got {idx_tuple!r}.")
+            if len(set(idx_tuple)) != len(idx_tuple):
+                raise ValueError(f"opened_task_indices contains duplicate task indices: {idx_tuple!r}.")
+            if Fr(len(idx_tuple)) != tasks_fr:
+                raise ValueError(
+                    f"opened_task_indices length ({len(idx_tuple)}) disagrees with paid_tasks ({paid_tasks!r})."
+                )
+        else:
+            idx_tuple = None
+        if idx_tuple is not None and (per_task_cold_setup_ms is not None or per_task_residency is not None):
+            if per_task_cold_setup_ms is not None:
+                if isinstance(per_task_cold_setup_ms, (str, bytes)):
+                    raise ValueError("per_task_cold_setup_ms must be a sequence of nonnegative numbers.")
+                cold_seq = tuple(per_task_cold_setup_ms)
+            else:
+                cold_seq = None
+            if per_task_residency is not None:
+                if isinstance(per_task_residency, (str, bytes)):
+                    raise ValueError("per_task_residency must be a sequence of unit probabilities.")
+                res_seq = tuple(per_task_residency)
+            else:
+                res_seq = None
+            if cold_seq is not None and res_seq is not None and len(cold_seq) != len(res_seq):
+                raise ValueError(
+                    f"per_task_cold_setup_ms length ({len(cold_seq)}) != per_task_residency length ({len(res_seq)})."
+                )
             reset_fr = Fr(self.private_reset_ms)
             cold_default = Fr(self.cold_task_setup_ms)
             open_cost = Fr(0)
-            for idx in opened_task_indices:
-                r_i = _validate_exact_unit_fr(per_task_residency[idx], f"per_task_residency[{idx}]") if per_task_residency is not None else res_default
-                c_i = _validate_exact_nonneg_fr(per_task_cold_setup_ms[idx], f"per_task_cold_setup_ms[{idx}]") if per_task_cold_setup_ms is not None else cold_default
+            for idx in idx_tuple:
+                if res_seq is not None and idx >= len(res_seq):
+                    raise ValueError(f"opened_task_indices entry {idx} out of bounds for per_task_residency (len={len(res_seq)}).")
+                if cold_seq is not None and idx >= len(cold_seq):
+                    raise ValueError(f"opened_task_indices entry {idx} out of bounds for per_task_cold_setup_ms (len={len(cold_seq)}).")
+                r_i = _validate_exact_unit_fr(res_seq[idx], f"per_task_residency[{idx}]") if res_seq is not None else res_default
+                c_i = _validate_exact_nonneg_fr(cold_seq[idx], f"per_task_cold_setup_ms[{idx}]") if cold_seq is not None else cold_default
                 open_cost += (Fr(1) - r_i) * c_i + reset_fr
         else:
             open_cost = tasks_fr * self._effective_task_open_exact(res_default)

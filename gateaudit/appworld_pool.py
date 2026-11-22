@@ -426,10 +426,12 @@ def _canonicalize_builtins_mapping(
 ) -> Any:
     """Canonicalize a builtins dict/object preserving key insertion order, aliasing, and custom entries."""
     root_b = root_namespace.get("__builtins__") if root_namespace is not None else None
-    if allow_root_shortcut and root_b is not None and b_map is root_b:
-        return ["root_builtins"]
     if b_map is builtins.__dict__ or b_map is builtins:
         raise TypeError("Mutable process-global builtins mapping/module cannot be canonically snapshotted.")
+    if allow_root_shortcut and root_b is not None and b_map is root_b:
+        return ["root_builtins"]
+    if reserved_val_ids is not None and id(b_map) in reserved_val_ids:
+        return ["reserved_alias", reserved_val_ids[id(b_map)]]
     if type(b_map) is dict:
         bid = id(b_map)
         if bid in active:
@@ -515,7 +517,8 @@ def _canonicalize_value(
         ref_ids[oid] = rid
         if keepalive is not None:
             keepalive.append(val)
-        return ["int", rid, val]
+        # Injective exact hexadecimal representation avoids Python's 4300-digit decimal stringification cap!
+        return ["int", rid, hex(val)]
     if type(val) is str:
         rid = len(ref_ids)
         ref_ids[oid] = rid
@@ -630,43 +633,60 @@ def _canonicalize_value(
             val.__closure__, ref_ids, active, root_namespace, keepalive, reserved_val_ids, detached_initial_builtins
         )
         fn_globals: Any
-        if root_namespace is not None and val.__globals__ is root_namespace:
-            fn_globals = ["root_globals"]
+        g = val.__globals__
+        if g is builtins.__dict__ or g is builtins:
+            raise TypeError("Mutable process-global builtins mapping/module cannot be canonically snapshotted.")
+        gid = id(g)
+        if reserved_val_ids is not None and gid in reserved_val_ids:
+            fn_globals = ["reserved_globals_alias", reserved_val_ids[gid]]
+        elif detached_initial_builtins is not None and g is detached_initial_builtins:
+            fn_globals = [
+                "detached_initial_builtins_globals",
+                _canonicalize_builtins_mapping(
+                    g,
+                    ref_ids,
+                    active,
+                    root_namespace,
+                    allow_root_shortcut=False,
+                    keepalive=keepalive,
+                    reserved_val_ids=reserved_val_ids,
+                    detached_initial_builtins=detached_initial_builtins,
+                ),
+            ]
+        elif type(g) is not dict:
+            raise TypeError(f"Unsupported non-plain function globals type {type(g).__name__}.")
+        elif gid in active:
+            fn_globals = ["globals_cycle", ref_ids[gid]]
+        elif gid in ref_ids:
+            fn_globals = ["globals_alias", ref_ids[gid]]
         else:
-            g = val.__globals__
-            gid = id(g)
-            if gid in active:
-                fn_globals = ["globals_cycle", ref_ids[gid]]
-            elif gid in ref_ids:
-                fn_globals = ["globals_alias", ref_ids[gid]]
-            else:
-                g_rid = len(ref_ids)
-                ref_ids[gid] = g_rid
-                if keepalive is not None:
-                    keepalive.append(g)
-                active.add(gid)
-                g_items: List[Any] = []
-                for gk, gv in g.items():
-                    if gk == "__builtins__":
-                        g_items.append([
-                            _canonicalize_value(gk, ref_ids, active, root_namespace, keepalive, reserved_val_ids, detached_initial_builtins),
-                            _canonicalize_builtins_mapping(
-                                gv,
-                                ref_ids,
-                                active,
-                                root_namespace,
-                                keepalive=keepalive,
-                                reserved_val_ids=reserved_val_ids,
-                                detached_initial_builtins=detached_initial_builtins,
-                            ),
-                        ])
-                    else:
-                        g_items.append([
-                            _canonicalize_value(gk, ref_ids, active, root_namespace, keepalive, reserved_val_ids, detached_initial_builtins),
-                            _canonicalize_value(gv, ref_ids, active, root_namespace, keepalive, reserved_val_ids, detached_initial_builtins),
-                        ])
-                active.remove(gid)
-                fn_globals = ["custom_globals", g_rid, g.__sizeof__(), g_items]
+            g_rid = len(ref_ids)
+            ref_ids[gid] = g_rid
+            if keepalive is not None:
+                keepalive.append(g)
+            active.add(gid)
+            g_items: List[Any] = []
+            for gk, gv in g.items():
+                if gk == "__builtins__":
+                    g_items.append([
+                        _canonicalize_value(gk, ref_ids, active, root_namespace, keepalive, reserved_val_ids, detached_initial_builtins),
+                        _canonicalize_builtins_mapping(
+                            gv,
+                            ref_ids,
+                            active,
+                            root_namespace,
+                            keepalive=keepalive,
+                            reserved_val_ids=reserved_val_ids,
+                            detached_initial_builtins=detached_initial_builtins,
+                        ),
+                    ])
+                else:
+                    g_items.append([
+                        _canonicalize_value(gk, ref_ids, active, root_namespace, keepalive, reserved_val_ids, detached_initial_builtins),
+                        _canonicalize_value(gv, ref_ids, active, root_namespace, keepalive, reserved_val_ids, detached_initial_builtins),
+                    ])
+            active.remove(gid)
+            fn_globals = ["custom_globals", g_rid, g.__sizeof__(), g_items]
         fn_builtins = _canonicalize_builtins_mapping(
             getattr(val, "__builtins__", None),
             ref_ids,

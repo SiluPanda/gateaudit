@@ -42,6 +42,116 @@ class NativePulseUnavailableError(RuntimeError):
     """Raised when qualifying same-task-ID historical checkpoints are unavailable for Native PULSE."""
 
 
+def _min_single_loop_max_arm(paid_cells: int, m_cur: int, max_batch: int, n_tasks: int) -> int:
+    """
+    Exact minimum possible max per-arm pull count for UCB-E / PULSE-ext across all possible UCB
+    trajectories given (paid_cells, M, wave_cap=max_batch, N=n_tasks).
+    Wave-loop mechanics:
+      1) While unpulled arms remain, each wave round-robins exclusively across unpulled arms.
+      2) Once all M arms have >= 1 pull, each wave of size ws concentrates on ONE UCB-winning arm
+         (spilling over only if that arm reaches N).
+    Since max(counts) - min(counts) < max_batch after phase (1), placing the k_full full waves of size
+    max_batch + optional partial wave rem via sorted round-robin (LPT) is 100% exact in O(M)!
+    """
+    counts = [0] * m_cur
+    unpulled = m_cur
+    paid = 0
+    while paid < paid_cells and unpulled > 0:
+        ws = min(max_batch, paid_cells - paid)
+        if ws >= unpulled * n_tasks:
+            return n_tasks
+        q, r = divmod(ws, unpulled)
+        s0 = m_cur - unpulled
+        for j in range(unpulled):
+            counts[s0 + j] = q + (1 if j < r else 0)
+        unpulled -= min(unpulled, ws)
+        paid += ws
+    rem_cells = paid_cells - paid
+    if rem_cells > 0:
+        k_full, rem = divmod(rem_cells, max_batch)
+        counts.sort()
+        q_k, r_k = divmod(k_full, m_cur)
+        for i in range(m_cur):
+            counts[i] += max_batch * (q_k + (1 if i < r_k else 0))
+        if rem > 0:
+            min_idx = min(range(m_cur), key=lambda i: counts[i])
+            counts[min_idx] += rem
+    return min(n_tasks, max(counts))
+
+
+def _native_pulse_jointly_feasible(
+    paid_cells: int,
+    m_cur: int,
+    paid_tasks: int,
+    paid_waves: int,
+    max_batch: int,
+    fallbacks: int,
+    n_tasks: Optional[int],
+) -> bool:
+    """
+    Exact joint feasibility check for Native-PULSE-adapted across equal warmups w >= 1:
+      - Separate warmup chunked loop (`w * M`) and post-warmup chunked loop (`post = paid_cells - w * M`)
+        sharing one fixed wave cap `b_cells`, which attains `(paid_waves, max_batch)` iff
+        `max_batch <= max(w * M, post)` and `paid_waves == ceil(w*M/max_batch) + ceil(post/max_batch)`.
+      - Unavoidable post-warmup `n < 2` fallback lower bound `min_fb <= fallbacks <= post`.
+      - When `n_tasks` is known, single-arm post-warmup wave allocation forces
+        `min(n_tasks, max_post_arm(w)) <= paid_tasks`.
+    """
+    w_hi = min(paid_tasks, (paid_cells - fallbacks) // m_cur)
+    if w_hi < 1:
+        return False
+    w_tot = (paid_cells + max_batch - 1) // max_batch
+    if paid_waves not in (w_tot, w_tot + 1):
+        return False
+
+    def _w_ok(w_cand: int) -> bool:
+        warm = w_cand * m_cur
+        post = paid_cells - warm
+        if fallbacks > post:
+            return False
+        if max_batch > max(warm, post):
+            return False
+        w_waves = (warm + max_batch - 1) // max_batch
+        p_waves = 0 if post == 0 else (post + max_batch - 1) // max_batch
+        if paid_waves != (w_waves + p_waves):
+            return False
+        if post == 0:
+            min_fb = 0
+        else:
+            cap_post = paid_tasks - w_cand
+            if cap_post <= 1:
+                min_fb = post
+            else:
+                min_fb = 2 * (post // cap_post) + min(post % cap_post, 2)
+        if fallbacks < min_fb:
+            return False
+        if n_tasks is not None and post > 0:
+            k_full, rem = divmod(post, max_batch)
+            q_k, r_k = divmod(k_full, m_cur)
+            if rem == 0:
+                max_arm = w_cand + max_batch * (q_k + (1 if r_k > 0 else 0))
+            elif r_k == 0:
+                max_arm = w_cand + q_k * max_batch + rem
+            else:
+                max_arm = w_cand + (q_k + 1) * max_batch
+            if min(n_tasks, max_arm) > paid_tasks:
+                return False
+        return True
+
+    if w_hi <= 16384:
+        return any(_w_ok(w_c) for w_c in range(w_hi, 0, -1))
+    # For huge w_hi: wave sum and max_arm are periodic in w with period dividing max_batch, while min_fb
+    # is non-increasing in w and max(warm, post) is maximized at the endpoints w=1 and w=w_hi.
+    step = max_batch // math.gcd(max_batch, m_cur)
+    if _w_ok(1) or _w_ok(w_hi):
+        return True
+    # Check one full period near w_hi (minimizing min_fb) and near w=1 (maximizing post).
+    span = min(w_hi, step, 16384)
+    if any(_w_ok(w_c) for w_c in range(w_hi - 1, max(1, w_hi - span) - 1, -1)):
+        return True
+    return any(_w_ok(w_c) for w_c in range(2, min(w_hi, 1 + span)))
+
+
 @dataclass(frozen=True)
 class FixedBudgetResult:
     method: str
@@ -156,9 +266,37 @@ class FixedBudgetResult:
                 raise ValueError(
                     f"Contradictory UCB-E FixedBudgetResult: empirical scores must lie in [0, 1], got {scores_f!r}."
                 )
+            exp_waves = (self.paid_cells + self.max_executed_batch - 1) // self.max_executed_batch
+            if self.paid_waves != exp_waves:
+                raise ValueError(
+                    f"Contradictory UCB-E FixedBudgetResult wave partition: paid_waves={self.paid_waves} != "
+                    f"ceil(paid_cells={self.paid_cells} / max_batch={self.max_executed_batch})={exp_waves}."
+                )
+            if self.n_tasks is not None:
+                min_tasks = _min_single_loop_max_arm(self.paid_cells, m_cur, self.max_executed_batch, self.n_tasks)
+                if self.paid_tasks < min_tasks:
+                    raise ValueError(
+                        f"Contradictory UCB-E FixedBudgetResult allocation: paid_tasks={self.paid_tasks} < "
+                        f"minimum reachable max-arm pulls {min_tasks} for paid_cells={self.paid_cells}, "
+                        f"M={m_cur}, max_batch={self.max_executed_batch}, N={self.n_tasks}."
+                    )
         elif self.method == "PULSE-ext":
             if not self.is_external_adaptation:
                 raise ValueError("Contradictory PULSE-ext FixedBudgetResult: is_external_adaptation must be True.")
+            exp_waves = (self.paid_cells + self.max_executed_batch - 1) // self.max_executed_batch
+            if self.paid_waves != exp_waves:
+                raise ValueError(
+                    f"Contradictory PULSE-ext FixedBudgetResult wave partition: paid_waves={self.paid_waves} != "
+                    f"ceil(paid_cells={self.paid_cells} / max_batch={self.max_executed_batch})={exp_waves}."
+                )
+            if self.n_tasks is not None:
+                min_tasks = _min_single_loop_max_arm(self.paid_cells, m_cur, self.max_executed_batch, self.n_tasks)
+                if self.paid_tasks < min_tasks:
+                    raise ValueError(
+                        f"Contradictory PULSE-ext FixedBudgetResult allocation: paid_tasks={self.paid_tasks} < "
+                        f"minimum reachable max-arm pulls {min_tasks} for paid_cells={self.paid_cells}, "
+                        f"M={m_cur}, max_batch={self.max_executed_batch}, N={self.n_tasks}."
+                    )
             # Tight pigeonhole + wave-1 round-robin lower bound for PULSE-ext unavoidable n < 2 fallbacks:
             # 1) First min(paid_cells, M) pulls hit unpulled arms (n=0). Each arm is sampled WOR over
             #    the observed `paid_tasks` distinct opened tasks (<= N), so each arm has at most
@@ -187,7 +325,6 @@ class FixedBudgetResult:
                 )
             # Native PULSE requires equal per-candidate warmup (w * M non-betting cells, w >= 1) in its OWN
             # wave loop, followed by post-warmup draws (post = paid_cells - w*M) in a SEPARATE wave loop!
-            # Check joint feasibility of (zero_denom_fallbacks, paid_waves, max_executed_batch) across valid w:
             if self.paid_cells < m_cur:
                 raise ValueError(
                     f"Contradictory Native-PULSE-adapted FixedBudgetResult: paid_cells={self.paid_cells} "
@@ -199,66 +336,20 @@ class FixedBudgetResult:
                     f"Contradictory Native-PULSE-adapted FixedBudgetResult: zero_denom_fallbacks="
                     f"{self.zero_denom_fallbacks} exceeds maximum post-warmup cells paid_cells-M={max_native_fb}."
                 )
-            w_hi = (self.paid_cells - self.zero_denom_fallbacks) // m_cur
-
-            def _native_w_feasible(w_cand: int) -> bool:
-                post = self.paid_cells - w_cand * m_cur
-                if self.zero_denom_fallbacks > post:
-                    return False
-                if post == 0:
-                    min_fb = 0
-                else:
-                    cap_post = self.paid_tasks - w_cand
-                    if cap_post <= 1:
-                        min_fb = post
-                    else:
-                        min_fb = 2 * (post // cap_post) + min(post % cap_post, 2)
-                if self.zero_denom_fallbacks < min_fb:
-                    return False
-                w_waves_min = (w_cand * m_cur + self.max_executed_batch - 1) // self.max_executed_batch
-                p_waves_min = 0 if post == 0 else (post + self.max_executed_batch - 1) // self.max_executed_batch
-                return self.paid_waves >= (w_waves_min + p_waves_min)
-
-            w_tot = (self.paid_cells + self.max_executed_batch - 1) // self.max_executed_batch
-            if w_hi < 1:
-                native_ok = False
-            elif _native_w_feasible(w_hi):
-                native_ok = True
-            elif self.paid_waves >= w_tot + 1:
-                # Since min_fb(w) is non-increasing in w and w_waves_min + p_waves_min <= w_tot + 1
-                # for every w, if w_hi fails then no smaller w can succeed.
-                native_ok = False
-            elif w_hi <= 2048:
-                native_ok = any(_native_w_feasible(w_c) for w_c in range(w_hi - 1, 0, -1))
-            else:
-                # paid_waves == w_tot: only w with (w * M) % B <= paid_cells % B (or == 0 when B | paid_cells)
-                # can achieve w_waves_min + p_waves_min == w_tot; check largest w in each qualifying residue class.
-                b_sz = self.max_executed_batch
-                r_p = self.paid_cells % b_sz
-                step = b_sz // math.gcd(b_sz, m_cur)
-                if r_p == 0:
-                    w_zero = (w_hi // step) * step
-                    native_ok = w_zero >= 1 and _native_w_feasible(w_zero)
-                else:
-                    native_ok = False
-                    w_c = w_hi - 1
-                    w_floor = max(1, w_hi - step)
-                    while w_c >= w_floor:
-                        r_a = (w_c * m_cur) % b_sz
-                        if r_a <= r_p:
-                            if _native_w_feasible(w_c):
-                                native_ok = True
-                                break
-                            w_c -= 1
-                        else:
-                            jump = max(1, (r_a - r_p) // m_cur)
-                            w_c -= jump
-            if not native_ok:
+            if not _native_pulse_jointly_feasible(
+                self.paid_cells,
+                m_cur,
+                self.paid_tasks,
+                self.paid_waves,
+                self.max_executed_batch,
+                self.zero_denom_fallbacks,
+                self.n_tasks,
+            ):
                 raise ValueError(
                     f"Contradictory Native-PULSE-adapted FixedBudgetResult: zero_denom_fallbacks="
-                    f"{self.zero_denom_fallbacks} and paid_waves={self.paid_waves} (max_batch={self.max_executed_batch}) "
-                    f"are mathematically infeasible for any equal warmup w>=1 with paid_cells={self.paid_cells}, "
-                    f"M={m_cur}, paid_tasks={self.paid_tasks}."
+                    f"{self.zero_denom_fallbacks}, paid_waves={self.paid_waves}, max_batch={self.max_executed_batch}, "
+                    f"paid_tasks={self.paid_tasks} are mathematically infeasible for any equal warmup w>=1 with "
+                    f"paid_cells={self.paid_cells}, M={m_cur}, N={self.n_tasks}."
                 )
 
     @property
@@ -1537,6 +1628,32 @@ def evaluate_fixed_budget_curve(
                             raise ValueError(
                                 f"Contradictory full-census {expected_method} FixedBudgetResult at budget={req_b_i}: "
                                 f"paid all N*M={expected_N * expected_M} cells yet returned winner={r_i.winner} != true_winner={true_winner}."
+                            )
+                if expected_method in ("UCB-E", "PULSE-ext"):
+                    for r_i in grp_results:
+                        min_t_i = _min_single_loop_max_arm(eff_b_i, expected_M, r_i.max_executed_batch, expected_N)
+                        if r_i.paid_tasks < min_t_i:
+                            raise ValueError(
+                                f"Contradictory {expected_method} FixedBudgetResult allocation at budget={req_b_i}: "
+                                f"paid_tasks={r_i.paid_tasks} < minimum reachable max-arm pulls {min_t_i} "
+                                f"for paid_cells={eff_b_i}, M={expected_M}, max_batch={r_i.max_executed_batch}, N={expected_N}."
+                            )
+                if expected_method == "Native-PULSE-adapted":
+                    for r_i in grp_results:
+                        if not _native_pulse_jointly_feasible(
+                            eff_b_i,
+                            expected_M,
+                            r_i.paid_tasks,
+                            r_i.paid_waves,
+                            r_i.max_executed_batch,
+                            r_i.zero_denom_fallbacks,
+                            expected_N,
+                        ):
+                            raise ValueError(
+                                f"Contradictory Native-PULSE-adapted FixedBudgetResult at budget={req_b_i}: "
+                                f"fallbacks={r_i.zero_denom_fallbacks}, waves={r_i.paid_waves}, "
+                                f"max_batch={r_i.max_executed_batch}, paid_tasks={r_i.paid_tasks} are infeasible "
+                                f"for paid_cells={eff_b_i}, M={expected_M}, N={expected_N}."
                             )
                 if expected_method == "PULSE-ext":
                     for r_i in grp_results:

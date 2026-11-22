@@ -31,6 +31,8 @@ import time
 from typing import Any, Callable, Dict, List, Mapping, Optional, Protocol, Sequence, Tuple
 
 from gateaudit.appworld_pool import (
+    APPWORLD_TRANSCRIPT_DIGEST_VERSION,
+    LOCAL_DB_ONLY_DIGEST_VERSION,
     LOCAL_STATE_DIGEST_VERSION,
     IsolatedAppWorldPool,
     TaskDescriptor,
@@ -1066,10 +1068,15 @@ class ForkEquivalenceReport:
     shared_llm_generations: int
     shared_tool_turns: int
     total_fork_replay_ms: float
+    equivalence_scope: str = "unverified"  # "canonical_python_db_state" | "db_only_opt_out" | "transcript_only_opt_out" | "unverified"
 
     @property
     def equivalent(self) -> bool:
         return self.verdict == "equivalent"
+
+    @property
+    def full_state_equivalent(self) -> bool:
+        return self.verdict == "equivalent" and self.equivalence_scope == "canonical_python_db_state"
 
 
 def _logical_compaction_signature(events: Tuple[CompactionEvent, ...]) -> Tuple[Tuple[int, Tuple[int, ...], int, int], ...]:
@@ -1172,6 +1179,11 @@ def verify_fork_equivalence(
         negative/non-finite replay or wall timings, over-cap completions against the committed roster,
         and downgraded DB-only/transcript digests when `require_full_state_digest=True`.
     """
+    if type(require_full_state_digest) is not bool:
+        raise ValueError(
+            f"require_full_state_digest must be strict bool (pass False explicitly to opt into weaker digest scope), "
+            f"got {require_full_state_digest!r}."
+        )
     if indep.task_id != forked.task_id or not indep.task_id:
         raise ValueError(f"Mismatched or empty task_id: {indep.task_id!r} vs {forked.task_id!r}.")
     if indep.mode != "independent" or forked.mode != "forked":
@@ -1215,6 +1227,21 @@ def verify_fork_equivalence(
 
     mismatches: List[str] = []
     inconclusive: List[str] = []
+    valid_digest_kinds = (
+        LOCAL_STATE_DIGEST_VERSION,
+        LOCAL_DB_ONLY_DIGEST_VERSION,
+        APPWORLD_TRANSCRIPT_DIGEST_VERSION,
+    )
+    if indep.schedule_mode != "independent_sequential":
+        inconclusive.append(
+            f"independent summary has unexpected schedule_mode={indep.schedule_mode!r} "
+            f"(expected 'independent_sequential')"
+        )
+    if forked.schedule_mode != "recursive_tree_fork_sequential_replay":
+        inconclusive.append(
+            f"forked summary has unexpected schedule_mode={forked.schedule_mode!r} "
+            f"(expected 'recursive_tree_fork_sequential_replay')"
+        )
 
     expected_names = set(indep.roster_names)
     if set(indep.traces.keys()) != expected_names or set(forked.traces.keys()) != expected_names:
@@ -1285,8 +1312,8 @@ def verify_fork_equivalence(
 
             i_dig_ok = type(ti.eval_result.digest) is str and bool(_sha256_pat.match(ti.eval_result.digest))
             f_dig_ok = type(tf.eval_result.digest) is str and bool(_sha256_pat.match(tf.eval_result.digest))
-            i_kind_ok = type(ti.eval_result.digest_kind) is str and bool(ti.eval_result.digest_kind) and ti.eval_result.digest_kind != "none"
-            f_kind_ok = type(tf.eval_result.digest_kind) is str and bool(tf.eval_result.digest_kind) and tf.eval_result.digest_kind != "none"
+            i_kind_ok = type(ti.eval_result.digest_kind) is str and ti.eval_result.digest_kind in valid_digest_kinds
+            f_kind_ok = type(tf.eval_result.digest_kind) is str and tf.eval_result.digest_kind in valid_digest_kinds
             if not (i_dig_ok and f_dig_ok and i_kind_ok and f_kind_ok):
                 inconclusive.append(
                     f"{name}: missing or malformed state digest evidence "
@@ -1405,14 +1432,21 @@ def verify_fork_equivalence(
                 )
             if ti.eval_result.collateral_intact != tf.eval_result.collateral_intact:
                 mismatches.append(f"{name}: collateral_intact {ti.eval_result.collateral_intact} != {tf.eval_result.collateral_intact}")
-            elif require_full_state_digest and (
-                type(ti.eval_result.collateral_intact) is not bool
-                or type(tf.eval_result.collateral_intact) is not bool
-            ):
-                inconclusive.append(
-                    f"{name}: missing or non-boolean collateral_intact verdict under require_full_state_digest=True "
-                    f"(indep={ti.eval_result.collateral_intact!r}, forked={tf.eval_result.collateral_intact!r})"
+            else:
+                local_digest_present = (
+                    ti.eval_result.digest_kind in (LOCAL_STATE_DIGEST_VERSION, LOCAL_DB_ONLY_DIGEST_VERSION)
+                    or tf.eval_result.digest_kind in (LOCAL_STATE_DIGEST_VERSION, LOCAL_DB_ONLY_DIGEST_VERSION)
                 )
+                if (require_full_state_digest or local_digest_present) and (
+                    type(ti.eval_result.collateral_intact) is not bool
+                    or type(tf.eval_result.collateral_intact) is not bool
+                ):
+                    inconclusive.append(
+                        f"{name}: missing or non-boolean collateral_intact verdict "
+                        f"(require_full_state_digest={require_full_state_digest}, "
+                        f"digest_kind=({ti.eval_result.digest_kind!r}, {tf.eval_result.digest_kind!r}), "
+                        f"indep={ti.eval_result.collateral_intact!r}, forked={tf.eval_result.collateral_intact!r})"
+                    )
             if ti.eval_result.digest_kind != tf.eval_result.digest_kind or ti.eval_result.digest != tf.eval_result.digest:
                 mismatches.append(f"{name}: digest mismatch")
             if ti.eval_result.attempted_steps != tf.eval_result.attempted_steps or ti.eval_result.completed_steps != tf.eval_result.completed_steps:
@@ -1464,9 +1498,13 @@ def verify_fork_equivalence(
                         inconclusive.append(f"{name} ({side_lbl}): missing or malformed 64-hex completion_token_hashes")
                 if n_act > n_gen or n_act != len(tr_s.tool_outputs) or n_act != len(tr_s.step_statuses):
                     inconclusive.append(f"{name} ({side_lbl}): inconsistent action/tool/status trajectory lengths")
+                if any(type(ok) is not bool for ok in tr_s.step_statuses):
+                    inconclusive.append(
+                        f"{name} ({side_lbl}): step_statuses must contain strict bool entries, got {tr_s.step_statuses!r}"
+                    )
                 # Anchor turn arrays against world eval_result step counters and terminal_reason!
-                exp_comp_steps = sum(1 for ok in tr_s.step_statuses if ok)
-                exp_rec_errs = sum(1 for ok in tr_s.step_statuses if not ok)
+                exp_comp_steps = sum(1 for ok in tr_s.step_statuses if ok is True)
+                exp_rec_errs = sum(1 for ok in tr_s.step_statuses if ok is False)
                 if (
                     tr_s.eval_result.attempted_steps != n_act
                     or tr_s.eval_result.completed_steps != exp_comp_steps
@@ -1596,6 +1634,10 @@ def verify_fork_equivalence(
                 if n_act > cfg_h.max_steps:
                     inconclusive.append(
                         f"{name} ({side_lbl}): actions count {n_act} exceeds committed roster max_steps={cfg_h.max_steps}"
+                    )
+                if n_gen > cfg_h.max_steps:
+                    inconclusive.append(
+                        f"{name} ({side_lbl}): assistant generations count {n_gen} exceeds committed roster max_steps={cfg_h.max_steps}"
                     )
                 if tr_s.terminal_reason == "step_limit_reached" and n_act != cfg_h.max_steps:
                     inconclusive.append(
@@ -1767,10 +1809,19 @@ def verify_fork_equivalence(
 
     if mismatches:
         verdict = "mismatch"
+        eq_scope = "unverified"
     elif inconclusive:
         verdict = "inconclusive"
+        eq_scope = "unverified"
     else:
         verdict = "equivalent"
+        observed_kinds = {indep.traces[nm].eval_result.digest_kind for nm in indep.roster_names}
+        if observed_kinds == {LOCAL_STATE_DIGEST_VERSION}:
+            eq_scope = "canonical_python_db_state"
+        elif APPWORLD_TRANSCRIPT_DIGEST_VERSION in observed_kinds:
+            eq_scope = "transcript_only_opt_out"
+        else:
+            eq_scope = "db_only_opt_out"
 
     return ForkEquivalenceReport(
         task_id=indep.task_id,
@@ -1783,4 +1834,5 @@ def verify_fork_equivalence(
         shared_llm_generations=forked.shared_llm_generations,
         shared_tool_turns=forked.shared_tool_turns,
         total_fork_replay_ms=forked.total_fork_replay_ms,
+        equivalence_scope=eq_scope,
     )

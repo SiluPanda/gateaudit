@@ -398,3 +398,16 @@ def test_s1_r9_exact_fraction_validation_and_pricing():
     tm_2f_rev = replace(tm_2f, dev_family_blocks=tuple(reversed(tm_2f.dev_family_blocks)))
     assert tm_2f.canonical_law_sha256 == tm_2f_rev.canonical_law_sha256
     assert tm_2f.dev_family_blocks == tm_2f_rev.dev_family_blocks
+
+    # 8. S1-R23 M6 nit regression: reject negative, duplicate, out-of-bounds, or length-mismatched opened_task_indices!
+    cm = ServingCostModel(
+        p1_proxy_ms_per_task=5.0, cold_task_setup_ms=100.0, private_reset_ms=2.0,
+        marginal_cell_ms=10.0, wave_barrier_ms=0.0, batch_concurrency_factor=2.0,
+        expected_post_p1_residency=0.5,
+    )
+    for bad_idxs in ((-1,), (0, 0), (0,), (5,)):
+        with pytest.raises(ValueError):
+            cm.predict_wave_sequence_wall_exact(
+                (2,), 2 if bad_idxs == (0,) else len(bad_idxs), 0.5,
+                opened_task_indices=bad_idxs, per_task_cold_setup_ms=(10.0, 20.0, 30.0),
+            )

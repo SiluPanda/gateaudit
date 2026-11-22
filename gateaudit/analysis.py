@@ -527,18 +527,24 @@ class BestFixedComparisonResult:
         ):
             if opt_val is not None and (type(opt_val) is not str or not _SHA256_RE.match(opt_val)):
                 raise ValueError(f"BestFixedComparisonResult.{opt_name} must be None or a valid 64-hex SHA-256 string, got {opt_val!r}.")
+        if (
+            not isinstance(self.cohort_family_digests, Mapping)
+            or any(k not in set(self.cohort_ids) for k in self.cohort_family_digests.keys())
+            or any(type(v) is not str or not _SHA256_RE.match(v) for v in self.cohort_family_digests.values())
+        ):
+            raise ValueError("BestFixedComparisonResult.cohort_family_digests must map cohort_ids to strict 64-hex SHA-256 digests.")
         if self.family_disjointness_verified:
             if (
-                not isinstance(self.cohort_family_digests, Mapping)
-                or set(self.cohort_family_digests.keys()) != set(self.cohort_ids)
+                set(self.cohort_family_digests.keys()) != set(self.cohort_ids)
                 or len(set(self.cohort_family_digests.values())) != len(self.cohort_ids)
-                or any(type(v) is not str or not _SHA256_RE.match(v) for v in self.cohort_family_digests.values())
                 or type(self.family_partition_sha256) is not str
                 or not _SHA256_RE.match(self.family_partition_sha256)
             ):
                 raise ValueError("Contradictory BestFixedComparisonResult family_disjointness_verified vs cohort_family_digests.")
-        elif self.family_partition_sha256 is not None:
-            raise ValueError("Contradictory BestFixedComparisonResult: family_partition_sha256 set when family_disjointness_verified=False.")
+        elif self.family_partition_sha256 is not None or len(self.cohort_family_digests) != 0:
+            raise ValueError(
+                "Contradictory BestFixedComparisonResult: family_partition_sha256 / cohort_family_digests set when family_disjointness_verified=False."
+            )
         if not (
             isinstance(self.ci_low_exact, Fr)
             and isinstance(self.point_ratio_exact, Fr)
@@ -1892,14 +1898,25 @@ class HypothesisXResult:
         if self.evidence_kind == "native_regime_a":
             if set(self.row_wins_cohort_ids).intersection(set(self.atom_wins_cohort_ids)):
                 raise ValueError("Contradictory native_regime_a HypothesisXResult: overlapping cohort IDs.")
+        x_all_cids = set(self.row_wins_cohort_ids) | set(self.atom_wins_cohort_ids)
+        if (
+            not isinstance(self.cohort_family_digests, Mapping)
+            or any(k not in x_all_cids for k in self.cohort_family_digests.keys())
+            or any(type(v) is not str or not _SHA256_RE.match(v) for v in self.cohort_family_digests.values())
+        ):
+            raise ValueError("HypothesisXResult.cohort_family_digests must map cohort_ids to strict 64-hex SHA-256 digests.")
         if self.family_disjointness_verified:
-            x_all_cids = set(self.row_wins_cohort_ids) | set(self.atom_wins_cohort_ids)
-            if (
-                not isinstance(self.cohort_family_digests, Mapping)
-                or set(self.cohort_family_digests.keys()) != x_all_cids
-                or any(type(v) is not str or not _SHA256_RE.match(v) for v in self.cohort_family_digests.values())
-            ):
+            if set(self.cohort_family_digests.keys()) != x_all_cids:
                 raise ValueError("Contradictory HypothesisXResult family_disjointness_verified vs cohort_family_digests.")
+        else:
+            if set(self.cohort_family_digests.keys()) not in (
+                set(),
+                set(self.row_wins_cohort_ids),
+                set(self.atom_wins_cohort_ids),
+            ):
+                raise ValueError(
+                    "Contradictory HypothesisXResult: unverified cohort_family_digests must be empty or match one verified side only."
+                )
         if not (
             isinstance(self.row_side_rel_saving_exact, Fr)
             and isinstance(self.atom_side_rel_saving_exact, Fr)
@@ -1997,8 +2014,8 @@ class HypothesisXResult:
             if (
                 self.row_side_rel_saving_exact < self.min_relative_effect_exact
                 or self.atom_side_rel_saving_exact < self.min_relative_effect_exact
-                or r_lo_f < 0.0
-                or a_lo_f < 0.0
+                or r_lo_f <= 0.0
+                or a_lo_f <= 0.0
             ) and self.crossover_verified:
                 raise ValueError("Contradictory HypothesisXResult.crossover_verified=True despite failing point saving or non-positive CI.")
             if (

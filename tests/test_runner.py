@@ -981,3 +981,18 @@ def test_s1_r9_runner_entropy_protected_challenge_phase2_auth_hex_and_full_censu
         replace(clean_iv.warm_record, audit_seed_source="paired_provider", audit_seed=None)
     with pytest.raises(ValueError, match="not_applicable"):
         replace(clean_iv.warm_record, audit_seed_source="not_applicable", audit_seed=None)
+
+    # S1-R23 M7 regressions: semantic field validation (even on rehashed serialized records)!
+    for bad_field, bad_val in (
+        ("delta_rational", "not-a-probability"),
+        ("eta_rational", "2/1"),
+        ("n_stage1_mc", 0),
+        ("n_stage0_outer", 0),
+        ("stage0_action", "invented_action"),
+        ("model_fingerprint_sha256", "invented_model"),
+        ("regime_b_manifest_sha256", "e" * 64),
+    ):
+        with pytest.raises(ValueError):
+            replace(clean_iv.warm_record, **{bad_field: bad_val})
+    with pytest.raises(ValueError, match="regime_b_manifest_sha256"):
+        replace(clean_iv.warm_record, regime="B_deployment_normal", regime_b_manifest_sha256=None)

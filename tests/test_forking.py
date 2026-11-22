@@ -940,3 +940,61 @@ def test_s1_r9_roster_hash_step_status_replay_completion_tokens_and_late_branch_
         )
         rep_co = verify_fork_equivalence(ind_co, frk_co, expected_roster=h_pair)
         assert rep_co.verdict == "inconclusive" and any("compaction_overflow" in r for r in rep_co.inconclusive_reasons)
+
+        # S1-R23 M5 regressions:
+        #   a) Non-bool require_full_state_digest (None / 0 / "") MUST raise ValueError (never silently opt out)!
+        for bad_flag in (None, 0, "", [], {}):
+            with pytest.raises(ValueError, match="strict bool"):
+                verify_fork_equivalence(ind_lim, frk_lim, require_full_state_digest=bad_flag, expected_roster=h_pair)
+        #   b) Missing collateral on local_sqlite_state_v2 -> inconclusive even when require_full_state_digest=False!
+        ind_nc = dataclasses.replace(
+            ind_lim, traces={nm: dataclasses.replace(t, eval_result=dataclasses.replace(t.eval_result, collateral_intact=None)) for nm, t in ind_lim.traces.items()}
+        )
+        frk_nc = dataclasses.replace(
+            frk_lim, traces={nm: dataclasses.replace(t, eval_result=dataclasses.replace(t.eval_result, collateral_intact=None)) for nm, t in frk_lim.traces.items()}
+        )
+        assert verify_fork_equivalence(ind_nc, frk_nc, require_full_state_digest=False, expected_roster=h_pair).verdict == "inconclusive"
+        #   c) Transcript-only opt-out marks equivalence_scope='transcript_only_opt_out' and full_state_equivalent=False!
+        from gateaudit.appworld_pool import APPWORLD_TRANSCRIPT_DIGEST_VERSION
+        ind_tr = dataclasses.replace(
+            ind_nc, traces={nm: dataclasses.replace(t, eval_result=dataclasses.replace(t.eval_result, digest_kind=APPWORLD_TRANSCRIPT_DIGEST_VERSION)) for nm, t in ind_nc.traces.items()}
+        )
+        frk_tr = dataclasses.replace(
+            frk_nc, traces={nm: dataclasses.replace(t, eval_result=dataclasses.replace(t.eval_result, digest_kind=APPWORLD_TRANSCRIPT_DIGEST_VERSION)) for nm, t in frk_nc.traces.items()}
+        )
+        rep_tr = verify_fork_equivalence(ind_tr, frk_tr, require_full_state_digest=False, expected_roster=h_pair)
+        assert rep_tr.verdict == "equivalent" and rep_tr.equivalence_scope == "transcript_only_opt_out" and not rep_tr.full_state_equivalent
+        #   d) Impossible agent_done with n_generations == max_steps + 1 -> inconclusive!
+        ind_overgen = dataclasses.replace(
+            ind_lim,
+            traces={
+                nm: dataclasses.replace(
+                    t,
+                    terminal_reason="agent_done",
+                    terminal_prompt_token_hash=None,
+                    assistant_outputs=t.assistant_outputs + ("done",),
+                    prompt_token_counts=t.prompt_token_counts + (10,),
+                    prompt_token_hashes=t.prompt_token_hashes + ("a" * 64,),
+                    completion_token_counts=t.completion_token_counts + (1,),
+                    completion_token_hashes=t.completion_token_hashes + ("b" * 64,),
+                )
+                for nm, t in ind_lim.traces.items()
+            },
+        )
+        rep_og = verify_fork_equivalence(ind_overgen, frk_lim, expected_roster=h_pair)
+        assert rep_og.verdict == "inconclusive" or rep_og.verdict == "mismatch"
+        #   e) Fabricated schedule_mode AND non-bool step_statuses -> inconclusive!
+        rep_sch = verify_fork_equivalence(
+            dataclasses.replace(ind_lim, schedule_mode="fabricated"),
+            dataclasses.replace(frk_lim, schedule_mode="fabricated"),
+            expected_roster=h_pair,
+        )
+        assert rep_sch.verdict == "inconclusive" and any("schedule_mode" in r for r in rep_sch.inconclusive_reasons)
+        ind_int_st = dataclasses.replace(
+            ind_lim, traces={nm: dataclasses.replace(t, step_statuses=tuple(1 for _ in t.step_statuses)) for nm, t in ind_lim.traces.items()}
+        )
+        frk_int_st = dataclasses.replace(
+            frk_lim, traces={nm: dataclasses.replace(t, step_statuses=tuple(1 for _ in t.step_statuses)) for nm, t in frk_lim.traces.items()}
+        )
+        rep_ist = verify_fork_equivalence(ind_int_st, frk_int_st, expected_roster=h_pair)
+        assert rep_ist.verdict == "inconclusive" and any("strict bool" in r for r in rep_ist.inconclusive_reasons)

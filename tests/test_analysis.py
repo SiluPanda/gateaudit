@@ -966,3 +966,19 @@ def test_s1_r9_mixture_binding_cross_arm_intervention_pairing_and_sub_ulp_ni():
         dataclasses.replace(xx, **x_no_ex, crossover_verified=1, row_side_ci_low=-0.1, atom_side_ci_low=-0.1)
     with pytest.raises(ValueError, match="crossover_verified=True"):
         dataclasses.replace(xx, **x_no_ex, crossover_verified=True, row_side_ci_low=-0.1, atom_side_ci_low=-0.1)
+
+    # 19. S1-R23 M8 regressions:
+    #     a) Zero-inclusive float CI (0.0) with absent exact CI fields MUST reject crossover_verified=True!
+    with pytest.raises(ValueError, match="crossover_verified=True"):
+        dataclasses.replace(xx, **x_no_ex, crossover_verified=True, row_side_ci_low=0.0, atom_side_ci_low=0.0)
+    #     b) Malformed non-64-hex values in cohort_family_digests MUST be rejected even when family_disjointness_verified=False!
+    with pytest.raises(ValueError, match="64-hex"):
+        dataclasses.replace(
+            xx, family_disjointness_verified=False,
+            cohort_family_digests={c: "not-a-sha" for c in (xx.row_wins_cohort_ids + xx.atom_wins_cohort_ids)},
+        )
+    with pytest.raises(ValueError, match="64-hex"):
+        dataclasses.replace(
+            bf_full, family_disjointness_verified=False, family_partition_sha256=None,
+            cohort_family_digests={c: "not-a-sha" for c in bf_full.cohort_ids},
+        )

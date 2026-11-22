@@ -81,6 +81,7 @@ VALID_AUDIT_SEED_SOURCES: FrozenSet[str] = frozenset({
 
 _OPAQUE_COHORT_RE = re.compile(r"\A[A-Za-z][A-Za-z0-9_-]{0,63}\Z")
 _SHA256_RE = re.compile(r"\A[0-9a-f]{64}\Z")
+_CANONICAL_RATIONAL_RE = re.compile(r"\A[1-9][0-9]*/[1-9][0-9]*\Z")
 MAX_PREREGISTERED_REGIME_B_MARGIN = 0.01
 
 
@@ -588,6 +589,10 @@ class SealedCohortRecord:
             type(self.regime_b_manifest_sha256) is not str or not _SHA256_RE.match(self.regime_b_manifest_sha256)
         ):
             raise ValueError("regime_b_manifest_sha256 must be None or 64-hex sha256 str.")
+        if self.regime == "B_deployment_normal" and self.regime_b_manifest_sha256 is None:
+            raise ValueError("Regime B SealedCohortRecord requires non-None 64-hex regime_b_manifest_sha256.")
+        if self.regime == "A_same_oracle_deterministic" and self.regime_b_manifest_sha256 is not None:
+            raise ValueError("Regime A SealedCohortRecord cannot carry a regime_b_manifest_sha256.")
         if self.policy_arm not in VALID_POLICY_ARMS:
             raise ValueError(f"Invalid policy_arm {self.policy_arm!r}.")
         for sname in (
@@ -597,6 +602,78 @@ class SealedCohortRecord:
             v = getattr(self, sname)
             if type(v) is not str or not v:
                 raise ValueError(f"{sname} must be non-empty strict str.")
+        for rname in ("delta_rational", "eta_rational"):
+            rv = getattr(self, rname)
+            if not _CANONICAL_RATIONAL_RE.match(rv):
+                raise ValueError(f"{rname} must be canonical reduced positive rational 'p/q' in (0, 1), got {rv!r}.")
+            r_num_s, r_den_s = rv.split("/")
+            r_num, r_den = int(r_num_s), int(r_den_s)
+            if not (0 < r_num < r_den) or math.gcd(r_num, r_den) != 1:
+                raise ValueError(f"{rname} must be canonical reduced rational strictly in (0, 1), got {rv!r}.")
+        if self.policy_arm == "prospective":
+            if not _SHA256_RE.match(self.model_fingerprint_sha256):
+                raise ValueError(
+                    f"Prospective SealedCohortRecord requires 64-hex model_fingerprint_sha256, "
+                    f"got {self.model_fingerprint_sha256!r}."
+                )
+            if self.predicted_post_p1_residency is None:
+                raise ValueError("Prospective SealedCohortRecord requires non-None predicted_post_p1_residency.")
+            if self.stage0_action == "full_forked_no_proxy":
+                if (
+                    self.final_action != "full_forked_no_proxy"
+                    or self.post_p1_cache is not None
+                    or self.p1_matrix_sha256 is not None
+                    or self.selector_seed_stage1 is not None
+                ):
+                    raise ValueError(
+                        "Contradictory prospective Stage-0 full_forked_no_proxy SealedCohortRecord route/cache metadata."
+                    )
+            elif self.stage0_action == "acquire_p1_proxy":
+                if (
+                    self.final_action not in ("lazy_row", "atomic_cell", "complete_full")
+                    or self.post_p1_cache is None
+                    or self.p1_matrix_sha256 is None
+                    or self.selector_seed_stage1 is None
+                ):
+                    raise ValueError(
+                        "Contradictory prospective Stage-0 acquire_p1_proxy SealedCohortRecord route/cache metadata."
+                    )
+            else:
+                raise ValueError(
+                    f"Invalid stage0_action={self.stage0_action!r} for policy_arm='prospective'."
+                )
+        else:
+            if (
+                self.model_fingerprint_sha256 != "fixed_arm_no_model"
+                and not _SHA256_RE.match(self.model_fingerprint_sha256)
+            ):
+                raise ValueError(
+                    f"Fixed-arm model_fingerprint_sha256 must be 'fixed_arm_no_model' or 64-hex SHA-256, "
+                    f"got {self.model_fingerprint_sha256!r}."
+                )
+            if self.stage0_action != "bypassed" or self.selector_seed_stage1 is not None or self.predicted_post_p1_residency is not None:
+                raise ValueError(
+                    f"Fixed-arm SealedCohortRecord ({self.policy_arm!r}) must have stage0_action='bypassed', "
+                    f"selector_seed_stage1=None, predicted_post_p1_residency=None."
+                )
+            expected_fixed_route = {
+                "fixed_lazy_row": ("lazy_row", True),
+                "fixed_atomic_cell": ("atomic_cell", True),
+                "fixed_full_no_proxy": ("full_forked_no_proxy", False),
+                "fixed_row_poll": ("row_poll", False),
+                "fixed_cell_poll": ("cell_poll", False),
+            }
+            exp_action, exp_has_p1 = expected_fixed_route[self.policy_arm]
+            if (
+                self.final_action != exp_action
+                or (self.post_p1_cache is not None) != exp_has_p1
+                or (self.p1_matrix_sha256 is not None) != exp_has_p1
+            ):
+                raise ValueError(
+                    f"Contradictory fixed-arm SealedCohortRecord route/P1 state for policy_arm={self.policy_arm!r}: "
+                    f"final_action={self.final_action!r} (expected {exp_action!r}), "
+                    f"has_post_p1={self.post_p1_cache is not None}, has_p1_hash={self.p1_matrix_sha256 is not None}."
+                )
         for hname in (
             "ordered_task_manifest_sha256",
             "harness_roster_sha256",
@@ -622,6 +699,16 @@ class SealedCohortRecord:
             v = getattr(self, iname)
             if not _is_strict_int(v) or v < 0:
                 raise ValueError(f"{iname} must be nonnegative strict int, got {v!r}.")
+        if self.n_candidates < 2:
+            raise ValueError(f"n_candidates must be >= 2, got {self.n_candidates!r}.")
+        for pos_name in ("n_stage0_outer", "n_stage0_inner_select", "n_stage0_inner_eval", "n_stage1_mc"):
+            if getattr(self, pos_name) < 1:
+                raise ValueError(f"{pos_name} must be >= 1, got {getattr(self, pos_name)!r}.")
+        min_b_rec = self.n_candidates if self.policy_arm in ("prospective", "fixed_lazy_row", "fixed_row_poll") else 1
+        if self.b_cells < min_b_rec:
+            raise ValueError(
+                f"b_cells={self.b_cells} < minimum {min_b_rec} required for policy_arm={self.policy_arm!r}."
+            )
         if self.n_tasks < 3 or self.n_families < 1 or self.n_tasks != 3 * self.n_families:
             raise ValueError(
                 f"Contradictory SealedCohortRecord cohort dimensions: n_tasks={self.n_tasks} must equal "

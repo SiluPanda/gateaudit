@@ -565,6 +565,38 @@ def test_m3_3_m3_4_m3_7_parallel_isolation_timeout_error_accounting_and_transcri
         bo2, kbo2 = _run_dig("r = __builtins__['range']; del __builtins__['range']; __builtins__['range'] = r; del r; x = 1", "bo2")
         assert kbo1 == kbo2 == LOCAL_STATE_DIGEST_VERSION and bo1 != bo2
 
+        # S1-R23 M3 regressions:
+        #   a) Function __globals__ aliasing __builtins__ vs shallow copy MUST yield distinct full digests!
+        g_alias_d, g_alias_k = _run_dig(
+            "__builtins__['__builtins__'] = {'len': len}\nsample = lambda: None\n"
+            "f = sample.__class__(sample.__code__, __builtins__, 'f')", "r23_ga",
+        )
+        g_copy_d, g_copy_k = _run_dig(
+            "__builtins__['__builtins__'] = {'len': len}\nsample = lambda: None\n"
+            "f = sample.__class__(sample.__code__, __builtins__.copy(), 'f')", "r23_gc",
+        )
+        assert g_alias_k == g_copy_k == LOCAL_STATE_DIGEST_VERSION and g_alias_d != g_copy_d
+        #   b) Function __globals__ dict subclass MUST cleanly downgrade to DB-only digest!
+        import tempfile as _tf
+        from pathlib import Path as _P
+        from types import FunctionType as _FnType
+        class _AltDict(dict):
+            __slots__ = ()
+        with _tf.TemporaryDirectory() as _td_sub:
+            _p_sub = _P(_td_sub)
+            w_sub = LocalSQLiteWorld("dev_fam_000_1", "r23_sub", _p_sub / "f", _p_sub / "w")
+            try:
+                _expr = lambda: None
+                w_sub.namespace["f"] = _FnType(_expr.__code__, _AltDict({"__builtins__": w_sub.namespace["__builtins__"]}), "f")
+                _, sub_k = w_sub.state_digest_with_kind()
+                assert sub_k == LOCAL_DB_ONLY_DIGEST_VERSION
+            finally:
+                w_sub.close()
+        #   c) Large integer (> 4300 decimal digits, e.g. 10**5000) MUST NOT raise ValueError and MUST distinguish 10**5000+1!
+        big1_d, big1_k = _run_dig("n = 10**5000", "r23_big1")
+        big2_d, big2_k = _run_dig("n = 10**5000 + 1", "r23_big2")
+        assert big1_k == big2_k == LOCAL_STATE_DIGEST_VERSION and big1_d != big2_d
+
     # S1-R13 M3 timeout regressions:
     #   a) Blocking on_callback_timeout MUST NOT delay timeout return past deadline!
     blk_cancel = threading.Event()

@@ -385,11 +385,11 @@ def test_m2_4_evaluate_fixed_budget_curve_immutable_and_validates():
         )
     # S1-R20 M2 regressions:
     #   a) PULSE-ext with 6 cells on 2 opened tasks and 3 arms forces 2 pulls/arm => ALL 6 pulls fall back (n < 2),
-    #      even when global N=5! Both FixedBudgetResult and evaluate_fixed_budget_curve MUST reject fallbacks=4!
+    #      even when global N=5 (with b_cells=1 so paid_tasks=2 is reachable)! Reject fallbacks=4!
     with pytest.raises(ValueError, match="minimum unavoidable n<2 fallbacks 6"):
         FixedBudgetResult(
             method="PULSE-ext", winner=0, requested_budget_cells=6, effective_budget_cells=6,
-            paid_cells=6, paid_tasks=2, paid_waves=2, max_executed_batch=3,
+            paid_cells=6, paid_tasks=2, paid_waves=6, max_executed_batch=1,
             estimated_scores=(1.0, 0.5, 0.0), zero_denom_fallbacks=4, is_external_adaptation=True, seed=0, n_tasks=5,
         )
     #   b) Native-PULSE-adapted with B=4, M=3 (not divisible by M) leaves >= 1 post-warmup pull -> >= 1 fallback!
@@ -420,6 +420,34 @@ def test_m2_4_evaluate_fixed_budget_curve_immutable_and_validates():
             method="Native-PULSE-adapted", winner=0, requested_budget_cells=3, effective_budget_cells=3,
             paid_cells=3, paid_tasks=3, paid_waves=1, max_executed_batch=3,
             estimated_scores=(1.0, 0.0), zero_denom_fallbacks=1, is_external_adaptation=False, seed=22, n_tasks=8,
+        )
+    # S1-R23 M2 regressions: exact wave-partition equality AND single-arm wave allocation feasibility!
+    for m_bad, fb_bad in (("PULSE-ext", 4), ("UCB-E", 0)):
+        with pytest.raises(ValueError, match="wave partition"):
+            FixedBudgetResult(
+                method=m_bad, winner=0, requested_budget_cells=4, effective_budget_cells=4,
+                paid_cells=4, paid_tasks=3, paid_waves=3, max_executed_batch=2,
+                estimated_scores=(1.0, 0.0), zero_denom_fallbacks=fb_bad,
+                is_external_adaptation=(m_bad == "PULSE-ext"), seed=0, n_tasks=6,
+            )
+        with pytest.raises(ValueError, match="minimum reachable max-arm pulls 4"):
+            FixedBudgetResult(
+                method=m_bad, winner=0, requested_budget_cells=6, effective_budget_cells=6,
+                paid_cells=6, paid_tasks=3, paid_waves=2, max_executed_batch=3,
+                estimated_scores=(1.0, 0.0), zero_denom_fallbacks=fb_bad,
+                is_external_adaptation=(m_bad == "PULSE-ext"), seed=0, n_tasks=6,
+            )
+    with pytest.raises(ValueError, match="mathematically infeasible"):
+        FixedBudgetResult(
+            method="Native-PULSE-adapted", winner=0, requested_budget_cells=6, effective_budget_cells=6,
+            paid_cells=6, paid_tasks=3, paid_waves=2, max_executed_batch=5,
+            estimated_scores=(1.0, 0.0), zero_denom_fallbacks=2, is_external_adaptation=False, seed=0, n_tasks=6,
+        )
+    with pytest.raises(ValueError, match="mathematically infeasible"):
+        FixedBudgetResult(
+            method="Native-PULSE-adapted", winner=0, requested_budget_cells=6, effective_budget_cells=6,
+            paid_cells=6, paid_tasks=3, paid_waves=3, max_executed_batch=3,
+            estimated_scores=(1.0, 0.0), zero_denom_fallbacks=4, is_external_adaptation=False, seed=0, n_tasks=6,
         )
 
 
