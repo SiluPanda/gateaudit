@@ -112,10 +112,29 @@ class FixedBudgetResult:
         elif self.method == "PULSE-ext":
             if not self.is_external_adaptation:
                 raise ValueError("Contradictory PULSE-ext FixedBudgetResult: is_external_adaptation must be True.")
+            # PULSE-ext has no warmup; every first draw has n=0 < 2 -> predictable_beta() MUST fall back >= 1 time!
+            if self.zero_denom_fallbacks < 1:
+                raise ValueError(
+                    f"Contradictory PULSE-ext FixedBudgetResult: zero_denom_fallbacks={self.zero_denom_fallbacks} "
+                    f"is impossible with paid_cells={self.paid_cells} >= 1 (first draw always has n < 2)."
+                )
         elif self.method == "Native-PULSE-adapted":
             if self.is_external_adaptation:
                 raise ValueError(
                     "Contradictory Native-PULSE-adapted FixedBudgetResult: is_external_adaptation must be False."
+                )
+            # Native PULSE requires equal per-candidate warmup (>= M non-betting cells), so at most
+            # paid_cells - M post-warmup draws can invoke predictable_beta()!
+            if self.paid_cells < m_cur:
+                raise ValueError(
+                    f"Contradictory Native-PULSE-adapted FixedBudgetResult: paid_cells={self.paid_cells} "
+                    f"< mandatory equal warmup M={m_cur}."
+                )
+            max_native_fb = self.paid_cells - m_cur
+            if self.zero_denom_fallbacks > max_native_fb:
+                raise ValueError(
+                    f"Contradictory Native-PULSE-adapted FixedBudgetResult: zero_denom_fallbacks="
+                    f"{self.zero_denom_fallbacks} exceeds maximum post-warmup cells paid_cells-M={max_native_fb}."
                 )
         if self.requested_budget_cells < 1:
             raise ValueError(f"Budget violation: requested_budget_cells must be >= 1, got {self.requested_budget_cells}.")
@@ -1334,7 +1353,7 @@ def evaluate_fixed_budget_curve(
     expected_M: Optional[int] = None
     expected_N: Optional[int] = None
     min_observed_N: int = 0
-    all_curve_points: List[Tuple[int, int, int]] = []  # (req_b, eff_b, max_paid_tasks_in_group)
+    all_curve_points: List[Tuple[int, int, List[FixedBudgetResult]]] = []  # (req_b, eff_b, results)
 
     for req_b in budgets_snap:
         results: List[FixedBudgetResult] = []
@@ -1391,6 +1410,16 @@ def evaluate_fixed_budget_curve(
                         f"Budget violation: effective_budget_cells={res.effective_budget_cells} != "
                         f"min(requested={req_b}, N*M={expected_N * expected_M})."
                     )
+                # At full census (paid_cells == N * M), all implemented comparators return exact_winner == true_winner!
+                if (
+                    res.paid_cells == expected_N * expected_M
+                    and res.method in ("UCB-E", "PULSE-ext", "Native-PULSE-adapted")
+                    and res.winner != true_winner
+                ):
+                    raise ValueError(
+                        f"Contradictory full-census {res.method} FixedBudgetResult: "
+                        f"paid all N*M={expected_N * expected_M} cells yet returned winner={res.winner} != true_winner={true_winner}."
+                    )
             if results and res.effective_budget_cells != results[0].effective_budget_cells:
                 raise ValueError(
                     f"Inconsistent effective_budget_cells within budget group {req_b}: "
@@ -1398,7 +1427,7 @@ def evaluate_fixed_budget_curve(
                 )
             results.append(res)
 
-        all_curve_points.append((req_b, results[0].effective_budget_cells, max(r.paid_tasks for r in results)))
+        all_curve_points.append((req_b, results[0].effective_budget_cells, results))
         n = len(results)
         out.append({
             "method": expected_method,
@@ -1412,19 +1441,26 @@ def evaluate_fixed_budget_curve(
             "total_zero_denom_fallbacks": sum(r.zero_denom_fallbacks for r in results),
         })
 
-    # Post-pass: verify cross-budget pool-size consistency even when earlier points ran before N was revealed!
+    # Post-pass: verify cross-budget pool-size & full-census exact-winner consistency even when N was revealed later!
     if expected_M is not None:
         if expected_N is not None:
             if min_observed_N > expected_N:
                 raise ValueError(
                     f"Inconsistent task-pool size across fixed-budget curve: paid_tasks={min_observed_N} > N={expected_N}."
                 )
-            for req_b_i, eff_b_i, _ in all_curve_points:
+            for req_b_i, eff_b_i, grp_results in all_curve_points:
                 if eff_b_i != min(req_b_i, expected_N * expected_M):
                     raise ValueError(
                         f"Budget violation across curve: requested={req_b_i} reported effective={eff_b_i} != "
                         f"min(requested, N*M={expected_N * expected_M})."
                     )
+                if eff_b_i == expected_N * expected_M and expected_method in ("UCB-E", "PULSE-ext", "Native-PULSE-adapted"):
+                    for r_i in grp_results:
+                        if r_i.winner != true_winner:
+                            raise ValueError(
+                                f"Contradictory full-census {expected_method} FixedBudgetResult at budget={req_b_i}: "
+                                f"paid all N*M={expected_N * expected_M} cells yet returned winner={r_i.winner} != true_winner={true_winner}."
+                            )
         else:
             for req_b_i, eff_b_i, _ in all_curve_points:
                 if eff_b_i < min(req_b_i, min_observed_N * expected_M):

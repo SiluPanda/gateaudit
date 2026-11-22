@@ -410,12 +410,30 @@ class ConditionalBitTransitionModel:
             raise ValueError(f"n_dev_tasks must be positive strict int, got {self.n_dev_tasks!r}.")
         if type(self.dev_fingerprint_sha256) is not str or not _SHA256_RE.match(self.dev_fingerprint_sha256):
             raise ValueError("dev_fingerprint_sha256 must be a valid lowercase 64-hex SHA-256 string.")
-        ps_f = _validate_finite_nonneg(self.prior_strength, "prior_strength")
-        if ps_f <= 0.0:
+        ps_fr = _validate_exact_nonneg_fr(self.prior_strength, "prior_strength")
+        if ps_fr <= 0:
             raise ValueError(f"prior_strength must be strictly positive, got {self.prior_strength!r}.")
-        cm_f = _validate_finite_nonneg(self.cheap_prior_total_mass, "cheap_prior_total_mass")
-        if cm_f <= 0.0:
+        ps_f = float(ps_fr)
+        if not math.isfinite(ps_f) or ps_f <= 0.0:
+            raise ValueError(f"prior_strength={self.prior_strength!r} underflows/overflows in float64.")
+        cm_fr = _validate_exact_nonneg_fr(self.cheap_prior_total_mass, "cheap_prior_total_mass")
+        if cm_fr <= 0:
             raise ValueError(f"cheap_prior_total_mass must be strictly positive, got {self.cheap_prior_total_mass!r}.")
+        cm_f = float(cm_fr)
+        if not math.isfinite(cm_f) or cm_f <= 0.0:
+            raise ValueError(
+                f"cheap_prior_total_mass={self.cheap_prior_total_mass!r} underflows/overflows in float64."
+            )
+        if not ((1.0 / (1.0 + ps_f)) < 1.0):
+            raise ValueError(
+                f"prior_strength={self.prior_strength!r} is too small for 53-bit float64 family smoothing "
+                f"(empirical weight 1/(1+prior_strength) rounds to 1.0, making smoothing unreachable)."
+            )
+        if not ((1.0 / (1.0 + cm_f)) < 1.0):
+            raise ValueError(
+                f"cheap_prior_total_mass={self.cheap_prior_total_mass!r} is too small for 53-bit float64 "
+                f"family smoothing (empirical weight 1/(1+mass) rounds to 1.0, making smoothing unreachable)."
+            )
         if not isinstance(self.transitions, Mapping):
             raise ValueError("transitions must be a Mapping.")
 
@@ -486,11 +504,31 @@ class ConditionalBitTransitionModel:
                 f_row = _validate_bitvector(pair[1], self.M, f"dev_family_blocks[{b_idx}][{r_idx}].full")
                 clean_blk.append((c_row, f_row))
             frozen_blocks.append(tuple(clean_blk))
-        if frozen_blocks and sum(len(blk) for blk in frozen_blocks) != self.n_dev_tasks:
-            raise ValueError(
-                f"Contradictory dev_family_blocks: {sum(len(blk) for blk in frozen_blocks)} rows "
-                f"disagrees with n_dev_tasks={self.n_dev_tasks}."
-            )
+        if frozen_blocks:
+            if sum(len(blk) for blk in frozen_blocks) != self.n_dev_tasks:
+                raise ValueError(
+                    f"Contradictory dev_family_blocks: {sum(len(blk) for blk in frozen_blocks)} rows "
+                    f"disagrees with n_dev_tasks={self.n_dev_tasks}."
+                )
+            # Canonically sort intact family blocks so permuting the block multiset yields IDENTICAL
+            # `dev_family_blocks`, `canonical_law_sha256`, and same-seed RNG replay!
+            frozen_blocks.sort()
+            sig_counts: Dict[Tuple[Tuple[int, ...], ...], int] = {}
+            for blk in frozen_blocks:
+                c_sig = tuple(c_row for c_row, _ in blk)
+                sig_counts[c_sig] = sig_counts.get(c_sig, 0) + 1
+            max_sig_cnt = max(sig_counts.values())
+            if not ((max_sig_cnt / (max_sig_cnt + ps_f)) < 1.0):
+                raise ValueError(
+                    f"prior_strength={self.prior_strength!r} is too small for 53-bit float64 family smoothing "
+                    f"at matched signature count {max_sig_cnt} (empirical weight rounds to 1.0)."
+                )
+            n_dev_fams = len(frozen_blocks)
+            if not ((n_dev_fams / (n_dev_fams + cm_f)) < 1.0):
+                raise ValueError(
+                    f"cheap_prior_total_mass={self.cheap_prior_total_mass!r} is too small for 53-bit float64 "
+                    f"family smoothing at {n_dev_fams} dev families (empirical weight rounds to 1.0)."
+                )
 
         # Deeply freeze EVERY container so post-construction mutation is impossible!
         object.__setattr__(self, "transitions", MappingProxyType(frozen_trans))

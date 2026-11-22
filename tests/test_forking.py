@@ -538,8 +538,8 @@ def test_s1_r9_roster_hash_step_status_replay_completion_tokens_and_late_branch_
         from gateaudit.harnesses import make_default_full_harnesses
         frozen_roster = make_default_full_harnesses()
         def _overflow_policy(ids, prompt, seed):
-            n_done = prompt.count("MARK_DONE")
-            return "take turn", ("print('x' * 35000)" if n_done == 4 else "print('MARK_DONE')")
+            n_done = prompt.count("OBS_DONE")
+            return "take turn", ("print('x' * 35000)" if n_done == 4 else "print('OBS_' + 'DONE')")
         sm_c3 = {frozen_roster[-1].name: make_mock_test_summarizer(tok)}
         ind_ov = run_independent_full_task(
             pool, task, frozen_roster, tok, MockDeterministicLLM(_overflow_policy),
@@ -686,3 +686,49 @@ def test_s1_r9_roster_hash_step_status_replay_completion_tokens_and_late_branch_
         ind_c3_z = dataclasses.replace(ind_c3, traces={**ind_c3.traces, "C3_cmp": dataclasses.replace(ind_c3.traces["C3_cmp"], summarizer_prompt_tokens=0, summarizer_completion_tokens=0)})
         frk_c3_z = dataclasses.replace(frk_c3, traces={**frk_c3.traces, "C3_cmp": dataclasses.replace(frk_c3.traces["C3_cmp"], summarizer_prompt_tokens=0, summarizer_completion_tokens=0)})
         assert verify_fork_equivalence(ind_c3_z, frk_c3_z).verdict == "inconclusive"
+
+        # S1-R18 M5 regressions:
+        #   1) Executed action_code MUST appear in subsequent prompt history even when not echoed in assistant_text!
+        seen_prompts = []
+        act_sentinel = "api_set('mem', 'R18_ACTION_VISIBLE')"
+        def act_hist_pol(ids, prompt, seed):
+            if "step1_done_marker" not in prompt:
+                return "step1_done_marker", act_sentinel
+            seen_prompts.append(prompt)
+            if "R18_ACTION_VISIBLE" in prompt and "step2_done" not in prompt:
+                return "step2_done", f"api_set('status', 'done:{task.task_id}')"
+            return "fin", None
+        ind_ah = run_independent_full_task(pool, task, h_pair, tok, MockDeterministicLLM(act_hist_pol), experiment_prefix="r18_ahi")
+        frk_ah = run_forked_full_task(pool, task, h_pair, tok, MockDeterministicLLM(act_hist_pol), experiment_prefix="r18_ahf")
+        assert verify_fork_equivalence(ind_ah, frk_ah, expected_roster=h_pair).verdict == "equivalent"
+        assert seen_prompts and all(act_sentinel in pr for pr in seen_prompts)
+        assert all(tr.eval_result.tgc_pass == 1 for tr in ind_ah.traces.values())
+
+        #   2) Relabeling authentic 2-token traces to a 1-token-cap roster SHA (with or without config swap),
+        #      negative replay charges, AND status='ok' with timed_out=True MUST ALL fail closed!
+        one_cap_ro = tuple(dataclasses.replace(x, max_generation_tokens=1) for x in h_pair)
+        one_cap_sha = compute_harness_roster_sha256(one_cap_ro)
+        with pytest.raises(ValueError, match="does not match committed roster_configs"):
+            verify_fork_equivalence(
+                dataclasses.replace(ind_rep_ok, roster_sha256=one_cap_sha),
+                dataclasses.replace(frk_rep_ok, roster_sha256=one_cap_sha),
+            )
+        assert verify_fork_equivalence(
+            dataclasses.replace(ind_rep_ok, roster_sha256=one_cap_sha, roster_configs=one_cap_ro),
+            dataclasses.replace(frk_rep_ok, roster_sha256=one_cap_sha, roster_configs=one_cap_ro),
+        ).verdict == "inconclusive"
+        neg_frk = dataclasses.replace(
+            frk_rep_ok,
+            traces={k: dataclasses.replace(t, fork_replay_ms=-1.0) for k, t in frk_rep_ok.traces.items()},
+            total_fork_replay_ms=-2.0,
+        )
+        assert verify_fork_equivalence(ind_rep_ok, neg_frk).verdict == "inconclusive"
+        ok_to_ind = dataclasses.replace(
+            ind_rep_ok,
+            traces={k: dataclasses.replace(t, eval_result=dataclasses.replace(t.eval_result, timed_out=True)) for k, t in ind_rep_ok.traces.items()},
+        )
+        ok_to_frk = dataclasses.replace(
+            frk_rep_ok,
+            traces={k: dataclasses.replace(t, eval_result=dataclasses.replace(t.eval_result, timed_out=True)) for k, t in frk_rep_ok.traces.items()},
+        )
+        assert verify_fork_equivalence(ok_to_ind, ok_to_frk).verdict == "inconclusive"

@@ -1270,17 +1270,52 @@ def summarize_records_direct(records: Iterable[Dict[str, Any]]) -> Dict[Tuple[in
                         f"Impossible wave-shape counters: cells={paid_cells}, waves={paid_waves}, "
                         f"max_executed_batch={max_batch}."
                     )
+        glob_det: Optional[bool] = None
         if "globally_determined" in rec:
             glob_det = rec["globally_determined"]
             if not _is_strict_bool(glob_det):
                 raise ValueError(f"Invalid record globally_determined={glob_det!r}.")
-            if glob_det and winner != true_winner:
+        det_surv: Optional[bool] = None
+        if "determined_among_survivors" in rec:
+            det_surv = rec["determined_among_survivors"]
+            if not _is_strict_bool(det_surv):
+                raise ValueError(f"Invalid record determined_among_survivors={det_surv!r}.")
+        relies_stat: Optional[bool] = None
+        if "relies_on_statistical_elimination" in rec:
+            relies_stat = rec["relies_on_statistical_elimination"]
+            if not _is_strict_bool(relies_stat):
+                raise ValueError(
+                    f"Invalid record relies_on_statistical_elimination={relies_stat!r}."
+                )
+        if glob_det is True:
+            if winner != true_winner:
                 raise ValueError(
                     f"Contradictory record: globally_determined=True requires winner==true_winner "
                     f"(got winner={winner}, true_winner={true_winner})."
                 )
-            if glob_det and paid_cells == 0:
+            if paid_cells == 0:
                 raise ValueError("Contradictory record: globally_determined=True with paid_cells=0.")
+            if early_cert:
+                raise ValueError(
+                    "Contradictory record: globally_determined=True cannot set early_certificate=True."
+                )
+            if det_surv is False:
+                raise ValueError(
+                    "Contradictory record: globally_determined=True requires determined_among_survivors=True."
+                )
+            if relies_stat is True:
+                raise ValueError(
+                    "Contradictory record: globally_determined=True cannot set relies_on_statistical_elimination=True."
+                )
+        if early_cert:
+            if det_surv is True:
+                raise ValueError(
+                    "Contradictory record: early_certificate=True cannot set determined_among_survivors=True."
+                )
+            if relies_stat is False:
+                raise ValueError(
+                    "Contradictory record: early_certificate=True requires relies_on_statistical_elimination=True."
+                )
 
         key = (N, regime, arm)
         bucket = acc.get(key)

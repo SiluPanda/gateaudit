@@ -772,7 +772,10 @@ class HarnessContextBuilder:
                         self.total_summarizer_completion_tokens = None
                     raise
                 if (
-                    s_out.prompt_tokens < rendered_req_tokens
+                    not s_out.summary_text.strip()
+                    or rendered_summary_tokens < 1
+                    or s_out.completion_tokens < 1
+                    or s_out.prompt_tokens < rendered_req_tokens
                     or s_out.completion_tokens < rendered_summary_tokens
                 ):
                     with self._summ_lock:
@@ -785,9 +788,9 @@ class HarnessContextBuilder:
                         self.total_summarizer_prompt_tokens = None
                         self.total_summarizer_completion_tokens = None
                     raise ValueError(
-                        f"Summarizer underbilled usage: reported prompt_tokens={s_out.prompt_tokens} "
-                        f"(rendered request length={rendered_req_tokens}), completion_tokens={s_out.completion_tokens} "
-                        f"(encoded summary length={rendered_summary_tokens})."
+                        f"Summarizer returned empty summary or underbilled usage: "
+                        f"prompt_tokens={s_out.prompt_tokens} (rendered={rendered_req_tokens}), "
+                        f"completion_tokens={s_out.completion_tokens} (encoded={rendered_summary_tokens})."
                     )
 
                 if s_out.prompt_tokens > self.config.max_summarizer_input_tokens:

@@ -216,7 +216,7 @@ def test_m7_2_m7_3_short_p1_matrix_preflight_and_authentic_full_wave_accounting(
             return FullExecutionReceipt(
                 winner=r.winner, wave_sizes=self._waves, paid_tasks=3, reported_elapsed_ms=r.reported_elapsed_ms,
                 post_exec_cache=r.post_exec_cache, outcome_digest_sha256=r.outcome_digest_sha256,
-                full_census_verified=self._ver,
+                full_census_verified=self._ver, outcome_matrix=r.outcome_matrix,
             )
 
     with pytest.raises(ValueError):
@@ -880,3 +880,18 @@ def test_s1_r9_runner_entropy_protected_challenge_phase2_auth_hex_and_full_censu
     forged_ora = ("0" if full_iv_none.oracle_matrix_commitment_sha256[0] != "0" else "1") * 64
     with pytest.raises(ValueError, match="oracle_matrix_commitment_sha256 disagrees"):
         replace(full_iv_none, oracle_matrix_commitment_sha256=forged_ora)
+
+    # S1-R18 M7 regression: flipped full-census receipt winner MUST be rejected inside the sealed boundary
+    # EVEN WITHOUT evaluate_reference=True and under blind_release_mode=True on protected test_normal!
+    class FlippedFullReceiptBackend(SimulatedServingBackend):
+        def run_full_forked_cohort(self, tasks, tie_ranks, b_cells):
+            r = super().run_full_forked_cohort(tasks, tie_ranks, b_cells)
+            return replace(r, winner=(r.winner + 1) % 4)
+
+    with pytest.raises(ValueError, match="contradicts exact census winner"):
+        run_sealed_cohort_policy(
+            "tn_flipped_full", tn_tasks3, 4, [0, 1, 2, 3], "A_same_oracle_deterministic", "fixed_full_no_proxy",
+            FlippedFullReceiptBackend([(1, 0, 0, 0)] * 3, [(1, 0, 0, 0)] * 3, cm),
+            harness_roster_sha256=ROSTER_SHA, b_cells=4, release_authorization=tn_auth,
+            blind_release_mode=True, evaluate_reference=False,
+        )

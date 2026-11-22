@@ -381,3 +381,20 @@ def test_s1_r9_exact_fraction_validation_and_pricing():
             M=2, n_dev_tasks=1, transitions={u: dist_a for u in pats2},
             cheap_pattern_probs=dist_a, dev_family_blocks=(blk3, blk3), dev_fingerprint_sha256="a" * 64,
         )
+
+    # 7. S1-R18 M6 regressions:
+    #    a) Tiny family hyperparameters (Fr(1,10**400), 5e-324, 1e-300) rounding empirical weight to 1.0 MUST be rejected!
+    from dataclasses import replace
+    tm_fam1 = fit_transition_model_from_dev([(0, 0)] * 3, [(0, 0)] * 3, dev_family_ids=["A"] * 3)
+    for field_name in ("prior_strength", "cheap_prior_total_mass"):
+        for tiny_val in (Fr(1, 10**400), 5e-324, 1e-300):
+            with pytest.raises(ValueError):
+                replace(tm_fam1, **{field_name: tiny_val})
+    #    b) Permuting dev_family_blocks multiset yields IDENTICAL canonical blocks & canonical_law_sha256!
+    tm_2f = fit_transition_model_from_dev(
+        [(0, 0)] * 3 + [(1, 1)] * 3, [(0, 0)] * 3 + [(1, 1)] * 3,
+        dev_family_ids=["A", "A", "A", "B", "B", "B"],
+    )
+    tm_2f_rev = replace(tm_2f, dev_family_blocks=tuple(reversed(tm_2f.dev_family_blocks)))
+    assert tm_2f.canonical_law_sha256 == tm_2f_rev.canonical_law_sha256
+    assert tm_2f.dev_family_blocks == tm_2f_rev.dev_family_blocks

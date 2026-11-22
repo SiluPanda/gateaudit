@@ -247,6 +247,7 @@ class TaskExecutionSummary:
     total_llm_calls_failed: int = 0
     total_llm_calls_outstanding: int = 0
     has_unknown_usage: bool = False
+    roster_configs: Optional[Tuple[HarnessConfig, ...]] = None
 
     @property
     def shared_prefix_steps(self) -> int:
@@ -330,6 +331,27 @@ class ForkExecutionError(RuntimeError):
     def __init__(self, message: str, partial_receipt: ForkExecutionPartialReceipt) -> None:
         super().__init__(message)
         self.partial_receipt = partial_receipt
+
+
+def _format_recorded_assistant_turn(assistant_text: str, action_code: Optional[str]) -> str:
+    """
+    Ensure every executed `action_code` is faithfully visible in subsequent prompt history,
+    preserving exact `assistant_text` verbatim when the adapter already includes the exact
+    action (as full text, exact line, or fenced code block) and appending a canonical code
+    block otherwise (avoiding false substring matches like `'x = 1'` inside `'x = 10'`).
+    """
+    if action_code is None:
+        return assistant_text
+    if (
+        assistant_text.strip() == action_code.strip()
+        or f"```python\n{action_code}\n```" in assistant_text
+        or f"```\n{action_code}\n```" in assistant_text
+        or ("\n" not in action_code and action_code in assistant_text.splitlines())
+    ):
+        return assistant_text
+    if not assistant_text:
+        return f"```python\n{action_code}\n```"
+    return f"{assistant_text}\n```python\n{action_code}\n```"
 
 
 def _run_subgroup_tree(
@@ -474,8 +496,9 @@ def _run_subgroup_tree(
             group_turns.append((last_asst[0], last_action[0], last_out, bool(last_step_ok)))
             if len(active_group) > 1:
                 counters["shared_tool_turns"] += 1
+            recorded_asst = _format_recorded_assistant_turn(last_asst[0], last_action[0])
             for h in active_group:
-                builders[h.name].record_turn(step_idx - 1, last_asst[0], last_out)
+                builders[h.name].record_turn(step_idx - 1, recorded_asst, last_out)
 
         # 2. Replay prefix actions into fresh isolated world (ZERO LLM calls, ZERO duplicate record_turn!)
         if step_idx <= n_prefix:
@@ -920,6 +943,7 @@ def run_independent_full_task(
         total_llm_calls_failed=sum(t.llm_calls_failed for t in traces.values()),
         total_llm_calls_outstanding=sum(t.llm_calls_outstanding for t in traces.values()),
         has_unknown_usage=any(t.has_unknown_llm_usage or t.has_unknown_summarizer_usage for t in traces.values()),
+        roster_configs=harnesses_snap,
     )
 
 
@@ -993,6 +1017,7 @@ def run_forked_full_task(
         total_llm_calls_failed=sum(t.llm_calls_failed for t in traces.values()),
         total_llm_calls_outstanding=sum(t.llm_calls_outstanding for t in traces.values()),
         has_unknown_usage=any(t.has_unknown_llm_usage or t.has_unknown_summarizer_usage for t in traces.values()),
+        roster_configs=harnesses_snap,
     )
 
 
@@ -1091,21 +1116,28 @@ def _reconstruct_expected_fork_tree(
     return exp_fork_step, exp_leader, shared_llm, shared_tool_turns
 
 
+def _is_valid_nonneg_ms(val: Any) -> bool:
+    return (
+        type(val) is not bool
+        and isinstance(val, (int, float))
+        and math.isfinite(float(val))
+        and float(val) >= 0.0
+    )
+
+
 def verify_fork_equivalence(
     indep: TaskExecutionSummary,
     forked: TaskExecutionSummary,
     require_full_state_digest: bool = True,
+    expected_roster: Optional[Sequence[HarnessConfig]] = None,
 ) -> ForkEquivalenceReport:
     """
     3-way equivalence verifier (`"equivalent" | "mismatch" | "inconclusive"`):
-      - Enforces indep.mode == "independent", forked.mode == "forked", matching task_id and roster_sha256.
-      - Any failed / timed-out / replay-mismatched trace or downgraded DB-only/transcript digest
-        (when require_full_state_digest=True) prevents certifying `"equivalent"` -> `"inconclusive"` or `"mismatch"`.
-      - Compares full logical outputs (including final assistant answer!), actions, tool outputs,
-        prompt token hashes, terminal_reason, tgc_pass, collateral_intact, step counters, recoverable
-        step errors, state digest & kind, logical compaction events, reconstructed recursive fork-tree
-        provenance (`fork_step`, `shared_worker_leader`, replay counts), per-branch physical LLM
-        counters, and summary-level aggregate counters!
+      - Enforces indep.mode == "independent", forked.mode == "forked", matching task_id, and
+        cryptographic binding of `roster_sha256` to `roster_configs` (and `expected_roster` if given).
+      - Rejects contradictory timeout/status flags (`status="ok"` with `timed_out=True` or `error`),
+        negative/non-finite replay or wall timings, over-cap completions against the committed roster,
+        and downgraded DB-only/transcript digests when `require_full_state_digest=True`.
     """
     if indep.task_id != forked.task_id or not indep.task_id:
         raise ValueError(f"Mismatched or empty task_id: {indep.task_id!r} vs {forked.task_id!r}.")
@@ -1121,6 +1153,32 @@ def verify_fork_equivalence(
         or indep.roster_names != forked.roster_names
     ):
         raise ValueError("Committed 64-hex harness rosters differ or are malformed between independent and forked summaries.")
+
+    # Verify cryptographic roster commitment: roster_configs MUST be present, match across both runs,
+    # match roster_names, and hash EXACTLY to roster_sha256 (preventing relabeling to another roster's SHA!).
+    if (
+        not isinstance(indep.roster_configs, tuple)
+        or not isinstance(forked.roster_configs, tuple)
+        or len(indep.roster_configs) != len(indep.roster_names)
+        or indep.roster_configs != forked.roster_configs
+        or any(not isinstance(h, HarnessConfig) for h in indep.roster_configs)
+        or tuple(h.name for h in indep.roster_configs) != indep.roster_names
+    ):
+        raise ValueError("TaskExecutionSummary.roster_configs missing, malformed, or mismatched across summaries.")
+    computed_roster_sha = _roster_fingerprint(indep.roster_configs)
+    if computed_roster_sha != indep.roster_sha256:
+        raise ValueError(
+            f"roster_sha256 ({indep.roster_sha256}) does not match committed roster_configs "
+            f"(computed {computed_roster_sha})."
+        )
+    if expected_roster is not None:
+        exp_snap = _snapshot_and_validate_harnesses(expected_roster)
+        exp_sha = _roster_fingerprint(exp_snap)
+        if indep.roster_configs != exp_snap or indep.roster_sha256 != exp_sha:
+            raise ValueError(
+                f"Summary roster ({indep.roster_sha256}) does not match externally frozen expected_roster ({exp_sha})."
+            )
+    roster_by_name: Dict[str, HarnessConfig] = {h.name: h for h in indep.roster_configs}
 
     mismatches: List[str] = []
     inconclusive: List[str] = []
@@ -1167,6 +1225,18 @@ def verify_fork_equivalence(
                     inconclusive.append(
                         f"{name}: non-ok status (indep={ti.eval_result.status}, forked={tf.eval_result.status})"
                     )
+                continue
+            if (
+                ti.eval_result.timed_out is not False
+                or tf.eval_result.timed_out is not False
+                or ti.eval_result.error is not None
+                or tf.eval_result.error is not None
+            ):
+                inconclusive.append(
+                    f"{name}: contradictory ok status with timed_out/error "
+                    f"(indep=({ti.eval_result.timed_out!r}, {ti.eval_result.error!r}), "
+                    f"forked=({tf.eval_result.timed_out!r}, {tf.eval_result.error!r}))"
+                )
                 continue
 
             if require_full_state_digest and (
@@ -1452,17 +1522,37 @@ def verify_fork_equivalence(
                                 f"(prompt={tr_s.prompt_tokens_total} vs min={min_live_p}, "
                                 f"comp={tr_s.completion_tokens_total} vs exp={exp_live_c}, kv={tr_s.kv_cached_tokens_total})"
                             )
-                if type(tr_s.max_generation_tokens) is not int or tr_s.max_generation_tokens < 1:
+                cfg_h = roster_by_name[name]
+                if (
+                    type(tr_s.max_generation_tokens) is not int
+                    or tr_s.max_generation_tokens != cfg_h.max_generation_tokens
+                ):
                     inconclusive.append(
-                        f"{name} ({side_lbl}): missing or invalid max_generation_tokens={tr_s.max_generation_tokens!r}"
+                        f"{name} ({side_lbl}): trace max_generation_tokens={tr_s.max_generation_tokens!r} "
+                        f"disagrees with committed roster config cap {cfg_h.max_generation_tokens}"
                     )
                 elif any(
-                    type(c) is not int or c < 1 or c > tr_s.max_generation_tokens
+                    type(c) is not int or c < 1 or c > cfg_h.max_generation_tokens
                     for c in tr_s.completion_token_counts
                 ):
                     inconclusive.append(
                         f"{name} ({side_lbl}): completion_token_counts {tr_s.completion_token_counts} "
-                        f"violates frozen max_generation_tokens={tr_s.max_generation_tokens}"
+                        f"violates committed roster max_generation_tokens={cfg_h.max_generation_tokens}"
+                    )
+                if n_act > cfg_h.max_steps:
+                    inconclusive.append(
+                        f"{name} ({side_lbl}): actions count {n_act} exceeds committed roster max_steps={cfg_h.max_steps}"
+                    )
+                if (
+                    not _is_valid_nonneg_ms(tr_s.fork_replay_ms)
+                    or not _is_valid_nonneg_ms(tr_s.llm_simulated_or_wall_ms)
+                    or not _is_valid_nonneg_ms(tr_s.summarizer_wall_ms)
+                    or (tr_s.fork_replay_issued == 0 and float(tr_s.fork_replay_ms) != 0.0)
+                ):
+                    inconclusive.append(
+                        f"{name} ({side_lbl}): invalid negative/non-finite timing counters "
+                        f"(replay_ms={tr_s.fork_replay_ms!r}, llm_ms={tr_s.llm_simulated_or_wall_ms!r}, "
+                        f"sum_ms={tr_s.summarizer_wall_ms!r})"
                     )
                 if tr_s.has_unknown_llm_usage or tr_s.has_unknown_summarizer_usage:
                     inconclusive.append(
@@ -1545,7 +1635,8 @@ def verify_fork_equivalence(
                 or summ.total_llm_calls_outstanding != exp_out
                 or summ.total_summarizer_calls != exp_sc
                 or summ.has_unknown_usage != exp_unk
-                or not math.isfinite(float(summ.total_fork_replay_ms))
+                or not _is_valid_nonneg_ms(summ.total_fork_replay_ms)
+                or not _is_valid_nonneg_ms(summ.total_wall_ms)
                 or not math.isclose(float(summ.total_fork_replay_ms), float(exp_rms), rel_tol=1e-9, abs_tol=1e-9)
             ):
                 inconclusive.append(

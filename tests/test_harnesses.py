@@ -290,6 +290,18 @@ def test_s1_r9_c3_rendered_summarizer_cap_and_pinned_hf_revision():
     assert snap_dw["wall_ms"] >= 25.0 and rp_dw.compaction_event.wall_ms >= 25.0
     assert rp_dw.compaction_event.observed_wall_ms >= 25.0 and rp_dw.compaction_event.reported_wall_ms == 0.0
 
+    # 3f. S1-R18 M4 regression: empty summary with 0 completion tokens MUST be rejected (aligned with M5 verifier)!
+    def empty_summ(system, task_inst, turns):
+        _, r_ids = tok.render_and_tokenize(format_summarizer_messages(system, task_inst, turns), enable_thinking=False)
+        return SummarizerOutput("", len(r_ids), 0, 1.0, is_mock=True)
+
+    b_emp = HarnessContextBuilder(c3_tight, "t1", "Short task.", tok, summarizer=empty_summ)
+    b_emp.build_next_prompt(); b_emp.record_turn(1, "act_1", "x" * 100)
+    b_emp.build_next_prompt(); b_emp.record_turn(2, "act_2", "x" * 100)
+    with pytest.raises(ValueError, match="empty summary"):
+        b_emp.build_next_prompt()
+    assert b_emp.summarizer_usage_snapshot()["failed"] == 1 and b_emp.summarizer_usage_snapshot()["has_unknown_usage"] is True
+
     # 4. HuggingFaceChatTokenizerAdapter rejects unpinned "main", empty chat_template, AND post-init template mutation!
     class _DummyHF:
         chat_template = "{% for m in messages %}{{ m.content }}{% endfor %}"

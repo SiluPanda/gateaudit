@@ -425,6 +425,7 @@ class FullExecutionReceipt:
     post_exec_cache: CacheResidencySnapshot
     outcome_digest_sha256: str
     full_census_verified: bool
+    outcome_matrix: Optional[Tuple[Tuple[int, ...], ...]] = None
 
     def __post_init__(self) -> None:
         if not _is_strict_int(self.winner) or self.winner < 0:
@@ -442,6 +443,17 @@ class FullExecutionReceipt:
             raise ValueError("outcome_digest_sha256 must be a strict 64-hex SHA-256 digest.")
         if type(self.full_census_verified) is not bool:
             raise ValueError("full_census_verified must be strict bool.")
+        if self.outcome_matrix is not None:
+            mat = _materialize_binary_matrix(self.outcome_matrix, "FullExecutionReceipt.outcome_matrix")
+            if len(mat) != self.paid_tasks:
+                raise ValueError(
+                    f"FullExecutionReceipt.outcome_matrix row count ({len(mat)}) != paid_tasks ({self.paid_tasks})."
+                )
+            if _hash_binary_matrix(mat) != self.outcome_digest_sha256:
+                raise ValueError(
+                    "FullExecutionReceipt.outcome_matrix digest disagrees with outcome_digest_sha256."
+                )
+            object.__setattr__(self, "outcome_matrix", mat)
 
 
 @dataclass(frozen=True)
@@ -964,6 +976,7 @@ class SimulatedServingBackend(CohortExecutionBackend):
             post_exec_cache=self.observe_cache("post_exec"),
             outcome_digest_sha256=_hash_binary_matrix(self._full),
             full_census_verified=True,
+            outcome_matrix=self._full,
         )
 
     def aggregate_winner_tgc_and_exact_match(
@@ -1552,7 +1565,24 @@ def _run_sealed_cohort_policy_internal(
             raise ValueError(
                 "FullExecutionReceipt reported full_census_verified=False; refusing to emit a scored full-census record."
             )
-        winner = receipt.winner
+        if receipt.outcome_matrix is None:
+            raise ValueError(
+                "FullExecutionReceipt missing outcome_matrix required to verify census winner inside the sealed boundary."
+            )
+        mat_obs = _materialize_binary_matrix(
+            receipt.outcome_matrix, "FullExecutionReceipt.outcome_matrix", expected_N=N, expected_M=M
+        )
+        if _hash_binary_matrix(mat_obs) != receipt.outcome_digest_sha256:
+            raise ValueError(
+                "FullExecutionReceipt.outcome_matrix digest disagrees with receipt.outcome_digest_sha256."
+            )
+        derived_winner = exact_winner([sum(mat_obs[i][c] for i in range(N)) for c in range(M)], tr_snap)
+        if receipt.winner != derived_winner:
+            raise ValueError(
+                f"FullExecutionReceipt.winner={receipt.winner} contradicts exact census winner={derived_winner} "
+                f"derived from committed full matrix (contradicts the reference oracle)."
+            )
+        winner = derived_winner
         p_cells = tot_cells
         p_tasks = receipt.paid_tasks
         p_waves = len(receipt.wave_sizes)

@@ -399,10 +399,20 @@ def test_s1_r12_summarize_records_rejects_impossible_max_executed_batch():
     summary = summarize_records_direct([ok_rec])
     assert summary[(4, "r1", "row")]["mean_cells"] == Fr(7, 1)
 
-    # S1-R17 M1 regression: globally_determined=True contradicting winner != true_winner MUST raise!
-    with pytest.raises(ValueError, match="globally_determined"):
-        summarize_records_direct([{
-            "N": 4, "regime": "r1", "arm": "row", "winner": 1, "true_winner": 0,
-            "paid_cells": 8, "paid_tasks": 4, "paid_waves": 1,
-            "early_certificate": True, "used_completion": False, "globally_determined": True,
-        }])
+    # S1-R17/R18 M1 regressions: contradictory globally_determined / early_certificate / statistical flags MUST raise!
+    base_gd = {
+        "N": 4, "regime": "r1", "arm": "row", "winner": 0, "true_winner": 0,
+        "paid_cells": 8, "paid_tasks": 4, "paid_waves": 1,
+        "early_certificate": False, "used_completion": False,
+        "globally_determined": True, "determined_among_survivors": True,
+        "relies_on_statistical_elimination": False,
+    }
+    for bad_upd in (
+        {"winner": 1},
+        {"early_certificate": True},
+        {"determined_among_survivors": False},
+        {"relies_on_statistical_elimination": True},
+        {"relies_on_statistical_elimination": "yes"},
+    ):
+        with pytest.raises(ValueError):
+            summarize_records_direct([{**base_gd, **bad_upd}])

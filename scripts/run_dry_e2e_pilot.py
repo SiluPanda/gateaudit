@@ -133,7 +133,7 @@ def main() -> int:
             pool, dev_tasks[0], roster, tok, MockDeterministicLLM(det_policy),
             summarizers=summ_map, experiment_prefix="dry_frk",
         )
-        eq = verify_fork_equivalence(ind, frk)
+        eq = verify_fork_equivalence(ind, frk, expected_roster=roster)
         _require(eq.verdict == "equivalent" and eq.equivalent is True, f"Fork equivalence failed: {eq}")
         _require(set(ind.traces.keys()) == {h.name for h in roster}, "Missing harness trace(s)")
         total_replays = sum(t.fork_replay_verified for t in frk.traces.values())
@@ -269,10 +269,19 @@ def main() -> int:
         _require(n_written == 8, f"Expected 8 written records, got {n_written}")
         for t in test_tasks:
             _require(t.task_id not in raw_txt, f"Protected task_id {t.task_id} leaked into ledger!")
+        read_cohort_ids: list[str] = []
         for line in raw_txt.splitlines():
+            if not line.strip():
+                continue
             parsed = json.loads(line)
             _require(parsed["timing_provenance"] == "simulated_model", "Wrong timing provenance")
             _require(verify_serialized_record_route_commit(parsed) is True, "Serialized route commit failed")
+            read_cohort_ids.append(parsed["cohort_id"])
+        expected_ids = [rec.cohort_id for rec in sealed_records]
+        _require(
+            len(read_cohort_ids) == 8 and read_cohort_ids == expected_ids,
+            f"Sealed ledger round-trip mismatch: read {len(read_cohort_ids)} records ({read_cohort_ids}) vs expected 8 ({expected_ids})",
+        )
 
     # Same-matrix residency intervention check on dev subset
     dev_be = SimulatedServingBackend(dev_cheap[:48], dev_full[:48], cm_cold, initial_residency=0.0, post_p1_residency=0.0)

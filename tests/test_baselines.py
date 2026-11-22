@@ -354,6 +354,28 @@ def test_m2_4_evaluate_fixed_budget_curve_immutable_and_validates():
             paid_cells=6, paid_tasks=3, paid_waves=1, max_executed_batch=6,
             estimated_scores=(1.0, 0.0), zero_denom_fallbacks=7, is_external_adaptation=True, seed=0,
         )
+    # S1-R18 M2 regressions: method-impossible fallback counts & wrong full-census winner rejected!
+    with pytest.raises(ValueError, match="PULSE-ext"):
+        FixedBudgetResult(
+            method="PULSE-ext", winner=0, requested_budget_cells=4, effective_budget_cells=4,
+            paid_cells=4, paid_tasks=2, paid_waves=1, max_executed_batch=4,
+            estimated_scores=(1.0, 0.0), zero_denom_fallbacks=0, is_external_adaptation=True, seed=0,
+        )
+    with pytest.raises(ValueError, match="Native-PULSE-adapted"):
+        FixedBudgetResult(
+            method="Native-PULSE-adapted", winner=0, requested_budget_cells=4, effective_budget_cells=4,
+            paid_cells=4, paid_tasks=2, paid_waves=1, max_executed_batch=4,
+            estimated_scores=(1.0, 0.0), zero_denom_fallbacks=4, is_external_adaptation=False, seed=0,
+        )
+    with pytest.raises(ValueError, match="Contradictory full-census"):
+        evaluate_fixed_budget_curve(
+            [5], [0], true_winner=1,
+            runner_factory=lambda b, s: FixedBudgetResult(
+                method="UCB-E", winner=0, requested_budget_cells=b, effective_budget_cells=4,
+                paid_cells=4, paid_tasks=2, paid_waves=2, max_executed_batch=2,
+                estimated_scores=(1.0, 0.0), zero_denom_fallbacks=0, is_external_adaptation=False, seed=s, n_tasks=2,
+            ),
+        )
 
 
 def test_tie_broken_argmax_max_first_and_production_pulse_prefix_unbiasedness():

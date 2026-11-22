@@ -378,6 +378,26 @@ def test_m3_3_m3_4_m3_7_parallel_isolation_timeout_error_accounting_and_transcri
             nan_digests.add(dn)
         assert len(nan_digests) == 6
 
+        # S1-R18 M3 regressions: full unified identity graph across reserved roots (TASK_ID/CLOCK),
+        # namespace keys, and code/function metadata (`co_consts`, `co_code`, `__name__`)!
+        for tag_a, code_a, tag_b, code_b in (
+            ("r18_tid_a", "x = TASK_ID", "r18_tid_b", "x = (' ' + TASK_ID)[1:]"),
+            ("r18_clk_a", "x = CLOCK", "r18_clk_b", "x = (' ' + CLOCK)[1:]"),
+            ("r18_cc_a", "def f(): return 1\nx = f.__code__.co_consts", "r18_cc_b", "def f(): return 1\nx = tuple(list(f.__code__.co_consts))"),
+            ("r18_bc_a", "def f(): return 1\nx = f.__code__.co_code", "r18_bc_b", "def f(): return 1\nx = (b' ' + f.__code__.co_code)[1:]"),
+            ("r18_fn_a", "def long_fn_name_xyz(): return 1\nx = long_fn_name_xyz.__name__", "r18_fn_b", "def long_fn_name_xyz(): return 1\nx = (' ' + long_fn_name_xyz.__name__)[1:]"),
+            ("r18_nk_a", "long_ns_key_xyz = 1\ndef _g(): pass\nx = [k for k in _g.__globals__ if k == 'long_ns_key_xyz'][0]", "r18_nk_b", "long_ns_key_xyz = 1\ndef _g(): pass\nx = (' ' + 'long_ns_key_xyz')[1:]"),
+        ):
+            wa = LocalSQLiteWorld("dev_fam_000_1", tag_a, tp / "f", tp / "w")
+            wa.execute(code_a)
+            da, ka = wa.state_digest_with_kind()
+            wa.close()
+            wb = LocalSQLiteWorld("dev_fam_000_1", tag_b, tp / "f", tp / "w")
+            wb.execute(code_b)
+            db, kb = wb.state_digest_with_kind()
+            wb.close()
+            assert ka == kb == LOCAL_STATE_DIGEST_VERSION and da != db
+
         # S1-R13/R15 M3 digest regressions:
         #   a) Truly equal-key anonymous functions (identical code, line, linetable) in a set cleanly downgrade to DB-only (NEVER flaky!)
         eq_digests = set()

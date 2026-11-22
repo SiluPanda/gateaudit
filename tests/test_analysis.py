@@ -816,3 +816,43 @@ def test_s1_r9_mixture_binding_cross_arm_intervention_pairing_and_sub_ulp_ni():
         if (la_h <= ra <= ua_h) and (lb_h <= rb <= ub_h):
             joint_ok += 1
     assert joint_ok / n_bh >= 0.95
+
+    # 15. S1-R18 M8 regressions:
+    #     a) Public evaluate_hypothesis_H / evaluate_hypothesis_X MUST NOT accept spoofable verification flags!
+    with pytest.raises(TypeError):
+        evaluate_hypothesis_H(
+            c6, prosp_c, naive_c, {c: Fr(10) for c in c6}, w_even,
+            _oracle_derived_from_menu=True, _locked_menu_sha256=bf_full.locked_menu_sha256,  # type: ignore[call-arg]
+        )
+    with pytest.raises(TypeError):
+        evaluate_hypothesis_X(
+            evidence_kind="same_matrix_intervention",
+            row_wins_cohort_ids=c6[:3], row_wins_lazy_row_costs={c: 10 for c in c6[:3]},
+            row_wins_atomic_cell_costs={c: 20 for c in c6[:3]}, row_wins_weights={c: Fr(1, 3) for c in c6[:3]},
+            atom_wins_cohort_ids=c6[3:], atom_wins_lazy_row_costs={c: 20 for c in c6[3:]},
+            atom_wins_atomic_cell_costs={c: 10 for c in c6[3:]}, atom_wins_weights={c: Fr(1, 3) for c in c6[3:]},
+            _intervention_receipts_verified=True,  # type: ignore[call-arg]
+        )
+    #     b) Even dataclasses.replace forgery of H oracle_derived_from_menu=True + matching menu SHA with wrong
+    #        oracle costs MUST be blocked at Row 1 by locked_menu_oracle_min_sha256 != oracle_costs_sha256!
+    hh_wrong_ora = dataclasses.replace(
+        evaluate_hypothesis_H(
+            c6, {c: Fr(50) for c in c6}, {c: Fr(60) for c in c6}, {c: Fr(50) for c in c6}, w_even,
+            cohort_family_ids=fams6, cohort_strata=strata6, timing_provenance="measured_wall",
+            n_bootstrap=100, seed=18,
+        ),
+        oracle_derived_from_menu=True,
+        locked_menu_sha256=bf_full.locked_menu_sha256,
+        prospective_costs_sha256=bf_full.prospective_costs_sha256,
+    )
+    dec_wrong_ora = evaluate_confirmatory_preregistered_decision(ConfirmatoryStudyBundle(
+        regime_b_best_fixed=bf_full, regime_b_utility=ut_ok, hypothesis_H=hh_wrong_ora, hypothesis_X=xx,
+        required_fixed_menu=frozenset(full_menu.keys()), dev_screen_manifest_sha256=SHA_DUMMY,
+        integrity_invariance_passed=True, dev_separation_and_proxy_passed=True,
+        committed_regime_b_margin=Fr(1, 100),
+    ))
+    assert dec_wrong_ora.precedence_row == 1 and dec_wrong_ora.authorize_gpu_expansion is False
+    assert "H_oracle_costs_mismatch_locked_menu_minima" in dec_wrong_ora.hold_reasons
+    #     c) Forging HypothesisXResult.intervention_receipts_verified=True without 64-hex digest rejected!
+    with pytest.raises(ValueError, match="intervention_receipts_digest_sha256"):
+        dataclasses.replace(xx, evidence_kind="same_matrix_intervention", intervention_receipts_verified=True)

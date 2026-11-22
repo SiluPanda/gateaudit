@@ -465,6 +465,7 @@ class BestFixedComparisonResult:
     fixed_arm_mixture_costs_exact: Optional[Mapping[str, Fr]] = None
     per_arm_point_ratio_exact: Optional[Mapping[str, Fr]] = None
     per_arm_simultaneous_ci_exact: Optional[Mapping[str, Tuple[Fr, Fr]]] = None
+    locked_menu_oracle_min_sha256: Optional[str] = None
 
     def __post_init__(self) -> None:
         if type(self) is not BestFixedComparisonResult:
@@ -742,6 +743,9 @@ def evaluate_policy_vs_best_fixed(
     prosp_sha = _sha256_json(sorted((c, _fr_str(p)) for c, p in zip(cids, prosp_frs)))
     menu_sha = _sha256_json(
         [(arm, sorted((c, _fr_str(v)) for c, v in zip(cids, arm_frs[arm]))) for arm in arm_names]
+    )
+    menu_oracle_min_sha = _sha256_json(
+        sorted((c, _fr_str(min(arm_frs[arm][i] for arm in arm_names))) for i, c in enumerate(cids))
     )
 
     w_tot_fr = sum(w_frs, Fr(0))
@@ -1037,6 +1041,7 @@ def evaluate_policy_vs_best_fixed(
         fixed_arm_mixture_costs_exact=MappingProxyType(dict(arm_mix_fr)),
         per_arm_point_ratio_exact=MappingProxyType(dict(point_ratios_fr)),
         per_arm_simultaneous_ci_exact=MappingProxyType(dict(per_arm_ci_fr)),
+        locked_menu_oracle_min_sha256=menu_oracle_min_sha,
     )
 
 
@@ -1291,6 +1296,7 @@ class HypothesisHResult:
     prospective_regret_exact: Optional[Fr] = None
     naive_cell_only_regret_exact: Optional[Fr] = None
     regret_diff_exact: Optional[Fr] = None
+    oracle_costs_sha256: Optional[str] = None
 
     def __post_init__(self) -> None:
         if type(self) is not HypothesisHResult:
@@ -1427,7 +1433,7 @@ class HypothesisHResult:
             )
 
 
-def evaluate_hypothesis_H(
+def _evaluate_hypothesis_H_impl(
     cohort_ids: Sequence[str],
     prospective_costs: Mapping[str, NumericInput],
     naive_cell_only_costs: Mapping[str, NumericInput],
@@ -1441,8 +1447,8 @@ def evaluate_hypothesis_H(
     alpha: NumericInput = Fr(1, 20),
     n_bootstrap: int = 5000,
     seed: int = 202703,
-    _oracle_derived_from_menu: bool = False,
-    _locked_menu_sha256: Optional[str] = None,
+    oracle_derived_from_menu: bool = False,
+    locked_menu_sha256: Optional[str] = None,
 ) -> HypothesisHResult:
     if timing_provenance not in VALID_TIMING_PROVENANCE:
         raise ValueError(f"Unknown timing_provenance {timing_provenance!r}.")
@@ -1466,6 +1472,7 @@ def evaluate_hypothesis_H(
 
     G = len(cids)
     prosp_frs: List[Fr] = []
+    oracle_frs: List[Fr] = []
     p_reg_frs: List[Fr] = []
     n_reg_frs: List[Fr] = []
     diff_frs: List[Fr] = []
@@ -1478,6 +1485,7 @@ def evaluate_hypothesis_H(
         if nc < oc:
             raise ValueError(f"Cohort {c!r}: naive_cell_only cost {float(nc)} < oracle_menu_best {float(oc)}.")
         prosp_frs.append(pc)
+        oracle_frs.append(oc)
         rp = pc - oc
         rn = nc - oc
         p_reg_frs.append(rp)
@@ -1485,6 +1493,7 @@ def evaluate_hypothesis_H(
         diff_frs.append(rp - rn)
 
     prosp_sha = _sha256_json(sorted((c, _fr_str(p)) for c, p in zip(cids, prosp_frs)))
+    oracle_sha = _sha256_json(sorted((c, _fr_str(oc)) for c, oc in zip(cids, oracle_frs)))
     w_tot_fr = sum(w_frs, Fr(0))
     prosp_mix_reg_fr = sum((w_frs[i] * p_reg_frs[i] for i in range(G)), Fr(0)) / w_tot_fr
     naive_mix_reg_fr = sum((w_frs[i] * n_reg_frs[i] for i in range(G)), Fr(0)) / w_tot_fr
@@ -1522,8 +1531,8 @@ def evaluate_hypothesis_H(
         strata_sha256=s_sha,
         family_partition_sha256=fam_sha,
         prospective_costs_sha256=prosp_sha,
-        locked_menu_sha256=_locked_menu_sha256,
-        oracle_derived_from_menu=bool(_oracle_derived_from_menu),
+        locked_menu_sha256=locked_menu_sha256,
+        oracle_derived_from_menu=bool(oracle_derived_from_menu),
         prospective_regret_ms=_fr_to_float_checked(prosp_mix_reg_fr, "prospective_regret_ms"),
         naive_cell_only_regret_ms=_fr_to_float_checked(naive_mix_reg_fr, "naive_cell_only_regret_ms"),
         regret_diff_ms=_fr_to_float_checked(point_diff_fr, "regret_diff_ms"),
@@ -1543,6 +1552,41 @@ def evaluate_hypothesis_H(
         prospective_regret_exact=prosp_mix_reg_fr,
         naive_cell_only_regret_exact=naive_mix_reg_fr,
         regret_diff_exact=point_diff_fr,
+        oracle_costs_sha256=oracle_sha,
+    )
+
+
+def evaluate_hypothesis_H(
+    cohort_ids: Sequence[str],
+    prospective_costs: Mapping[str, NumericInput],
+    naive_cell_only_costs: Mapping[str, NumericInput],
+    oracle_menu_best_costs: Mapping[str, NumericInput],
+    weights: Mapping[str, NumericInput],
+    *,
+    cohort_family_ids: Optional[Mapping[str, Sequence[str]]] = None,
+    cohort_strata: Optional[Mapping[str, str]] = None,
+    timing_provenance: str = "simulated_model",
+    min_relative_reduction: NumericInput = Fr(1, 20),
+    alpha: NumericInput = Fr(1, 20),
+    n_bootstrap: int = 5000,
+    seed: int = 202703,
+) -> HypothesisHResult:
+    """Exploratory H evaluator with externally supplied oracle costs (always oracle_derived_from_menu=False)."""
+    return _evaluate_hypothesis_H_impl(
+        cohort_ids=cohort_ids,
+        prospective_costs=prospective_costs,
+        naive_cell_only_costs=naive_cell_only_costs,
+        oracle_menu_best_costs=oracle_menu_best_costs,
+        weights=weights,
+        cohort_family_ids=cohort_family_ids,
+        cohort_strata=cohort_strata,
+        timing_provenance=timing_provenance,
+        min_relative_reduction=min_relative_reduction,
+        alpha=alpha,
+        n_bootstrap=n_bootstrap,
+        seed=seed,
+        oracle_derived_from_menu=False,
+        locked_menu_sha256=None,
     )
 
 
@@ -1576,7 +1620,7 @@ def evaluate_hypothesis_H_from_menu(
         [(arm, sorted((c, _fr_str(v)) for c, v in zip(cids, arm_frs[arm]))) for arm in arm_names]
     )
     oracle_best = {c: min(arm_frs[arm][i] for arm in arm_names) for i, c in enumerate(cids)}
-    return evaluate_hypothesis_H(
+    return _evaluate_hypothesis_H_impl(
         cohort_ids=cohort_ids,
         prospective_costs=prospective_costs,
         naive_cell_only_costs=naive_cell_only_costs,
@@ -1589,8 +1633,8 @@ def evaluate_hypothesis_H_from_menu(
         alpha=alpha,
         n_bootstrap=n_bootstrap,
         seed=seed,
-        _oracle_derived_from_menu=True,
-        _locked_menu_sha256=menu_sha,
+        oracle_derived_from_menu=True,
+        locked_menu_sha256=menu_sha,
     )
 
 
@@ -1634,6 +1678,7 @@ class HypothesisXResult:
     row_side_atomic_cell_cost_exact: Optional[Fr] = None
     atom_side_lazy_row_cost_exact: Optional[Fr] = None
     atom_side_atomic_cell_cost_exact: Optional[Fr] = None
+    intervention_receipts_digest_sha256: Optional[str] = None
 
     def __post_init__(self) -> None:
         if type(self) is not HypothesisXResult:
@@ -1648,6 +1693,22 @@ class HypothesisXResult:
             raise ValueError("Contradictory HypothesisXResult.is_constructed_only.")
         if self.prespecified_signs_committed != (self.prespecified_manifest_sha256 is not None):
             raise ValueError("Contradictory HypothesisXResult.prespecified_signs_committed.")
+        if type(self.intervention_receipts_verified) is not bool:
+            raise ValueError("HypothesisXResult.intervention_receipts_verified must be strict bool.")
+        if self.intervention_receipts_verified:
+            if (
+                self.evidence_kind != "same_matrix_intervention"
+                or type(self.intervention_receipts_digest_sha256) is not str
+                or not _SHA256_RE.match(self.intervention_receipts_digest_sha256)
+            ):
+                raise ValueError(
+                    "Contradictory HypothesisXResult: intervention_receipts_verified=True requires "
+                    "evidence_kind='same_matrix_intervention' and a valid 64-hex intervention_receipts_digest_sha256."
+                )
+        elif self.intervention_receipts_digest_sha256 is not None:
+            raise ValueError(
+                "Contradictory HypothesisXResult: intervention_receipts_digest_sha256 set when intervention_receipts_verified=False."
+            )
         if (
             not isinstance(self.row_wins_cohort_ids, tuple)
             or not isinstance(self.atom_wins_cohort_ids, tuple)
@@ -1861,7 +1922,7 @@ def compute_x_sign_plan_sha256(
     return _sha256_json(payload)
 
 
-def evaluate_hypothesis_X(
+def _evaluate_hypothesis_X_impl(
     *,
     evidence_kind: str,
     row_wins_cohort_ids: Sequence[str],
@@ -1880,7 +1941,8 @@ def evaluate_hypothesis_X(
     alpha: NumericInput = Fr(1, 20),
     n_bootstrap: int = 5000,
     seed: int = 202704,
-    _intervention_receipts_verified: bool = False,
+    intervention_receipts_verified: bool = False,
+    intervention_receipts_digest_sha256: Optional[str] = None,
 ) -> HypothesisXResult:
     if evidence_kind not in VALID_X_EVIDENCE_KINDS:
         raise ValueError(f"Unknown evidence_kind {evidence_kind!r}; expected one of {sorted(VALID_X_EVIDENCE_KINDS)}.")
@@ -1952,7 +2014,7 @@ def evaluate_hypothesis_X(
         is_constructed_only=(evidence_kind == "constructed_stress"),
         prespecified_signs_committed=(prespecified_manifest_sha256 is not None),
         prespecified_manifest_sha256=prespecified_manifest_sha256,
-        intervention_receipts_verified=bool(_intervention_receipts_verified),
+        intervention_receipts_verified=bool(intervention_receipts_verified),
         family_disjointness_verified=(fam_r and fam_a),
         row_wins_cohort_ids=tuple(row_wins_cohort_ids),
         atom_wins_cohort_ids=tuple(atom_wins_cohort_ids),
@@ -1984,6 +2046,54 @@ def evaluate_hypothesis_X(
         row_side_atomic_cell_cost_exact=r_atom_mix_fr,
         atom_side_lazy_row_cost_exact=a_lazy_mix_fr,
         atom_side_atomic_cell_cost_exact=a_atom_mix_fr,
+        intervention_receipts_digest_sha256=intervention_receipts_digest_sha256,
+    )
+
+
+def evaluate_hypothesis_X(
+    *,
+    evidence_kind: str,
+    row_wins_cohort_ids: Sequence[str],
+    row_wins_lazy_row_costs: Mapping[str, NumericInput],
+    row_wins_atomic_cell_costs: Mapping[str, NumericInput],
+    row_wins_weights: Mapping[str, NumericInput],
+    atom_wins_cohort_ids: Sequence[str],
+    atom_wins_lazy_row_costs: Mapping[str, NumericInput],
+    atom_wins_atomic_cell_costs: Mapping[str, NumericInput],
+    atom_wins_weights: Mapping[str, NumericInput],
+    row_wins_family_ids: Optional[Mapping[str, Sequence[str]]] = None,
+    atom_wins_family_ids: Optional[Mapping[str, Sequence[str]]] = None,
+    timing_provenance: str = "simulated_model",
+    prespecified_manifest_sha256: Optional[str] = None,
+    min_relative_effect: NumericInput = Fr(1, 20),
+    alpha: NumericInput = Fr(1, 20),
+    n_bootstrap: int = 5000,
+    seed: int = 202704,
+) -> HypothesisXResult:
+    """
+    Evaluate Hypothesis X (Regime-A sign reversal). Always sets `intervention_receipts_verified=False`;
+    use `evaluate_hypothesis_X_from_interventions(...)` for receipt-verified same-matrix interventions.
+    """
+    return _evaluate_hypothesis_X_impl(
+        evidence_kind=evidence_kind,
+        row_wins_cohort_ids=row_wins_cohort_ids,
+        row_wins_lazy_row_costs=row_wins_lazy_row_costs,
+        row_wins_atomic_cell_costs=row_wins_atomic_cell_costs,
+        row_wins_weights=row_wins_weights,
+        atom_wins_cohort_ids=atom_wins_cohort_ids,
+        atom_wins_lazy_row_costs=atom_wins_lazy_row_costs,
+        atom_wins_atomic_cell_costs=atom_wins_atomic_cell_costs,
+        atom_wins_weights=atom_wins_weights,
+        row_wins_family_ids=row_wins_family_ids,
+        atom_wins_family_ids=atom_wins_family_ids,
+        timing_provenance=timing_provenance,
+        prespecified_manifest_sha256=prespecified_manifest_sha256,
+        min_relative_effect=min_relative_effect,
+        alpha=alpha,
+        n_bootstrap=n_bootstrap,
+        seed=seed,
+        intervention_receipts_verified=False,
+        intervention_receipts_digest_sha256=None,
     )
 
 
@@ -2319,8 +2429,21 @@ def evaluate_hypothesis_X_from_interventions(
     if len(all_revs) != 1:
         raise ValueError(f"Mixed backend_revision across row vs. atomic intervention receipts: {sorted(all_revs)}.")
     prov = next(iter(all_provs))
+    receipts_digest = _sha256_json([
+        {
+            "cohort_id": c,
+            "oracle_sha": by_cid_r[c].oracle_matrix_commitment_sha256,
+            "row_trace_env": by_cid_r[c].execution_trace_digest_sha256,
+            "atom_trace_env": by_cid_a[c].execution_trace_digest_sha256,
+            "row_warm_commit": by_cid_r[c].warm_record.route_commit_sha256,
+            "row_cold_commit": by_cid_r[c].cold_record.route_commit_sha256,
+            "atom_warm_commit": by_cid_a[c].warm_record.route_commit_sha256,
+            "atom_cold_commit": by_cid_a[c].cold_record.route_commit_sha256,
+        }
+        for c in cids
+    ])
 
-    return evaluate_hypothesis_X(
+    return _evaluate_hypothesis_X_impl(
         evidence_kind="same_matrix_intervention",
         row_wins_cohort_ids=cids,
         row_wins_lazy_row_costs={c: by_cid_r[c].cold_record.total_critical_path_ms for c in cids},
@@ -2338,7 +2461,8 @@ def evaluate_hypothesis_X_from_interventions(
         alpha=alpha,
         n_bootstrap=n_bootstrap,
         seed=seed,
-        _intervention_receipts_verified=True,
+        intervention_receipts_verified=True,
+        intervention_receipts_digest_sha256=receipts_digest,
     )
 
 
@@ -2698,6 +2822,14 @@ def evaluate_confirmatory_preregistered_decision(bundle: ConfirmatoryStudyBundle
         reasons.append("X_missing_exact_side_cost_or_ci_receipts")
     if not hh.oracle_derived_from_menu:
         reasons.append("H_oracle_not_derived_from_locked_menu")
+    if (
+        type(bf.locked_menu_oracle_min_sha256) is not str
+        or not _SHA256_RE.match(bf.locked_menu_oracle_min_sha256)
+        or type(hh.oracle_costs_sha256) is not str
+        or not _SHA256_RE.match(hh.oracle_costs_sha256)
+        or bf.locked_menu_oracle_min_sha256 != hh.oracle_costs_sha256
+    ):
+        reasons.append("H_oracle_costs_mismatch_locked_menu_minima")
     if not xx.prespecified_signs_committed or xx.prespecified_manifest_sha256 is None:
         reasons.append("X_signs_not_precommitted")
     else:
@@ -2709,7 +2841,11 @@ def evaluate_confirmatory_preregistered_decision(bundle: ConfirmatoryStudyBundle
                 reasons.append("X_sign_plan_hash_mismatch")
         except Exception:
             reasons.append("X_sign_plan_invalid")
-    if xx.evidence_kind == "same_matrix_intervention" and not xx.intervention_receipts_verified:
+    if xx.evidence_kind == "same_matrix_intervention" and (
+        not xx.intervention_receipts_verified
+        or type(xx.intervention_receipts_digest_sha256) is not str
+        or not _SHA256_RE.match(xx.intervention_receipts_digest_sha256)
+    ):
         reasons.append("same_matrix_X_missing_verified_intervention_receipts")
     if type(bundle.dev_screen_manifest_sha256) is not str or not _SHA256_RE.match(bundle.dev_screen_manifest_sha256):
         reasons.append("missing_or_invalid_dev_screen_manifest_sha256")
