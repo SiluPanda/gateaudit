@@ -26,10 +26,14 @@ from __future__ import annotations
 import array
 import builtins
 import collections
+import collections.abc
+import ctypes
 from dataclasses import dataclass
 import functools
 import gc
 import hashlib
+import io
+import itertools
 import json
 import math
 import multiprocessing as mp
@@ -182,6 +186,95 @@ def _snapshot_monitored_modules_and_classes(
     return tuple(mod_snaps), tuple(cls_snaps), tuple(fn_snaps)
 
 
+class _PyBufferC(ctypes.Structure):
+    _fields_ = [
+        ("buf", ctypes.c_void_p),
+        ("obj", ctypes.py_object),
+        ("len", ctypes.c_ssize_t),
+        ("itemsize", ctypes.c_ssize_t),
+        ("readonly", ctypes.c_int),
+        ("ndim", ctypes.c_int),
+        ("format", ctypes.c_char_p),
+        ("shape", ctypes.POINTER(ctypes.c_ssize_t)),
+        ("strides", ctypes.POINTER(ctypes.c_ssize_t)),
+        ("suboffsets", ctypes.POINTER(ctypes.c_ssize_t)),
+        ("internal", ctypes.c_void_p),
+    ]
+
+
+_PY_GET_BUFFER = ctypes.pythonapi.PyObject_GetBuffer
+_PY_GET_BUFFER.argtypes = [ctypes.py_object, ctypes.POINTER(_PyBufferC), ctypes.c_int]
+_PY_GET_BUFFER.restype = ctypes.c_int
+_PY_RELEASE_BUFFER = ctypes.pythonapi.PyBuffer_Release
+_PY_RELEASE_BUFFER.argtypes = [ctypes.POINTER(_PyBufferC)]
+_PY_RELEASE_BUFFER.restype = None
+
+
+def _buffer_base_ptr(obj: Any) -> Optional[int]:
+    for flags in (0x0018, 0):  # PyBUF_STRIDES = PyBUF_ND | PyBUF_STRIDES, then PyBUF_SIMPLE
+        pb = _PyBufferC()
+        try:
+            rc = _PY_GET_BUFFER(obj, ctypes.byref(pb), flags)
+        except Exception:
+            continue
+        if rc == 0:
+            try:
+                return int(pb.buf or 0)
+            finally:
+                _PY_RELEASE_BUFFER(ctypes.byref(pb))
+    return None
+
+
+def _memoryview_backing_offset(mv: memoryview) -> Optional[int]:
+    """Read-only exact ASLR-independent byte offset of `mv` relative to `mv.obj`."""
+    try:
+        backing = mv.obj
+    except ValueError:
+        return None
+    if backing is None:
+        return None
+    p_mv = _buffer_base_ptr(mv)
+    p_base = _buffer_base_ptr(backing)
+    if p_mv is None or p_base is None:
+        return None
+    return p_mv - p_base
+
+
+def _has_overridden_builtin_collation(conn: sqlite3.Connection) -> bool:
+    """
+    Detect ANY override of SQLite's built-in BINARY / NOCASE / RTRIM collations even when registered
+    directly on `conn` outside `execute()` — catches Python callbacks (via `sys.setprofile`),
+    domain-specific callbacks that raise on ASCII strings, AND C-builtin overrides whose ordering differs.
+    """
+    invoked = False
+
+    def _probe_prof(frame: Any, event: str, arg: Any) -> None:
+        nonlocal invoked
+        if event == "call":
+            invoked = True
+        elif event == "c_call":
+            if arg is sys.setprofile:
+                return
+            slf = getattr(arg, "__self__", None)
+            if not isinstance(slf, (sqlite3.Connection, sqlite3.Cursor)):
+                invoked = True
+
+    prev = sys.getprofile()
+    sys.setprofile(_probe_prof)
+    try:
+        row = conn.execute(
+            "SELECT ('a' < 'b' COLLATE BINARY), ('A' < 'a' COLLATE BINARY), "
+            "('a' < 'b' COLLATE NOCASE), ('A' = 'a' COLLATE NOCASE), "
+            "('a' < 'b' COLLATE RTRIM), ('a' = 'a   ' COLLATE RTRIM), "
+            "('a' = 'b' COLLATE NOCASE)"
+        ).fetchone()
+    except Exception:
+        return True
+    finally:
+        sys.setprofile(prev)
+    return invoked or row != (1, 1, 1, 1, 1, 1, 0)
+
+
 def _deep_process_globals_digest(
     *,
     include_main: bool,
@@ -324,6 +417,12 @@ def _deep_process_globals_digest(
                     h.update(mv_b)
                     h.update(str(obj.format).encode("utf-8", "surrogatepass"))
                     h.update(b"1" if obj.readonly else b"0")
+                    mv_off = _memoryview_backing_offset(obj)
+                    if mv_off is None:
+                        h.update(b"N")
+                    else:
+                        h.update(b"O")
+                        h.update(int(mv_off).to_bytes(8, "little", signed=True))
                     stack.append(obj.shape)
                     stack.append(obj.strides)
                     try:
@@ -501,6 +600,40 @@ def _deep_process_globals_digest(
                 except NotImplementedError:
                     h.update(b"SYS")
                 _push_instance_state(obj, t, stack)
+            elif isinstance(obj, itertools.count):
+                h.update(b"IC")
+                h.update(repr(obj).encode("utf-8", "surrogatepass"))
+                if t is not itertools.count:
+                    _push_instance_state(obj, t, stack)
+            elif isinstance(obj, types.GeneratorType):
+                h.update(b"GN")
+                h.update(b"1" if obj.gi_running else b"0")
+                h.update(b"1" if obj.gi_suspended else b"0")
+                gf = obj.gi_frame
+                if gf is not None:
+                    h.update(int(gf.f_lasti).to_bytes(8, "little", signed=True))
+                    stack.append(gf.f_locals)
+                stack.append(obj.gi_code)
+            elif isinstance(obj, collections.abc.Iterator) and not isinstance(obj, io.IOBase):
+                h.update(b"IT")
+                reduced_ok = False
+                c_reduce = getattr(t, "__reduce__", None)
+                if c_reduce is not object.__reduce__ and isinstance(c_reduce, types.MethodDescriptorType):
+                    is_itertools = t.__module__ == "itertools"
+                    if is_itertools:
+                        _w_filt = ("ignore", None, DeprecationWarning, None, 0)
+                        warnings.filters.insert(0, _w_filt)
+                    try:
+                        red = c_reduce(obj)
+                        stack.append(red)
+                        reduced_ok = True
+                    except Exception:
+                        reduced_ok = False
+                    finally:
+                        if is_itertools:
+                            warnings.filters.pop(0)
+                if not reduced_ok:
+                    _push_instance_state(obj, t, stack)
             else:
                 _push_instance_state(obj, t, stack)
     return h.hexdigest()
@@ -1507,6 +1640,7 @@ class LocalSQLiteWorld:
                 r for r in self.conn.execute("PRAGMA function_list").fetchall() if r[0] != "like"
             )
             self._init_sqlite_collations = sorted(self.conn.execute("PRAGMA collation_list").fetchall())
+            self._init_sqlite_modules = sorted(self.conn.execute("PRAGMA module_list").fetchall())
             self._init_conn_referent_count: int = len(gc.get_referents(self.conn))
             self._process_set_mutated: bool = False
             self._sqlite_hook_registered: bool = False
@@ -1820,18 +1954,27 @@ class LocalSQLiteWorld:
                 int(self.conn.execute("PRAGMA max_page_count").fetchone()[0]),
                 int(self.conn.execute("PRAGMA auto_vacuum").fetchone()[0]),
                 int(self.conn.execute("PRAGMA cache_size").fetchone()[0]),
+                int(self.conn.execute("PRAGMA cache_spill").fetchone()[0]),
                 int(self.conn.execute("PRAGMA checkpoint_fullfsync").fetchone()[0]),
+                int(self.conn.execute("PRAGMA count_changes").fetchone()[0]),
+                int(self.conn.execute("PRAGMA default_cache_size").fetchone()[0]),
+                int(self.conn.execute("PRAGMA empty_result_callbacks").fetchone()[0]),
+                int(self.conn.execute("PRAGMA full_column_names").fetchone()[0]),
+                int(self.conn.execute("PRAGMA short_column_names").fetchone()[0]),
                 int(self.conn.execute("PRAGMA fullfsync").fetchone()[0]),
+                int(self.conn.execute("PRAGMA journal_size_limit").fetchone()[0]),
+                int(self.conn.execute("PRAGMA mmap_size").fetchone()[0]),
+                int(self.conn.execute("PRAGMA page_size").fetchone()[0]),
+                int(self.conn.execute("PRAGMA main.schema_version").fetchone()[0]),
+                int(self.conn.execute("PRAGMA temp.schema_version").fetchone()[0]),
+                int(self.conn.execute("PRAGMA threads").fetchone()[0]),
                 int(self.conn.execute("PRAGMA wal_autocheckpoint").fetchone()[0]),
                 int(self.conn.execute("PRAGMA analysis_limit").fetchone()[0]),
                 int(self.conn.execute("PRAGMA hard_heap_limit").fetchone()[0]),
                 int(self.conn.execute("PRAGMA soft_heap_limit").fetchone()[0]),
                 self._canon_sql_val(self.conn.execute("PRAGMA encoding").fetchone()[0]),
+                self._canon_sql_val(self.conn.isolation_level),
                 int(self.conn.execute("SELECT ('a' LIKE 'A')").fetchone()[0]),
-                int(self.conn.execute("SELECT ('a' = 'A' COLLATE NOCASE)").fetchone()[0]),
-                int(self.conn.execute("SELECT ('a' = 'b' COLLATE NOCASE)").fetchone()[0]),
-                int(self.conn.execute("SELECT ('a' = 'A' COLLATE BINARY)").fetchone()[0]),
-                int(self.conn.execute("SELECT ('a ' = 'a' COLLATE RTRIM)").fetchone()[0]),
                 [int(self.conn.getlimit(cat)) for cat in _SQLITE_LIMIT_CATEGORIES],
                 self._canon_sql_val(conn_total_changes),
                 self._canon_sql_val(last_rowid),
@@ -1840,9 +1983,13 @@ class LocalSQLiteWorld:
             if (
                 self._sqlite_hook_registered
                 or getattr(self.conn, "_custom_hooks_registered", False)
+                or self.conn.row_factory is not None
+                or self.conn.text_factory is not str
                 or len(gc.get_referents(self.conn)) != self._init_conn_referent_count
                 or sorted(r for r in self.conn.execute("PRAGMA function_list").fetchall() if r[0] != "like") != self._init_sqlite_functions
                 or sorted(self.conn.execute("PRAGMA collation_list").fetchall()) != self._init_sqlite_collations
+                or sorted(self.conn.execute("PRAGMA module_list").fetchall()) != self._init_sqlite_modules
+                or _has_overridden_builtin_collation(self.conn)
             ):
                 sql_complete = False
             extra_tables: List[Any] = []

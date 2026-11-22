@@ -694,30 +694,44 @@ def _ucbe_scores_jointly_feasible(
                 can_q1_cnt += 1
         return must_q1 <= r_w <= can_q1_cnt
 
-    # Exact IEEE-754 binary64 fraction uniqueness threshold: for denominators n <= 2^26 (67,108,864),
-    # any two distinct reduced rationals differ by >= 1/2^52 > 0.5*ulp(s), so d_min | n_a is exact
-    # and mathematically necessary. Above 2^26, distinct denominators can round to the same binary64,
-    # but every nonzero binary mean MUST still satisfy 1/n_max_arm <= s and every <1 mean <= (n_max_arm-1)/n_max_arm!
-    if n_max_arm > 67_108_864:
-        min_pos = 1 / n_max_arm
-        max_lt1 = (n_max_arm - 1) / n_max_arm
-        for s in scores_f:
-            if s > 0.0 and s < min_pos:
-                return False
-            if s < 1.0 and s > max_lt1:
-                return False
-        return True
-
+    # Exact IEEE-754 binary64 fraction uniqueness:
+    # - For denominators n <= 2^26 (67,108,864), any two distinct reduced rationals differ by >= 1/2^52 > ulp(s)/2,
+    #   so `d_min | n_a` is always exact and mathematically necessary.
+    # - Above 2^26, check exact IEEE-754 preimage endpoint bounds `[1/n_max_arm, (n_max_arm-1)/n_max_arm]` (overflow-safe)
+    #   AND apply exact Farey separation: if `1 / (n_max_arm * d_cand) > (hi_s - lo_s)`, NO other rational with
+    #   denominator <= n_max_arm can round to `s`, so `d_cand | n_a` STILL holds strictly (e.g. s=0.5 -> d=2 up to 2^52)!
     d_mins: List[int] = []
-    for s in scores_f:
-        if s == 0.0 or s == 1.0:
-            d_mins.append(1)
-        else:
-            q = Fr(s).limit_denominator(n_max_arm)
-            d = q.denominator
-            if d < 1 or d > n_max_arm or not _is_exact_binary_mean(s, d):
+    if n_max_arm > 67_108_864:
+        min_pos_f = Fr(1, n_max_arm)
+        max_lt1_f = Fr(n_max_arm - 1, n_max_arm)
+        for s in scores_f:
+            if s == 0.0 or s == 1.0:
+                d_mins.append(1)
+                continue
+            lo_s = (Fr(math.nextafter(s, 0.0)) + Fr(s)) / 2
+            hi_s = (Fr(s) + Fr(math.nextafter(s, 1.0))) / 2
+            lo_cl = float(lo_s) == s
+            hi_cl = float(hi_s) == s
+            if (min_pos_f > hi_s) or (min_pos_f == hi_s and not hi_cl):
                 return False
-            d_mins.append(d)
+            if (max_lt1_f < lo_s) or (max_lt1_f == lo_s and not lo_cl):
+                return False
+            q_cand = Fr(s).limit_denominator(67_108_864)
+            d_cand = q_cand.denominator
+            if _is_exact_binary_mean(s, d_cand) and Fr(1, n_max_arm * d_cand) > (hi_s - lo_s):
+                d_mins.append(d_cand)
+            else:
+                d_mins.append(1)
+    else:
+        for s in scores_f:
+            if s == 0.0 or s == 1.0:
+                d_mins.append(1)
+            else:
+                q = Fr(s).limit_denominator(n_max_arm)
+                d = q.denominator
+                if d < 1 or d > n_max_arm or not _is_exact_binary_mean(s, d):
+                    return False
+                d_mins.append(d)
 
     # 3. Exact reachable-state BFS whenever N is known and the wave-state graph fits within 4096 states
     #    (governed by `max_states=4096`, covering small/dev/saturated M up to 16 including M=7/8!).
@@ -2557,15 +2571,11 @@ def evaluate_fixed_budget_curve(
                                 )
                             n_lo_list.append(n_lo_c)
                             n_hi_list.append(n_hi_c)
-                        if (
-                            sum(n_lo_list) > r_i.paid_cells
-                            or sum(n_hi_list) < r_i.paid_cells
-                            or max(n_hi_list) < r_i.paid_tasks
-                        ):
+                        if sum(n_lo_list) > r_i.paid_cells or sum(n_hi_list) < r_i.paid_cells:
                             raise ValueError(
                                 f"Inconsistent UCB-E curve scores at budget={req_b_i}, seed={r_i.seed}: "
                                 f"census-constrained arm pull bounds [{n_lo_list}, {n_hi_list}] cannot sum to "
-                                f"paid_cells={r_i.paid_cells} with max pull paid_tasks={r_i.paid_tasks}."
+                                f"paid_cells={r_i.paid_cells}."
                             )
         else:
             for req_b_i, eff_b_i, _ in all_curve_points:

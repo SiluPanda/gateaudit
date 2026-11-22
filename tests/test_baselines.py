@@ -730,6 +730,22 @@ def test_m2_4_evaluate_fixed_budget_curve_immutable_and_validates():
                 else FixedBudgetResult("UCB-E", 0, 228, 57, 57, 4, 228, 228, (1 / 57, 1 / 57, 1 / 57, 1 / 57), False, 0, s_c, 57)
             ),
         )
+    # S1-R33 M2 closure regressions:
+    #   a) Genuine UCB-E curve where paid_tasks (union across arms = 15) > max per-arm pulls (4) MUST be accepted!
+    f_57x4 = [[1, 0, 0, 0]] * 28 + [[0, 1, 0, 0]] * 15 + [[0, 0, 1, 0]] * 14
+    ora_57x4 = make_matrix_oracle(f_57x4, 57, 4)
+    c_57 = evaluate_fixed_budget_curve(
+        [16, 228], [17], true_winner=0,
+        runner_factory=lambda b_c, s_c: run_ucbe_fixed_budget(57, 4, ora_57x4, [0, 1, 2, 3], budget_cells=b_c, b_cells=16, seed=s_c),
+    )
+    assert len(c_57) == 2 and c_57[0]["mean_paid_tasks"] > 4
+    #   b) Large-N (> 2^26) exact Farey uniqueness rejects odd-parity (0.5, 0.5) non-saturating UCB-E receipt!
+    with pytest.raises(ValueError, match="empirical binary mean"):
+        FixedBudgetResult(
+            method="UCB-E", winner=0, requested_budget_cells=160_000_000, effective_budget_cells=160_000_000,
+            paid_cells=160_000_000, paid_tasks=80_000_001, paid_waves=80_000_000, max_executed_batch=2,
+            estimated_scores=(0.5, 0.5), zero_denom_fallbacks=0, is_external_adaptation=False, seed=0, n_tasks=100_000_000,
+        )
 
 
 def test_tie_broken_argmax_max_first_and_production_pulse_prefix_unbiasedness():

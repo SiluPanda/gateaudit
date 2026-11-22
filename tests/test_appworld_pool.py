@@ -1118,3 +1118,50 @@ def test_m3_3_m3_4_m3_7_parallel_isolation_timeout_error_accounting_and_transcri
             ("dev_fam_000_1", "r32_hl2", ["assert api_set.__self__.conn.execute('PRAGMA soft_heap_limit').fetchone()[0] == 0"]),
         ])
         assert r_hl2[0].status == "ok" and r_hl2[0].worker_pid != r_hl1[0].worker_pid
+
+    # S1-R33 M3 regressions:
+    #   a) SQLite count_changes, full_column_names, short_column_names, schema_version distinguish full digests,
+    #      and direct unbound sqlite3.Connection.create_collation(..., 'NOCASE', nums) outside execute() downgrades cleanly!
+    import itertools as _it33
+    with tempfile.TemporaryDirectory(dir="/tmp") as td33:
+        tp33 = pathlib.Path(td33)
+        for p_nm, sql_a, sql_b in (
+            ("cc", "PRAGMA count_changes=OFF", "PRAGMA count_changes=ON"),
+            ("fcn", "PRAGMA full_column_names=OFF", "PRAGMA full_column_names=ON"),
+            ("sv", "PRAGMA schema_version=17", "PRAGMA schema_version=23"),
+        ):
+            wa = LocalSQLiteWorld("dev_fam_000_1", f"r33_{p_nm}_a", tp33 / "f", tp33 / "w")
+            try:
+                wa.conn.execute(sql_a)
+                da, ka = wa.state_digest_with_kind()
+            finally:
+                wa.close()
+            wb = LocalSQLiteWorld("dev_fam_000_1", f"r33_{p_nm}_b", tp33 / "f", tp33 / "w")
+            try:
+                wb.conn.execute(sql_b)
+                db, kb = wb.state_digest_with_kind()
+            finally:
+                wb.close()
+            assert ka == kb == LOCAL_STATE_DIGEST_VERSION and da != db
+        w_oc = LocalSQLiteWorld("dev_fam_000_1", "r33_oc", tp33 / "f", tp33 / "w")
+        try:
+            _sq32.Connection.create_collation(w_oc.conn, "NOCASE", lambda x, y: (int(x) > int(y)) - (int(x) < int(y)))
+            _, k_oc = w_oc.state_digest_with_kind()
+        finally:
+            w_oc.close()
+        assert k_oc == LOCAL_DB_ONLY_DIGEST_VERSION
+    #   b) memoryview backing-buffer offset rebinding & itertools.count iterator advancement detected by deep globals!
+    _ba33 = bytearray(b"aaaa")
+    _ap31._r33_mv = [memoryview(_ba33).toreadonly()[0:1]]
+    _ap31._r33_cnt = [_it33.count(10)]
+    try:
+        bl33 = _ap31._deep_process_globals_digest(include_main=False)
+        assert _ap31._deep_process_globals_digest(include_main=False) == bl33
+        _ap31._r33_mv[0] = memoryview(_ba33).toreadonly()[2:3]
+        assert _ap31._deep_process_globals_digest(include_main=False) != bl33
+        _ap31._r33_mv[0] = memoryview(_ba33).toreadonly()[0:1]
+        assert _ap31._deep_process_globals_digest(include_main=False) == bl33
+        assert next(_ap31._r33_cnt[0]) == 10
+        assert _ap31._deep_process_globals_digest(include_main=False) != bl33
+    finally:
+        del _ap31._r33_mv, _ap31._r33_cnt

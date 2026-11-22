@@ -1005,6 +1005,13 @@ class SealedCohortRecord:
                     f"paid_cells >= {min_total_row_cells}, got paid_tasks={self.paid_tasks}, "
                     f"paid_cells={self.paid_cells}, paid_waves={self.paid_waves}, max_executed_batch={self.max_executed_batch}."
                 )
+            if not self.used_completion and self.paid_cells > 0:
+                if not any(self.max_executed_batch % k == 0 for k in range(2, self.n_candidates + 1)):
+                    raise ValueError(
+                        f"Impossible SealedCohortRecord wave batch size for final_action={self.final_action!r} "
+                        f"(M={self.n_candidates}, b_cells={self.b_cells}, used_completion=False): "
+                        f"max_executed_batch={self.max_executed_batch} is not divisible by any valid survivor count k in 2..{self.n_candidates}."
+                    )
             if not self.used_completion and self.paid_waves >= 2 and fw_rows_full >= 1:
                 min_mid_cells = min((self.b_cells // s) * s for s in range(2, self.n_candidates + 1))
                 min_w_cells = fw_rows_full * self.n_candidates + (self.paid_waves - 2) * min_mid_cells + 2
@@ -1071,6 +1078,13 @@ class SealedCohortRecord:
                     f"CPPS excludes zero-weight rows, so paid_tasks={self.paid_tasks} must be <= {self.p1_wave1_positive_units} "
                     f"and paid_cells={self.paid_cells} <= {self.p1_wave1_positive_units * self.n_candidates}."
                 )
+            if not self.used_completion and self.paid_cells > 0:
+                if not any(self.max_executed_batch % k == 0 for k in range(2, self.n_candidates + 1)):
+                    raise ValueError(
+                        f"Impossible SealedCohortRecord wave batch size for final_action={self.final_action!r} "
+                        f"(M={self.n_candidates}, b_cells={self.b_cells}, used_completion=False): "
+                        f"max_executed_batch={self.max_executed_batch} is not divisible by any valid survivor count k in 2..{self.n_candidates}."
+                    )
             if not self.used_completion and self.paid_waves >= 2 and fw_rows_full >= 1:
                 min_mid_cells = min((self.b_cells // s) * s for s in range(2, self.n_candidates + 1))
                 min_w_cells = fw_rows_full * self.n_candidates + (self.paid_waves - 2) * min_mid_cells + 2
@@ -1932,6 +1946,7 @@ def _run_sealed_cohort_policy_internal(
     pre_cache = backend.observe_cache("pre_p1")
     if type(pre_cache) is not CacheResidencySnapshot or pre_cache.phase != "pre_p1":
         raise ValueError("backend.observe_cache('pre_p1') must return CacheResidencySnapshot(phase='pre_p1').")
+    pre_cache.__post_init__()
 
     post_p1_cache: Optional[CacheResidencySnapshot] = None
     stage0_wall_ms = 0.0
@@ -1955,6 +1970,7 @@ def _run_sealed_cohort_policy_internal(
         rep_ms_f = _validate_finite_nonneg(rep_ms, "p1_reported_ms")
         if type(p1_cache) is not CacheResidencySnapshot or p1_cache.phase != "post_p1":
             raise ValueError("backend.run_p1_proxy must return CacheResidencySnapshot(phase='post_p1').")
+        p1_cache.__post_init__()
         return ch_mat, rep_ms_f, p1_cache, _hash_binary_matrix(ch_mat)
 
     if policy_arm == "prospective":
@@ -2090,6 +2106,7 @@ def _run_sealed_cohort_policy_internal(
         receipt = backend.run_full_forked_cohort(task_snap, tr_snap, b_cells=b_cells)
         if type(receipt) is not FullExecutionReceipt:
             raise ValueError(f"run_full_forked_cohort must return FullExecutionReceipt, got {type(receipt).__name__}.")
+        receipt.__post_init__()
         if not (0 <= receipt.winner < M):
             raise ValueError(f"FullExecutionReceipt.winner={receipt.winner} out of range 0..{M-1}.")
         tot_cells = sum(receipt.wave_sizes)
@@ -2216,6 +2233,7 @@ def _run_sealed_cohort_policy_internal(
         post_exec_cache = backend.observe_cache("post_exec")
         if type(post_exec_cache) is not CacheResidencySnapshot or post_exec_cache.phase != "post_exec":
             raise ValueError("backend.observe_cache('post_exec') must return CacheResidencySnapshot(phase='post_exec').")
+        post_exec_cache.__post_init__()
         winner = ares.winner
         p_cells = ares.paid_cells
         p_tasks = ares.paid_tasks
@@ -2980,6 +2998,7 @@ def run_same_matrix_residency_intervention(
         try:
             if type(treat_snap) is not CacheResidencySnapshot:
                 raise ValueError("apply_residency_treatment must return a CacheResidencySnapshot.")
+            treat_snap.__post_init__()
             rec, b_out = _run_sealed_cohort_policy_internal(
                 cohort_id=f"{clean_cohort_id}_{state_name}",
                 tasks=task_snap,

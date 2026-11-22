@@ -1271,3 +1271,27 @@ def test_s1_r9_runner_entropy_protected_challenge_phase2_auth_hex_and_full_censu
     assert rec_r32.p1_wave1_positive_units == 5 and rec_r32.used_completion is False
     with pytest.raises(ValueError, match="positive-support ceiling"):
         replace(rec_r32, paid_tasks=7, paid_cells=28, paid_waves=7)
+
+    # S1-R33 M7 closure regressions:
+    #   a) Post-construction mutated FullExecutionReceipt (wave_sizes=(0, ...)) rejected at consumer boundary!
+    class _BadWavesBe33(SimulatedServingBackend):
+        def run_full_forked_cohort(self, *args, **kwargs):
+            rc = super().run_full_forked_cohort(*args, **kwargs)
+            object.__setattr__(rc, "wave_sizes", (0,) + rc.wave_sizes)
+            return rc
+
+    with pytest.raises(ValueError, match="wave_sizes must contain positive strict ints"):
+        run_sealed_cohort_policy(
+            "dev_r33_badw", dev_c[:3], 4, [0, 1, 2, 3], "A_same_oracle_deterministic", "fixed_full_no_proxy",
+            _BadWavesBe33([(1, 0, 0, 0)] * 3, [(1, 0, 0, 0)] * 3, cm), harness_roster_sha256=ROSTER_SHA, b_cells=4,
+        )
+    #   b) Non-completion row_poll / lazy_row reject max_executed_batch=5 when M=4, b_cells=5 (admissible: {2,3,4})!
+    for arm33 in ("fixed_row_poll", "fixed_lazy_row"):
+        rec33 = run_sealed_cohort_policy(
+            f"dev_r33_{arm33}", dev_9, 4, [0, 1, 2, 3], "A_same_oracle_deterministic", arm33,
+            SimulatedServingBackend([(1, 0, 0, 0)] * 9, [(1, 0, 0, 0)] * 9, cm),
+            harness_roster_sha256=ROSTER_SHA, b_cells=5, audit_seed_provider=lambda _: 1,
+        )
+        assert rec33.used_completion is False and rec33.max_executed_batch == 4
+        with pytest.raises(ValueError, match="not divisible by any valid survivor count"):
+            replace(rec33, max_executed_batch=5)

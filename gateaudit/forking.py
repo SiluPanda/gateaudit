@@ -1435,16 +1435,22 @@ def verify_fork_equivalence(
         not isinstance(indep.roster_configs, tuple)
         or not isinstance(forked.roster_configs, tuple)
         or len(indep.roster_configs) != len(indep.roster_names)
+        or len(forked.roster_configs) != len(forked.roster_names)
         or indep.roster_configs != forked.roster_configs
         or any(not isinstance(h, HarnessConfig) for h in indep.roster_configs)
+        or any(not isinstance(h, HarnessConfig) for h in forked.roster_configs)
         or tuple(h.name for h in indep.roster_configs) != indep.roster_names
+        or tuple(h.name for h in forked.roster_configs) != forked.roster_names
     ):
         raise ValueError("TaskExecutionSummary.roster_configs missing, malformed, or mismatched across summaries.")
-    computed_roster_sha = _roster_fingerprint(indep.roster_configs)
-    if computed_roster_sha != indep.roster_sha256:
+    for h_cfg in (*indep.roster_configs, *forked.roster_configs):
+        h_cfg.__post_init__()
+    computed_indep_sha = _roster_fingerprint(indep.roster_configs)
+    computed_forked_sha = _roster_fingerprint(forked.roster_configs)
+    if computed_indep_sha != indep.roster_sha256 or computed_forked_sha != forked.roster_sha256:
         raise ValueError(
             f"roster_sha256 ({indep.roster_sha256}) does not match committed roster_configs "
-            f"(computed {computed_roster_sha})."
+            f"(indep={computed_indep_sha}, forked={computed_forked_sha})."
         )
     if expected_roster is not None:
         exp_snap = _snapshot_and_validate_harnesses(expected_roster)

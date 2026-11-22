@@ -1151,3 +1151,29 @@ def test_s1_r9_mixture_binding_cross_arm_intervention_pairing_and_sub_ulp_ni():
             per_arm_point_ratio={"fixed": float(bad_one32)},
             per_arm_simultaneous_ci={"fixed": (float(bad_one32), float(bad_one32))},
         )
+    # 28. S1-R33 M8 closure regression: valid rounded ratio float(p/a)=1.0000000000000002 with float(p)==float(a)==1.0
+    #     MUST be accepted by evaluate_policy_vs_best_fixed (exact & float inputs), while nextafter(..., inf) MUST fail!
+    p_r33 = Fr(1) + Fr(1, 2**53)
+    a_r33 = Fr(1) - Fr(1, 2**54)
+    bf_r33_ex = evaluate_policy_vs_best_fixed(
+        ("c0", "c1"), {"c0": p_r33, "c1": p_r33}, {"arm": {"c0": a_r33, "c1": a_r33}},
+        {"c0": Fr(1, 2), "c1": Fr(1, 2)}, n_bootstrap=100,
+    )
+    assert bf_r33_ex.prospective_mixture_cost == 1.0 and bf_r33_ex.best_fixed_mixture_cost == 1.0
+    assert bf_r33_ex.per_arm_point_ratio["arm"] == 1.0000000000000002
+    bf_r33_fl = evaluate_policy_vs_best_fixed(
+        ("c0", "c1"), {"c0": 1.0, "c1": 1.0000000000000002}, {"arm": {"c0": 1.0, "c1": 0.9999999999999999}},
+        {"c0": Fr(1, 2), "c1": Fr(1, 2)}, n_bootstrap=100,
+    )
+    assert bf_r33_fl.per_arm_point_ratio["arm"] == 1.0000000000000002
+    import math as _m33
+    r_too_far = _m33.nextafter(1.0000000000000002, _m33.inf)
+    with pytest.raises(ValueError, match="disagrees with prospective/arm mixture cost"):
+        dataclasses.replace(
+            bf_sub_ok,
+            prospective_mixture_cost=1.0, best_fixed_mixture_cost=1.0, fixed_arm_mixture_costs={"fixed": 1.0},
+            point_ratio=1.0, point_ratio_exact=Fr(1),
+            ci_low=1.0, ci_high=1.0, ci_low_exact=Fr(1), ci_high_exact=Fr(1),
+            per_arm_point_ratio={"fixed": r_too_far},
+            per_arm_simultaneous_ci={"fixed": (r_too_far, r_too_far)},
+        )

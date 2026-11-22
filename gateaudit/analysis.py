@@ -415,38 +415,60 @@ def _float_matches_exact(fval: Any, exact: Fr) -> bool:
     return math.isclose(fv, exp_f, rel_tol=1e-9, abs_tol=0.0)
 
 
+def _float_preimage_interval(x: float) -> Tuple[Fr, bool, Fr, bool]:
+    """Exact IEEE-754 binary64 round-to-nearest-even pre-image interval of positive finite float `x`."""
+    x_prev = math.nextafter(x, 0.0)
+    lo = (Fr(x_prev) + Fr(x)) / 2
+    lo_closed = (lo > 0) and (float(lo) == x)
+    x_next = math.nextafter(x, math.inf)
+    if math.isfinite(x_next):
+        hi = (Fr(x) + Fr(x_next)) / 2
+        hi_closed = float(hi) == x
+    else:
+        # Largest finite binary64 (`sys.float_info.max`): finite inputs strictly < max + ulp/2 round to max
+        hi = Fr(x) + Fr(math.ulp(x)) / 2
+        hi_closed = False
+    return lo, lo_closed, hi, hi_closed
+
+
 def _positive_float_ratio_matches(num: float, den: float, expected_ratio: Fr) -> bool:
     """
-    Exact IEEE-754 binary64 round-to-nearest-even pre-image ratio check (normal & subnormal, zero padding).
-    Uses `math.nextafter` to form the exact pre-image interval of `num` and `den` under `float(...)`,
-    honoring open vs closed round-to-even midpoints (e.g., `2^-1074 / 2^-1074` enforces strict `1/3 < r < 3`!).
+    Exact IEEE-754 binary64 round-to-nearest-even pre-image ratio check for an EXACT rational
+    `expected_ratio` (normal & subnormal, zero padding): tests `expected_ratio ∈ I(num) / I(den)`.
     """
     if not (math.isfinite(num) and math.isfinite(den) and num > 0.0 and den > 0.0):
         return False
     if expected_ratio <= 0:
         return False
-
-    def _float_preimage(x: float) -> Tuple[Fr, bool, Fr, bool]:
-        x_prev = math.nextafter(x, 0.0)
-        lo = (Fr(x_prev) + Fr(x)) / 2
-        lo_closed = (lo > 0) and (float(lo) == x)
-        x_next = math.nextafter(x, math.inf)
-        if math.isfinite(x_next):
-            hi = (Fr(x) + Fr(x_next)) / 2
-            hi_closed = float(hi) == x
-        else:
-            # Largest finite binary64 (`sys.float_info.max`): finite inputs strictly < max + ulp/2 round to max
-            hi = Fr(x) + Fr(math.ulp(x)) / 2
-            hi_closed = False
-        return lo, lo_closed, hi, hi_closed
-
-    num_lo, num_lo_cl, num_hi, num_hi_cl = _float_preimage(num)
-    den_lo, den_lo_cl, den_hi, den_hi_cl = _float_preimage(den)
+    num_lo, num_lo_cl, num_hi, num_hi_cl = _float_preimage_interval(num)
+    den_lo, den_lo_cl, den_hi, den_hi_cl = _float_preimage_interval(den)
     ratio_lo = num_lo / den_hi
     ratio_hi = num_hi / den_lo
     lo_ok = (expected_ratio >= ratio_lo) if (num_lo_cl and den_hi_cl) else (expected_ratio > ratio_lo)
     hi_ok = (expected_ratio <= ratio_hi) if (num_hi_cl and den_lo_cl) else (expected_ratio < ratio_hi)
     return lo_ok and hi_ok
+
+
+def _positive_float_rounded_ratio_matches(num: float, den: float, ratio_f: float) -> bool:
+    """
+    Exact IEEE-754 binary64 pre-image intersection check for a DISPLAYED binary64-rounded ratio `ratio_f`:
+    necessary and sufficient condition that `∃ p ∈ I(num), a ∈ I(den)` with `float(p / a) == ratio_f`,
+    namely `I(ratio_f) ∩ (I(num) / I(den)) != ∅` (zero arbitrary padding!).
+    """
+    if not (math.isfinite(num) and math.isfinite(den) and math.isfinite(ratio_f)):
+        return False
+    if num <= 0.0 or den <= 0.0 or ratio_f <= 0.0:
+        return False
+    num_lo, num_lo_cl, num_hi, num_hi_cl = _float_preimage_interval(num)
+    den_lo, den_lo_cl, den_hi, den_hi_cl = _float_preimage_interval(den)
+    ratio_lo = num_lo / den_hi
+    ratio_lo_cl = num_lo_cl and den_hi_cl
+    ratio_hi = num_hi / den_lo
+    ratio_hi_cl = num_hi_cl and den_lo_cl
+    r_lo, r_lo_cl, r_hi, r_hi_cl = _float_preimage_interval(ratio_f)
+    left_ok = (ratio_lo < r_hi) or (ratio_lo == r_hi and ratio_lo_cl and r_hi_cl)
+    right_ok = (r_lo < ratio_hi) or (r_lo == ratio_hi and r_lo_cl and ratio_hi_cl)
+    return left_ok and right_ok
 
 
 @dataclass(frozen=True)
@@ -669,7 +691,18 @@ class BestFixedComparisonResult:
                 )
         for arm, ac_f in arm_costs_f.items():
             if prosp_f > 0.0 and ac_f > 0.0:
-                if not _positive_float_ratio_matches(prosp_f, ac_f, Fr(arm_ratios_f[arm])):
+                if (
+                    self.per_arm_point_ratio_exact is not None
+                    and isinstance(self.per_arm_point_ratio_exact, dict)
+                    and arm in self.per_arm_point_ratio_exact
+                    and isinstance(self.per_arm_point_ratio_exact[arm], Fr)
+                ):
+                    if not _positive_float_ratio_matches(prosp_f, ac_f, self.per_arm_point_ratio_exact[arm]):
+                        raise ValueError(
+                            f"Contradictory BestFixedComparisonResult: per_arm_point_ratio_exact[{arm!r}]="
+                            f"{self.per_arm_point_ratio_exact[arm]} disagrees with prospective/arm mixture cost ({prosp_f}/{ac_f})."
+                        )
+                if not _positive_float_rounded_ratio_matches(prosp_f, ac_f, arm_ratios_f[arm]):
                     raise ValueError(
                         f"Contradictory BestFixedComparisonResult: per_arm_point_ratio[{arm!r}]={arm_ratios_f[arm]} "
                         f"disagrees with prospective/arm mixture cost ({prosp_f}/{ac_f})."

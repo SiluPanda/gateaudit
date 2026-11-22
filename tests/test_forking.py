@@ -1543,3 +1543,10 @@ def test_s1_r9_roster_hash_step_status_replay_completion_tokens_and_late_branch_
         frk_sq = run_forked_full_task(p_r32f, task, ro_ab32, tok, MockDeterministicLLM(lambda *a: ("h", sql_map_act)), experiment_prefix="r32_sqf")
         rep_sq = verify_fork_equivalence(ind_sq, frk_sq, expected_roster=ro_ab32)
         assert rep_sq.verdict == "inconclusive" and rep_sq.full_state_equivalent is False
+
+        # S1-R33 M5 closure regression: forked.roster_configs with int temperature=0 (== 0.0 yet distinct SHA)
+        # MUST be rejected by verify_fork_equivalence!
+        ro_int33 = (dataclasses.replace(ro_r32[0], temperature=0), ro_r32[1])
+        assert ro_int33 == ro_r32 and compute_harness_roster_sha256(ro_int33) != frk32.roster_sha256
+        with pytest.raises(ValueError, match="roster_sha256"):
+            verify_fork_equivalence(ind32, dataclasses.replace(frk32, roster_configs=ro_int33), expected_roster=ro_r32)
