@@ -46,9 +46,14 @@ PINNED_SUMMARIZER_PROMPT = (
 
 
 def _validate_token_ids(raw_ids: Sequence[Any], context: str = "token_ids") -> Tuple[int, ...]:
-    """Validate strict nonnegative integer token IDs (rejects bool, float, str, negative ints)."""
+    """
+    Validate strict nonnegative integer token IDs (rejects bool, float, str, negative ints).
+    When given an exact `list`, atomically freezes via C-level `tuple(raw_ids)` FIRST so a
+    concurrent slice replacement (`raw[:] = ...`) can never yield a torn hybrid tuple!
+    """
+    seq = tuple(raw_ids) if type(raw_ids) is list else raw_ids
     out: List[int] = []
-    for idx, x in enumerate(raw_ids):
+    for idx, x in enumerate(seq):
         if type(x) is not int or x < 0:
             raise ValueError(f"{context}[{idx}] must be nonnegative strict int, got {x!r} ({type(x).__name__}).")
         out.append(x)

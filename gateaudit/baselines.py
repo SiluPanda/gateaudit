@@ -2163,7 +2163,36 @@ def _seed_task_occupancy_feasible(
         return True
     cols = _build_seed_rem_by_col(N, M, seed)
     if paid_cells < M:
-        last_vals = [col[N - 1] for col in cols]
+        if method == "UCB-E" and scores_f is not None:
+            forced_arms = [c for c in range(M) if scores_f[c] > 0.0]
+            if len(forced_arms) > paid_cells:
+                return False
+            forced_tasks = {cols[c][N - 1] for c in forced_arms}
+            rem_pick = paid_cells - len(forced_arms)
+            if rem_pick == 0:
+                return paid_tasks == len(forced_tasks)
+            unforced_vals = [cols[c][N - 1] for c in range(M) if c not in forced_arms]
+            n_in = sum(1 for v in unforced_vals if v in forced_tasks)
+            fresh = [v for v in unforced_vals if v not in forced_tasks]
+            max_u = len(forced_tasks) + min(rem_pick, len(set(fresh)))
+            need_fresh = max(0, rem_pick - n_in)
+            min_new = 0
+            if need_fresh > 0:
+                freqs = sorted(collections.Counter(fresh).values(), reverse=True)
+                rem_k = need_fresh
+                for f_cnt in freqs:
+                    if rem_k <= 0:
+                        break
+                    rem_k -= f_cnt
+                    min_new += 1
+            return len(forced_tasks) + min_new <= paid_tasks <= max_u
+        if method in ("PULSE-ext", "Native PULSE") and scores_f is not None:
+            eligible_arms = [c for c in range(M) if scores_f[c] in (0.0, 1.0)]
+            if len(eligible_arms) < paid_cells:
+                return False
+            last_vals = [cols[c][N - 1] for c in eligible_arms]
+        else:
+            last_vals = [col[N - 1] for col in cols]
         max_u = min(paid_cells, len(set(last_vals)))
         freqs = sorted(collections.Counter(last_vals).values(), reverse=True)
         rem_k = paid_cells
@@ -2427,6 +2456,12 @@ class FixedBudgetResult:
                     raise ValueError(
                         f"Contradictory PULSE-ext FixedBudgetResult: paid_cells={self.paid_cells} < M={m_cur} "
                         f"requires scores in [0, 1] with >= {self.paid_cells} binary first-round scores, got {scores_f!r}."
+                    )
+                if eff_n_tasks is not None and any(not _is_exact_binary_mean(s, eff_n_tasks) for s in scores_f):
+                    raise ValueError(
+                        f"Contradictory PULSE-ext FixedBudgetResult: paid_cells={self.paid_cells} < M={m_cur} "
+                        f"implies every unpulled arm score is the exact mean k/{eff_n_tasks} of its binary proxy column "
+                        f"and every pulled arm score is in {{0, 1}}, got {scores_f!r}."
                     )
             if self.paid_tasks == 1:
                 if any(not (0.0 <= s <= 1.0) for s in scores_f):
@@ -4112,15 +4147,22 @@ def evaluate_fixed_budget_curve(
                                     y1_p = r_a.estimated_scores[c0_p]
                                     s2_p = r_b.estimated_scores[c0_p]
                                     if expected_N is not None:
-                                        exp_s2 = (
-                                            (((expected_N - 1) / expected_N) / 2.0)
-                                            if y1_p == 0.0
-                                            else ((1.0 + (1.0 / expected_N)) / 2.0)
-                                        )
-                                        if abs(s2_p - exp_s2) > 1e-12:
+                                        if expected_N == 2:
+                                            # Second pull saturates arm c0_p (`m_c == N == 2`), switching to exact mean (y1+y2)/2 = 0.5!
+                                            exp_s2 = 0.5
+                                        else:
+                                            y2_p = 1 if y1_p == 0.0 else 0
+                                            try:
+                                                z1_p = (0 + expected_N * float(int(y1_p))) / expected_N
+                                                z2_p = (int(y1_p) + (expected_N - 1) * float(y2_p)) / expected_N
+                                                mu_p = (z1_p + z2_p) / 2
+                                                exp_s2 = (0 + expected_N * mu_p) / expected_N
+                                            except OverflowError:
+                                                exp_s2 = 0.5
+                                        if s2_p != exp_s2:
                                             raise ValueError(
                                                 f"Inconsistent same-seed PULSE-ext draw-2 score on seed={seed_val}: "
-                                                f"arm {c0_p} moved {y1_p} -> {s2_p} (expected {exp_s2} for N={expected_N})."
+                                                f"arm {c0_p} moved {y1_p!r} -> {s2_p!r} (expected exact {exp_s2!r} for N={expected_N})."
                                             )
                                     else:
                                         ok_s2 = (0.0 < s2_p <= 0.5) if y1_p == 0.0 else (0.5 <= s2_p < 1.0)

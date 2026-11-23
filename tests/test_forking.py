@@ -2016,3 +2016,9 @@ def test_s1_r9_roster_hash_step_status_replay_completion_tokens_and_late_branch_
         for _sf49 in ("shared_llm_generations", "shared_tool_turns"):
             _f49_ri = dataclasses.replace(frk38, **{_sf49: _RaisingInt49(0)})
             assert verify_fork_equivalence(ind38, _f49_ri, expected_roster=ro_2step38).verdict == "inconclusive"
+
+        # S1-R50 M5 closure regression: top-level `TaskExecutionSummary` with unreadable `dict`-subclass
+        # `__dict__` MUST return verdict='inconclusive' with 0 exceptions (never crash report builder)!
+        _f50_bd_sum = _cp49f.copy(frk38)
+        object.__setattr__(_f50_bd_sum, "__dict__", _BadDict49(_f50_bd_sum.__dict__))
+        assert verify_fork_equivalence(ind38, _f50_bd_sum, expected_roster=ro_2step38).verdict == "inconclusive"

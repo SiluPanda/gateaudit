@@ -2214,3 +2214,58 @@ def test_m3_3_m3_4_m3_7_parallel_isolation_timeout_error_accounting_and_transcri
             _sub_c49.close()
             _w49.conn = _orig_c49
             _w49.close()
+
+        # S1-R50 M3 closure regressions:
+        #   a) SQLite base `create_function('like', ...)` and `create_collation('NOCASE', ...)` downgrade
+        #      to LOCAL_DB_ONLY_DIGEST_VERSION with ZERO callback dispatches during digest;
+        #   b) `_capture_process_globals_baseline` + `_process_globals_drifted` trigger ZERO `__getattribute__`
+        #      dispatches on a custom module-global instance;
+        #   c) Function-globals `str`-subclass key downgrades to DB-only with ZERO `__eq__` dispatches!
+        import types as _types50, gateaudit.appworld_pool as _ap50
+        _w50_clean = LocalSQLiteWorld("dev_fam_000_1", "r50_clean", pathlib.Path(_td48) / "fix50", pathlib.Path(_td48) / "wrk50")
+        try:
+            _d50_clean, _k50_clean = _w50_clean.state_digest_with_kind()
+            assert _k50_clean == LOCAL_STATE_DIGEST_VERSION
+        finally:
+            _w50_clean.close()
+        for _tag50, _reg50 in (
+            ("udf_like", lambda c, cb: _sq49.Connection.create_function(c, "like", 2, lambda *a: (cb("udf"), 1)[1])),
+            ("coll_nocase", lambda c, cb: _sq49.Connection.create_collation(c, "NOCASE", lambda *a: (cb("coll"), 0)[1])),
+        ):
+            _cb50 = []
+            _w50 = LocalSQLiteWorld("dev_fam_000_1", f"r50_{_tag50}", pathlib.Path(_td48) / "fix50", pathlib.Path(_td48) / "wrk50")
+            try:
+                _reg50(_w50.conn, _cb50.append)
+                _cb50.clear()
+                _d50, _k50 = _w50.state_digest_with_kind()
+                assert _k50 == LOCAL_DB_ONLY_DIGEST_VERSION and _cb50 == [] and _d50 != _d50_clean
+            finally:
+                _w50.close()
+        _attr50 = []
+        class _Benign50:
+            def __getattribute__(self, name):
+                _attr50.append(name)
+                return object.__getattribute__(self, name)
+        _mod50 = _types50.ModuleType("gateaudit_r50_zero_dispatch_probe")
+        _mod50.item = _Benign50()
+        _sys45.modules[_mod50.__name__] = _mod50
+        try:
+            _base50 = _ap50._capture_process_globals_baseline(include_main=False)
+            assert _ap50._process_globals_drifted(_base50) is False and _attr50 == []
+        finally:
+            _sys45.modules.pop(_mod50.__name__, None)
+        _eq50 = []
+        class _EqKey50(str):
+            def __eq__(self, other):
+                _eq50.append(other)
+                return str.__eq__(self, other)
+            __hash__ = str.__hash__
+        _w50_fn = LocalSQLiteWorld("dev_fam_000_1", "r50_fn", pathlib.Path(_td48) / "fix50", pathlib.Path(_td48) / "wrk50")
+        try:
+            _g50 = {_EqKey50("marker"): 1}
+            _w50_fn.namespace["fn"] = _types50.FunctionType((lambda: 1).__code__, _g50, "fn")
+            _eq50.clear()
+            _, _k50_fn = _w50_fn.state_digest_with_kind()
+            assert _k50_fn == LOCAL_DB_ONLY_DIGEST_VERSION and _eq50 == []
+        finally:
+            _w50_fn.close()

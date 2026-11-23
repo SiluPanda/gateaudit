@@ -139,24 +139,26 @@ def _snapshot_monitored_modules_and_classes(
     ] = []
 
     def _record_fn(obj: Any) -> None:
-        if isinstance(obj, (staticmethod, classmethod)):
+        t_obj = type(obj)
+        if issubclass(t_obj, (staticmethod, classmethod)):
             obj = obj.__func__
-        elif isinstance(obj, property):
+            t_obj = type(obj)
+        elif issubclass(t_obj, property):
             for sub in (obj.fget, obj.fset, obj.fdel):
-                if isinstance(sub, types.FunctionType):
+                if type(sub) is types.FunctionType:
                     _record_fn(sub)
             return
-        if isinstance(obj, types.FunctionType):
+        if t_obj is types.FunctionType:
             fid = id(obj)
             if fid not in seen_fn_ids:
                 seen_fn_ids.add(fid)
                 fn_snaps.append((
                     obj,
-                    tuple(obj.__dict__.items()),
+                    tuple(dict.items(obj.__dict__)) if type(obj.__dict__) is dict else (),
                     obj.__doc__,
                     obj.__defaults__,
-                    tuple(obj.__kwdefaults__.items()) if isinstance(obj.__kwdefaults__, dict) else obj.__kwdefaults__,
-                    tuple(obj.__annotations__.items()) if isinstance(obj.__annotations__, dict) else (),
+                    tuple(dict.items(obj.__kwdefaults__)) if type(obj.__kwdefaults__) is dict else obj.__kwdefaults__,
+                    tuple(dict.items(obj.__annotations__)) if type(obj.__annotations__) is dict else (),
                     obj.__code__,
                     obj.__name__,
                     obj.__qualname__,
@@ -165,7 +167,7 @@ def _snapshot_monitored_modules_and_classes(
                 ))
 
     for mname, mod in list(sys.modules.items()):
-        if not isinstance(mod, types.ModuleType) or not _should_monitor_module(mname, include_main=include_main):
+        if not issubclass(type(mod), types.ModuleType) or not _should_monitor_module(mname, include_main=include_main):
             continue
         md = mod.__dict__
         if mname == "builtins":
@@ -176,7 +178,7 @@ def _snapshot_monitored_modules_and_classes(
             items = tuple(md.items())
         mod_snaps.append((mname, mod, items))
         for _k, v in items:
-            if isinstance(v, type):
+            if issubclass(type(v), type):
                 cid = id(v)
                 if cid not in seen_cls_ids:
                     seen_cls_ids.add(cid)
@@ -187,7 +189,7 @@ def _snapshot_monitored_modules_and_classes(
             else:
                 _record_fn(v)
     lsw = globals().get("LocalSQLiteWorld")
-    if isinstance(lsw, type):
+    if issubclass(type(lsw), type):
         for cls_mro in lsw.__mro__:
             cid = id(cls_mro)
             if cid not in seen_cls_ids:
@@ -413,7 +415,7 @@ def _read_native_sqlite_errcode(conn: Any) -> Optional[Tuple[int, int]]:
     Non-mutating, zero-SQL read of native SQLite `(errcode, extended_errcode)` on a live CPython
     `sqlite3.Connection`. Returns None if closed or unsupported on this runtime.
     """
-    if _NATIVE_SQLITE_ERRCODE_FNS is None or not isinstance(conn, sqlite3.Connection):
+    if _NATIVE_SQLITE_ERRCODE_FNS is None or not issubclass(type(conn), sqlite3.Connection):
         return None
     try:
         db_ptr = _SQLiteConnPrefix.from_address(id(conn)).db
@@ -421,6 +423,128 @@ def _read_native_sqlite_errcode(conn: Any) -> Optional[Tuple[int, int]]:
             return None
         err_fn, xerr_fn = _NATIVE_SQLITE_ERRCODE_FNS
         return (int(err_fn(db_ptr)), int(xerr_fn(db_ptr)))
+    except Exception:
+        return None
+
+
+class _SQLiteHashElem(ctypes.Structure):
+    pass
+
+
+_SQLiteHashElem._fields_ = [
+    ("next", ctypes.POINTER(_SQLiteHashElem)),
+    ("prev", ctypes.POINTER(_SQLiteHashElem)),
+    ("data", ctypes.c_void_p),
+    ("pKey", ctypes.c_char_p),
+]
+
+
+class _SQLiteCollSeq(ctypes.Structure):
+    _fields_ = [
+        ("zName", ctypes.c_char_p),
+        ("enc", ctypes.c_uint8),
+        ("pUser", ctypes.c_void_p),
+        ("xCmp", ctypes.c_void_p),
+        ("xDel", ctypes.c_void_p),
+    ]
+
+
+def _read_sqlite_collseq_sig(db_ptr: int, off: int) -> Optional[Tuple[Tuple[bytes, Tuple[Tuple[int, int, int, int], ...]], ...]]:
+    cnt = ctypes.c_uint32.from_address(db_ptr + off + 4).value
+    if cnt > 256:
+        return None
+    cur = ctypes.c_void_p.from_address(db_ptr + off + 8).value
+    entries: List[Tuple[bytes, Tuple[Tuple[int, int, int, int], ...]]] = []
+    steps = 0
+    while cur and steps < 256:
+        elem = _SQLiteHashElem.from_address(cur)
+        if not elem.pKey or not elem.data:
+            return None
+        arr = (_SQLiteCollSeq * 3).from_address(elem.data)
+        seq_sig = tuple((int(arr[i].enc), int(arr[i].pUser or 0), int(arr[i].xCmp or 0), int(arr[i].xDel or 0)) for i in range(3))
+        entries.append((elem.pKey.upper(), seq_sig))
+        cur = ctypes.addressof(elem.next.contents) if elem.next else 0
+        steps += 1
+    if len(entries) != cnt:
+        return None
+    entries.sort(key=lambda item: item[0])
+    return tuple(entries)
+
+
+def _init_native_sqlite_collseq_probe() -> Optional[Tuple[int, Tuple[Tuple[bytes, Tuple[Tuple[int, int, int, int], ...]], ...]]]:
+    """
+    Self-verify read-only CPython SQLite `db->aCollSeq` inspection ONCE at import time on two
+    scratch `:memory:` connections (clean vs overridden NOCASE). Verifies zero callback dispatch
+    and exact clean `(BINARY, NOCASE, RTRIM)` baseline; returns None safely if ABI differs.
+    """
+    if _NATIVE_SQLITE_ERRCODE_FNS is None:
+        return None
+    c0: Optional[sqlite3.Connection] = None
+    c1: Optional[sqlite3.Connection] = None
+    try:
+        c0 = sqlite3.connect(":memory:")
+        c1 = sqlite3.connect(":memory:")
+        probe_hits: List[int] = []
+
+        def _probe_coll(a: str, b: str) -> int:
+            probe_hits.append(1)
+            return 0
+
+        sqlite3.Connection.create_collation(c1, "NOCASE", _probe_coll)
+        p0 = _SQLiteConnPrefix.from_address(id(c0)).db
+        p1 = _SQLiteConnPrefix.from_address(id(c1)).db
+        if not p0 or not p1:
+            return None
+        for off in range(0, 1024, 8):
+            htsize = ctypes.c_uint32.from_address(p0 + off).value
+            cnt = ctypes.c_uint32.from_address(p0 + off + 4).value
+            first_ptr = ctypes.c_void_p.from_address(p0 + off + 8).value
+            if cnt != 3 or htsize > 64 or not first_ptr or first_ptr <= 0x10000:
+                continue
+            try:
+                sig0 = _read_sqlite_collseq_sig(p0, off)
+                if sig0 is None or {k for k, _ in sig0} != {b"BINARY", b"NOCASE", b"RTRIM"}:
+                    continue
+                if any(p_u != 0 or x_d != 0 for _, arr_s in sig0 for _, p_u, _, x_d in arr_s):
+                    continue
+                sig1 = _read_sqlite_collseq_sig(p1, off)
+                if sig1 is None or sig1 == sig0 or probe_hits:
+                    continue
+                return (off, sig0)
+            except Exception:
+                continue
+        return None
+    except Exception:
+        return None
+    finally:
+        for cc in (c1, c0):
+            if cc is not None:
+                try:
+                    cc.close()
+                except Exception:
+                    pass
+
+
+_NATIVE_SQLITE_COLLSEQ_PROBE = _init_native_sqlite_collseq_probe()
+
+
+def _has_custom_sqlite_collation_zero_dispatch(conn: Any) -> Optional[bool]:
+    """
+    Zero-SQL, zero-callback read-only check for ANY overridden builtin or custom SQLite collation
+    on a live CPython `sqlite3.Connection`. Returns True if custom/overridden, False if intact,
+    or None if unsupported on this runtime.
+    """
+    if _NATIVE_SQLITE_COLLSEQ_PROBE is None or not issubclass(type(conn), sqlite3.Connection):
+        return None
+    try:
+        db_ptr = _SQLiteConnPrefix.from_address(id(conn)).db
+        if not db_ptr:
+            return None
+        off, clean_sig = _NATIVE_SQLITE_COLLSEQ_PROBE
+        cur_sig = _read_sqlite_collseq_sig(db_ptr, off)
+        if cur_sig is None:
+            return True
+        return cur_sig != clean_sig
     except Exception:
         return None
 
@@ -484,7 +608,7 @@ def _deep_process_globals_digest(
     lsw_cls = globals().get("LocalSQLiteWorld")
     all_module_dict_ids: Dict[int, str] = {}
     for _mn, _mv in list(sys.modules.items()):
-        if isinstance(_mv, types.ModuleType):
+        if issubclass(type(_mv), types.ModuleType):
             all_module_dict_ids[id(_mv.__dict__)] = _mn
     mnames = sorted(sys.modules.keys())
     nodes_visited = 0
@@ -495,7 +619,7 @@ def _deep_process_globals_digest(
         obj_d: Any = None
         for cls_d in t_in.__mro__:
             d_desc = cls_d.__dict__.get("__dict__")
-            if isinstance(d_desc, types.GetSetDescriptorType):
+            if type(d_desc) is types.GetSetDescriptorType:
                 try:
                     obj_d = d_desc.__get__(obj_in, cls_d)
                 except Exception:
@@ -506,14 +630,14 @@ def _deep_process_globals_digest(
                 obj_d = object.__getattribute__(obj_in, "__dict__")
             except AttributeError:
                 obj_d = None
-        if isinstance(obj_d, dict):
+        if issubclass(type(obj_d), dict):
             instance_dict_ids.add(id(obj_d))
             stack_in.append(obj_d)
         for cls_m in t_in.__mro__:
             sl = cls_m.__dict__.get("__slots__")
             if not sl:
                 continue
-            sl_names = (sl,) if isinstance(sl, str) else sl
+            sl_names = (sl,) if type(sl) is str else sl
             for raw_sname in sl_names:
                 if raw_sname in ("__dict__", "__weakref__"):
                     continue
@@ -524,7 +648,7 @@ def _deep_process_globals_digest(
                     if cname:
                         sname = f"_{cname}{sname}"
                 slot_desc = cls_m.__dict__.get(sname)
-                if not isinstance(slot_desc, types.MemberDescriptorType):
+                if type(slot_desc) is not types.MemberDescriptorType:
                     continue
                 try:
                     sval = slot_desc.__get__(obj_in, cls_m)
@@ -540,7 +664,7 @@ def _deep_process_globals_digest(
     root_entries: List[Tuple[str, Any, Optional[types.ModuleType]]] = []
     for mname in mnames:
         mod = sys.modules.get(mname)
-        if not isinstance(mod, types.ModuleType) or not _should_monitor_module(mname, include_main=include_main):
+        if not issubclass(type(mod), types.ModuleType) or not _should_monitor_module(mname, include_main=include_main):
             continue
         root_entries.append((mname, mod, mod))
     cv_roots = tuple(
@@ -558,9 +682,14 @@ def _deep_process_globals_digest(
         stack: List[Any] = [root_obj]
         while stack:
             obj = stack.pop()
-            if isinstance(obj, types.ModuleType) and obj is not mod:
+            if issubclass(type(obj), types.ModuleType) and obj is not mod:
                 h.update(b"m")
-                h.update(str(getattr(obj, "__name__", "")).encode("utf-8", "surrogatepass"))
+                _mod_nm_obj = (
+                    object.__getattribute__(obj, "__name__")
+                    if type(obj) is types.ModuleType
+                    else type(obj).__qualname__
+                )
+                h.update(str(_mod_nm_obj).encode("utf-8", "surrogatepass"))
                 continue
             oid = id(obj)
             if oid in ignore_obj_ids:
@@ -589,7 +718,7 @@ def _deep_process_globals_digest(
             keepalive.append(obj)
             h.update(b"T")
             h.update(t.__qualname__.encode("utf-8", "surrogatepass"))
-            if isinstance(obj, int):
+            if issubclass(t, int):
                 iv = obj if t is int else int.__int__(obj)
                 blen = max(1, (iv.bit_length() + 8) // 8)
                 h.update(b"I")
@@ -597,27 +726,27 @@ def _deep_process_globals_digest(
                 h.update(iv.to_bytes(blen, "little", signed=True))
                 if t is not int:
                     _push_instance_state(obj, t, stack)
-            elif isinstance(obj, float):
+            elif issubclass(t, float):
                 h.update(b"F")
                 fv = obj if t is float else float.__float__(obj)
                 h.update(struct.pack(">d", fv))
                 if t is not float:
                     _push_instance_state(obj, t, stack)
-            elif isinstance(obj, str):
+            elif issubclass(t, str):
                 eb = str.encode(obj, "utf-8", "surrogatepass")
                 h.update(b"S")
                 h.update(len(eb).to_bytes(4, "little"))
                 h.update(eb)
                 if t is not str:
                     _push_instance_state(obj, t, stack)
-            elif isinstance(obj, bytes):
+            elif issubclass(t, bytes):
                 b_raw = obj if t is bytes else bytes.__getitem__(obj, slice(None))
                 h.update(b"Y")
                 h.update(len(b_raw).to_bytes(4, "little"))
                 h.update(b_raw)
                 if t is not bytes:
                     _push_instance_state(obj, t, stack)
-            elif isinstance(obj, bytearray):
+            elif issubclass(t, bytearray):
                 b_obj = bytes(bytearray.copy(obj))
                 h.update(b"A")
                 h.update(len(b_obj).to_bytes(4, "little"))
@@ -625,7 +754,7 @@ def _deep_process_globals_digest(
                 h.update(b_obj)
                 if t is not bytearray:
                     _push_instance_state(obj, t, stack)
-            elif isinstance(obj, memoryview):
+            elif t is memoryview:
                 h.update(b"V")
                 try:
                     mv_b = obj.tobytes()
@@ -650,12 +779,12 @@ def _deep_process_globals_digest(
                         mv_backing = None
                     if mv_backing is not None:
                         stack.append(mv_backing)
-            elif isinstance(obj, slice):
+            elif t is slice:
                 h.update(b"SL")
                 stack.append(obj.start)
                 stack.append(obj.stop)
                 stack.append(obj.step)
-            elif isinstance(obj, array.array):
+            elif issubclass(t, array.array):
                 b_arr = array.array.tobytes(obj)
                 h.update(b"a")
                 h.update(str.encode(array.array.typecode.__get__(obj), "ascii"))
@@ -664,9 +793,9 @@ def _deep_process_globals_digest(
                 h.update(array.array.__sizeof__(obj).to_bytes(8, "little"))
                 if t is not array.array:
                     _push_instance_state(obj, t, stack)
-            elif lsw_cls is not None and isinstance(obj, lsw_cls):
+            elif lsw_cls is not None and issubclass(t, lsw_cls):
                 h.update(b"W")
-            elif isinstance(obj, sqlite3.Connection):
+            elif issubclass(t, sqlite3.Connection):
                 h.update(b"SQLC")
                 _c_saved_rf = None
                 _c_saved_tf = str
@@ -710,10 +839,11 @@ def _deep_process_globals_digest(
                     _c_exp_refs = _CLEAN_SQLITE_CONN_REFERENT_COUNT + (1 if isinstance(_c_dict, dict) else 0)
                     _c_limits_restricted = _sqlite_limits_restrict_observer(obj)
                     _c_has_hooks = (
-                        (isinstance(_c_dict, dict) and bool(_c_dict.get("_custom_hooks_registered", False)))
-                        or (isinstance(_c_dict, dict) and bool(_c_dict.get("_ga_hooks_touched", False)))
-                        or (isinstance(_c_dict, dict) and _c_dict.get("_last_sql_error") is not None)
+                        (type(_c_dict) is dict and bool(dict.get(_c_dict, "_custom_hooks_registered", False)))
+                        or (type(_c_dict) is dict and bool(dict.get(_c_dict, "_ga_hooks_touched", False)))
+                        or (type(_c_dict) is dict and dict.get(_c_dict, "_last_sql_error") is not None)
                         or (_c_native_err is not None and _c_native_err != (0, 0))
+                        or (_has_custom_sqlite_collation_zero_dispatch(obj) is True)
                         or _c_limits_restricted
                         or _c_saved_rf is not None
                         or _c_saved_tf is not str
@@ -833,7 +963,7 @@ def _deep_process_globals_digest(
                             except Exception:
                                 pass
                 _push_instance_state(obj, t, stack)
-            elif isinstance(obj, sqlite3.Cursor):
+            elif issubclass(t, sqlite3.Cursor):
                 # A live C sqlite3.Cursor holds opaque sqlite3_stmt row-pointer state that cannot
                 # be observed without side effects; record as uninspectable (fail-closed)!
                 h.update(b"Q")
@@ -851,7 +981,7 @@ def _deep_process_globals_digest(
                     pass
                 if t is not sqlite3.Cursor:
                     _push_instance_state(obj, t, stack)
-            elif isinstance(obj, types.ModuleType):
+            elif issubclass(t, types.ModuleType):
                 if obj is not mod:
                     h.update(b"m")
                     try:
@@ -876,7 +1006,7 @@ def _deep_process_globals_digest(
                         continue
                     stack.append(v)
                     stack.append(k)
-            elif isinstance(obj, type):
+            elif issubclass(t, type):
                 h.update(b"C")
                 h.update(id(t).to_bytes(8, "little", signed=False))
                 if t is not type:
@@ -899,7 +1029,7 @@ def _deep_process_globals_digest(
                         continue
                     stack.append(v)
                     stack.append(k)
-            elif isinstance(obj, dict):
+            elif issubclass(t, dict):
                 h.update(b"d")
                 h.update(dict.__len__(obj).to_bytes(4, "little"))
                 # Hash capacity __sizeof__() for regular dicts (catches dict_capacity shrink/grow),
@@ -907,7 +1037,7 @@ def _deep_process_globals_digest(
                 # header can shift by 8 bytes on unrelated read-only instantiations of the same class!
                 if oid not in instance_dict_ids:
                     h.update(dict.__sizeof__(obj).to_bytes(8, "little"))
-                if isinstance(obj, collections.defaultdict):
+                if issubclass(t, collections.defaultdict):
                     h.update(b"DF")
                     stack.append(collections.defaultdict.default_factory.__get__(obj))
                 for k, v in dict.items(obj):
@@ -915,19 +1045,19 @@ def _deep_process_globals_digest(
                     stack.append(k)
                 if t is not dict:
                     _push_instance_state(obj, t, stack)
-            elif isinstance(obj, types.MappingProxyType):
+            elif t is types.MappingProxyType:
                 h.update(b"MP")
                 h.update(len(obj).to_bytes(4, "little"))
                 for k, v in obj.items():
                     stack.append(v)
                     stack.append(k)
-            elif isinstance(obj, (list, tuple, collections.deque)):
+            elif issubclass(t, (list, tuple, collections.deque)):
                 h.update(b"l")
-                if isinstance(obj, list):
+                if issubclass(t, list):
                     h.update(list.__len__(obj).to_bytes(4, "little"))
                     h.update(list.__sizeof__(obj).to_bytes(8, "little"))
                     it_seq = list.__iter__(obj)
-                elif isinstance(obj, tuple):
+                elif issubclass(t, tuple):
                     h.update(tuple.__len__(obj).to_bytes(4, "little"))
                     it_seq = tuple.__iter__(obj)
                 else:
@@ -943,8 +1073,8 @@ def _deep_process_globals_digest(
                     stack.append(item)
                 if t not in (list, tuple, collections.deque):
                     _push_instance_state(obj, t, stack)
-            elif isinstance(obj, (set, frozenset)):
-                if isinstance(obj, set):
+            elif issubclass(t, (set, frozenset)):
+                if issubclass(t, set):
                     if out_set_ids is not None:
                         out_set_ids.add(oid)
                     h.update(b"s")
@@ -960,7 +1090,7 @@ def _deep_process_globals_digest(
                     stack.append(item)
                 if t not in (set, frozenset):
                     _push_instance_state(obj, t, stack)
-            elif isinstance(obj, types.FunctionType):
+            elif t is types.FunctionType:
                 h.update(b"f")
                 h.update(id(obj.__code__).to_bytes(8, "little", signed=False))
                 g_dict = obj.__globals__
@@ -985,18 +1115,18 @@ def _deep_process_globals_digest(
                 tp_f = getattr(obj, "__type_params__", ())
                 if tp_f:
                     stack.append(tp_f)
-            elif isinstance(obj, types.MethodType):
+            elif t is types.MethodType:
                 h.update(b"b")
                 stack.append(obj.__func__)
                 stack.append(obj.__self__)
-            elif isinstance(obj, (types.BuiltinMethodType, types.MethodWrapperType)):
+            elif t in (types.BuiltinMethodType, types.MethodWrapperType):
                 h.update(b"BM")
                 nm_bm = getattr(obj, "__name__", "")
                 h.update(str(nm_bm).encode("utf-8", "surrogatepass"))
                 slf_bm = getattr(obj, "__self__", None)
-                if slf_bm is not None and not isinstance(slf_bm, types.ModuleType):
+                if slf_bm is not None and not issubclass(type(slf_bm), types.ModuleType):
                     stack.append(slf_bm)
-            elif isinstance(obj, _LRU_CACHE_WRAPPER_TYPE):
+            elif issubclass(t, _LRU_CACHE_WRAPPER_TYPE):
                 h.update(b"LRU")
                 try:
                     ci_lru = obj.cache_info()
@@ -1012,49 +1142,49 @@ def _deep_process_globals_digest(
                         stack.append(lru_ref)
                 stack.append(getattr(obj, "__wrapped__", None))
                 _push_instance_state(obj, t, stack)
-            elif isinstance(obj, re.Pattern):
+            elif t is re.Pattern:
                 h.update(b"RE")
                 stack.append(obj.pattern)
                 h.update(int(obj.flags).to_bytes(8, "little", signed=True))
-            elif isinstance(obj, (operator.methodcaller, operator.attrgetter, operator.itemgetter)):
+            elif issubclass(t, (operator.methodcaller, operator.attrgetter, operator.itemgetter)):
                 h.update(b"OP")
                 try:
-                    if isinstance(obj, operator.methodcaller):
+                    if issubclass(t, operator.methodcaller):
                         stack.append(operator.methodcaller.__reduce__(obj))
-                    elif isinstance(obj, operator.attrgetter):
+                    elif issubclass(t, operator.attrgetter):
                         stack.append(operator.attrgetter.__reduce__(obj))
                     else:
                         stack.append(operator.itemgetter.__reduce__(obj))
                 except Exception:
                     pass
                 _push_instance_state(obj, t, stack)
-            elif isinstance(obj, functools.partial):
+            elif issubclass(t, functools.partial):
                 h.update(b"P")
                 stack.append(functools.partial.func.__get__(obj))
                 stack.append(functools.partial.args.__get__(obj))
                 stack.append(functools.partial.keywords.__get__(obj))
                 _push_instance_state(obj, t, stack)
-            elif isinstance(obj, types.CellType):
+            elif t is types.CellType:
                 h.update(b"c")
                 try:
                     stack.append(obj.cell_contents)
                 except ValueError:
                     h.update(b"E")
-            elif isinstance(obj, (staticmethod, classmethod)):
+            elif issubclass(t, (staticmethod, classmethod)):
                 h.update(b"g")
                 stack.append(
                     staticmethod.__func__.__get__(obj)
-                    if isinstance(obj, staticmethod)
+                    if issubclass(t, staticmethod)
                     else classmethod.__func__.__get__(obj)
                 )
                 _push_instance_state(obj, t, stack)
-            elif isinstance(obj, property):
+            elif issubclass(t, property):
                 h.update(b"p")
                 _p_doc_desc = property.__dict__.get("__doc__")
                 stack.append(_p_doc_desc.__get__(obj) if _p_doc_desc is not None else None)
                 try:
                     _p_d = object.__getattribute__(obj, "__dict__")
-                    stack.append(bool(_p_d.get("__isabstractmethod__", False)) if isinstance(_p_d, dict) else False)
+                    stack.append(bool(dict.get(_p_d, "__isabstractmethod__", False)) if type(_p_d) is dict else False)
                 except AttributeError:
                     stack.append(False)
                 stack.append(property.fget.__get__(obj))
@@ -1062,9 +1192,9 @@ def _deep_process_globals_digest(
                 stack.append(property.fdel.__get__(obj))
                 if t is not property:
                     _push_instance_state(obj, t, stack)
-            elif isinstance(obj, random.Random):
+            elif issubclass(t, random.Random):
                 h.update(b"RNG")
-                if isinstance(obj, random.SystemRandom):
+                if issubclass(t, random.SystemRandom):
                     h.update(b"SYS")
                 else:
                     try:
@@ -1072,7 +1202,7 @@ def _deep_process_globals_digest(
                     except Exception:
                         h.update(b"SYS")
                 _push_instance_state(obj, t, stack)
-            elif isinstance(obj, itertools.count):
+            elif issubclass(t, itertools.count):
                 h.update(b"IC")
                 # Use C-level itertools.count.__reduce__(obj) rather than repr(obj) so custom numeric
                 # subclasses never have __repr__ invoked during side-effect-free state observation,
@@ -1110,23 +1240,23 @@ def _deep_process_globals_digest(
                             _wreg_ic.update(_orig_wreg_ic)
                 if t is not itertools.count:
                     _push_instance_state(obj, t, stack)
-            elif isinstance(obj, range):
+            elif t is range:
                 h.update(b"RG")
                 stack.append((obj.start, obj.stop, obj.step))
-            elif isinstance(obj, slice):
+            elif t is slice:
                 h.update(b"SL")
                 stack.append((obj.start, obj.stop, obj.step))
-            elif isinstance(obj, complex):
+            elif issubclass(t, complex):
                 h.update(b"CX")
                 stack.append((complex.real.__get__(obj), complex.imag.__get__(obj)))
                 if t is not complex:
                     _push_instance_state(obj, t, stack)
-            elif isinstance(obj, decimal.Decimal):
+            elif issubclass(t, decimal.Decimal):
                 h.update(b"DEC")
                 stack.append(decimal.Decimal.as_tuple(obj))
                 if t is not decimal.Decimal:
                     _push_instance_state(obj, t, stack)
-            elif isinstance(obj, io.StringIO):
+            elif issubclass(t, io.StringIO):
                 h.update(b"SIO")
                 _sio_closed = bool(io.StringIO.closed.__get__(obj))
                 h.update(b"1" if _sio_closed else b"0")
@@ -1134,7 +1264,7 @@ def _deep_process_globals_digest(
                     h.update(int(io.StringIO.tell(obj)).to_bytes(8, "little", signed=True))
                     stack.append(io.StringIO.getvalue(obj))
                 _push_instance_state(obj, t, stack)
-            elif isinstance(obj, io.BytesIO):
+            elif issubclass(t, io.BytesIO):
                 h.update(b"BIO")
                 _bio_closed = bool(io.BytesIO.closed.__get__(obj))
                 h.update(b"1" if _bio_closed else b"0")
@@ -1142,10 +1272,10 @@ def _deep_process_globals_digest(
                     h.update(int(io.BytesIO.tell(obj)).to_bytes(8, "little", signed=True))
                     stack.append(io.BytesIO.getvalue(obj))
                 _push_instance_state(obj, t, stack)
-            elif isinstance(obj, _LOCK_TYPE):
+            elif t is _LOCK_TYPE:
                 h.update(b"LCK")
                 h.update(b"1" if _LOCK_TYPE.locked(obj) else b"0")
-            elif isinstance(obj, _RLOCK_TYPE):
+            elif issubclass(t, _RLOCK_TYPE):
                 h.update(b"RLK")
                 try:
                     _r_rep = _RLOCK_TYPE.__repr__(obj).split(" at 0x", 1)[0].encode("utf-8", "surrogatepass")
@@ -1155,7 +1285,7 @@ def _deep_process_globals_digest(
                     pass
                 if t is not _RLOCK_TYPE:
                     _push_instance_state(obj, t, stack)
-            elif isinstance(obj, decimal.Context):
+            elif issubclass(t, decimal.Context):
                 h.update(b"DCX")
                 _dc_cp = decimal.Context.copy(obj)
                 stack.append((
@@ -1197,7 +1327,7 @@ def _deep_process_globals_digest(
                 _push_instance_state(obj, t, stack)
             elif (
                 hasattr(collections.abc, "Buffer")
-                and isinstance(obj, collections.abc.Buffer)
+                and issubclass(t, collections.abc.Buffer)
                 and (
                     isinstance(getattr(t, "__buffer__", None), types.WrapperDescriptorType)
                     or t.__module__ in ("mmap", "ctypes", "_ctypes", "builtins")
@@ -1216,7 +1346,7 @@ def _deep_process_globals_digest(
                     if out_opaque is not None:
                         out_opaque.append(f"buffer_unreadable:{t.__qualname__}")
                 _push_instance_state(obj, t, stack)
-            elif isinstance(obj, types.GeneratorType):
+            elif t is types.GeneratorType:
                 h.update(b"GN")
                 h.update(b"1" if obj.gi_running else b"0")
                 h.update(b"1" if obj.gi_suspended else b"0")
@@ -1227,13 +1357,13 @@ def _deep_process_globals_digest(
                 for _gref in gc.get_referents(obj):
                     if (
                         _gref is not obj
-                        and not isinstance(_gref, (types.ModuleType, type, types.FrameType))
+                        and not issubclass(type(_gref), (types.ModuleType, type, types.FrameType))
                         and (gf is None or (_gref is not gf.f_globals and _gref is not gf.f_builtins))
                     ):
                         stack.append(_gref)
                 stack.append(obj.gi_code)
                 stack.append(obj.gi_yieldfrom)
-            elif isinstance(obj, types.CoroutineType):
+            elif t is types.CoroutineType:
                 h.update(b"CR")
                 h.update(b"1" if obj.cr_running else b"0")
                 h.update(b"1" if obj.cr_suspended else b"0")
@@ -1244,13 +1374,13 @@ def _deep_process_globals_digest(
                 for _cref in gc.get_referents(obj):
                     if (
                         _cref is not obj
-                        and not isinstance(_cref, (types.ModuleType, type, types.FrameType))
+                        and not issubclass(type(_cref), (types.ModuleType, type, types.FrameType))
                         and (cf is None or (_cref is not cf.f_globals and _cref is not cf.f_builtins))
                     ):
                         stack.append(_cref)
                 stack.append(obj.cr_code)
                 stack.append(obj.cr_await)
-            elif isinstance(obj, types.AsyncGeneratorType):
+            elif t is types.AsyncGeneratorType:
                 h.update(b"AG")
                 h.update(b"1" if obj.ag_running else b"0")
                 h.update(b"1" if obj.ag_suspended else b"0")
@@ -1261,14 +1391,14 @@ def _deep_process_globals_digest(
                 for _aref in gc.get_referents(obj):
                     if (
                         _aref is not obj
-                        and not isinstance(_aref, (types.ModuleType, type, types.FrameType))
+                        and not issubclass(type(_aref), (types.ModuleType, type, types.FrameType))
                         and (af is None or (_aref is not af.f_globals and _aref is not af.f_builtins))
                     ):
                         stack.append(_aref)
                 stack.append(obj.ag_code)
             elif (
-                (isinstance(obj, collections.abc.Iterator) or t.__module__ == "itertools")
-                and not isinstance(obj, io.IOBase)
+                (issubclass(t, collections.abc.Iterator) or t.__module__ == "itertools")
+                and not issubclass(t, io.IOBase)
             ):
                 h.update(b"IT")
                 reduced_ok = False
@@ -1357,9 +1487,9 @@ def _snapshot_stdio_and_sqlite_process_state() -> Tuple[Any, ...]:
     )
     cv_items: List[Tuple[Any, ...]] = []
     for cv_var, cv_val in contextvars.copy_context().items():
-        if isinstance(cv_val, (int, float, str, bytes, bool, type(None))):
+        if type(cv_val) in (int, float, str, bytes, bool, type(None)):
             cv_val_rep: Any = (type(cv_val), cv_val)
-        elif isinstance(cv_val, decimal.Context):
+        elif type(cv_val) is decimal.Context:
             cv_val_rep = (
                 "decimal.Context",
                 cv_val.prec, cv_val.rounding, cv_val.Emin, cv_val.Emax, cv_val.capitals, cv_val.clamp,
@@ -2373,7 +2503,7 @@ def _canonicalize_value(
             active.add(gid)
             g_items: List[Any] = []
             for gk, gv in g.items():
-                if gk == "__builtins__":
+                if type(gk) is str and gk == "__builtins__":
                     g_items.append([
                         _canonicalize_value(gk, ref_ids, active, root_namespace, keepalive, reserved_val_ids, detached_initial_builtins),
                         _canonicalize_builtins_mapping(
@@ -3186,12 +3316,14 @@ class LocalSQLiteWorld:
             or not conn_keys_ok
             or type(conn_hooks_flag) is not bool
         )
+        native_coll_custom = _has_custom_sqlite_collation_zero_dispatch(self.conn)
         if (
             self._sqlite_hook_registered
             or conn_attr_drifted
             or (conn_hooks_flag is True)
             or conn_last_sql_error is not None
             or (native_errcode is not None and native_errcode != (0, 0))
+            or (native_coll_custom is True)
             or limits_restricted
             or len(gc.get_referents(self.conn)) != self._init_conn_referent_count
             or saved_rf is not None
@@ -3355,16 +3487,48 @@ class LocalSQLiteWorld:
                     except (sqlite3.Error, TypeError, ValueError, KeyError, IndexError):
                         pragma_vals_list.append(["pragma_error", _sch, _pr])
                         sql_complete = False
+            # Inspect PRAGMA function_list / collation_list / module_list BEFORE executing `LIKE`!
+            # Builtin SQLite `PRAGMA case_sensitive_like` registers non-builtin `like` rows with
+            # `SQLITE_INNOCUOUS` (0x200000); ANY user `create_function('like', ...)` lacks 0x200000,
+            # allowing us to detect user LIKE overrides and downgrade cleanly with ZERO callback dispatch!
+            user_like_udf_registered = False
             try:
-                _like_r = sqlite3.Connection.execute(self.conn, "SELECT ('a' LIKE 'A')").fetchone()
-                if _like_r is None or len(_like_r) < 1:
+                fn_list_raw = sqlite3.Connection.execute(self.conn, "PRAGMA function_list").fetchall()
+                user_like_udf_registered = any(
+                    type(r[0]) is str
+                    and r[0].lower() == "like"
+                    and r[1] == 0
+                    and (int(r[5]) & 0x200000) == 0
+                    for r in fn_list_raw
+                )
+                fn_list_now = sorted(r for r in fn_list_raw if r[0] != "like")
+                coll_list_now = sorted(sqlite3.Connection.execute(self.conn, "PRAGMA collation_list").fetchall())
+                mod_list_now = sorted(sqlite3.Connection.execute(self.conn, "PRAGMA module_list").fetchall())
+                builtin_coll_ov = (
+                    native_coll_custom
+                    if native_coll_custom is not None
+                    else _has_overridden_builtin_collation(self.conn)
+                )
+            except (sqlite3.Error, TypeError, ValueError, KeyError, IndexError):
+                fn_list_now = None
+                coll_list_now = None
+                mod_list_now = None
+                builtin_coll_ov = True
+                sql_complete = False
+            if user_like_udf_registered or fn_list_now != self._init_sqlite_functions:
+                like_ci = -2
+                sql_complete = False
+            else:
+                try:
+                    _like_r = sqlite3.Connection.execute(self.conn, "SELECT ('a' LIKE 'A')").fetchone()
+                    if _like_r is None or len(_like_r) < 1:
+                        like_ci = -1
+                        sql_complete = False
+                    else:
+                        like_ci = int(_like_r[0])
+                except (sqlite3.Error, TypeError, ValueError, KeyError, IndexError):
                     like_ci = -1
                     sql_complete = False
-                else:
-                    like_ci = int(_like_r[0])
-            except (sqlite3.Error, TypeError, ValueError, KeyError, IndexError):
-                like_ci = -1
-                sql_complete = False
             _ac_desc_w = getattr(sqlite3.Connection, "autocommit", None)
             sqlite_pragmas = [
                 defer_fk_val,
@@ -3378,20 +3542,10 @@ class LocalSQLiteWorld:
                 self._canon_sql_val(last_rowid),
                 self._canon_sql_val(last_changes),
             ]
-            try:
-                fn_list_now = sorted(r for r in sqlite3.Connection.execute(self.conn, "PRAGMA function_list").fetchall() if r[0] != "like")
-                coll_list_now = sorted(sqlite3.Connection.execute(self.conn, "PRAGMA collation_list").fetchall())
-                mod_list_now = sorted(sqlite3.Connection.execute(self.conn, "PRAGMA module_list").fetchall())
-                builtin_coll_ov = _has_overridden_builtin_collation(self.conn)
-            except (sqlite3.Error, TypeError, ValueError, KeyError, IndexError):
-                fn_list_now = None
-                coll_list_now = None
-                mod_list_now = None
-                builtin_coll_ov = True
-                sql_complete = False
             if (
                 self._sqlite_hook_registered
                 or (conn_hooks_flag is True)
+                or user_like_udf_registered
                 or saved_rf is not None
                 or saved_tf is not str
                 or len(gc.get_referents(self.conn)) != self._init_conn_referent_count

@@ -658,10 +658,10 @@ class BestFixedComparisonResult:
                 "Contradictory BestFixedComparisonResult: family_partition_sha256 / cohort_family_digests set when family_disjointness_verified=False."
             )
         if not (
-            isinstance(self.ci_low_exact, Fr)
-            and isinstance(self.point_ratio_exact, Fr)
-            and isinstance(self.ci_high_exact, Fr)
-            and isinstance(self.alpha_exact, Fr)
+            _is_intact_fr(self.ci_low_exact)
+            and _is_intact_fr(self.point_ratio_exact)
+            and _is_intact_fr(self.ci_high_exact)
+            and _is_intact_fr(self.alpha_exact)
         ):
             raise ValueError("BestFixedComparisonResult exact ratio/CI/alpha fields must be Fraction.")
         if not (Fr(0) < self.ci_low_exact <= self.point_ratio_exact <= self.ci_high_exact):
@@ -811,7 +811,7 @@ class BestFixedComparisonResult:
                         self.per_arm_point_ratio_exact is not None
                         and isinstance(self.per_arm_point_ratio_exact, Mapping)
                         and arm in self.per_arm_point_ratio_exact
-                        and isinstance(self.per_arm_point_ratio_exact[arm], Fr)
+                        and _is_intact_fr(self.per_arm_point_ratio_exact[arm])
                     ):
                         r_arm_ex = self.per_arm_point_ratio_exact[arm]
                         if not _positive_float_ratio_matches(prosp_f, ac_f, r_arm_ex):
@@ -863,7 +863,7 @@ class BestFixedComparisonResult:
             or (
                 self.per_arm_simultaneous_ci_exact is not None
                 and any(
-                    type(v) is tuple and len(v) == 2 and isinstance(v[0], Fr) and isinstance(v[1], Fr) and v[0] < v[1]
+                    type(v) is tuple and len(v) == 2 and _is_intact_fr(v[0]) and _is_intact_fr(v[1]) and v[0] < v[1]
                     for v in self.per_arm_simultaneous_ci_exact.values()
                 )
             )
@@ -892,8 +892,8 @@ class BestFixedComparisonResult:
             p_ex = self.prospective_mixture_cost_exact
             b_ex = self.best_fixed_mixture_cost_exact
             if (
-                not isinstance(p_ex, Fr)
-                or not isinstance(b_ex, Fr)
+                not _is_intact_fr(p_ex)
+                or not _is_intact_fr(b_ex)
                 or p_ex <= 0
                 or b_ex <= 0
                 or not _pos_float_matches_exact_clamped(prosp_f, p_ex, allow_zero_underflow=True)
@@ -911,11 +911,11 @@ class BestFixedComparisonResult:
                 ar_ex = self.per_arm_point_ratio_exact[arm]
                 aci_ex = self.per_arm_simultaneous_ci_exact[arm]
                 if (
-                    not isinstance(ac_ex, Fr)
+                    not _is_intact_fr(ac_ex)
                     or ac_ex <= 0
-                    or not isinstance(ar_ex, Fr)
+                    or not _is_intact_fr(ar_ex)
                     or ar_ex != (p_ex / ac_ex)
-                    or not (type(aci_ex) is tuple and len(aci_ex) == 2 and isinstance(aci_ex[0], Fr) and isinstance(aci_ex[1], Fr))
+                    or not (type(aci_ex) is tuple and len(aci_ex) == 2 and _is_intact_fr(aci_ex[0]) and _is_intact_fr(aci_ex[1]))
                     or not (Fr(0) < aci_ex[0] <= ar_ex <= aci_ex[1])
                     or not _pos_float_matches_exact_clamped(arm_costs_f[arm], ac_ex, allow_zero_underflow=True)
                     or not _pos_float_matches_exact_clamped(arm_ratios_f[arm], ar_ex)
@@ -1417,11 +1417,11 @@ class UtilityNoninferiorityResult:
         if not self.family_disjointness_verified and self.family_partition_sha256 is not None:
             raise ValueError("Contradictory UtilityNoninferiorityResult: family_partition_sha256 set when family_disjointness_verified=False.")
         if not (
-            isinstance(self.point_delta_exact, Fr)
-            and isinstance(self.ci_low_exact, Fr)
-            and isinstance(self.ci_high_exact, Fr)
-            and isinstance(self.noninferiority_margin_exact, Fr)
-            and isinstance(self.alpha_exact, Fr)
+            _is_intact_fr(self.point_delta_exact)
+            and _is_intact_fr(self.ci_low_exact)
+            and _is_intact_fr(self.ci_high_exact)
+            and _is_intact_fr(self.noninferiority_margin_exact)
+            and _is_intact_fr(self.alpha_exact)
         ):
             raise ValueError("UtilityNoninferiorityResult exact fields must be Fraction.")
         # TGC utilities lie in [0, 1], so EVERY paired cohort difference & bootstrap replicate lies in [-1, 1]!
@@ -1466,7 +1466,7 @@ class UtilityNoninferiorityResult:
         if abs((u_p_f - u_r_f) - float(self.point_delta_exact)) > max(1e-7 * u_scale, 4.0 * (math.ulp(u_p_f) + math.ulp(u_r_f)), 1e-12 if u_scale > 0.0 else 0.0):
             raise ValueError("Contradictory UtilityNoninferiorityResult mean utilities vs point_delta.")
         if (self.prospective_mean_utility_exact is not None) or (self.reference_mean_utility_exact is not None):
-            if not (isinstance(self.prospective_mean_utility_exact, Fr) and isinstance(self.reference_mean_utility_exact, Fr)):
+            if not (_is_intact_fr(self.prospective_mean_utility_exact) and _is_intact_fr(self.reference_mean_utility_exact)):
                 raise ValueError("UtilityNoninferiorityResult exact mean utility fields must both be Fraction or both None.")
             if (
                 not (Fr(0) <= self.prospective_mean_utility_exact <= Fr(1))
@@ -1684,9 +1684,9 @@ class HypothesisHResult:
         if self.oracle_derived_from_menu and self.locked_menu_sha256 is None:
             raise ValueError("Contradictory HypothesisHResult: oracle_derived_from_menu=True requires locked_menu_sha256.")
         if not (
-            isinstance(self.regret_diff_ci_high_exact, Fr)
-            and isinstance(self.min_relative_reduction_exact, Fr)
-            and isinstance(self.alpha_exact, Fr)
+            _is_intact_fr(self.regret_diff_ci_high_exact)
+            and _is_intact_fr(self.min_relative_reduction_exact)
+            and _is_intact_fr(self.alpha_exact)
         ):
             raise ValueError("HypothesisHResult exact fields must be Fraction.")
         if not (Fr(0) <= self.min_relative_reduction_exact <= Fr(1)) or not (Fr(0) < self.alpha_exact < Fr(1, 2)):
@@ -1808,8 +1808,8 @@ class HypothesisHResult:
             if self.relative_regret_reduction is not None or n_f > 0.0 or d_f != p_f:
                 raise ValueError("Contradictory HypothesisHResult None relative_regret_reduction_exact.")
         else:
-            if not isinstance(self.relative_regret_reduction_exact, Fr):
-                raise ValueError("relative_regret_reduction_exact must be None or Fraction.")
+            if not _is_intact_fr(self.relative_regret_reduction_exact):
+                raise ValueError("relative_regret_reduction_exact must be None or intact exact Fraction.")
             if self.relative_regret_reduction_exact > Fr(1):
                 raise ValueError("Contradictory HypothesisHResult: relative_regret_reduction cannot exceed 1.")
             _rel_ex = self.relative_regret_reduction_exact
@@ -2270,10 +2270,10 @@ class HypothesisXResult:
                     "Contradictory HypothesisXResult: unverified cohort_family_digests must be empty or match one verified disjoint side only."
                 )
         if not (
-            isinstance(self.row_side_rel_saving_exact, Fr)
-            and isinstance(self.atom_side_rel_saving_exact, Fr)
-            and isinstance(self.min_relative_effect_exact, Fr)
-            and isinstance(self.alpha_exact, Fr)
+            _is_intact_fr(self.row_side_rel_saving_exact)
+            and _is_intact_fr(self.atom_side_rel_saving_exact)
+            and _is_intact_fr(self.min_relative_effect_exact)
+            and _is_intact_fr(self.alpha_exact)
         ):
             raise ValueError("HypothesisXResult exact fields must be Fraction.")
         # Relative cost saving `1 - cost_b / cost_a` for strictly positive costs is STRICTLY < 1 (< 100%)!
@@ -2333,7 +2333,7 @@ class HypothesisXResult:
             self.atom_side_ci_high_exact,
         )
         if any(x is not None for x in exact_ci_fields):
-            if any(not isinstance(x, Fr) for x in exact_ci_fields):
+            if any(not _is_intact_fr(x) for x in exact_ci_fields):
                 raise ValueError("HypothesisXResult exact CI fields must all be Fraction or all None.")
             assert self.row_side_ci_low_exact is not None
             assert self.row_side_ci_high_exact is not None
@@ -2396,7 +2396,7 @@ class HypothesisXResult:
             self.atom_side_atomic_cell_cost_exact,
         )
         if any(x is not None for x in side_cost_fields):
-            if any(not isinstance(x, Fr) or x <= 0 for x in side_cost_fields):
+            if any(not _is_intact_fr(x) or x <= 0 for x in side_cost_fields):
                 raise ValueError("HypothesisXResult exact side mixture costs must all be positive Fraction or all None.")
             assert self.row_side_lazy_row_cost_exact is not None
             assert self.row_side_atomic_cell_cost_exact is not None

@@ -1197,6 +1197,40 @@ def test_m2_4_evaluate_fixed_budget_curve_immutable_and_validates():
             lambda b, s: FixedBudgetResult("PULSE-ext", 0, b, b, b, 1, b, b, (0.0, 0.0) if b == 2 else (1.0, 1.0), True, b, s, 57),
         )
 
+    # S1-R50 M2 closure regressions:
+    #   a) Score-forced seed occupancy when paid_cells < M (N=57, M=4, seed=58, arms 0 & 1 share task 37):
+    #      reject paid_tasks=2 (accept paid_tasks=1) for UCB-E (1,1,0,0) and PULSE-ext (1,1,1/57,2/57);
+    #   b) PULSE-ext with paid_cells=1 < M=4 at N=57 rejects non-binary-mean unpulled score 0.5;
+    #   c) Genuine N=2 PULSE-ext [2,3] curve passes (arm saturates at m_c=2 -> exact score 0.5);
+    #   d) Same-seed PULSE-ext draw-2 rejects 1-ULP shifted score nextafter((1 + 1/57)/2, 1.0)!
+    import math as _m50b
+    assert FixedBudgetResult("UCB-E", 0, 2, 1, 1, 2, 2, 2, (1.0, 1.0, 0.0, 0.0), False, 0, 58, 57).paid_tasks == 1
+    with pytest.raises(ValueError, match="shuffle occupancy"):
+        FixedBudgetResult("UCB-E", 0, 2, 2, 1, 2, 2, 2, (1.0, 1.0, 0.0, 0.0), False, 0, 58, 57)
+    assert FixedBudgetResult("PULSE-ext", 0, 2, 1, 1, 2, 2, 2, (1.0, 1.0, 1 / 57, 2 / 57), True, 2, 58, 57).paid_tasks == 1
+    with pytest.raises(ValueError, match="shuffle occupancy"):
+        FixedBudgetResult("PULSE-ext", 0, 2, 2, 1, 2, 2, 2, (1.0, 1.0, 1 / 57, 2 / 57), True, 2, 58, 57)
+    with pytest.raises(ValueError, match="exact mean"):
+        FixedBudgetResult("PULSE-ext", 0, 1, 1, 1, 1, 1, 1, (1.0, 0.5, 0.0, 0.0), True, 1, 0, 57)
+    _ch50_2 = [[0, 0], [0, 0]]
+    _or50_2 = make_matrix_oracle([[1, 0], [0, 0]], 2, 2)
+    assert len(evaluate_fixed_budget_curve(
+        [2, 3], [0, 1, 2, 3], 0,
+        lambda b, s: run_pulse_ext(_ch50_2, _or50_2, (0, 1), b, b_cells=2, seed=s),
+    )) == 2
+    from gateaudit.baselines import _build_seed_rem_by_col as _bs50
+    _ch50_57 = [[0, 0, 0, 0] for _ in range(57)]
+    _t0_50 = _bs50(57, 4, 2)[0][-1]
+    _y50_57 = [[1 if i == _t0_50 else 0, 0, 0, 0] for i in range(57)]
+    _or50_57 = make_matrix_oracle(_y50_57, 57, 4)
+    _r50_b4 = run_pulse_ext(_ch50_57, _or50_57, (0, 1, 2, 3), 4, b_cells=4, seed=2)
+    _r50_b5 = run_pulse_ext(_ch50_57, _or50_57, (0, 1, 2, 3), 5, b_cells=4, seed=2)
+    assert _r50_b5.estimated_scores[0] != _r50_b4.estimated_scores[0]
+    _bad_sc50 = (_m50b.nextafter(_r50_b5.estimated_scores[0], 1.0),) + _r50_b5.estimated_scores[1:]
+    _r50_b5_bad = _rep47_b(_r50_b5, estimated_scores=_bad_sc50)
+    with pytest.raises(ValueError, match="draw-2 score"):
+        evaluate_fixed_budget_curve([4, 5], [2], 0, lambda b, s: _r50_b4 if b == 4 else _r50_b5_bad)
+
 
 def test_tie_broken_argmax_max_first_and_production_pulse_prefix_unbiasedness():
     # S1-R2 polish: [1.5e-12, 0.75e-12, 0.0] with ranks (2, 1, 0) must NOT pick candidate 2 (> eps below max!)

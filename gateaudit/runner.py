@@ -221,18 +221,23 @@ PHASE2_MANIFEST_ALLOWED_KEYS: FrozenSet[str] = frozenset({
 
 
 def _to_exact_fr_strict(val: Any, name: str) -> Fr:
-    """Convert strict numeric input (int | float | Fraction | Decimal; never bool) to exact Fraction."""
-    if type(val) is bool:
-        raise ValueError(f"{name} must be numeric (not bool), got {val!r}.")
-    if isinstance(val, Fr):
+    """Convert strict numeric input (exact int | float | Fraction | Decimal; never bool/subclasses) to exact Fraction."""
+    if type(val) is Fr:
+        try:
+            num = object.__getattribute__(val, "_numerator")
+            den = object.__getattribute__(val, "_denominator")
+        except AttributeError as exc:
+            raise ValueError(f"{name} must be an intact Fraction, got {val!r}.") from exc
+        if type(num) is not int or type(den) is not int or den <= 0 or math.gcd(num, den) != 1:
+            raise ValueError(f"{name} must be an intact Fraction, got {val!r}.")
         return val
     if type(val) is int:
         return Fr(val)
-    if isinstance(val, Decimal):
+    if type(val) is Decimal:
         if not val.is_finite():
             raise ValueError(f"{name} must be finite Decimal, got {val!r}.")
         return Fr(val)
-    if isinstance(val, float):
+    if type(val) is float:
         if not math.isfinite(val):
             raise ValueError(f"{name} must be finite float, got {val!r}.")
         return Fr(str(val))
@@ -1767,10 +1772,21 @@ class SealedCohortRecord:
             w_lock_rp = (t_first_elim_rp + fw_rows_full - 1) // fw_rows_full if fw_rows_full >= 1 else 1
             locked_rows_rp = min(self.n_tasks, w_lock_rp * fw_rows_full)
             locked_cells_rp = locked_rows_rp * self.n_candidates
-            # Wave 1 opens fw_rows full rows of M cells; every additional non-completion row opens >= 2
-            # surviving candidates (and >= 1 cell even under chunked survivor completion)!
+            # Wave 1 opens fw_rows full rows of M cells; every additional main-loop row opens >= 2
+            # surviving candidates, and row-major chunked survivor completion (`missing[:b_cells]`
+            # over >= 2 survivors) leaves at most 1 partially-opened 1-cell row across the entire run
+            # (and 0 partial rows when M == 2 and b_cells is even)!
             extra_rows = max(0, self.paid_tasks - fw_rows)
-            min_total_row_cells = fw_cells + (extra_rows if self.used_completion else 2 * extra_rows)
+            partial_row_slack_rp = (
+                1
+                if (
+                    self.used_completion
+                    and extra_rows >= 1
+                    and not (self.n_candidates == 2 and self.b_cells % 2 == 0)
+                )
+                else 0
+            )
+            min_total_row_cells = fw_cells + 2 * extra_rows - partial_row_slack_rp
             if (
                 self.paid_tasks < fw_rows
                 or self.paid_cells < min_total_row_cells
@@ -2210,7 +2226,16 @@ class SealedCohortRecord:
             fw_rows = min(self.p1_wave1_positive_units, fw_rows_full)
             fw_cells = fw_rows * self.n_candidates
             extra_rows = max(0, self.paid_tasks - fw_rows)
-            min_total_row_cells = fw_cells + (extra_rows if self.used_completion else 2 * extra_rows)
+            partial_row_slack_lr = (
+                1
+                if (
+                    self.used_completion
+                    and extra_rows >= 1
+                    and not (self.n_candidates == 2 and self.b_cells % 2 == 0)
+                )
+                else 0
+            )
+            min_total_row_cells = fw_cells + 2 * extra_rows - partial_row_slack_lr
             if (
                 self.paid_tasks < fw_rows
                 or self.paid_cells < min_total_row_cells

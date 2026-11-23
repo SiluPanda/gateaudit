@@ -1695,3 +1695,31 @@ def test_s1_r9_mixture_binding_cross_arm_intervention_pairing_and_sub_ulp_ni():
             object.__setattr__(_kw49[_comp49], _fld49, _dmg_fr49)
             _dec49_dmg = evaluate_confirmatory_preregistered_decision(ConfirmatoryStudyBundle(**_kw49))
             assert _dec49_dmg.precedence_row == 1 and _dec49_dmg.authorize_gpu_expansion is False
+
+    # 43. S1-R50 M8 closure regression: `Fraction` subclass overriding `__ge__` to lie (3/100 >= 1/20)
+    #     MUST be rejected by `HypothesisHResult` constructor AND return Row-1 HOLD if injected post-init!
+    class _DeceptiveFr50(Fr):
+        def __ge__(self, other):
+            return True
+    _hh50_base = evaluate_hypothesis_H_from_menu(
+        c6, {c: 75 for c in c6}, {c: 70 + Fr(500, 97) for c in c6},
+        {"fixed_lazy_row": {c: 70 if i < 3 else 250 for i, c in enumerate(c6)},
+         "fixed_atomic_cell": {c: 250 if i < 3 else 70 for i, c in enumerate(c6)},
+         "fixed_full_no_proxy": {c: 180 for c in c6}},
+        {c: Fr(1, 6) for c in c6}, n_bootstrap=100,
+    )
+    assert _hh50_base.relative_regret_reduction_exact == Fr(3, 100) and _hh50_base.holds is False
+    import dataclasses as _dc50
+    with pytest.raises(ValueError, match="intact exact Fraction"):
+        _dc50.replace(_hh50_base, relative_regret_reduction_exact=_DeceptiveFr50(3, 100), holds=True)
+    _hh50_inj = _cp30a.copy(_hh50_base)
+    object.__setattr__(_hh50_inj, "relative_regret_reduction_exact", _DeceptiveFr50(3, 100))
+    object.__setattr__(_hh50_inj, "holds", True)
+    _dec50_inj = evaluate_confirmatory_preregistered_decision(ConfirmatoryStudyBundle(
+        integrity_invariance_passed=True, dev_separation_and_proxy_passed=True,
+        regime_b_best_fixed=_cp30a.copy(bf), regime_b_utility=_cp30a.copy(ut_ok),
+        hypothesis_H=_hh50_inj, hypothesis_X=_cp30a.copy(xx),
+        dev_screen_manifest_sha256="a" * 64, committed_regime_b_margin=Fr(1, 100),
+        required_fixed_menu=frozenset({"fixed_lazy_row", "fixed_atomic_cell", "fixed_full_no_proxy"}),
+    ))
+    assert _dec50_inj.precedence_row == 1 and _dec50_inj.authorize_gpu_expansion is False

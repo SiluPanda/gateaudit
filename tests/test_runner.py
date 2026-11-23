@@ -1692,3 +1692,34 @@ def test_s1_r9_runner_entropy_protected_challenge_phase2_auth_hex_and_full_censu
                 paid_waves=_w49, max_executed_batch=16, used_completion=True, globally_determined=True,
                 determined_among_survivors=True, early_certificate=False, used_statistical_elimination=False,
             )
+
+    # S1-R50 M7 closure regressions: row-major completion cell floor rejects impossible 57x4 b=16
+    # W=6 C=96 T=50 (max T=44, needs >=107 cells) for BOTH fixed_row_poll and fixed_lazy_row while
+    # accepting T=40; and rejects 57x2 b=16 W=4 C=64 T=40 (needs >=80 cells) while accepting T=32!
+    for _arm50 in ("fixed_row_poll", "fixed_lazy_row"):
+        _rec50_4 = run_sealed_cohort_policy(
+            f"dev_r50_{_arm50}", dev_57, 4, [0, 1, 2, 3], "A_same_oracle_deterministic", _arm50,
+            SimulatedServingBackend([[1, 0, 0, 0]] * 57, [[1, 0, 0, 0]] * 57, cm),
+            harness_roster_sha256=ROSTER_SHA, b_cells=16, delta=Fr(1, 20), audit_seed_provider=lambda _: 0,
+        )
+        _kw50_ok = dict(
+            paid_cells=96, paid_tasks=40, paid_waves=6, max_executed_batch=16,
+            used_completion=True, globally_determined=True, determined_among_survivors=True,
+            early_certificate=False, used_statistical_elimination=False,
+        )
+        if _arm50 == "fixed_lazy_row":
+            _kw50_ok["p1_wave1_positive_units"] = 57
+        assert replace(_rec50_4, **_kw50_ok).paid_tasks == 40
+        with pytest.raises(ValueError, match="row floor"):
+            replace(_rec50_4, **{**_kw50_ok, "paid_tasks": 50})
+    assert replace(
+        rec49_rp57, paid_cells=64, paid_tasks=32, paid_waves=4, max_executed_batch=16,
+        used_completion=True, globally_determined=True, determined_among_survivors=True,
+        early_certificate=False, used_statistical_elimination=False,
+    ).paid_tasks == 32
+    with pytest.raises(ValueError, match="row floor"):
+        replace(
+            rec49_rp57, paid_cells=64, paid_tasks=40, paid_waves=4, max_executed_batch=16,
+            used_completion=True, globally_determined=True, determined_among_survivors=True,
+            early_certificate=False, used_statistical_elimination=False,
+        )

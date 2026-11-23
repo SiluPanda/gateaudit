@@ -3002,17 +3002,23 @@ def verify_fork_equivalence(
             eq_scope = "db_only_opt_out"
 
     def _safe_nonneg_int(obj: Any, attr: str) -> int:
-        d = getattr(obj, "__dict__", None)
-        if isinstance(d, dict) and attr not in d:
+        try:
+            d = object.__getattribute__(obj, "__dict__")
+        except Exception:
             return 0
-        v = getattr(obj, attr, None)
+        if type(d) is not dict or not dict.__contains__(d, attr):
+            return 0
+        v = dict.__getitem__(d, attr)
         return v if (type(v) is int and v >= 0) else 0
 
     def _safe_nonneg_ms_out(obj: Any, attr: str) -> float:
-        d = getattr(obj, "__dict__", None)
-        if isinstance(d, dict) and attr not in d:
+        try:
+            d = object.__getattribute__(obj, "__dict__")
+        except Exception:
             return 0.0
-        v = getattr(obj, attr, None)
+        if type(d) is not dict or not dict.__contains__(d, attr):
+            return 0.0
+        v = dict.__getitem__(d, attr)
         return float(v) if _is_valid_nonneg_ms(v) else 0.0
 
     indep_llm_out = _safe_nonneg_int(indep, "total_llm_calls")

@@ -559,3 +559,31 @@ def test_m4_7_divergence_step_alignment_and_censoring_distinction():
         _ev49_ready.set()
         _th49.join()
     assert b_r49_t.summarizer_usage_snapshot()["completed"] == 0 and b_r49_t.summarizer_usage_snapshot()["failed"] == 1
+
+    # S1-R50 M4 closure regression: concurrent in-place slice replacement on exact `list` token IDs
+    # (`[1]*6 -> [2]*6`) during `SummarizerOutput` construction MUST freeze atomically to either
+    # `(1,)*6` or `(2,)*6` — NEVER a torn hybrid `(1,1,2,2,2,2)`!
+    from gateaudit.harnesses import _validate_token_ids as _vtid50
+    _raw50 = [1] * 6
+    _ev50_r = _thr49h.Event()
+    _ev50_d = _thr49h.Event()
+    def _mut50():
+        if _ev50_r.wait(2.0):
+            _raw50[:] = [2] * 6
+            _ev50_d.set()
+    _th50 = _thr49h.Thread(target=_mut50)
+    _th50.start()
+    def _tr50(frame, event, arg):
+        if frame.f_code is _vtid50.__code__ and event == "line" and not _ev50_d.is_set():
+            if len(frame.f_locals.get("out", ())) == 2:
+                _ev50_r.set()
+                _ev50_d.wait(2.0)
+        return _tr50
+    try:
+        _sys49h.settrace(_tr50)
+        _so50 = SummarizerOutput("summary", 10, 6, 1.0, True, _raw50)
+    finally:
+        _sys49h.settrace(None)
+        _ev50_r.set()
+        _th50.join()
+    assert _so50.completion_token_ids in ((1,) * 6, (2,) * 6)
