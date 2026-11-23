@@ -41,6 +41,7 @@ from gateaudit.forking import (
     run_independent_full_task,
     verify_fork_equivalence,
 )
+import gateaudit.harnesses as _harnesses_mod
 from gateaudit.harnesses import (
     HarnessConfig,
     MockTestTokenizer,
@@ -141,6 +142,17 @@ def main() -> int:
         and roster_sha == compute_harness_roster_sha256(expected_default_roster),
         f"Default C0..C3 harness roster SHA-256 drifted from frozen specification "
         f"(got {roster_sha}, expected {FROZEN_DEFAULT_ROSTER_SHA256})",
+    )
+    FROZEN_SUMMARIZER_PROMPT = (
+        "Summarize the completed tool steps, discovered IDs, key state mutations, and open "
+        "subgoals concisely and factually. Do not invent unobserved values."
+    )
+    FROZEN_SUMMARIZER_PROMPT_SHA256 = "72d8daaf141230ed8028b1115d951a012913323a5e627679a1d39362edec07a4"
+    live_sum_prompt = _harnesses_mod.PINNED_SUMMARIZER_PROMPT
+    live_sum_sha = hashlib.sha256(live_sum_prompt.encode("utf-8")).hexdigest() if type(live_sum_prompt) is str else ""
+    _require(
+        live_sum_prompt == FROZEN_SUMMARIZER_PROMPT and live_sum_sha == FROZEN_SUMMARIZER_PROMPT_SHA256,
+        f"Pinned C3 summarizer instruction drifted from frozen specification (sha256={live_sum_sha})",
     )
     tok = MockTestTokenizer()
     summ_map = {h.name: make_mock_test_summarizer(tok) for h in roster if h.strategy == "working_memory"}

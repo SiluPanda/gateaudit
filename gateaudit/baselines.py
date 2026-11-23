@@ -1290,6 +1290,240 @@ def _ucbe_reachable_states_bounded(
     return frozenset(states)
 
 
+def _ucbe_reachable_histograms_bounded(
+    m_cur: int,
+    n_tasks: int,
+    paid_cells: int,
+    max_batch: int,
+    max_states: int = 4096,
+    max_work: int = 262_144,
+) -> Optional[frozenset[Tuple[Tuple[int, int], ...]]]:
+    """
+    Exact compressed-histogram reachable-state enumeration of `run_ucbe_fixed_budget`'s
+    unpulled round-robin + single-arm fill (with saturation spillover) across all waves for
+    ARBITRARY candidate count `M` (including `M > 512`).
+    Each state is a canonical sorted tuple `((count, multiplicity), ...)` independent of `M`,
+    with O(1) leaps across pure-unpulled round-robin waves and bulk-saturation counts.
+    Returns None if state count or work budget is exceeded so callers fall back to analytic bounds.
+    """
+    work = [0]
+
+    def _canonical_hist(d: Dict[int, int]) -> Tuple[Tuple[int, int], ...]:
+        return tuple(sorted((k, v) for k, v in d.items() if v > 0))
+
+    def _fill_wave_hist(
+        cur_map: Dict[int, int],
+        left: int,
+        out: Set[Tuple[Tuple[int, int], ...]],
+    ) -> bool:
+        if left == 0:
+            out.add(_canonical_hist(cur_map))
+            return len(out) <= max_states
+        unsat = sorted(((v, m) for v, m in cur_map.items() if v < n_tasks and m > 0), key=lambda kv: (kv[1], kv[0]))
+        if not unsat:
+            return True
+        u_len = len(unsat)
+        costs = [n_tasks - v for v, _ in unsat]
+        base_sat = cur_map.get(n_tasks, 0)
+        chosen = [0] * u_len
+
+        def _rec(idx: int, rem_left: int, sat_added: int) -> bool:
+            work[0] += 1
+            if work[0] > max_work:
+                return False
+            if idx == u_len - 1:
+                v_b, m_b = unsat[idx]
+                c_b = costs[idx]
+                max_gap = c_b
+                for j in range(u_len - 1):
+                    if unsat[j][1] - chosen[j] > 0 and costs[j] > max_gap:
+                        max_gap = costs[j]
+                k_hi = min(m_b, rem_left // c_b)
+                if rem_left <= max_gap - 1:
+                    k_lo = 0
+                else:
+                    k_lo = max(0, (rem_left - (max_gap - 1) + c_b - 1) // c_b)
+                for k_b in range(k_lo, k_hi + 1):
+                    work[0] += 1
+                    if work[0] > max_work:
+                        return False
+                    chosen[idx] = k_b
+                    rem_fin = rem_left - k_b * c_b
+                    if rem_fin == 0:
+                        nxt_d: Dict[int, int] = {}
+                        tot_sat = base_sat + sat_added + k_b
+                        if tot_sat > 0:
+                            nxt_d[n_tasks] = tot_sat
+                        for j in range(u_len):
+                            rem_m = unsat[j][1] - chosen[j]
+                            if rem_m > 0:
+                                nxt_d[unsat[j][0]] = rem_m
+                        out.add(_canonical_hist(nxt_d))
+                        if len(out) > max_states:
+                            return False
+                    else:
+                        for j_p in range(u_len):
+                            if unsat[j_p][1] - chosen[j_p] > 0 and rem_fin < costs[j_p]:
+                                nxt_d = {}
+                                tot_sat = base_sat + sat_added + k_b
+                                if tot_sat > 0:
+                                    nxt_d[n_tasks] = tot_sat
+                                for j in range(u_len):
+                                    rem_m = unsat[j][1] - chosen[j] - (1 if j == j_p else 0)
+                                    if rem_m > 0:
+                                        nxt_d[unsat[j][0]] = nxt_d.get(unsat[j][0], 0) + rem_m
+                                new_v = unsat[j_p][0] + rem_fin
+                                nxt_d[new_v] = nxt_d.get(new_v, 0) + 1
+                                out.add(_canonical_hist(nxt_d))
+                                if len(out) > max_states:
+                                    return False
+                return True
+            v_i, m_i = unsat[idx]
+            c_i = costs[idx]
+            lim_i = min(m_i, rem_left // c_i)
+            for k_i in range(lim_i + 1):
+                chosen[idx] = k_i
+                if not _rec(idx + 1, rem_left - k_i * c_i, sat_added + k_i):
+                    return False
+            return True
+
+        return _rec(0, left, 0)
+
+    # Fast-forward pure unpulled round-robin waves (each full wave of size max_batch <= remaining zeros
+    # simply converts max_batch zeros -> ones in O(1) without iterating M times!).
+    cur_init: Dict[int, int] = {0: m_cur}
+    rem_cells = paid_cells
+    if max_batch <= m_cur:
+        pure_init_waves = min(rem_cells, m_cur) // max_batch
+        if pure_init_waves > 0:
+            converted = pure_init_waves * max_batch
+            rem_cells -= converted
+            cur_init[0] -= converted
+            if cur_init[0] == 0:
+                del cur_init[0]
+            cur_init[1] = cur_init.get(1, 0) + converted
+
+    states: Set[Tuple[Tuple[int, int], ...]] = {_canonical_hist(cur_init)}
+    while rem_cells > 0:
+        w_sz = min(rem_cells, max_batch)
+        rem_cells -= w_sz
+        nxt_states: Set[Tuple[Tuple[int, int], ...]] = set()
+        for hist in states:
+            cur = dict(hist)
+            left = w_sz
+            if 0 in cur and left > 0:
+                n_z = cur.pop(0)
+                use = min(left, n_z * n_tasks)
+                q_z, r_z = divmod(use, n_z)
+                if n_z - r_z > 0:
+                    cur[q_z] = cur.get(q_z, 0) + (n_z - r_z)
+                if r_z > 0:
+                    cur[q_z + 1] = cur.get(q_z + 1, 0) + r_z
+                left -= use
+            if not _fill_wave_hist(cur, left, nxt_states):
+                return None
+        states = nxt_states
+        if not states:
+            return frozenset()
+    return frozenset(states)
+
+
+def _histogram_matches_scores(
+    hist: Tuple[Tuple[int, int], ...],
+    d_mins: Sequence[int],
+    arm_lo: Sequence[int],
+    arm_hi: Sequence[int],
+    scores_f: Sequence[float],
+) -> bool:
+    """
+    Exact iff matching between a compressed count histogram `((v_j, mult_j), ...)` and `M` arms via
+    compressed-mask Edmonds-Karp max-flow (independent of `M`; runs in microseconds for `M > 512`).
+    """
+    m_cur = len(scores_f)
+    k_bins = len(hist)
+    vals = [v for v, _ in hist]
+    mults = [m for _, m in hist]
+    mask_cache: Dict[Tuple[float, int, int, int], int] = {}
+    mask_counts: Dict[int, int] = {}
+    for i in range(m_cur):
+        key = (scores_f[i], d_mins[i], arm_lo[i], arm_hi[i])
+        mk = mask_cache.get(key)
+        if mk is None:
+            sc_i, dm_i, lo_i, hi_i = key
+            mk_val = 0
+            for j, v_j in enumerate(vals):
+                if lo_i <= v_j <= hi_i and (v_j % dm_i == 0) and _is_exact_binary_mean(sc_i, v_j):
+                    mk_val |= 1 << j
+            mask_cache[key] = mk_val
+            mk = mk_val
+        if mk == 0:
+            return False
+        mask_counts[mk] = mask_counts.get(mk, 0) + 1
+
+    # Single-bin fast path
+    if k_bins == 1:
+        return len(mask_counts) == 1 and next(iter(mask_counts.keys())) == 1 and mults[0] == m_cur
+
+    masks = list(mask_counts.items())
+    l_cnt = len(masks)
+    src = 0
+    r_off = 1 + l_cnt
+    snk = r_off + k_bins
+    n_nodes = snk + 1
+    adj: List[List[int]] = [[] for _ in range(n_nodes)]
+    cap: Dict[Tuple[int, int], int] = {}
+
+    def _add_edge(u: int, v: int, c: int) -> None:
+        if (u, v) not in cap:
+            adj[u].append(v)
+            adj[v].append(u)
+            cap[(u, v)] = c
+            cap[(v, u)] = 0
+        else:
+            cap[(u, v)] += c
+
+    for l_idx, (mk, cnt) in enumerate(masks):
+        u_node = 1 + l_idx
+        _add_edge(src, u_node, cnt)
+        for j in range(k_bins):
+            if (mk >> j) & 1:
+                _add_edge(u_node, r_off + j, min(cnt, mults[j]))
+    for j in range(k_bins):
+        _add_edge(r_off + j, snk, mults[j])
+
+    flow = 0
+    while True:
+        parent = [-1] * n_nodes
+        parent[src] = src
+        q_bfs: collections.deque[int] = collections.deque([src])
+        while q_bfs and parent[snk] == -1:
+            u = q_bfs.popleft()
+            for v in adj[u]:
+                if parent[v] == -1 and cap[(u, v)] > 0:
+                    parent[v] = u
+                    if v == snk:
+                        break
+                    q_bfs.append(v)
+        if parent[snk] == -1:
+            break
+        aug = m_cur
+        cur_v = snk
+        while cur_v != src:
+            p_v = parent[cur_v]
+            c_e = cap[(p_v, cur_v)]
+            if c_e < aug:
+                aug = c_e
+            cur_v = p_v
+        cur_v = snk
+        while cur_v != src:
+            p_v = parent[cur_v]
+            cap[(p_v, cur_v)] -= aug
+            cap[(cur_v, p_v)] += aug
+            cur_v = p_v
+        flow += aug
+    return flow == m_cur
+
+
 def _lift_binary_mean_ap(
     score: float,
     bv: int,
@@ -1561,15 +1795,18 @@ def _ucbe_scores_jointly_feasible(
     arm_lo = tuple(arm_lo_mut)
     arm_hi = tuple(arm_hi_mut)
 
-    # 3. Exact reachable-state BFS whenever N is known and the wave-state graph fits within 4096 states
-    #    (governed by `max_states=4096`, covering small/dev/saturated M up to 512 including multi-arm waves!).
-    if eff_n_tasks is not None and m_cur <= 512 and paid_waves <= 2048:
-        reach = _ucbe_reachable_states_bounded(m_cur, eff_n_tasks, paid_cells, max_batch, max_states=4096)
-        if reach is not None:
-            for st in reach:
-                if max(st) <= paid_tasks and _bipartite_divisible_matching(st, d_mins, arm_lo, arm_hi, scores_f):
-                    return True
-            return False
+    # 3. Exact compressed-histogram reachable-state BFS whenever N is known and post-init waves are
+    #    bounded (covers arbitrary candidate count M including M > 512, governed by `max_states=4096`).
+    if eff_n_tasks is not None:
+        w_init_fast = (m_cur + max_batch - 1) // max_batch
+        w_post_est = max(0, paid_waves - w_init_fast)
+        if w_post_est <= 2048:
+            reach_h = _ucbe_reachable_histograms_bounded(m_cur, eff_n_tasks, paid_cells, max_batch, max_states=4096)
+            if reach_h is not None:
+                for hist in reach_h:
+                    if hist[-1][0] <= paid_tasks and _histogram_matches_scores(hist, d_mins, arm_lo, arm_hi, scores_f):
+                        return True
+                return False
 
     # 4. Unified exact analytic wave-block allocation solver for BOTH `B >= M` and `B < M`:
     #    - Whenever saturation spillover is mathematically impossible (`paid_tasks < N`,

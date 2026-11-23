@@ -498,3 +498,11 @@ def test_s1_r9_exact_fraction_validation_and_pricing():
     _cm45_hi = _rep45s(cm, expected_post_p1_residency=Fr(_big45 - 1, _big45))
     _d45_hi = select_stage0_pre_proxy(3, 2, (0, 1), ProspectiveSelectorModel(_tm45, _cm45_hi), 0.0, n_outer_mc=1, n_inner_select=1, n_inner_eval=1)
     assert len(_d45_hi.model_fingerprint_sha256) == 64
+
+    # S1-R51 M6 closure regression: direct ConditionalBitTransitionModel rejects zero-mass [1,0,0,0] bins
+    # under positive smoothing hyperparameters (matching fit_transition_model_from_dev positive-support contract)!
+    _sparse51 = ((_pats45[0], 1.0), (_pats45[1], 0.0), (_pats45[2], 0.0), (_pats45[3], 0.0))
+    with pytest.raises(ValueError, match="zero-mass CDF bin"):
+        _rep45s(_tm45, transitions=dict.fromkeys(_pats45, _sparse51), dev_family_blocks=())
+    with pytest.raises(ValueError, match="zero-mass CDF bin"):
+        _rep45s(_tm45, cheap_pattern_probs=_sparse51, dev_family_blocks=())

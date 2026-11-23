@@ -897,13 +897,22 @@ class HarnessContextBuilder:
                     ]
                     if missing_so:
                         raise ValueError(f"SummarizerOutput missing required field(s): {missing_so}")
+                    # Authentic `SummarizerOutput.__post_init__` ALWAYS freezes list -> immutable tuple;
+                    # rejecting a post-init injected mutable `list` ensures `dict.copy(so_dict)` captures a
+                    # 100% immutable, linearizable receipt snapshot immune to detached-list edits!
+                    raw_so_cids = so_copy["completion_token_ids"]
+                    if raw_so_cids is not None and type(raw_so_cids) is not tuple:
+                        raise ValueError(
+                            f"SummarizerOutput.completion_token_ids must be None or exact tuple at consumer boundary, "
+                            f"got {type(raw_so_cids).__name__}."
+                        )
                     s_snap = SummarizerOutput(
                         summary_text=so_copy["summary_text"],
                         prompt_tokens=so_copy["prompt_tokens"],
                         completion_tokens=so_copy["completion_tokens"],
                         wall_ms=so_copy["wall_ms"],
                         is_mock=so_copy["is_mock"],
-                        completion_token_ids=so_copy["completion_token_ids"],
+                        completion_token_ids=raw_so_cids,
                     )
                 except BaseException as exc:
                     with self._summ_lock:

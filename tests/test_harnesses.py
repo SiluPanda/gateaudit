@@ -522,7 +522,7 @@ def test_m4_7_divergence_step_alignment_and_censoring_distinction():
     b_r48_l = HarnessContextBuilder(cfg_r30, "dev_fam_000_1", "inst", tok_r30, summarizer=_late_ids_sum48)
     b_r48_l.record_turn(1, "a1", "o1 " * 20)
     b_r48_l.record_turn(2, "a2", "o2 " * 20)
-    with pytest.raises(ValueError, match="exact tuple, list, or None"):
+    with pytest.raises(ValueError, match="exact tuple"):
         b_r48_l.build_next_prompt()
     snap48_l = b_r48_l.summarizer_usage_snapshot()
     assert snap48_l["completed"] == 0 and snap48_l["failed"] == 1 and snap48_l["has_unknown_usage"] is True
@@ -587,3 +587,16 @@ def test_m4_7_divergence_step_alignment_and_censoring_distinction():
         _ev50_r.set()
         _th50.join()
     assert _so50.completion_token_ids in ((1,) * 6, (2,) * 6)
+
+    # S1-R51 M4 closure regression: post-init injected mutable `list` on `SummarizerOutput.completion_token_ids`
+    # MUST be rejected at consumer boundary (blocking combined `vars(o).update` + detached-list edit torn reads!),
+    # while ordinary `SummarizerOutput(..., [65])` freezes atomically to immutable `(65,)` and succeeds!
+    _so51_mut = SummarizerOutput("ok sum", 2000, 1, 1.0, True, (65,))
+    object.__setattr__(_so51_mut, "completion_token_ids", [65])
+    b_r51_m = HarnessContextBuilder(cfg_r30, "dev_fam_000_1", "inst", tok_r30, summarizer=lambda *a: _so51_mut)
+    b_r51_m.record_turn(1, "a1", "o1 " * 20)
+    b_r51_m.record_turn(2, "a2", "o2 " * 20)
+    with pytest.raises(ValueError, match="exact tuple at consumer boundary"):
+        b_r51_m.build_next_prompt()
+    assert b_r51_m.summarizer_usage_snapshot()["completed"] == 0 and b_r51_m.summarizer_usage_snapshot()["failed"] == 1
+    assert SummarizerOutput("ok sum", 2000, 1, 1.0, True, [65]).completion_token_ids == (65,)

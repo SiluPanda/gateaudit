@@ -508,6 +508,9 @@ class CommittedRouteRecord:
     post_p1_residency: Optional[float]
     p1_matrix_sha256: Optional[str]
     p1_wave1_positive_units: Optional[int]
+    p1_cheap_winner: Optional[int]
+    p1_cpps_max_rival_pos_units: Optional[int]
+    p1_lazy_row_w2_excess: Optional[int]
     stage0_action: str
     final_action: str
     selector_seed_stage0: int
@@ -583,6 +586,9 @@ class SealedCohortRecord:
     post_p1_cache: Optional[CacheResidencySnapshot]
     post_exec_cache: CacheResidencySnapshot
     p1_wave1_positive_units: Optional[int] = None
+    p1_cheap_winner: Optional[int] = None
+    p1_cpps_max_rival_pos_units: Optional[int] = None
+    p1_lazy_row_w2_excess: Optional[int] = None
 
     def __post_init__(self) -> None:
         if type(self) is not SealedCohortRecord:
@@ -992,10 +998,17 @@ class SealedCohortRecord:
         #   `p1_wave1_positive_units` (bounded below universally by ceil(N/2) rows for lazy_row and N cells
         #   for atomic_cell under uniform row weights)!
         if self.final_action in ("row_poll", "cell_poll", "full_forked_no_proxy", "complete_full"):
-            if self.p1_wave1_positive_units is not None:
+            if (
+                self.p1_wave1_positive_units is not None
+                or self.p1_cheap_winner is not None
+                or self.p1_cpps_max_rival_pos_units is not None
+                or self.p1_lazy_row_w2_excess is not None
+            ):
                 raise ValueError(
                     f"Contradictory SealedCohortRecord: final_action={self.final_action!r} does not run "
-                    f"CPPS positive-support draws, yet p1_wave1_positive_units={self.p1_wave1_positive_units!r}."
+                    f"CPPS positive-support draws, yet CPPS P1 fields are set "
+                    f"(p1_wave1_positive_units={self.p1_wave1_positive_units!r}, p1_cheap_winner={self.p1_cheap_winner!r}, "
+                    f"p1_cpps_max_rival_pos_units={self.p1_cpps_max_rival_pos_units!r}, p1_lazy_row_w2_excess={self.p1_lazy_row_w2_excess!r})."
                 )
         elif self.final_action == "lazy_row":
             min_pos_rows = (self.n_tasks + 1) // 2
@@ -1012,6 +1025,30 @@ class SealedCohortRecord:
                     f"Impossible SealedCohortRecord p1_wave1_positive_units={self.p1_wave1_positive_units!r} "
                     f"for final_action='lazy_row' (N={self.n_tasks}): must be strict int in [{min_pos_rows}, {self.n_tasks}]."
                 )
+            if not _is_strict_int(self.p1_cheap_winner) or not (0 <= self.p1_cheap_winner < self.n_candidates):
+                raise ValueError(
+                    f"Contradictory SealedCohortRecord: final_action='lazy_row' requires committed "
+                    f"p1_cheap_winner in [0, {self.n_candidates - 1}], got {self.p1_cheap_winner!r}."
+                )
+            if (
+                not _is_strict_int(self.p1_cpps_max_rival_pos_units)
+                or not (min_pos_rows <= self.p1_cpps_max_rival_pos_units <= self.p1_wave1_positive_units)
+            ):
+                raise ValueError(
+                    f"Impossible SealedCohortRecord p1_cpps_max_rival_pos_units={self.p1_cpps_max_rival_pos_units!r} "
+                    f"for final_action='lazy_row': must be strict int in [{min_pos_rows}, {self.p1_wave1_positive_units}]."
+                )
+            max_w2_exc = max(0, self.p1_cpps_max_rival_pos_units - 1)
+            if not _is_strict_int(self.p1_lazy_row_w2_excess) or not (0 <= self.p1_lazy_row_w2_excess <= max_w2_exc):
+                raise ValueError(
+                    f"Impossible SealedCohortRecord p1_lazy_row_w2_excess={self.p1_lazy_row_w2_excess!r} "
+                    f"for final_action='lazy_row': must be strict int in [0, {max_w2_exc}]."
+                )
+            if self.early_certificate and self.winner != self.p1_cheap_winner:
+                raise ValueError(
+                    f"Contradictory SealedCohortRecord: early_certificate=True on final_action='lazy_row' "
+                    f"must certify p1_cheap_winner={self.p1_cheap_winner}, got winner={self.winner}."
+                )
         elif self.final_action == "atomic_cell":
             if self.p1_wave1_positive_units is None:
                 raise ValueError(
@@ -1027,14 +1064,41 @@ class SealedCohortRecord:
                     f"for final_action='atomic_cell' (N={self.n_tasks}, M={self.n_candidates}): "
                     f"must be strict int in [{self.n_tasks}, {self.n_tasks * self.n_candidates}]."
                 )
+            if not _is_strict_int(self.p1_cheap_winner) or not (0 <= self.p1_cheap_winner < self.n_candidates):
+                raise ValueError(
+                    f"Contradictory SealedCohortRecord: final_action='atomic_cell' requires committed "
+                    f"p1_cheap_winner in [0, {self.n_candidates - 1}], got {self.p1_cheap_winner!r}."
+                )
+            max_ac_rival_pos = min(2 * self.n_tasks, self.p1_wave1_positive_units)
+            if (
+                not _is_strict_int(self.p1_cpps_max_rival_pos_units)
+                or not (self.n_tasks <= self.p1_cpps_max_rival_pos_units <= max_ac_rival_pos)
+            ):
+                raise ValueError(
+                    f"Impossible SealedCohortRecord p1_cpps_max_rival_pos_units={self.p1_cpps_max_rival_pos_units!r} "
+                    f"for final_action='atomic_cell': must be strict int in [{self.n_tasks}, {max_ac_rival_pos}]."
+                )
+            if self.p1_lazy_row_w2_excess is not None:
+                raise ValueError(
+                    f"Contradictory SealedCohortRecord: final_action='atomic_cell' must have "
+                    f"p1_lazy_row_w2_excess=None, got {self.p1_lazy_row_w2_excess!r}."
+                )
+            if self.early_certificate and self.winner != self.p1_cheap_winner:
+                raise ValueError(
+                    f"Contradictory SealedCohortRecord: early_certificate=True on final_action='atomic_cell' "
+                    f"must certify p1_cheap_winner={self.p1_cheap_winner}, got winner={self.winner}."
+                )
 
         def _min_stat_elim_steps(max_steps: int) -> Tuple[Optional[int], Fr]:
             """
             Exact universal statistical-elimination minimum-step floor under unit row weights (Theorem 1 / certifier.py):
             Returns `(min_step, stat_thresh)` where `min_step` is the smallest draw count `1 <= t <= max_steps`
-            at which the universal per-step upper bound on supermartingale wealth reaches `stat_thresh`
-            (`(M-1)/delta` for polling, `1/delta` for CPPS), or `None` if unattainable in `<= max_steps` draws.
-            Bit-exact integer rational product up to 4,096 steps; conservative ROUND_UP Decimal beyond (never overestimates).
+            at which the committed P1-geometry upper bound on supermartingale wealth reaches `stat_thresh`
+            (`(M-1)/delta` for polling, `1/delta` for CPPS) without deterministic supersession (`D_next < 0`),
+            or `None` if unattainable in `<= max_steps` draws.
+            Uses exact rational DP over `D` when `2*max_steps > d0` and `N <= 128`, exact rational product
+            up to 4,096 steps when `2*max_steps <= d0` (where max-b is term-by-term dominant), and
+            conservative ROUND_UP Decimal beyond (never underestimating attainable wealth).
             """
             d_rec = Fr(self.delta_rational)
             e_rec = Fr(self.eta_rational)
@@ -1050,10 +1114,80 @@ class SealedCohortRecord:
             th_num = stat_thresh.numerator
             th_den = stat_thresh.denominator
 
+            # Exact attainable initial D_0 values across active pairs / rivals:
+            # For CPPS (`lazy_row` / `atomic_cell`), D_0(rv) = N if tie_better(rv, w_hat) else N - 1.
+            # For polling (`row_poll` / `cell_poll`), both orientations exist across pairs, so {N - 1, N}.
+            if self.final_action in ("lazy_row", "atomic_cell"):
+                assert self.p1_cheap_winner is not None
+                w_rank = self.tie_ranks[self.p1_cheap_winner]
+                has_better_rv = any(
+                    self.tie_ranks[rv] < w_rank for rv in range(self.n_candidates) if rv != self.p1_cheap_winner
+                )
+                has_worse_rv = any(
+                    self.tie_ranks[rv] > w_rank for rv in range(self.n_candidates) if rv != self.p1_cheap_winner
+                )
+                d0_vals: Tuple[int, ...] = tuple(
+                    d_v for d_v, cond in ((self.n_tasks - 1, has_worse_rv), (self.n_tasks, has_better_rv)) if cond
+                )
+                d0_min = d0_vals[0]
+            else:
+                d0_vals = (self.n_tasks - 1, self.n_tasks)
+                d0_min = self.n_tasks - 1
+
+            # Exact small-N rational DP over D when max_steps can exhaust D_0 (so b=2 on every step would
+            # trigger deterministic elimination D_next < 0, which supersedes statistical latches!).
+            if self.final_action in ("row_poll", "lazy_row") and self.n_tasks <= 128 and 2 * max_steps > d0_min:
+                if self.final_action == "row_poll":
+                    def _ratio_dp(st_i: int) -> int:
+                        return self.n_tasks - st_i + 1
+                else:
+                    assert self.p1_cpps_max_rival_pos_units is not None and self.p1_lazy_row_w2_excess is not None
+                    _p_pos = self.p1_cpps_max_rival_pos_units
+                    _w2_ex = self.p1_lazy_row_w2_excess
+                    def _ratio_dp(st_i: int) -> int:
+                        r_t = _p_pos - st_i + 1
+                        return r_t + min(_w2_ex, max(0, r_t - 1))
+                best_step: Optional[int] = None
+                for d0_init in d0_vals:
+                    dp_map: Dict[int, Fr] = {d0_init: Fr(1, 1)}
+                    for st_i in range(1, max_steps + 1):
+                        if best_step is not None and st_i >= best_step:
+                            break
+                        rat_i = _ratio_dp(st_i)
+                        if rat_i <= 0:
+                            break
+                        nxt_dp: Dict[int, Fr] = {}
+                        hit_now = False
+                        for d_cur, w_cur in dp_map.items():
+                            if d_cur <= 0:
+                                continue
+                            for b_try in (0, 1, 2):
+                                d_nxt = d_cur - b_try
+                                if d_nxt < 0:
+                                    continue
+                                fac_num = e_comp * d_cur + e_num * (rat_i * b_try)
+                                fac_den = e_den * d_cur
+                                w_nxt = w_cur * Fr(fac_num, fac_den)
+                                if w_nxt >= stat_thresh:
+                                    best_step = st_i
+                                    hit_now = True
+                                    break
+                                prev_best = nxt_dp.get(d_nxt)
+                                if prev_best is None or w_nxt > prev_best:
+                                    nxt_dp[d_nxt] = w_nxt
+                            if hit_now:
+                                break
+                        if hit_now:
+                            break
+                        dp_map = nxt_dp
+                        if not dp_map:
+                            break
+                return best_step, stat_thresh
+
             if self.final_action == "row_poll":
                 def _stat_step_pq(step_idx: int) -> Tuple[int, int]:
                     num_s = 2 * (self.n_tasks - step_idx + 1)
-                    den_s = max(1, self.n_tasks + 1 - 2 * step_idx)
+                    den_s = max(1, d0_min + 2 - 2 * step_idx)
                     return e_comp * den_s + e_num * num_s, e_den * den_s
                 peak_candidates = (
                     (self.n_tasks + 1) // 2,
@@ -1063,16 +1197,17 @@ class SealedCohortRecord:
             elif self.final_action == "cell_poll":
                 def _stat_step_pq(step_idx: int) -> Tuple[int, int]:
                     num_s = 2 * self.n_tasks - step_idx + 1
-                    den_s = max(1, self.n_tasks - step_idx)
+                    den_s = max(1, d0_min + 1 - step_idx)
                     return e_comp * den_s + e_num * num_s, e_den * den_s
                 peak_candidates = (self.n_tasks - 1, self.n_tasks, self.n_tasks + 1)
             elif self.final_action == "lazy_row":
-                assert self.p1_wave1_positive_units is not None
-                p1_pos_rows = min(self.n_tasks, self.p1_wave1_positive_units)
+                assert self.p1_cpps_max_rival_pos_units is not None and self.p1_lazy_row_w2_excess is not None
+                p1_pos_rows = self.p1_cpps_max_rival_pos_units
+                w2_exc = self.p1_lazy_row_w2_excess
                 def _stat_step_pq(step_idx: int) -> Tuple[int, int]:
                     r_t = p1_pos_rows - step_idx + 1
-                    num_s = 2 * (2 * r_t - 1)
-                    den_s = max(1, self.n_tasks + 1 - 2 * step_idx)
+                    num_s = 2 * (r_t + min(w2_exc, max(0, r_t - 1)))
+                    den_s = max(1, d0_min + 2 - 2 * step_idx)
                     return e_comp * den_s + e_num * num_s, e_den * den_s
                 peak_candidates = (
                     (self.n_tasks + 1) // 2,
@@ -1080,11 +1215,12 @@ class SealedCohortRecord:
                     (self.n_tasks + 3) // 2,
                 )
             else:  # atomic_cell
-                assert self.p1_wave1_positive_units is not None
-                p1_pos_pair = min(2 * self.n_tasks, self.p1_wave1_positive_units)
+                assert self.p1_cpps_max_rival_pos_units is not None
+                p1_pos_pair = self.p1_cpps_max_rival_pos_units
+                max_steps = min(max_steps, max(d0_vals))
                 def _stat_step_pq(step_idx: int) -> Tuple[int, int]:
                     r_k = p1_pos_pair - step_idx + 1
-                    den_s = max(1, self.n_tasks - step_idx)
+                    den_s = max(1, d0_min + 1 - step_idx)
                     return e_comp * den_s + e_num * r_k, e_den * den_s
                 peak_candidates = (self.n_tasks - 1, self.n_tasks, self.n_tasks + 1)
 
@@ -2253,6 +2389,23 @@ class SealedCohortRecord:
             if self.used_completion and fw_rows_full >= 1:
                 min_mid_cells = min((self.b_cells // s) * s for s in range(2, self.n_candidates + 1))
                 _validate_completion_wave_capacity(fw_cells, min_mid_cells, fw_rows == fw_rows_full)
+            if not self.used_completion and (
+                self.paid_tasks > self.p1_wave1_positive_units
+                or self.paid_cells > self.p1_wave1_positive_units * self.n_candidates
+            ):
+                raise ValueError(
+                    f"Impossible SealedCohortRecord positive-support ceiling for final_action='lazy_row' "
+                    f"(used_completion=False, p1_pos_rows={self.p1_wave1_positive_units}, M={self.n_candidates}): "
+                    f"CPPS excludes zero-weight rows, so paid_tasks={self.paid_tasks} must be <= {self.p1_wave1_positive_units} "
+                    f"and paid_cells={self.paid_cells} <= {self.p1_wave1_positive_units * self.n_candidates}."
+                )
+            if not self.used_completion and self.paid_cells > 0:
+                if not any(self.max_executed_batch % k == 0 for k in range(2, self.n_candidates + 1)):
+                    raise ValueError(
+                        f"Impossible SealedCohortRecord wave batch size for final_action={self.final_action!r} "
+                        f"(M={self.n_candidates}, b_cells={self.b_cells}, used_completion=False): "
+                        f"max_executed_batch={self.max_executed_batch} is not divisible by any valid survivor count k in 2..{self.n_candidates}."
+                    )
             # Exact first-elimination locked prefix theorem for lazy_row CPPS (certifier.py:859-960):
             # Regardless of cheap matrix `ch`, `U_rem_0[rv] - h_map[rv] = N - kappa >= N - 1`, and each
             # revealed row decreases that margin by at most 2, so NO deterministic elimination can occur
@@ -2361,23 +2514,6 @@ class SealedCohortRecord:
                             f"max_executed_batch={exp_mx_lr}, got paid_waves={self.paid_waves}, "
                             f"max_executed_batch={self.max_executed_batch}."
                         )
-            if not self.used_completion and (
-                self.paid_tasks > self.p1_wave1_positive_units
-                or self.paid_cells > self.p1_wave1_positive_units * self.n_candidates
-            ):
-                raise ValueError(
-                    f"Impossible SealedCohortRecord positive-support ceiling for final_action='lazy_row' "
-                    f"(used_completion=False, p1_pos_rows={self.p1_wave1_positive_units}, M={self.n_candidates}): "
-                    f"CPPS excludes zero-weight rows, so paid_tasks={self.paid_tasks} must be <= {self.p1_wave1_positive_units} "
-                    f"and paid_cells={self.paid_cells} <= {self.p1_wave1_positive_units * self.n_candidates}."
-                )
-            if not self.used_completion and self.paid_cells > 0:
-                if not any(self.max_executed_batch % k == 0 for k in range(2, self.n_candidates + 1)):
-                    raise ValueError(
-                        f"Impossible SealedCohortRecord wave batch size for final_action={self.final_action!r} "
-                        f"(M={self.n_candidates}, b_cells={self.b_cells}, used_completion=False): "
-                        f"max_executed_batch={self.max_executed_batch} is not divisible by any valid survivor count k in 2..{self.n_candidates}."
-                    )
             if not self.used_completion and self.paid_waves >= 2 and fw_rows_full >= 1:
                 min_mid_cells = min((self.b_cells // s) * s for s in range(2, self.n_candidates + 1))
                 min_w_cells = fw_rows_full * self.n_candidates + (self.paid_waves - 2) * min_mid_cells + 2
@@ -2578,11 +2714,11 @@ class SealedCohortRecord:
             elif self.final_action == "cell_poll":
                 n_stat_steps = min(self.paid_cells, 2 * self.n_tasks)
             elif self.final_action == "lazy_row":
-                assert self.p1_wave1_positive_units is not None
-                n_stat_steps = min(self.paid_tasks, self.p1_wave1_positive_units)
+                assert self.p1_cpps_max_rival_pos_units is not None
+                n_stat_steps = min(self.paid_tasks, self.p1_cpps_max_rival_pos_units)
             else:  # atomic_cell
-                assert self.p1_wave1_positive_units is not None
-                n_stat_steps = min(self.paid_cells, min(2 * self.n_tasks, self.p1_wave1_positive_units))
+                assert self.p1_cpps_max_rival_pos_units is not None
+                n_stat_steps = min(self.paid_cells, self.p1_cpps_max_rival_pos_units)
             stat_min_step, stat_thresh = _min_stat_elim_steps(n_stat_steps)
             if stat_min_step is None:
                 raise ValueError(
@@ -2959,6 +3095,9 @@ def _build_committed_route(
     post_p1_residency: Optional[float],
     p1_matrix_sha256: Optional[str],
     p1_wave1_positive_units: Optional[int],
+    p1_cheap_winner: Optional[int],
+    p1_cpps_max_rival_pos_units: Optional[int],
+    p1_lazy_row_w2_excess: Optional[int],
     stage0_action: str,
     final_action: str,
     selector_seed_stage0: int,
@@ -2998,6 +3137,9 @@ def _build_committed_route(
         "post_p1_residency": post_f,
         "p1_matrix_sha256": p1_matrix_sha256,
         "p1_wave1_positive_units": p1_wave1_positive_units,
+        "p1_cheap_winner": p1_cheap_winner,
+        "p1_cpps_max_rival_pos_units": p1_cpps_max_rival_pos_units,
+        "p1_lazy_row_w2_excess": p1_lazy_row_w2_excess,
         "stage0_action": stage0_action,
         "final_action": final_action,
         "selector_seed_stage0": selector_seed_stage0,
@@ -3032,6 +3174,9 @@ def _build_committed_route(
         post_p1_residency=post_f,
         p1_matrix_sha256=p1_matrix_sha256,
         p1_wave1_positive_units=p1_wave1_positive_units,
+        p1_cheap_winner=p1_cheap_winner,
+        p1_cpps_max_rival_pos_units=p1_cpps_max_rival_pos_units,
+        p1_lazy_row_w2_excess=p1_lazy_row_w2_excess,
         stage0_action=stage0_action,
         final_action=final_action,
         selector_seed_stage0=selector_seed_stage0,
@@ -3071,7 +3216,7 @@ _SEALED_RECORD_ALLOWLIST_KEYS: FrozenSet[str] = frozenset({
     "use_family_blocks", "n_stage0_outer", "n_stage0_inner_select",
     "n_stage0_inner_eval", "n_stage1_mc", "ordered_task_manifest_sha256",
     "harness_roster_sha256", "model_fingerprint_sha256", "p1_matrix_sha256",
-    "p1_wave1_positive_units",
+    "p1_wave1_positive_units", "p1_cheap_winner", "p1_cpps_max_rival_pos_units", "p1_lazy_row_w2_excess",
     "outcome_digest_sha256", "route_commit_sha256", "selector_seed_stage0",
     "selector_seed_stage1", "audit_seed", "audit_seed_source", "winner",
     "winner_cohort_tgc", "oracle_correct_vs_cohort_winner", "paid_cells",
@@ -3175,6 +3320,9 @@ def verify_serialized_record_route_commit(raw: Mapping[str, Any]) -> bool:
             post_p1_cache=post_p1_cache,
             post_exec_cache=post_exec_cache,
             p1_wave1_positive_units=raw["p1_wave1_positive_units"],
+            p1_cheap_winner=raw["p1_cheap_winner"],
+            p1_cpps_max_rival_pos_units=raw["p1_cpps_max_rival_pos_units"],
+            p1_lazy_row_w2_excess=raw["p1_lazy_row_w2_excess"],
         )
         manifest = {
             "manifest_version": "gateaudit_route_manifest_v3",
@@ -3201,6 +3349,9 @@ def verify_serialized_record_route_commit(raw: Mapping[str, Any]) -> bool:
             "post_p1_residency": rec.post_p1_cache.estimated_task_residency if rec.post_p1_cache is not None else None,
             "p1_matrix_sha256": rec.p1_matrix_sha256,
             "p1_wave1_positive_units": rec.p1_wave1_positive_units,
+            "p1_cheap_winner": rec.p1_cheap_winner,
+            "p1_cpps_max_rival_pos_units": rec.p1_cpps_max_rival_pos_units,
+            "p1_lazy_row_w2_excess": rec.p1_lazy_row_w2_excess,
             "stage0_action": rec.stage0_action,
             "final_action": rec.final_action,
             "selector_seed_stage0": rec.selector_seed_stage0,
@@ -3487,25 +3638,41 @@ def _run_sealed_cohort_policy_internal(
     elif policy_arm == "fixed_cell_poll":
         final_action = "cell_poll"
 
-    # Compute pre-Wave-1 CPPS positive-weight support count (rows for lazy_row, cells for atomic_cell)
-    # directly from the committed P1 matrix BEFORE drawing any audit seed or executing any oracle cell.
+    # Compute pre-Wave-1 CPPS positive-weight support geometry (union support, cheap winner,
+    # max per-rival support, and lazy-row weight-2 excess) directly from the committed P1 matrix
+    # BEFORE drawing any audit seed or executing any oracle cell (zero oracle/test labels!).
     p1_wave1_positive_units: Optional[int] = None
+    p1_cheap_winner: Optional[int] = None
+    p1_cpps_max_rival_pos_units: Optional[int] = None
+    p1_lazy_row_w2_excess: Optional[int] = None
     if final_action in ("lazy_row", "atomic_cell"):
         assert cheap_mat is not None
         tots_p1 = [sum(cheap_mat[i][c] for i in range(N)) for c in range(M)]
         w_p1 = exact_winner(tots_p1, tr_snap)
+        p1_cheap_winner = w_p1
         rivals_p1 = [c for c in range(M) if c != w_p1]
         if final_action == "lazy_row":
-            p1_wave1_positive_units = sum(
-                1
-                for i in range(N)
-                if any((1 + cheap_mat[i][w_p1] - cheap_mat[i][rv]) > 0 for rv in rivals_p1)
-            )
+            u_p1 = {
+                rv: [1 + cheap_mat[i][w_p1] - cheap_mat[i][rv] for i in range(N)]
+                for rv in rivals_p1
+            }
+            w1_p1 = [max(u_p1[rv][i] for rv in rivals_p1) for i in range(N)]
+            p1_wave1_positive_units = sum(1 for wv in w1_p1 if wv > 0)
+            n_pos_by_rv = {rv: sum(1 for v in u_p1[rv] if v > 0) for rv in rivals_p1}
+            p1_cpps_max_rival_pos_units = max(n_pos_by_rv.values())
+            w2_exc_by_rv = []
+            for rv in rivals_p1:
+                n_w2 = sum(1 for i in range(N) if u_p1[rv][i] > 0 and w1_p1[i] == 2)
+                n_w1_cap = sum(1 for i in range(N) if u_p1[rv][i] == 1)
+                w2_exc_by_rv.append(min(n_w2, n_pos_by_rv[rv] - 1) if (n_w2 > 0 and n_w1_cap > 0) else 0)
+            p1_lazy_row_w2_excess = max(w2_exc_by_rv)
         else:
             p1_wave1_positive_units = (
                 sum(cheap_mat[i][w_p1] for i in range(N))
                 + sum(1 - cheap_mat[i][rv] for i in range(N) for rv in rivals_p1)
             )
+            p1_cpps_max_rival_pos_units = max(tots_p1[w_p1] + (N - tots_p1[rv]) for rv in rivals_p1)
+            p1_lazy_row_w2_excess = None
 
     # --- 2. COMMIT FULL EXECUTION MANIFEST BEFORE DRAWING AUDIT SEED ---
     committed = _build_committed_route(
@@ -3532,6 +3699,9 @@ def _run_sealed_cohort_policy_internal(
         post_p1_residency=post_p1_cache.estimated_task_residency if post_p1_cache is not None else None,
         p1_matrix_sha256=p1_matrix_hash,
         p1_wave1_positive_units=p1_wave1_positive_units,
+        p1_cheap_winner=p1_cheap_winner,
+        p1_cpps_max_rival_pos_units=p1_cpps_max_rival_pos_units,
+        p1_lazy_row_w2_excess=p1_lazy_row_w2_excess,
         stage0_action=stage0_action,
         final_action=final_action,
         selector_seed_stage0=s0_seed,
@@ -3883,6 +4053,9 @@ def _run_sealed_cohort_policy_internal(
         post_p1_cache=post_p1_cache,
         post_exec_cache=post_exec_cache,
         p1_wave1_positive_units=p1_wave1_positive_units,
+        p1_cheap_winner=p1_cheap_winner,
+        p1_cpps_max_rival_pos_units=p1_cpps_max_rival_pos_units,
+        p1_lazy_row_w2_excess=p1_lazy_row_w2_excess,
     )
     if not verify_record_route_commit(rec):
         raise RuntimeError("Internal integrity error: emitted SealedCohortRecord failed route-commit self-verification.")
@@ -4155,6 +4328,9 @@ class ResidencyInterventionResult:
                 or w_r.harness_roster_sha256 != c_r.harness_roster_sha256
                 or w_r.p1_matrix_sha256 != c_r.p1_matrix_sha256
                 or w_r.p1_wave1_positive_units != c_r.p1_wave1_positive_units
+                or w_r.p1_cheap_winner != c_r.p1_cheap_winner
+                or w_r.p1_cpps_max_rival_pos_units != c_r.p1_cpps_max_rival_pos_units
+                or w_r.p1_lazy_row_w2_excess != c_r.p1_lazy_row_w2_excess
                 or w_r.outcome_digest_sha256 != c_r.outcome_digest_sha256
                 or w_r.winner != c_r.winner
                 or w_r.winner_cohort_tgc != c_r.winner_cohort_tgc
@@ -4541,10 +4717,16 @@ def run_same_matrix_residency_intervention(
         )
     if w_rec.p1_matrix_sha256 != c_rec.p1_matrix_sha256:
         obs_failures.append("P1 proxy matrix digest mismatch across residency states")
-    if w_rec.p1_wave1_positive_units != c_rec.p1_wave1_positive_units:
+    if (
+        w_rec.p1_wave1_positive_units != c_rec.p1_wave1_positive_units
+        or w_rec.p1_cheap_winner != c_rec.p1_cheap_winner
+        or w_rec.p1_cpps_max_rival_pos_units != c_rec.p1_cpps_max_rival_pos_units
+        or w_rec.p1_lazy_row_w2_excess != c_rec.p1_lazy_row_w2_excess
+    ):
         obs_failures.append(
-            f"p1_wave1_positive_units mismatch across residency states: "
-            f"warm={w_rec.p1_wave1_positive_units} != cold={c_rec.p1_wave1_positive_units}"
+            f"P1 CPPS support geometry mismatch across residency states: "
+            f"warm={(w_rec.p1_wave1_positive_units, w_rec.p1_cheap_winner, w_rec.p1_cpps_max_rival_pos_units, w_rec.p1_lazy_row_w2_excess)} "
+            f"!= cold={(c_rec.p1_wave1_positive_units, c_rec.p1_cheap_winner, c_rec.p1_cpps_max_rival_pos_units, c_rec.p1_lazy_row_w2_excess)}"
         )
     if w_rec.outcome_digest_sha256 != c_rec.outcome_digest_sha256:
         obs_failures.append("returned cell outcome / full-matrix digest mismatch across residency states")
@@ -4757,6 +4939,9 @@ def _serialize_sealed_record_allowlist(rec: SealedCohortRecord) -> Dict[str, Any
         "model_fingerprint_sha256": rec.model_fingerprint_sha256,
         "p1_matrix_sha256": rec.p1_matrix_sha256,
         "p1_wave1_positive_units": rec.p1_wave1_positive_units,
+        "p1_cheap_winner": rec.p1_cheap_winner,
+        "p1_cpps_max_rival_pos_units": rec.p1_cpps_max_rival_pos_units,
+        "p1_lazy_row_w2_excess": rec.p1_lazy_row_w2_excess,
         "outcome_digest_sha256": rec.outcome_digest_sha256,
         "route_commit_sha256": rec.route_commit_sha256,
         "selector_seed_stage0": rec.selector_seed_stage0,

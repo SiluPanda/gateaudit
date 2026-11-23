@@ -1231,6 +1231,14 @@ def test_m2_4_evaluate_fixed_budget_curve_immutable_and_validates():
     with pytest.raises(ValueError, match="draw-2 score"):
         evaluate_fixed_budget_curve([4, 5], [2], 0, lambda b, s: _r50_b4 if b == 4 else _r50_b5_bad)
 
+    # S1-R51 M2 closure regression: compressed-histogram exact BFS handles M=513, N=4, b=514, W=3, C=1542,
+    # rejecting impossible TWO 1/3 scores while accepting reachable ONE 1/3 score (169, 1, 1, 342)!
+    _sc51_bad = (1.0,) * 170 + (0.5,) + (1 / 3,) * 2 + (0.25,) * 340
+    with pytest.raises(ValueError, match="not jointly realizable"):
+        FixedBudgetResult("UCB-E", 0, 1542, 4, 3, 514, 1542, 1542, _sc51_bad, False, 0, 7, 4)
+    _sc51_ok = (1.0,) * 169 + (0.5,) + (1 / 3,) + (0.25,) * 342
+    assert FixedBudgetResult("UCB-E", 0, 1542, 4, 3, 514, 1542, 1542, _sc51_ok, False, 0, 7, 4).paid_cells == 1542
+
 
 def test_tie_broken_argmax_max_first_and_production_pulse_prefix_unbiasedness():
     # S1-R2 polish: [1.5e-12, 0.75e-12, 0.0] with ranks (2, 1, 0) must NOT pick candidate 2 (> eps below max!)

@@ -544,6 +544,7 @@ class ConditionalBitTransitionModel:
                 seen_targets,
                 all_pats,
                 f"transitions[{u}]",
+                require_all_positive=True,
                 require_unit_sum=True,
                 preserve_unit_floats=all_target_floats,
             )
@@ -571,6 +572,7 @@ class ConditionalBitTransitionModel:
             seen_cp,
             all_pats,
             "cheap_pattern_probs",
+            require_all_positive=True,
             require_unit_sum=True,
             preserve_unit_floats=all_cp_floats,
         )

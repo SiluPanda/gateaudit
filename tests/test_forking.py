@@ -2022,3 +2022,38 @@ def test_s1_r9_roster_hash_step_status_replay_completion_tokens_and_late_branch_
         _f50_bd_sum = _cp49f.copy(frk38)
         object.__setattr__(_f50_bd_sum, "__dict__", _BadDict49(_f50_bd_sum.__dict__))
         assert verify_fork_equivalence(ind38, _f50_bd_sum, expected_roster=ro_2step38).verdict == "inconclusive"
+
+        # S1-R51 M5 closure regressions:
+        #   a) `_hash_tokens((True,))` rejects bool token IDs, and post-init corrupted `LLMResponse`
+        #      with `(True,)` raises `ForkExecutionError` (never false-equivalent to `(1,)`);
+        #   b) Unreadable non-header `TaskExecutionSummary` subclasses (`schedule_mode`/`traces`)
+        #      return `verdict == "inconclusive"` with 0 exceptions;
+        #   c) Two finite `1e308` LLM latencies overflowing float64 raise `ForkExecutionError` (never `inf`)!
+        from gateaudit.forking import _hash_tokens as _ht51, LLMResponse as _LLMR51, ForkExecutionError as _FEE51, TaskExecutionSummary as _TES51
+        with pytest.raises(ValueError, match="nonnegative strict int"):
+            _ht51((True,))
+        class _CorruptBoolLLM51:
+            def generate_from_token_ids(self, **kw):
+                r = _LLMR51("done", None, len(kw["token_ids"]), 1, 0, 0.1, (1,))
+                object.__setattr__(r, "completion_token_ids", (True,))
+                return r
+        class _HugeMsLLM51:
+            def generate_from_token_ids(self, **kw):
+                return _LLMR51("work", "print('ok')", len(kw["token_ids"]), 1, 0, 1e308, (1,))
+        with IsolatedAppWorldPool(num_workers=2, backend="local_sqlite") as _p51:
+            with pytest.raises(_FEE51, match="nonnegative strict ints"):
+                run_forked_full_task(_p51, task, ro_2step38, tok, _CorruptBoolLLM51(), experiment_prefix="r51_bool")
+            with pytest.raises(_FEE51, match="overflowed finite float64"):
+                run_forked_full_task(_p51, task, ro_2step38, tok, _HugeMsLLM51(), experiment_prefix="r51_huge")
+        class _UnrSched51(_TES51):
+            def __getattribute__(self, name):
+                if name == "schedule_mode":
+                    raise RuntimeError("unreadable schedule")
+                return super().__getattribute__(name)
+        class _UnrTraces51(_TES51):
+            def __getattribute__(self, name):
+                if name == "traces":
+                    raise RuntimeError("unreadable traces")
+                return super().__getattribute__(name)
+        for _cls51 in (_UnrSched51, _UnrTraces51):
+            assert verify_fork_equivalence(ind38, _cls51(**frk38.__dict__), expected_roster=ro_2step38).verdict == "inconclusive"

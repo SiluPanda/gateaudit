@@ -23,6 +23,7 @@ from __future__ import annotations
 
 from dataclasses import asdict, dataclass, fields as dataclass_fields
 import functools
+import sys
 import hashlib
 import inspect
 import itertools
@@ -89,12 +90,11 @@ class LLMResponse:
                     f"len(completion_token_ids)={len(self.completion_token_ids)} != completion_tokens={self.completion_tokens}."
                 )
         if (
-            type(self.simulated_or_wall_ms) is bool
-            or not isinstance(self.simulated_or_wall_ms, (int, float))
+            type(self.simulated_or_wall_ms) not in (int, float)
             or not math.isfinite(float(self.simulated_or_wall_ms))
             or float(self.simulated_or_wall_ms) < 0.0
         ):
-            raise ValueError(f"simulated_or_wall_ms must be finite nonnegative number, got {self.simulated_or_wall_ms!r}.")
+            raise ValueError(f"simulated_or_wall_ms must be finite nonnegative strict int/float, got {self.simulated_or_wall_ms!r}.")
 
 
 class DeterministicLLMClient(Protocol):
@@ -270,10 +270,14 @@ class TaskExecutionSummary:
 
 
 def _hash_tokens(token_ids: Tuple[int, ...]) -> str:
-    """Unambiguous variable-width token-ID digest supporting arbitrary nonnegative Python ints (even >4300 digits)."""
+    """Unambiguous variable-width token-ID digest supporting arbitrary nonnegative strict Python ints (rejects bool)."""
+    if type(token_ids) is not tuple:
+        raise ValueError(f"token_ids must be exact tuple of nonnegative strict ints, got {type(token_ids).__name__}.")
     h = hashlib.sha256(b"tok_v2:")
     h.update(f"{len(token_ids)}:".encode("ascii"))
-    for tid in token_ids:
+    for idx, tid in enumerate(token_ids):
+        if type(tid) is not int or tid < 0:
+            raise ValueError(f"token_ids[{idx}] must be nonnegative strict int, got {tid!r} ({type(tid).__name__}).")
         s = hex(tid).encode("ascii")
         h.update(f"{len(s)}:".encode("ascii"))
         h.update(s)
@@ -457,8 +461,10 @@ def _run_subgroup_tree(
                 if outstanding > 0 and issued_start_log
                 else 0.0
             )
-            wall_ms_tot = run_llm_ms + in_flight_ms
-            unknown = (outstanding > 0) or (failed > 0)
+            raw_tot_ms = run_llm_ms + in_flight_ms
+            overflow_ms = not math.isfinite(raw_tot_ms)
+            wall_ms_tot = raw_tot_ms if not overflow_ms else sys.float_info.max
+            unknown = (outstanding > 0) or (failed > 0) or overflow_ms
             return (
                 issued,
                 completed,
@@ -709,9 +715,28 @@ def _run_subgroup_tree(
             dispatch_slots.clear()
             if not call_results:
                 return None
-            resp = call_results[3]
-            if type(resp) is not LLMResponse:
-                raise ValueError(f"LLM client must return LLMResponse, got {type(resp).__name__}.")
+            resp_raw = call_results[3]
+            if type(resp_raw) is not LLMResponse:
+                raise ValueError(f"LLM client must return exact LLMResponse, got {type(resp_raw).__name__}.")
+            # Take a SINGLE atomic C-level `dict.copy` snapshot and re-validate every field via
+            # `LLMResponse.__post_init__` so post-init mutations (such as `completion_token_ids=(True,)`,
+            # NaN/subclass timings, deleted fields, or concurrent `vars(resp).update(...)`) fail closed!
+            resp_dict = object.__getattribute__(resp_raw, "__dict__")
+            if type(resp_dict) is not dict:
+                raise ValueError("LLMResponse __dict__ must be exact dict.")
+            resp_copy = dict.copy(resp_dict)
+            missing_rf = [f.name for f in dataclass_fields(LLMResponse) if f.name not in resp_copy]
+            if missing_rf:
+                raise ValueError(f"LLMResponse missing required field(s): {missing_rf}")
+            resp = LLMResponse(
+                assistant_text=resp_copy["assistant_text"],
+                action_code=resp_copy["action_code"],
+                prompt_tokens=resp_copy["prompt_tokens"],
+                completion_tokens=resp_copy["completion_tokens"],
+                kv_cached_tokens=resp_copy["kv_cached_tokens"],
+                simulated_or_wall_ms=resp_copy["simulated_or_wall_ms"],
+                completion_token_ids=resp_copy["completion_token_ids"],
+            )
             resp_reported_ms = float(resp.simulated_or_wall_ms)
             if resp.prompt_tokens < prompt_len:
                 raise ValueError(
@@ -732,21 +757,26 @@ def _run_subgroup_tree(
                 raise ValueError(
                     f"LLM reported kv_cached_tokens={resp.kv_cached_tokens} > prompt_tokens={resp.prompt_tokens}."
                 )
+            elapsed_ok_ms = max(0.0, (time.perf_counter() - t_gen_start) * 1000.0)
+            step_billed_ms = max(elapsed_ok_ms, resp_reported_ms)
+            if not math.isfinite(run_llm_ms + step_billed_ms):
+                raise ValueError("Aggregate LLM wall_ms overflowed finite float64 range.")
         except BaseException:
             dispatch_slots.clear()
             if len(issued_start_log) > issued_before:
                 elapsed_fail_ms = max(0.0, (time.perf_counter() - t_gen_start) * 1000.0)
                 with llm_lock:
                     run_llm_calls_failed += 1
-                    run_llm_ms += max(elapsed_fail_ms, resp_reported_ms)
+                    cand_fail_ms = run_llm_ms + max(elapsed_fail_ms, resp_reported_ms)
+                    if math.isfinite(cand_fail_ms):
+                        run_llm_ms = cand_fail_ms
             raise
-        elapsed_ok_ms = max(0.0, (time.perf_counter() - t_gen_start) * 1000.0)
         with llm_lock:
             run_llm_calls_completed += 1
             run_prompt_toks += resp.prompt_tokens
             run_comp_toks += resp.completion_tokens
             run_kv_toks += resp.kv_cached_tokens
-            run_llm_ms += max(elapsed_ok_ms, resp.simulated_or_wall_ms)
+            run_llm_ms += step_billed_ms
         if cb_cancelled_box[0]:
             return None
         if len(active_group) > 1:
@@ -1598,6 +1628,45 @@ def verify_fork_equivalence(
         inconclusive.append(f"independent summary must be exact TaskExecutionSummary, got {type(indep).__name__}")
     if type(forked) is not TaskExecutionSummary:
         inconclusive.append(f"forked summary must be exact TaskExecutionSummary, got {type(forked).__name__}")
+
+    def _safe_nonneg_int(obj: Any, attr: str) -> int:
+        try:
+            d = object.__getattribute__(obj, "__dict__")
+        except Exception:
+            return 0
+        if type(d) is not dict or not dict.__contains__(d, attr):
+            return 0
+        v = dict.__getitem__(d, attr)
+        return v if (type(v) is int and v >= 0) else 0
+
+    def _safe_nonneg_ms_out(obj: Any, attr: str) -> float:
+        try:
+            d = object.__getattribute__(obj, "__dict__")
+        except Exception:
+            return 0.0
+        if type(d) is not dict or not dict.__contains__(d, attr):
+            return 0.0
+        v = dict.__getitem__(d, attr)
+        return float(v) if _is_valid_nonneg_ms(v) else 0.0
+
+    if type(indep) is not TaskExecutionSummary or type(forked) is not TaskExecutionSummary:
+        # Never call `getattr(...)` on non-exact subclasses for non-header fields (e.g. unreadable
+        # `schedule_mode` / `traces` `__getattribute__` overrides); fail closed to `inconclusive`!
+        indep_llm_out = _safe_nonneg_int(indep, "total_llm_calls")
+        forked_llm_out = _safe_nonneg_int(forked, "total_llm_calls")
+        return ForkEquivalenceReport(
+            task_id=ind_tid,
+            verdict="inconclusive",
+            mismatches=(),
+            inconclusive_reasons=tuple(inconclusive),
+            independent_llm_calls=indep_llm_out,
+            forked_llm_calls=forked_llm_out,
+            llm_calls_saved=indep_llm_out - forked_llm_out,
+            shared_llm_generations=_safe_nonneg_int(forked, "shared_llm_generations"),
+            shared_tool_turns=_safe_nonneg_int(forked, "shared_tool_turns"),
+            total_fork_replay_ms=_safe_nonneg_ms_out(forked, "total_fork_replay_ms"),
+            equivalence_scope="unverified",
+        )
     indep_missing_fields = _missing_dataclass_fields(indep)
     forked_missing_fields = _missing_dataclass_fields(forked)
     if indep_missing_fields:
@@ -1609,8 +1678,18 @@ def verify_fork_equivalence(
             f"forked summary is missing required dataclass field(s): {forked_missing_fields}"
         )
     _MISSING_TOP = object()
-    indep_sched = getattr(indep, "schedule_mode", _MISSING_TOP)
-    forked_sched = getattr(forked, "schedule_mode", _MISSING_TOP)
+
+    def _safe_exact_summary_field(obj: Any, attr: str) -> Any:
+        try:
+            d = object.__getattribute__(obj, "__dict__")
+        except Exception:
+            return _MISSING_TOP
+        if type(d) is not dict or not dict.__contains__(d, attr):
+            return _MISSING_TOP
+        return dict.__getitem__(d, attr)
+
+    indep_sched = _safe_exact_summary_field(indep, "schedule_mode")
+    forked_sched = _safe_exact_summary_field(forked, "schedule_mode")
     if type(indep_sched) is not str or indep_sched != "independent_sequential":
         inconclusive.append(
             f"independent summary has unexpected schedule_mode={_safe_val_repr(indep_sched)} "
@@ -1633,9 +1712,9 @@ def verify_fork_equivalence(
         except Exception:
             return None
 
-    expected_names = set(indep.roster_names)
-    indep_traces_raw = getattr(indep, "traces", _MISSING_TOP) if "traces" not in indep_missing_fields else _MISSING_TOP
-    forked_traces_raw = getattr(forked, "traces", _MISSING_TOP) if "traces" not in forked_missing_fields else _MISSING_TOP
+    expected_names = set(ind_rnames)
+    indep_traces_raw = _safe_exact_summary_field(indep, "traces") if "traces" not in indep_missing_fields else _MISSING_TOP
+    forked_traces_raw = _safe_exact_summary_field(forked, "traces") if "traces" not in forked_missing_fields else _MISSING_TOP
     indep_traces = _safe_snapshot_traces_map(indep_traces_raw)
     forked_traces = _safe_snapshot_traces_map(forked_traces_raw)
     if indep_traces is None or forked_traces is None:
@@ -3001,30 +3080,10 @@ def verify_fork_equivalence(
         else:
             eq_scope = "db_only_opt_out"
 
-    def _safe_nonneg_int(obj: Any, attr: str) -> int:
-        try:
-            d = object.__getattribute__(obj, "__dict__")
-        except Exception:
-            return 0
-        if type(d) is not dict or not dict.__contains__(d, attr):
-            return 0
-        v = dict.__getitem__(d, attr)
-        return v if (type(v) is int and v >= 0) else 0
-
-    def _safe_nonneg_ms_out(obj: Any, attr: str) -> float:
-        try:
-            d = object.__getattribute__(obj, "__dict__")
-        except Exception:
-            return 0.0
-        if type(d) is not dict or not dict.__contains__(d, attr):
-            return 0.0
-        v = dict.__getitem__(d, attr)
-        return float(v) if _is_valid_nonneg_ms(v) else 0.0
-
     indep_llm_out = _safe_nonneg_int(indep, "total_llm_calls")
     forked_llm_out = _safe_nonneg_int(forked, "total_llm_calls")
     return ForkEquivalenceReport(
-        task_id=indep.task_id,
+        task_id=ind_tid,
         verdict=verdict,
         mismatches=tuple(mismatches),
         inconclusive_reasons=tuple(inconclusive),

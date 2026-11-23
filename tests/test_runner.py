@@ -1425,6 +1425,7 @@ def test_s1_r9_runner_entropy_protected_challenge_phase2_auth_hex_and_full_censu
     _lr38_kw = dict(
         **_base38, policy_arm="fixed_lazy_row", final_action="lazy_row",
         p1_matrix_sha256="1" * 64, p1_wave1_positive_units=81,
+        p1_cheap_winner=0, p1_cpps_max_rival_pos_units=81, p1_lazy_row_w2_excess=80,
         post_p1_cache=CacheResidencySnapshot("post_p1", 0.0, 0, 0, 0),
     )
     assert replace(rec38_rp, **_lr38_kw, paid_cells=234).paid_cells == 234
@@ -1622,7 +1623,7 @@ def test_s1_r9_runner_entropy_protected_challenge_phase2_auth_hex_and_full_censu
                 with pytest.raises(ValueError, match="completion"):
                     replace(
                         rec44_base, n_tasks=n44, n_families=n44 // 3, b_cells=b44,
-                        p1_wave1_positive_units=n44, paid_cells=c44, paid_tasks=n44,
+                        p1_wave1_positive_units=n44, p1_cpps_max_rival_pos_units=n44, paid_cells=c44, paid_tasks=n44,
                         paid_waves=w44, max_executed_batch=mx44,
                     )
 
@@ -1722,4 +1723,55 @@ def test_s1_r9_runner_entropy_protected_challenge_phase2_auth_hex_and_full_censu
             rec49_rp57, paid_cells=64, paid_tasks=40, paid_waves=4, max_executed_batch=16,
             used_completion=True, globally_determined=True, determined_among_survivors=True,
             early_certificate=False, used_statistical_elimination=False,
+        )
+
+    # S1-R51 M7 closure regressions:
+    #   a) Dev-sized 57x4 all-zero P1 `lazy_row` (b=16, delta=1/20, eta=17/20): commits p1_cheap_winner=0,
+    #      p1_cpps_max_rival_pos_units=57, p1_lazy_row_w2_excess=0; genuine 2-wave/32-cell run passes,
+    #      impossible 1-wave/16-cell/4-task early certificate (max wealth 3117311991/224000000 < 20) rejected
+    #      in BOTH in-memory replace() and serialized verifier, AND tampering p1_lazy_row_w2_excess fails route hash!
+    #   b) All-zero P1 `atomic_cell` commits p1_cpps_max_rival_pos_units=57 and rejects 1-wave/16-cell early cert!
+    #   c) 3x2 B=2 delta=1/20 `lazy_row` rejects impossible 2-task early cert (exact D-DP) and winner != p1_cheap_winner!
+    _rec51_lr = run_sealed_cohort_policy(
+        "dev_r51_lr0", dev_57, 4, [0, 1, 2, 3], "A_same_oracle_deterministic", "fixed_lazy_row",
+        SimulatedServingBackend([(0, 0, 0, 0)] * 57, [(1, 0, 0, 0)] * 57, cm),
+        harness_roster_sha256=ROSTER_SHA, b_cells=16, audit_seed_provider=lambda _: 19,
+    )
+    assert (_rec51_lr.paid_cells, _rec51_lr.paid_tasks, _rec51_lr.paid_waves) == (32, 8, 2)
+    assert (_rec51_lr.p1_cheap_winner, _rec51_lr.p1_cpps_max_rival_pos_units, _rec51_lr.p1_lazy_row_w2_excess) == (0, 57, 0)
+    assert verify_record_route_commit(_rec51_lr) is True
+    with pytest.raises(ValueError, match="locked-prefix wave floor"):
+        replace(
+            _rec51_lr, paid_cells=16, paid_tasks=4, paid_waves=1, max_executed_batch=16,
+            early_certificate=True, used_completion=False, globally_determined=False,
+            determined_among_survivors=False, used_statistical_elimination=True,
+        )
+    _ser51_lr = _serialize_sealed_record_allowlist(_rec51_lr)
+    assert verify_serialized_record_route_commit(_ser51_lr) is True
+    assert verify_serialized_record_route_commit({**_ser51_lr, "paid_cells": 16, "paid_tasks": 4, "paid_waves": 1}) is False
+    assert verify_serialized_record_route_commit({**_ser51_lr, "p1_lazy_row_w2_excess": 56}) is False
+    with pytest.raises(ValueError, match="p1_cheap_winner"):
+        replace(_rec51_lr, winner=1)
+    _rec51_ac = run_sealed_cohort_policy(
+        "dev_r51_ac0", dev_57, 4, [0, 1, 2, 3], "A_same_oracle_deterministic", "fixed_atomic_cell",
+        SimulatedServingBackend([(0, 0, 0, 0)] * 57, [(1, 0, 0, 0)] * 57, cm),
+        harness_roster_sha256=ROSTER_SHA, b_cells=16, audit_seed_provider=lambda _: 19,
+    )
+    assert _rec51_ac.p1_cpps_max_rival_pos_units == 57 and _rec51_ac.p1_lazy_row_w2_excess is None
+    with pytest.raises(ValueError, match="statistical elimination"):
+        replace(
+            _rec51_ac, paid_cells=16, paid_tasks=16, paid_waves=1, max_executed_batch=16,
+            early_certificate=True, used_completion=False, globally_determined=False,
+            determined_among_survivors=False, used_statistical_elimination=True,
+        )
+    _rec51_32 = run_sealed_cohort_policy(
+        "dev_r51_32", dev_3, 2, [0, 1], "A_same_oracle_deterministic", "fixed_lazy_row",
+        SimulatedServingBackend([(0, 0)] * 3, [(1, 0)] * 3, cm),
+        harness_roster_sha256=ROSTER_SHA, b_cells=2, audit_seed_provider=lambda _: 42,
+    )
+    with pytest.raises(ValueError, match="statistical elimination"):
+        replace(
+            _rec51_32, paid_cells=4, paid_tasks=2, paid_waves=2, max_executed_batch=2,
+            early_certificate=True, used_completion=False, globally_determined=False,
+            determined_among_survivors=False, used_statistical_elimination=True,
         )

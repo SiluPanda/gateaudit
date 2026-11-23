@@ -90,13 +90,13 @@ def _fr_to_pos_display_float(f: Fr, *, allow_zero_underflow: bool = False) -> fl
 
 
 def _is_intact_fr(x: Any) -> bool:
-    """Return True iff `x` is an exact, undamaged `Fraction` with intact `_numerator` & positive `_denominator`."""
+    """Return True iff `x` is an exact, undamaged, reduced `Fraction` with intact `_numerator` & positive `_denominator`."""
     if type(x) is not Fr:
         return False
     try:
         num = object.__getattribute__(x, "_numerator")
         den = object.__getattribute__(x, "_denominator")
-        return type(num) is int and type(den) is int and den > 0
+        return type(num) is int and type(den) is int and den > 0 and math.gcd(num, den) == 1
     except Exception:
         return False
 
@@ -3364,7 +3364,11 @@ def evaluate_confirmatory_preregistered_decision(bundle: ConfirmatoryStudyBundle
         try:
             return repr(val)
         except Exception:
-            return f"<{type(val).__name__}>"
+            try:
+                tname = type.__getattribute__(type(val), "__name__")
+            except Exception:
+                tname = "unreadable"
+            return f"<{tname}>"
 
     def _is_str_tuple(val: Any) -> bool:
         return type(val) is tuple and all(type(x) is str for x in val)

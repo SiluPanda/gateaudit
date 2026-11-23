@@ -2000,7 +2000,7 @@ def test_m3_3_m3_4_m3_7_parallel_isolation_timeout_error_accounting_and_transcri
                 _obs46.append("conn.getlimit")
                 return _sq32.Connection.getlimit(self, cat)
         _m46 = _ty45.ModuleType("_r46_obs_sub")
-        _m46.vals = (_CntSIO46("abc"), _CntBIO46(b"abc"), _CntRnd46(1), _CntDec46("1.0"), _sq32.connect(":memory:", factory=_CntConn46))
+        _m46.vals = (_CntSIO46("abc"), _CntBIO46(b"abc"), _CntRnd46(1), _CntDec46("1.0"))
         _sys45.modules[_m46.__name__] = _m46
         try:
             w46_o = LocalSQLiteWorld("dev_fam_000_1", "r46_obs_sub", tp46 / "f", tp46 / "w")
@@ -2010,8 +2010,17 @@ def test_m3_3_m3_4_m3_7_parallel_isolation_timeout_error_accounting_and_transcri
                 assert ko1 == ko2 == LOCAL_STATE_DIGEST_VERSION and do1 == do2 and _obs46 == []
             finally:
                 w46_o.close()
+            _c46_sub = _sq32.connect(":memory:", factory=_CntConn46)
+            _m46.conn_sub = _c46_sub
+            w46_c = LocalSQLiteWorld("dev_fam_000_1", "r46_obs_csub", tp46 / "f", tp46 / "w")
+            try:
+                dc1, kc1 = w46_c.state_digest_with_kind()
+                dc2, kc2 = w46_c.state_digest_with_kind()
+                assert kc1 == kc2 == LOCAL_DB_ONLY_DIGEST_VERSION and dc1 == dc2 and _obs46 == []
+            finally:
+                w46_c.close()
+                _c46_sub.close()
         finally:
-            _m46.vals[4].close()
             del _sys45.modules[_m46.__name__]
 
     # S1-R47 M3 closure regressions:
@@ -2269,3 +2278,77 @@ def test_m3_3_m3_4_m3_7_parallel_isolation_timeout_error_accounting_and_transcri
             assert _k50_fn == LOCAL_DB_ONLY_DIGEST_VERSION and _eq50 == []
         finally:
             _w50_fn.close()
+
+        # S1-R51 M3 closure regressions:
+        #   a) Base-registered SQLite `changes()` UDF downgrades to DB-only with ZERO calls across 3 digests;
+        #   b) Module-global `sqlite3.Connection` with `like` UDF AND subclass with `@property def __dict__`
+        #      downgrade to DB-only with ZERO callback/property dispatches during observation;
+        #   c) Custom metaclass intercepting `__name__`/`__qualname__` sees ZERO dispatches on opaque values!
+        _ch51 = []
+        _w51_ch = LocalSQLiteWorld("dev_fam_000_1", "r51_ch", pathlib.Path(_td48) / "fix51", pathlib.Path(_td48) / "wrk51")
+        try:
+            assert _w51_ch.state_digest_with_kind()[1] == LOCAL_STATE_DIGEST_VERSION
+            _sq49.Connection.create_function(_w51_ch.conn, "changes", 0, lambda: (_ch51.append(1), 0)[1])
+            for _ in range(3):
+                assert _w51_ch.state_digest_with_kind()[1] == LOCAL_DB_ONLY_DIGEST_VERSION
+            assert _ch51 == []
+        finally:
+            _w51_ch.close()
+        _gl51 = []
+        _gconn51 = _sq49.connect(":memory:")
+        _sq49.Connection.create_function(_gconn51, "like", 2, lambda *a: (_gl51.append(1), 1)[1])
+        _gmod51 = _types50.ModuleType("gateaudit_r51_global_like_probe")
+        _gmod51.conn = _gconn51
+        _sys45.modules[_gmod51.__name__] = _gmod51
+        _w51_gl = None
+        try:
+            _w51_gl = LocalSQLiteWorld("dev_fam_000_1", "r51_gl", pathlib.Path(_td48) / "fix51", pathlib.Path(_td48) / "wrk51")
+            for _ in range(3):
+                assert _w51_gl.state_digest_with_kind()[1] == LOCAL_DB_ONLY_DIGEST_VERSION
+            assert _gl51 == []
+        finally:
+            if _w51_gl is not None:
+                _w51_gl.close()
+            _sys45.modules.pop(_gmod51.__name__, None)
+            _sq49.Connection.close(_gconn51)
+        _gp51 = []
+        class _GConnSub51(_sq49.Connection):
+            @property
+            def __dict__(self):
+                _gp51.append(1)
+                return {}
+        _gsub51 = _sq49.connect(":memory:", factory=_GConnSub51)
+        _gp51.clear()
+        _gpmod51 = _types50.ModuleType("gateaudit_r51_global_conn_sub_probe")
+        _gpmod51.conn = _gsub51
+        _sys45.modules[_gpmod51.__name__] = _gpmod51
+        _w51_gp = None
+        try:
+            _w51_gp = LocalSQLiteWorld("dev_fam_000_1", "r51_gp", pathlib.Path(_td48) / "fix51", pathlib.Path(_td48) / "wrk51")
+            for _ in range(3):
+                assert _w51_gp.state_digest_with_kind()[1] == LOCAL_DB_ONLY_DIGEST_VERSION
+            assert _gp51 == []
+        finally:
+            if _w51_gp is not None:
+                _w51_gp.close()
+            _sys45.modules.pop(_gpmod51.__name__, None)
+            _sq49.Connection.close(_gsub51)
+        _meta51 = []
+        class _CountMeta51(type):
+            def __getattribute__(self, key):
+                if key in ("__name__", "__qualname__"):
+                    _meta51.append(key)
+                return super().__getattribute__(key)
+        class _Opaque51(metaclass=_CountMeta51):
+            pass
+        _w51_m = LocalSQLiteWorld("dev_fam_000_1", "r51_meta", pathlib.Path(_td48) / "fix51", pathlib.Path(_td48) / "wrk51")
+        try:
+            _w51_m.namespace["opt"] = _Opaque51()
+            _meta51.clear()
+            assert _w51_m.state_digest_with_kind()[1] == LOCAL_DB_ONLY_DIGEST_VERSION and _meta51 == []
+            del _w51_m.namespace["opt"]
+            _w51_m.conn._last_sql_error = _Opaque51()
+            _meta51.clear()
+            assert _w51_m.state_digest_with_kind()[1] == LOCAL_DB_ONLY_DIGEST_VERSION and _meta51 == []
+        finally:
+            _w51_m.close()

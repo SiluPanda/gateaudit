@@ -1084,7 +1084,14 @@ def test_s1_r9_mixture_binding_cross_arm_intervention_pairing_and_sub_ulp_ni():
     #     ResidencyInterventionResult AND evaluate_hypothesis_X_from_interventions!
     import copy as _cp30a
     from gateaudit.runner import CommittedRouteRecord as _CRR30, _compute_route_commit_hash as _crh30, _serialize_sealed_record_allowlist as _ser30
-    cold_bad30 = dataclasses.replace(r_int0.cold_record, p1_wave1_positive_units=r_int0.cold_record.p1_wave1_positive_units - 1)
+    cold_bad30 = dataclasses.replace(
+        r_int0.cold_record,
+        p1_wave1_positive_units=r_int0.cold_record.p1_wave1_positive_units - 1,
+        p1_cpps_max_rival_pos_units=min(
+            r_int0.cold_record.p1_cpps_max_rival_pos_units,
+            r_int0.cold_record.p1_wave1_positive_units - 1,
+        ),
+    )
     raw_bad30 = _ser30(cold_bad30)
     d_bad30 = {f.name: raw_bad30[f.name] for f in dataclasses.fields(_CRR30) if f.name in raw_bad30 and f.name != "route_commit_sha256"}
     d_bad30.update(
@@ -1723,3 +1730,38 @@ def test_s1_r9_mixture_binding_cross_arm_intervention_pairing_and_sub_ulp_ni():
         required_fixed_menu=frozenset({"fixed_lazy_row", "fixed_atomic_cell", "fixed_full_no_proxy"}),
     ))
     assert _dec50_inj.precedence_row == 1 and _dec50_inj.authorize_gpu_expansion is False
+
+    # 44. S1-R51 M8 closure regressions:
+    #     a) Unreadable `timing_provenance` whose metaclass raises on `__name__` returns Row-1 HOLD (0 exceptions);
+    #     b) Non-reduced `Fraction` (`_numerator=2*n, _denominator=2*d`) returns Row-1 HOLD (NEVER Row 2)!
+    class _UnrMeta51(type):
+        def __getattribute__(self, name):
+            if name == "__name__":
+                raise RuntimeError("unreadable type label")
+            return super().__getattribute__(name)
+    class _UnrProv51(metaclass=_UnrMeta51):
+        def __repr__(self):
+            raise ValueError("unreadable field")
+    _bf51_unr = _cp30a.copy(bf)
+    object.__setattr__(_bf51_unr, "timing_provenance", _UnrProv51())
+    _dec51_unr = evaluate_confirmatory_preregistered_decision(ConfirmatoryStudyBundle(
+        integrity_invariance_passed=True, dev_separation_and_proxy_passed=True,
+        regime_b_best_fixed=_bf51_unr, regime_b_utility=_cp30a.copy(ut_ok),
+        hypothesis_H=_cp30a.copy(hh_ok), hypothesis_X=_cp30a.copy(xx),
+        dev_screen_manifest_sha256="a" * 64, committed_regime_b_margin=Fr(1, 100),
+        required_fixed_menu=frozenset({"fixed_lazy_row", "fixed_atomic_cell", "fixed_full_no_proxy"}),
+    ))
+    assert _dec51_unr.precedence_row == 1 and _dec51_unr.authorize_gpu_expansion is False
+    _nr51 = Fr(1, 20)
+    object.__setattr__(_nr51, "_numerator", 2)
+    object.__setattr__(_nr51, "_denominator", 40)
+    _hh51_nr = _cp30a.copy(hh_ok)
+    object.__setattr__(_hh51_nr, "min_relative_reduction_exact", _nr51)
+    _dec51_nr = evaluate_confirmatory_preregistered_decision(ConfirmatoryStudyBundle(
+        integrity_invariance_passed=True, dev_separation_and_proxy_passed=True,
+        regime_b_best_fixed=_cp30a.copy(bf), regime_b_utility=_cp30a.copy(ut_ok),
+        hypothesis_H=_hh51_nr, hypothesis_X=_cp30a.copy(xx),
+        dev_screen_manifest_sha256="a" * 64, committed_regime_b_margin=Fr(1, 100),
+        required_fixed_menu=frozenset({"fixed_lazy_row", "fixed_atomic_cell", "fixed_full_no_proxy"}),
+    ))
+    assert _dec51_nr.precedence_row == 1 and _dec51_nr.authorize_gpu_expansion is False

@@ -586,6 +586,39 @@ def _sqlite_limits_restrict_observer(conn: sqlite3.Connection) -> bool:
     return False
 
 
+def _capture_clean_sqlite_function_set() -> FrozenSet[Tuple[Any, ...]]:
+    conn = sqlite3.connect(":memory:")
+    try:
+        return frozenset(
+            r for r in sqlite3.Connection.execute(conn, "PRAGMA function_list").fetchall()
+            if not (type(r[0]) is str and r[0].lower() == "like")
+        )
+    except Exception:
+        return frozenset()
+    finally:
+        conn.close()
+
+
+_CLEAN_SQLITE_FUNCTION_SET: FrozenSet[Tuple[Any, ...]] = _capture_clean_sqlite_function_set()
+
+
+def _has_user_sqlite_udf(fn_list_raw: Sequence[Tuple[Any, ...]]) -> bool:
+    """
+    Detect any user-registered SQLite UDF/aggregate/window function (including overridden builtins
+    such as `like` or `changes`) from `PRAGMA function_list` (pure C scan, ZERO callback dispatch!).
+    Builtin `PRAGMA case_sensitive_like` registers non-builtin `like` rows with `SQLITE_INNOCUOUS`
+    (0x200000), which Python's `create_function` cannot set; compiled-in SQLite extensions (FTS5,
+    RTree, Geopoly) are captured in `_CLEAN_SQLITE_FUNCTION_SET` at import time.
+    """
+    for r in fn_list_raw:
+        if type(r[0]) is str and r[0].lower() == "like":
+            if r[1] == 0 and (int(r[5]) & 0x200000) == 0:
+                return True
+        elif r not in _CLEAN_SQLITE_FUNCTION_SET:
+            return True
+    return False
+
+
 def _deep_process_globals_digest(
     *,
     include_main: bool,
@@ -717,7 +750,7 @@ def _deep_process_globals_digest(
             seen[oid] = len(seen)
             keepalive.append(obj)
             h.update(b"T")
-            h.update(t.__qualname__.encode("utf-8", "surrogatepass"))
+            h.update(str(type.__getattribute__(t, "__qualname__")).encode("utf-8", "surrogatepass"))
             if issubclass(t, int):
                 iv = obj if t is int else int.__int__(obj)
                 blen = max(1, (iv.bit_length() + 8) // 8)
@@ -796,6 +829,16 @@ def _deep_process_globals_digest(
             elif lsw_cls is not None and issubclass(t, lsw_cls):
                 h.update(b"W")
             elif issubclass(t, sqlite3.Connection):
+                # Never access `__dict__` or run SQL on arbitrary `sqlite3.Connection` subclasses
+                # (which could define `@property def __dict__` or override methods); mark opaque with
+                # ZERO user-code dispatch!
+                _tracked_cls_g = globals().get("_TrackedSQLiteConnection")
+                if t is not sqlite3.Connection and t is not _tracked_cls_g:
+                    h.update(b"SQLCSUB")
+                    h.update(str(type.__getattribute__(t, "__qualname__")).encode("utf-8", "surrogatepass"))
+                    if out_opaque is not None:
+                        out_opaque.append("sqlite3.Connection_subclass")
+                    continue
                 h.update(b"SQLC")
                 _c_saved_rf = None
                 _c_saved_tf = str
@@ -836,7 +879,7 @@ def _deep_process_globals_digest(
                         _c_dict = object.__getattribute__(obj, "__dict__")
                     except AttributeError:
                         _c_dict = None
-                    _c_exp_refs = _CLEAN_SQLITE_CONN_REFERENT_COUNT + (1 if isinstance(_c_dict, dict) else 0)
+                    _c_exp_refs = _CLEAN_SQLITE_CONN_REFERENT_COUNT + (1 if type(_c_dict) is dict else 0)
                     _c_limits_restricted = _sqlite_limits_restrict_observer(obj)
                     _c_has_hooks = (
                         (type(_c_dict) is dict and bool(dict.get(_c_dict, "_custom_hooks_registered", False)))
@@ -859,79 +902,89 @@ def _deep_process_globals_digest(
                         sqlite3.Connection.row_factory.__set__(obj, None)
                         sqlite3.Connection.text_factory.__set__(obj, str)
                         _c_restored_factories = True
-                        _df_row = sqlite3.Connection.execute(obj, "PRAGMA defer_foreign_keys").fetchone()
-                        if _df_row is None:
+                        # Inspect PRAGMA function_list FIRST (pure C table scan) BEFORE any SQL query
+                        # that could dispatch user-registered UDFs (such as `LIKE` or `changes()`).
+                        _c_fn_list = sqlite3.Connection.execute(obj, "PRAGMA function_list").fetchall()
+                        _c_has_user_udf = _has_user_sqlite_udf(_c_fn_list)
+                        if _c_has_user_udf:
+                            h.update(b"SQLCUDF")
+                            stack.append(tuple(sorted(_c_fn_list)))
                             if out_opaque is not None:
-                                out_opaque.append("sqlite3.Connection_pragma_ignored")
+                                out_opaque.append("sqlite3.Connection_has_user_udf")
                         else:
-                            _c_defer_fk = int(_df_row[0])
-                            h.update(_c_defer_fk.to_bytes(4, "little", signed=True))
-                        # Inspect PRAGMA database_list FIRST so we NEVER query `temp.*` / `sqlite_temp_master`
-                        # on a connection whose `temp` schema has not been created yet (which would mutate
-                        # `PRAGMA database_list` from ('main',) to ('main', 'temp')!).
-                        _c_dblist = tuple(sqlite3.Connection.execute(obj, "PRAGMA database_list").fetchall())
-                        stack.append(tuple((r[0], r[1]) for r in _c_dblist))
-                        _c_has_temp = any(len(r) >= 2 and r[1] == "temp" for r in _c_dblist)
-                        _c_schemas = ("main", "temp") if _c_has_temp else ("main",)
-                        for _sch_c in _c_schemas:
-                            for _pr_c in _ALL_READABLE_SQLITE_PRAGMAS:
-                                rows_c = sqlite3.Connection.execute(obj, f"PRAGMA {_sch_c}.{_pr_c}").fetchall()
-                                stack.append(tuple(rows_c))
-                        _like_row = sqlite3.Connection.execute(obj, "SELECT ('a' LIKE 'A')").fetchone()
-                        stack.append(_like_row)
-                        stack.append(
-                            tuple(
-                                sqlite3.Connection.execute(
-                                    obj,
-                                    "SELECT rowid, rootpage, type, name, tbl_name, sql FROM sqlite_master ORDER BY rowid",
-                                ).fetchall()
-                            )
-                        )
-                        if _c_has_temp:
+                            _df_row = sqlite3.Connection.execute(obj, "PRAGMA defer_foreign_keys").fetchone()
+                            if _df_row is None:
+                                if out_opaque is not None:
+                                    out_opaque.append("sqlite3.Connection_pragma_ignored")
+                            else:
+                                _c_defer_fk = int(_df_row[0])
+                                h.update(_c_defer_fk.to_bytes(4, "little", signed=True))
+                            # Inspect PRAGMA database_list FIRST so we NEVER query `temp.*` / `sqlite_temp_master`
+                            # on a connection whose `temp` schema has not been created yet (which would mutate
+                            # `PRAGMA database_list` from ('main',) to ('main', 'temp')!).
+                            _c_dblist = tuple(sqlite3.Connection.execute(obj, "PRAGMA database_list").fetchall())
+                            stack.append(tuple((r[0], r[1]) for r in _c_dblist))
+                            _c_has_temp = any(len(r) >= 2 and r[1] == "temp" for r in _c_dblist)
+                            _c_schemas = ("main", "temp") if _c_has_temp else ("main",)
+                            for _sch_c in _c_schemas:
+                                for _pr_c in _ALL_READABLE_SQLITE_PRAGMAS:
+                                    rows_c = sqlite3.Connection.execute(obj, f"PRAGMA {_sch_c}.{_pr_c}").fetchall()
+                                    stack.append(tuple(rows_c))
+                            _like_row = sqlite3.Connection.execute(obj, "SELECT ('a' LIKE 'A')").fetchone()
+                            stack.append(_like_row)
                             stack.append(
                                 tuple(
                                     sqlite3.Connection.execute(
                                         obj,
-                                        "SELECT rowid, rootpage, type, name, tbl_name, sql FROM sqlite_temp_master ORDER BY rowid",
+                                        "SELECT rowid, rootpage, type, name, tbl_name, sql FROM sqlite_master ORDER BY rowid",
                                     ).fetchall()
                                 )
                             )
-                        # Hash full database bytes (serialize) + fallback table rows so deserialize() or
-                        # same-counter row replacements on a preloaded global Connection are always detected!
-                        # Skip `serialize(name=...)` when `page_count == 0`: on empty `:memory:` DBs,
-                        # SQLite's `sqlite3_serialize()` allocates page 1 (mutating page_count 0 -> 1!).
-                        _ser_ok = False
-                        _c_ser_fn = getattr(sqlite3.Connection, "serialize", None)
-                        if _c_ser_fn is not None:
-                            try:
-                                for _ser_db in _c_schemas:
-                                    try:
-                                        _pc_row = sqlite3.Connection.execute(obj, f"PRAGMA {_ser_db}.page_count").fetchone()
-                                        if not _pc_row or int(_pc_row[0]) <= 0:
-                                            continue
-                                        _sb = _c_ser_fn(obj, name=_ser_db)
-                                        if _sb:
-                                            h.update(b"SB")
-                                            h.update(hashlib.sha256(_sb).digest())
-                                    except sqlite3.Error:
-                                        pass
-                                _ser_ok = True
-                            except Exception:
-                                _ser_ok = False
-                        if not _ser_ok:
-                            _tbl_pairs = (
-                                (("main", "sqlite_master"), ("temp", "sqlite_temp_master"))
-                                if _c_has_temp
-                                else (("main", "sqlite_master"),)
-                            )
-                            for _tbl_sch, _tbl_src in _tbl_pairs:
-                                for (_t_nm,) in sqlite3.Connection.execute(
-                                    obj,
-                                    f"SELECT name FROM {_tbl_src} WHERE type='table' AND name NOT LIKE 'sqlite_%' ORDER BY name",
-                                ).fetchall():
-                                    _q_t = '"' + str(_t_nm).replace('"', '""') + '"'
-                                    _rows_t = sqlite3.Connection.execute(obj, f"SELECT * FROM {_tbl_sch}.{_q_t}").fetchall()
-                                    stack.append((_tbl_sch, _t_nm, tuple(_rows_t)))
+                            if _c_has_temp:
+                                stack.append(
+                                    tuple(
+                                        sqlite3.Connection.execute(
+                                            obj,
+                                            "SELECT rowid, rootpage, type, name, tbl_name, sql FROM sqlite_temp_master ORDER BY rowid",
+                                        ).fetchall()
+                                    )
+                                )
+                            # Hash full database bytes (serialize) + fallback table rows so deserialize() or
+                            # same-counter row replacements on a preloaded global Connection are always detected!
+                            # Skip `serialize(name=...)` when `page_count == 0`: on empty `:memory:` DBs,
+                            # SQLite's `sqlite3_serialize()` allocates page 1 (mutating page_count 0 -> 1!).
+                            _ser_ok = False
+                            _c_ser_fn = getattr(sqlite3.Connection, "serialize", None)
+                            if _c_ser_fn is not None:
+                                try:
+                                    for _ser_db in _c_schemas:
+                                        try:
+                                            _pc_row = sqlite3.Connection.execute(obj, f"PRAGMA {_ser_db}.page_count").fetchone()
+                                            if not _pc_row or int(_pc_row[0]) <= 0:
+                                                continue
+                                            _sb = _c_ser_fn(obj, name=_ser_db)
+                                            if _sb:
+                                                h.update(b"SB")
+                                                h.update(hashlib.sha256(_sb).digest())
+                                        except sqlite3.Error:
+                                            pass
+                                    _ser_ok = True
+                                except Exception:
+                                    _ser_ok = False
+                            if not _ser_ok:
+                                _tbl_pairs = (
+                                    (("main", "sqlite_master"), ("temp", "sqlite_temp_master"))
+                                    if _c_has_temp
+                                    else (("main", "sqlite_master"),)
+                                )
+                                for _tbl_sch, _tbl_src in _tbl_pairs:
+                                    for (_t_nm,) in sqlite3.Connection.execute(
+                                        obj,
+                                        f"SELECT name FROM {_tbl_src} WHERE type='table' AND name NOT LIKE 'sqlite_%' ORDER BY name",
+                                    ).fetchall():
+                                        _q_t = '"' + str(_t_nm).replace('"', '""') + '"'
+                                        _rows_t = sqlite3.Connection.execute(obj, f"SELECT * FROM {_tbl_sch}.{_q_t}").fetchall()
+                                        stack.append((_tbl_sch, _t_nm, tuple(_rows_t)))
                 except Exception:
                     h.update(b"ERR")
                     if out_opaque is not None:
@@ -1011,20 +1064,27 @@ def _deep_process_globals_digest(
                 h.update(id(t).to_bytes(8, "little", signed=False))
                 if t is not type:
                     stack.append(t)
-                bases = obj.__bases__
+                bases = type.__getattribute__(obj, "__bases__")
                 h.update(len(bases).to_bytes(4, "little"))
                 for base_cls in bases:
                     h.update(id(base_cls).to_bytes(8, "little", signed=False))
                     stack.append(base_cls)
-                for meta_s in (obj.__name__, obj.__qualname__, obj.__module__):
+                for meta_s in (
+                    type.__getattribute__(obj, "__name__"),
+                    type.__getattribute__(obj, "__qualname__"),
+                    type.__getattribute__(obj, "__module__"),
+                ):
                     eb_m = str(meta_s).encode("utf-8", "surrogatepass")
                     h.update(b"M")
                     h.update(len(eb_m).to_bytes(4, "little"))
                     h.update(eb_m)
-                tp_c = getattr(obj, "__type_params__", ())
+                try:
+                    tp_c = type.__getattribute__(obj, "__type_params__")
+                except AttributeError:
+                    tp_c = ()
                 if tp_c:
                     stack.append(tp_c)
-                for k, v in obj.__dict__.items():
+                for k, v in type.__getattribute__(obj, "__dict__").items():
                     if k in ("__weakref__", "__dict__", "_abc_impl"):
                         continue
                     stack.append(v)
@@ -2552,7 +2612,9 @@ def _canonicalize_value(
         ]
         active.remove(oid)
         return out
-    raise TypeError(f"Unsupported non-canonical namespace value of type {type(val).__name__}.")
+    raise TypeError(
+        f"Unsupported non-canonical namespace value of type {type.__getattribute__(type(val), '__name__')}."
+    )
 
 
 def compute_appworld_transcript_digest(task_id: str, outputs: Sequence[str], tgc_pass: int) -> str:
@@ -3378,8 +3440,8 @@ class LocalSQLiteWorld:
             ):
                 _hook_last_err_val = [conn_last_sql_error[0], conn_last_sql_error[1], conn_last_sql_error[2]]
             else:
-                # Pure-C tag: NEVER invoke untrusted `__str__` / `__repr__` / `__iter__` during observation!
-                _hook_last_err_val = ["corrupted_attr", type(conn_last_sql_error).__qualname__]
+                # Pure-C tag: NEVER invoke untrusted `__str__` / `__repr__` / `__iter__` / metaclass `__getattribute__` during observation!
+                _hook_last_err_val = ["corrupted_attr", type.__getattribute__(type(conn_last_sql_error), "__qualname__")]
             payload_hook = {
                 "digest_version": LOCAL_DB_ONLY_DIGEST_VERSION,
                 "task_id": self.task_id,
@@ -3416,6 +3478,38 @@ class LocalSQLiteWorld:
         try:
             sqlite3.Connection.row_factory.__set__(self.conn, None)
             sqlite3.Connection.text_factory.__set__(self.conn, str)
+            # Inspect PRAGMA function_list / collation_list / module_list FIRST (pure C table scan)
+            # BEFORE executing ANY SQL function (`changes()`, `last_insert_rowid()`, `LIKE`, or table dumps)!
+            # Builtin SQLite `PRAGMA case_sensitive_like` registers non-builtin `like` rows with
+            # `SQLITE_INNOCUOUS` (0x200000); ANY user `create_function(...)` lacks 0x200000, allowing
+            # us to detect ALL user UDF overrides (including `changes()` and `like()`) with ZERO dispatch!
+            user_udf_registered = False
+            try:
+                fn_list_raw = sqlite3.Connection.execute(self.conn, "PRAGMA function_list").fetchall()
+                user_udf_registered = _has_user_sqlite_udf(fn_list_raw)
+                fn_list_now = sorted(r for r in fn_list_raw if r[0] != "like")
+                coll_list_now = sorted(sqlite3.Connection.execute(self.conn, "PRAGMA collation_list").fetchall())
+                mod_list_now = sorted(sqlite3.Connection.execute(self.conn, "PRAGMA module_list").fetchall())
+                builtin_coll_ov = (
+                    native_coll_custom
+                    if native_coll_custom is not None
+                    else _has_overridden_builtin_collation(self.conn)
+                )
+            except (sqlite3.Error, TypeError, ValueError, KeyError, IndexError):
+                fn_list_now = None
+                coll_list_now = None
+                mod_list_now = None
+                builtin_coll_ov = True
+                sql_complete = False
+            _has_custom_sql_ext = (
+                user_udf_registered
+                or fn_list_now != self._init_sqlite_functions
+                or coll_list_now != self._init_sqlite_collations
+                or mod_list_now != self._init_sqlite_modules
+                or builtin_coll_ov
+            )
+            if _has_custom_sql_ext:
+                sql_complete = False
             try:
                 _df_row = sqlite3.Connection.execute(self.conn, "PRAGMA defer_foreign_keys").fetchone()
                 if _df_row is None or len(_df_row) < 1:
@@ -3424,26 +3518,27 @@ class LocalSQLiteWorld:
                     defer_fk_val = int(_df_row[0])
             except (sqlite3.Error, TypeError, ValueError, KeyError, IndexError):
                 sql_complete = False
-            try:
-                _lr_row = sqlite3.Connection.execute(self.conn, "SELECT last_insert_rowid(), changes()").fetchone()
-                if _lr_row is None or len(_lr_row) < 2:
+            if not _has_custom_sql_ext:
+                try:
+                    _lr_row = sqlite3.Connection.execute(self.conn, "SELECT last_insert_rowid(), changes()").fetchone()
+                    if _lr_row is None or len(_lr_row) < 2:
+                        sql_complete = False
+                    else:
+                        last_rowid, last_changes = _lr_row[0], _lr_row[1]
+                except (sqlite3.Error, TypeError, ValueError, KeyError, IndexError):
                     sql_complete = False
-                else:
-                    last_rowid, last_changes = _lr_row[0], _lr_row[1]
-            except (sqlite3.Error, TypeError, ValueError, KeyError, IndexError):
-                sql_complete = False
-            # Dump main.kv_store and main.protected_audit with hidden _rowid_ AND ALL columns
-            # (capturing rowid changes AND ALTER TABLE ADD COLUMN extensions under TEMP shadowing).
-            try:
-                kv_rows, kv_ok = self._dump_sqlite_table_rows(self.conn, "main", "kv_store")
-            except (sqlite3.Error, TypeError, ValueError, KeyError, IndexError):
-                kv_rows, kv_ok = [], False
-            try:
-                prot_rows, prot_ok = self._dump_sqlite_table_rows(self.conn, "main", "protected_audit")
-            except (sqlite3.Error, TypeError, ValueError, KeyError, IndexError):
-                prot_rows, prot_ok = [], False
-            if not (kv_ok and prot_ok):
-                sql_complete = False
+                # Dump main.kv_store and main.protected_audit with hidden _rowid_ AND ALL columns
+                # (capturing rowid changes AND ALTER TABLE ADD COLUMN extensions under TEMP shadowing).
+                try:
+                    kv_rows, kv_ok = self._dump_sqlite_table_rows(self.conn, "main", "kv_store")
+                except (sqlite3.Error, TypeError, ValueError, KeyError, IndexError):
+                    kv_rows, kv_ok = [], False
+                try:
+                    prot_rows, prot_ok = self._dump_sqlite_table_rows(self.conn, "main", "protected_audit")
+                except (sqlite3.Error, TypeError, ValueError, KeyError, IndexError):
+                    prot_rows, prot_ok = [], False
+                if not (kv_ok and prot_ok):
+                    sql_complete = False
             # Check PRAGMA database_list FIRST so observing a clean connection NEVER queries
             # `sqlite_temp_master` or `PRAGMA temp.*` when `temp` has not yet been attached
             # (which would mutate `PRAGMA database_list` from ('main',) to ('main', 'temp')!).
@@ -3487,35 +3582,7 @@ class LocalSQLiteWorld:
                     except (sqlite3.Error, TypeError, ValueError, KeyError, IndexError):
                         pragma_vals_list.append(["pragma_error", _sch, _pr])
                         sql_complete = False
-            # Inspect PRAGMA function_list / collation_list / module_list BEFORE executing `LIKE`!
-            # Builtin SQLite `PRAGMA case_sensitive_like` registers non-builtin `like` rows with
-            # `SQLITE_INNOCUOUS` (0x200000); ANY user `create_function('like', ...)` lacks 0x200000,
-            # allowing us to detect user LIKE overrides and downgrade cleanly with ZERO callback dispatch!
-            user_like_udf_registered = False
-            try:
-                fn_list_raw = sqlite3.Connection.execute(self.conn, "PRAGMA function_list").fetchall()
-                user_like_udf_registered = any(
-                    type(r[0]) is str
-                    and r[0].lower() == "like"
-                    and r[1] == 0
-                    and (int(r[5]) & 0x200000) == 0
-                    for r in fn_list_raw
-                )
-                fn_list_now = sorted(r for r in fn_list_raw if r[0] != "like")
-                coll_list_now = sorted(sqlite3.Connection.execute(self.conn, "PRAGMA collation_list").fetchall())
-                mod_list_now = sorted(sqlite3.Connection.execute(self.conn, "PRAGMA module_list").fetchall())
-                builtin_coll_ov = (
-                    native_coll_custom
-                    if native_coll_custom is not None
-                    else _has_overridden_builtin_collation(self.conn)
-                )
-            except (sqlite3.Error, TypeError, ValueError, KeyError, IndexError):
-                fn_list_now = None
-                coll_list_now = None
-                mod_list_now = None
-                builtin_coll_ov = True
-                sql_complete = False
-            if user_like_udf_registered or fn_list_now != self._init_sqlite_functions:
+            if _has_custom_sql_ext:
                 like_ci = -2
                 sql_complete = False
             else:
@@ -3545,32 +3612,29 @@ class LocalSQLiteWorld:
             if (
                 self._sqlite_hook_registered
                 or (conn_hooks_flag is True)
-                or user_like_udf_registered
+                or _has_custom_sql_ext
                 or saved_rf is not None
                 or saved_tf is not str
                 or len(gc.get_referents(self.conn)) != self._init_conn_referent_count
-                or fn_list_now != self._init_sqlite_functions
-                or coll_list_now != self._init_sqlite_collations
-                or mod_list_now != self._init_sqlite_modules
-                or builtin_coll_ov
             ):
                 sql_complete = False
             extra_tables = []
-            for scope_name, raw_rows in (("main", schema_rows_raw), ("temp", temp_schema_rows_raw)):
-                for _rid_s, _rp_s, obj_type, obj_name, _tbl_name, _sql in raw_rows:
-                    if (
-                        obj_type == "table"
-                        and isinstance(obj_name, str)
-                        and (not obj_name.startswith("sqlite_") or obj_name == "sqlite_sequence" or obj_name.startswith("sqlite_stat"))
-                        and not (scope_name == "main" and obj_name in ("kv_store", "protected_audit"))
-                    ):
-                        try:
-                            tbl_rows, tbl_ok = self._dump_sqlite_table_rows(self.conn, scope_name, obj_name)
-                        except (sqlite3.Error, TypeError, ValueError, KeyError, IndexError):
-                            tbl_rows, tbl_ok = [], False
-                        if not tbl_ok:
-                            sql_complete = False
-                        extra_tables.append([scope_name, [ord(ch) for ch in obj_name], tbl_rows])
+            if not _has_custom_sql_ext:
+                for scope_name, raw_rows in (("main", schema_rows_raw), ("temp", temp_schema_rows_raw)):
+                    for _rid_s, _rp_s, obj_type, obj_name, _tbl_name, _sql in raw_rows:
+                        if (
+                            obj_type == "table"
+                            and isinstance(obj_name, str)
+                            and (not obj_name.startswith("sqlite_") or obj_name == "sqlite_sequence" or obj_name.startswith("sqlite_stat"))
+                            and not (scope_name == "main" and obj_name in ("kv_store", "protected_audit"))
+                        ):
+                            try:
+                                tbl_rows, tbl_ok = self._dump_sqlite_table_rows(self.conn, scope_name, obj_name)
+                            except (sqlite3.Error, TypeError, ValueError, KeyError, IndexError):
+                                tbl_rows, tbl_ok = [], False
+                            if not tbl_ok:
+                                sql_complete = False
+                            extra_tables.append([scope_name, [ord(ch) for ch in obj_name], tbl_rows])
             if in_tx:
                 # Inside an open transaction, SQLite holds uncommitted undo/SAVEPOINT/deferred-FK
                 # journal state unreachable via SQL introspection on the live connection. Snapshot
