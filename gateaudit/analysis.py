@@ -27,6 +27,7 @@ from __future__ import annotations
 from dataclasses import dataclass, fields
 from decimal import Decimal, localcontext
 from fractions import Fraction as Fr
+import gc
 import hashlib
 import json
 import math
@@ -605,10 +606,10 @@ class BestFixedComparisonResult:
     def __post_init__(self) -> None:
         if type(self) is not BestFixedComparisonResult:
             raise TypeError("BestFixedComparisonResult subclasses are not permitted.")
-        if not _is_strict_int(self.n_bootstrap) or self.n_bootstrap < 100:
-            raise ValueError(f"BestFixedComparisonResult.n_bootstrap must be strict int >= 100, got {self.n_bootstrap!r}.")
-        if not _is_strict_int(self.seed):
-            raise ValueError(f"BestFixedComparisonResult.seed must be strict int, got {self.seed!r}.")
+        if not _is_strict_int(self.n_bootstrap) or self.n_bootstrap < 100 or self.n_bootstrap > 10_000_000:
+            raise ValueError("BestFixedComparisonResult.n_bootstrap must be strict int in [100, 10_000_000].")
+        if not _is_strict_int(self.seed) or self.seed.bit_length() > 64:
+            raise ValueError("BestFixedComparisonResult.seed must be strict int within 64 bits.")
         if (
             type(self.simultaneous_critical_value) is bool
             or not isinstance(self.simultaneous_critical_value, (int, float))
@@ -1392,10 +1393,10 @@ class UtilityNoninferiorityResult:
     def __post_init__(self) -> None:
         if type(self) is not UtilityNoninferiorityResult:
             raise TypeError("UtilityNoninferiorityResult subclasses are not permitted.")
-        if not _is_strict_int(self.n_bootstrap) or self.n_bootstrap < 100:
-            raise ValueError(f"UtilityNoninferiorityResult.n_bootstrap must be strict int >= 100, got {self.n_bootstrap!r}.")
-        if not _is_strict_int(self.seed):
-            raise ValueError(f"UtilityNoninferiorityResult.seed must be strict int, got {self.seed!r}.")
+        if not _is_strict_int(self.n_bootstrap) or self.n_bootstrap < 100 or self.n_bootstrap > 10_000_000:
+            raise ValueError("UtilityNoninferiorityResult.n_bootstrap must be strict int in [100, 10_000_000].")
+        if not _is_strict_int(self.seed) or self.seed.bit_length() > 64:
+            raise ValueError("UtilityNoninferiorityResult.seed must be strict int within 64 bits.")
         if self.regime not in VALID_REGIMES:
             raise ValueError(f"UtilityNoninferiorityResult.regime must be in {sorted(VALID_REGIMES)}, got {self.regime!r}.")
         if self.timing_provenance not in VALID_TIMING_PROVENANCE:
@@ -1657,10 +1658,10 @@ class HypothesisHResult:
     def __post_init__(self) -> None:
         if type(self) is not HypothesisHResult:
             raise TypeError("HypothesisHResult subclasses are not permitted.")
-        if not _is_strict_int(self.n_bootstrap) or self.n_bootstrap < 100:
-            raise ValueError(f"HypothesisHResult.n_bootstrap must be strict int >= 100, got {self.n_bootstrap!r}.")
-        if not _is_strict_int(self.seed):
-            raise ValueError(f"HypothesisHResult.seed must be strict int, got {self.seed!r}.")
+        if not _is_strict_int(self.n_bootstrap) or self.n_bootstrap < 100 or self.n_bootstrap > 10_000_000:
+            raise ValueError("HypothesisHResult.n_bootstrap must be strict int in [100, 10_000_000].")
+        if not _is_strict_int(self.seed) or self.seed.bit_length() > 64:
+            raise ValueError("HypothesisHResult.seed must be strict int within 64 bits.")
         if self.timing_provenance not in VALID_TIMING_PROVENANCE:
             raise ValueError(
                 f"HypothesisHResult.timing_provenance must be in {sorted(VALID_TIMING_PROVENANCE)}, "
@@ -1834,6 +1835,19 @@ class HypothesisHResult:
         if self.relative_regret_reduction_exact is None:
             if self.relative_regret_reduction is not None or n_f > 0.0 or d_f != p_f:
                 raise ValueError("Contradictory HypothesisHResult None relative_regret_reduction_exact.")
+            if self.regret_diff_ci_high_exact < p_iv_raw[0] or (
+                self.regret_diff_ci_high_exact == p_iv_raw[0] and not p_iv_raw[1]
+            ):
+                raise ValueError("Contradictory HypothesisHResult regret_diff_ci_high_exact vs prospective regret pre-image.")
+            if (
+                self.regret_diff_ci_low_exact is not None
+                and p_iv_raw[2] is not None
+                and (
+                    self.regret_diff_ci_low_exact > p_iv_raw[2]
+                    or (self.regret_diff_ci_low_exact == p_iv_raw[2] and not p_iv_raw[3])
+                )
+            ):
+                raise ValueError("Contradictory HypothesisHResult regret_diff_ci_low_exact vs prospective regret pre-image.")
         else:
             if not _is_intact_fr(self.relative_regret_reduction_exact):
                 raise ValueError("relative_regret_reduction_exact must be None or intact exact Fraction.")
@@ -1884,6 +1898,41 @@ class HypothesisHResult:
                 n_joint = _intersect_opt_hi(n_joint, _scale_opt_hi(d_mag_iv, Fr(1) / (-_rel_ex)))
                 if n_joint is None:
                     raise ValueError("Contradictory HypothesisHResult regrets vs relative_regret_reduction_exact.")
+            # Exact joint CI vs feasible `d_true = -_rel_ex * n_true` interval check (closes detached-exact CI gaps!):
+            nj_lo, nj_lcl, nj_hi, nj_hcl = n_joint
+            if _rel_ex == 0:
+                dj_lo: Optional[Fr] = Fr(0)
+                dj_lcl = True
+                dj_hi: Optional[Fr] = Fr(0)
+                dj_hcl = True
+            elif _rel_ex > 0:
+                dj_lo = None if nj_hi is None else (-_rel_ex * nj_hi)
+                dj_lcl = nj_hcl
+                dj_hi = -_rel_ex * nj_lo
+                dj_hcl = nj_lcl
+            else:
+                dj_lo = (-_rel_ex) * nj_lo
+                dj_lcl = nj_lcl
+                dj_hi = None if nj_hi is None else ((-_rel_ex) * nj_hi)
+                dj_hcl = nj_hcl
+            if dj_lo is not None and (
+                self.regret_diff_ci_high_exact < dj_lo
+                or (self.regret_diff_ci_high_exact == dj_lo and not dj_lcl)
+            ):
+                raise ValueError(
+                    "Contradictory HypothesisHResult: regret_diff_ci_high_exact lies below feasible exact regret difference pre-image."
+                )
+            if (
+                self.regret_diff_ci_low_exact is not None
+                and dj_hi is not None
+                and (
+                    self.regret_diff_ci_low_exact > dj_hi
+                    or (self.regret_diff_ci_low_exact == dj_hi and not dj_hcl)
+                )
+            ):
+                raise ValueError(
+                    "Contradictory HypothesisHResult: regret_diff_ci_low_exact lies above feasible exact regret difference pre-image."
+                )
 
         exact_reg_fields = (
             self.prospective_regret_exact,
@@ -2202,10 +2251,10 @@ class HypothesisXResult:
     def __post_init__(self) -> None:
         if type(self) is not HypothesisXResult:
             raise TypeError("HypothesisXResult subclasses are not permitted.")
-        if not _is_strict_int(self.n_bootstrap) or self.n_bootstrap < 100:
-            raise ValueError(f"HypothesisXResult.n_bootstrap must be strict int >= 100, got {self.n_bootstrap!r}.")
-        if not _is_strict_int(self.seed):
-            raise ValueError(f"HypothesisXResult.seed must be strict int, got {self.seed!r}.")
+        if not _is_strict_int(self.n_bootstrap) or self.n_bootstrap < 100 or self.n_bootstrap > 10_000_000:
+            raise ValueError("HypothesisXResult.n_bootstrap must be strict int in [100, 10_000_000].")
+        if not _is_strict_int(self.seed) or self.seed.bit_length() > 64:
+            raise ValueError("HypothesisXResult.seed must be strict int within 64 bits.")
         if self.evidence_kind not in VALID_X_EVIDENCE_KINDS:
             raise ValueError(f"Unknown evidence_kind {self.evidence_kind!r}.")
         if self.timing_provenance not in VALID_TIMING_PROVENANCE:
@@ -3371,7 +3420,14 @@ def evaluate_confirmatory_preregistered_decision(bundle: ConfirmatoryStudyBundle
         d = object.__getattribute__(obj, "__dict__")
         return dict.__getitem__(d, attr) if dict.__contains__(d, attr) else _MISSING
 
+    _bundle_fnames = tuple(f.name for f in fields(ConfirmatoryStudyBundle))
     if not _has_exact_str_dict(bundle):
+        return _evaluate_decision_precedence_internal(
+            extra_hold_reasons=["corrupt_bundle_field_store"],
+            confirmatory_eligible=False,
+        )
+    _bundle_d = object.__getattribute__(bundle, "__dict__")
+    if len(_bundle_d) != len(_bundle_fnames) or any(not dict.__contains__(_bundle_d, fn) for fn in _bundle_fnames):
         return _evaluate_decision_precedence_internal(
             extra_hold_reasons=["corrupt_bundle_field_store"],
             confirmatory_eligible=False,
@@ -3524,15 +3580,18 @@ def evaluate_confirmatory_preregistered_decision(bundle: ConfirmatoryStudyBundle
         reasons.append("mismatched_locked_menu_between_best_fixed_and_H")
     def _safe_snapshot_plain_mapping(m: Any) -> Optional[Dict[str, Any]]:
         tm = type(m)
-        if tm is not dict and tm is not MappingProxyType:
-            return None
-        try:
-            items_m = list(m.items())
-            if any(type(k) is not str for k, _ in items_m):
+        if tm is dict:
+            snap_m = dict.copy(m)
+        elif tm is MappingProxyType:
+            refs_m = gc.get_referents(m)
+            if len(refs_m) != 1 or type(refs_m[0]) is not dict:
                 return None
-            return {k: v for k, v in items_m}
-        except Exception:
+            snap_m = dict.copy(refs_m[0])
+        else:
             return None
+        if not all(type(k) is str for k in dict.keys(snap_m)):
+            return None
+        return snap_m
 
     xx_ev = _ga(xx, "evidence_kind")
     xx_row_cids = _ga(xx, "row_wins_cohort_ids")

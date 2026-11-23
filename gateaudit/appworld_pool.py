@@ -1200,25 +1200,55 @@ def _deep_process_globals_digest(
                 if issubclass(t, collections.defaultdict):
                     h.update(b"DF")
                     stack.append(collections.defaultdict.default_factory.__get__(obj))
-                for k, v in dict.items(obj):
-                    stack.append(v)
-                    stack.append(k)
+                if issubclass(t, collections.OrderedDict):
+                    if t is collections.OrderedDict and all(
+                        type(k) in (str, int, float, bytes, bool, type(None)) for k in dict.keys(obj)
+                    ):
+                        h.update(b"OD")
+                        for k, v in collections.OrderedDict.items(obj):
+                            stack.append(v)
+                            stack.append(k)
+                    else:
+                        if out_opaque is not None:
+                            out_opaque.append(
+                                "ordereddict_nonplain_key"
+                                if t is collections.OrderedDict
+                                else "ordereddict_subclass"
+                            )
+                        for k, v in dict.items(obj):
+                            stack.append(v)
+                            stack.append(k)
+                else:
+                    for k, v in dict.items(obj):
+                        stack.append(v)
+                        stack.append(k)
                 if t is not dict:
                     _push_instance_state(obj, t, stack)
             elif t is types.MappingProxyType:
                 h.update(b"MP")
                 _mp_refs = gc.get_referents(obj)
-                if len(_mp_refs) == 1 and (type(_mp_refs[0]) is dict or type(_mp_refs[0]) is collections.OrderedDict):
+                if len(_mp_refs) == 1 and type(_mp_refs[0]) is dict:
                     _mp_bk = _mp_refs[0]
                     h.update(dict.__len__(_mp_bk).to_bytes(4, "little"))
-                    _mp_it = (
-                        dict.items(_mp_bk)
-                        if type(_mp_bk) is dict
-                        else collections.OrderedDict.items(_mp_bk)
-                    )
-                    for k, v in _mp_it:
+                    for k, v in dict.items(_mp_bk):
                         stack.append(v)
                         stack.append(k)
+                elif len(_mp_refs) == 1 and type(_mp_refs[0]) is collections.OrderedDict:
+                    _mp_bk = _mp_refs[0]
+                    h.update(dict.__len__(_mp_bk).to_bytes(4, "little"))
+                    if all(
+                        type(k) in (str, int, float, bytes, bool, type(None)) for k in dict.keys(_mp_bk)
+                    ):
+                        h.update(b"OD")
+                        for k, v in collections.OrderedDict.items(_mp_bk):
+                            stack.append(v)
+                            stack.append(k)
+                    else:
+                        if out_opaque is not None:
+                            out_opaque.append("ordereddict_nonplain_key")
+                        for k, v in dict.items(_mp_bk):
+                            stack.append(v)
+                            stack.append(k)
                 else:
                     if out_opaque is not None:
                         out_opaque.append("mappingproxy_non_exact_dict")
@@ -1477,28 +1507,34 @@ def _deep_process_globals_digest(
                     _push_instance_state(obj, t, stack)
             elif (
                 type(t) is type
-                and type.__getattribute__(t, "__module__")
-                in ("_hashlib", "_sha1", "_sha2", "_sha3", "_sha256", "_sha512", "_md5", "_blake2", "hmac")
                 and (
-                    type(type.__getattribute__(t, "__dict__").get("digest")) is types.MethodDescriptorType
+                    (
+                        type.__getattribute__(t, "__module__")
+                        in ("_hashlib", "_sha1", "_sha2", "_sha3", "_sha256", "_sha512", "_md5", "_blake2")
+                        and type(type.__getattribute__(t, "__dict__").get("digest")) is types.MethodDescriptorType
+                    )
                     or (
-                        type.__getattribute__(t, "__module__") == "hmac"
-                        and type.__getattribute__(t, "__qualname__") == "HMAC"
+                        type(sys.modules.get("hmac")) is types.ModuleType
+                        and t is dict.get(object.__getattribute__(sys.modules["hmac"], "__dict__"), "HMAC")
                     )
                 )
             ):
                 h.update(b"HSH")
                 try:
-                    _h_nm_desc = getattr(t, "name", None)
+                    _is_real_hmac = (
+                        type(sys.modules.get("hmac")) is types.ModuleType
+                        and t is dict.get(object.__getattribute__(sys.modules["hmac"], "__dict__"), "HMAC")
+                    )
+                    _h_nm_desc = type.__getattribute__(t, "__dict__").get("name")
                     _h_nm_raw = (
                         _h_nm_desc.__get__(obj)
                         if isinstance(_h_nm_desc, (types.GetSetDescriptorType, types.MemberDescriptorType))
-                        else (getattr(obj, "name", "") if type.__getattribute__(t, "__module__") == "hmac" else "")
+                        else (getattr(obj, "name", "") if _is_real_hmac else "")
                     )
                     _h_nm = str(_h_nm_raw).encode("utf-8", "surrogatepass")
                     h.update(len(_h_nm).to_bytes(4, "little"))
                     h.update(_h_nm)
-                    _dig_fn = getattr(t, "digest")
+                    _dig_fn = type.__getattribute__(t, "__dict__")["digest"]
                     try:
                         _h_dig = _dig_fn(obj)
                     except TypeError:
@@ -1511,10 +1547,13 @@ def _deep_process_globals_digest(
                 _push_instance_state(obj, t, stack)
             elif (
                 type(t) is type
-                and any("__buffer__" in type.__getattribute__(_bc, "__dict__") for _bc in type.__getattribute__(t, "__mro__"))
-                and (
-                    type(getattr(t, "__buffer__", None)) is types.WrapperDescriptorType
-                    or type.__getattribute__(t, "__module__") in ("mmap", "ctypes", "_ctypes", "builtins")
+                and next(
+                    (
+                        type(type.__getattribute__(_bc, "__dict__")["__buffer__"]) is types.WrapperDescriptorType
+                        for _bc in type.__getattribute__(t, "__mro__")
+                        if "__buffer__" in type.__getattribute__(_bc, "__dict__")
+                    ),
+                    False,
                 )
             ):
                 h.update(b"BUF")
@@ -3127,9 +3166,20 @@ class LocalSQLiteWorld:
             raise
 
         # 3. Only AFTER construction fully succeeds, enforce close_all() and publish active pointer!
+        # If retiring the prior active world raises any BaseException, close our newly opened connection
+        # before propagating so constructor failure NEVER leaks an open SQLite handle.
         global _PROCESS_ACTIVE_WORLD
-        if _PROCESS_ACTIVE_WORLD is not None and _PROCESS_ACTIVE_WORLD is not self:
-            _PROCESS_ACTIVE_WORLD.close()
+        try:
+            if _PROCESS_ACTIVE_WORLD is not None and _PROCESS_ACTIVE_WORLD is not self:
+                _PROCESS_ACTIVE_WORLD.close()
+        except BaseException:
+            if self.conn is not None:
+                try:
+                    sqlite3.Connection.close(self.conn)
+                except Exception:
+                    pass
+                self.conn = None
+            raise
         self.closed = False
         _PROCESS_ACTIVE_WORLD = self
 

@@ -2673,3 +2673,74 @@ def test_m3_3_m3_4_m3_7_parallel_isolation_timeout_error_accounting_and_transcri
             assert _p56.worker_pids != _pids56_before and not _p56._leased_slots and not _p56._active_keys
             _after56, _ = _p56.run_episodes_parallel([("dev_fam_000_1", "r56_post", ("api_set('status', 'done:dev_fam_000_1')",))])
             assert _after56[0].status == "ok" and _after56[0].tgc_pass == 1
+
+        # S1-R56b M3 regressions:
+        #   a) Spoofed `__module__='hmac', __qualname__='HMAC'` and `__module__='ctypes'` Python `__buffer__`
+        #      NEVER dispatch custom `.name`/`.digest`/`__buffer__` during `state_digest_with_kind()`;
+        #   b) `OrderedDict.move_to_end` changes process-globals digest (sensitive to recency order!), while
+        #      a non-plain `str`-subclass key in `OrderedDict` / `MappingProxyType(OrderedDict)` incurs 0 `__hash__`;
+        #   c) Constructor retirement fault (`_PROCESS_ACTIVE_WORLD.close()` raising) closes the newly opened SQLite handle!
+        _sp56_hits: list[str] = []
+
+        class _FakeHmac56:
+            __module__ = "hmac"
+            __qualname__ = "HMAC"
+            @property
+            def name(self):
+                _sp56_hits.append("hmac_name")
+                return "sha256"
+            def digest(self):
+                _sp56_hits.append("hmac_digest")
+                return b"x"
+
+        class _FakeBuf56:
+            __module__ = "ctypes"
+            def __buffer__(self, flags):
+                _sp56_hits.append("buf")
+                return memoryview(b"x")
+
+        class _OrdKey56(str):
+            def __hash__(self):
+                _sp56_hits.append("ord_hash")
+                return str.__hash__(self)
+
+        _gm56_sp = _types50.ModuleType("gateaudit_r56_spoof_mod")
+        _gm56_sp.hm = _FakeHmac56()
+        _gm56_sp.bf = _FakeBuf56()
+        _gm56_sp.od = _col56.OrderedDict([("x", 1), ("y", 2)])
+        _sys45.modules[_gm56_sp.__name__] = _gm56_sp
+        _w56_sp = None
+        try:
+            _w56_sp = LocalSQLiteWorld("dev_fam_000_1", "r56_sp", pathlib.Path(_td48) / "fix56", pathlib.Path(_td48) / "wrk56")
+            _sp56_hits.clear()
+            _d56_s1, _k56_s1 = _w56_sp.state_digest_with_kind()
+            assert _k56_s1 == LOCAL_STATE_DIGEST_VERSION and _sp56_hits == []
+            _gm56_sp.od.move_to_end("x")
+            _, _k56_mv = _w56_sp.state_digest_with_kind()
+            assert _k56_mv == LOCAL_DB_ONLY_DIGEST_VERSION and _sp56_hits == []
+            _gm56_sp.od_bad = _types50.MappingProxyType(_col56.OrderedDict([(_OrdKey56("k"), 3)]))
+            _sp56_hits.clear()
+            _, _k56_ob = _w56_sp.state_digest_with_kind()
+            assert _k56_ob == LOCAL_DB_ONLY_DIGEST_VERSION and _sp56_hits == []
+        finally:
+            if _w56_sp is not None:
+                _w56_sp.close()
+            _sys45.modules.pop(_gm56_sp.__name__, None)
+
+        _old56_ret = LocalSQLiteWorld("dev_fam_000_1", "r56_ret_old", pathlib.Path(_td48) / "fix56", pathlib.Path(_td48) / "wrk56")
+        _opened56_ret: list[_sq49.Connection] = []
+        def _rec_ret56(*a, **kw):
+            c = _orig_conn56(*a, **kw)
+            _opened56_ret.append(c)
+            return c
+        try:
+            with _um56.patch("gateaudit.appworld_pool.sqlite3.connect", side_effect=_rec_ret56), \
+                 _um56.patch.object(_old56_ret, "close", side_effect=KeyboardInterrupt("retire_fault")):
+                with pytest.raises(KeyboardInterrupt, match="retire_fault"):
+                    LocalSQLiteWorld("dev_fam_000_1", "r56_ret_new", pathlib.Path(_td48) / "fix56", pathlib.Path(_td48) / "wrk56")
+            assert len(_opened56_ret) >= 1
+            for _c56_r in _opened56_ret:
+                with pytest.raises(_sq49.ProgrammingError, match="closed"):
+                    _c56_r.execute("SELECT 1")
+        finally:
+            _old56_ret.close()

@@ -891,9 +891,11 @@ class HarnessContextBuilder:
                     # so a concurrent writer performing `vars(s_out).update(...)` can NEVER cause a
                     # torn read across fields (each read sees a single consistent receipt state)!
                     so_dict = object.__getattribute__(s_out, "__dict__")
-                    if type(so_dict) is not dict or not all(type(k) is str for k in dict.keys(so_dict)):
+                    if type(so_dict) is not dict:
                         raise ValueError("SummarizerOutput __dict__ must be exact dict with exact str keys.")
                     so_copy = dict.copy(so_dict)
+                    if not all(type(k) is str for k in dict.keys(so_copy)):
+                        raise ValueError("SummarizerOutput __dict__ must be exact dict with exact str keys.")
                     missing_so = [
                         f.name for f in fields(SummarizerOutput) if f.name not in so_copy
                     ]

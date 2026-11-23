@@ -2466,6 +2466,7 @@ def _seed_task_occupancy_feasible(
     compression, and exact seeded task-union cardinality.
     """
     _MAX_SEED_DRAWS = 1_000_000
+    _MAX_SINGLE_DRAW_ARMS = 4_000_000
     if paid_cells < M:
         if method == "UCB-E" and scores_f is not None:
             forced_arms = [c for c in range(M) if scores_f[c] > 0.0]
@@ -2478,7 +2479,7 @@ def _seed_task_occupancy_feasible(
                 forced_tasks.add(_lazy_first_draw(N, seed, c))
                 if len(forced_tasks) > paid_tasks:
                     return False
-                if idx_fa + 1 >= _MAX_SEED_DRAWS and idx_fa + 1 < len(forced_arms):
+                if idx_fa + 1 >= _MAX_SINGLE_DRAW_ARMS and idx_fa + 1 < len(forced_arms):
                     drew_all_forced = False
                     break
             if not drew_all_forced:
@@ -2486,18 +2487,45 @@ def _seed_task_occupancy_feasible(
             rem_pick = paid_cells - len(forced_arms)
             if rem_pick == 0:
                 return paid_tasks == len(forced_tasks)
-            if paid_tasks < len(forced_tasks) or paid_tasks > min(N, len(forced_tasks) + rem_pick):
+            need_t = paid_tasks - len(forced_tasks)
+            if need_t < 0 or need_t > rem_pick or paid_tasks > N:
                 return False
-            if M <= _MAX_SEED_DRAWS:
+            if M <= _MAX_SINGLE_DRAW_ARMS:
                 forced_set = set(forced_arms)
-                unforced_vals = [_lazy_first_draw(N, seed, c) for c in range(M) if c not in forced_set]
-                n_in = sum(1 for v in unforced_vals if v in forced_tasks)
-                fresh = [v for v in unforced_vals if v not in forced_tasks]
-                max_u = len(forced_tasks) + min(rem_pick, len(set(fresh)))
+                if need_t == 0:
+                    n_in_0 = 0
+                    for c in range(M):
+                        if c not in forced_set and _lazy_first_draw(N, seed, c) in forced_tasks:
+                            n_in_0 += 1
+                            if n_in_0 >= rem_pick:
+                                return True
+                    return False
+                if need_t == rem_pick:
+                    fresh_seen: Set[int] = set()
+                    for c in range(M):
+                        if c not in forced_set:
+                            v_u = _lazy_first_draw(N, seed, c)
+                            if v_u not in forced_tasks:
+                                fresh_seen.add(v_u)
+                                if len(fresh_seen) >= rem_pick:
+                                    return True
+                    return False
+                n_in = 0
+                fresh_counts: Dict[int, int] = {}
+                for c in range(M):
+                    if c not in forced_set:
+                        v_u = _lazy_first_draw(N, seed, c)
+                        if v_u in forced_tasks:
+                            n_in += 1
+                        else:
+                            fresh_counts[v_u] = fresh_counts.get(v_u, 0) + 1
+                        if n_in >= rem_pick - need_t and len(fresh_counts) >= need_t:
+                            return True
+                max_u = len(forced_tasks) + min(rem_pick, len(fresh_counts))
                 need_fresh = max(0, rem_pick - n_in)
                 min_new = 0
                 if need_fresh > 0:
-                    freqs = sorted(collections.Counter(fresh).values(), reverse=True)
+                    freqs = sorted(fresh_counts.values(), reverse=True)
                     rem_k = need_fresh
                     for f_cnt in freqs:
                         if rem_k <= 0:
@@ -2507,18 +2535,35 @@ def _seed_task_occupancy_feasible(
                 return len(forced_tasks) + min_new <= paid_tasks <= max_u
             return True
         if method in ("PULSE-ext", "Native PULSE") and scores_f is not None:
-            eligible_arms = [c for c in range(M) if scores_f[c] in (0.0, 1.0)]
+            eligible_arms: Sequence[int] = [c for c in range(M) if scores_f[c] in (0.0, 1.0)]
             if len(eligible_arms) < paid_cells:
                 return False
-            if len(eligible_arms) > _MAX_SEED_DRAWS:
-                return True
-            last_vals = [_lazy_first_draw(N, seed, c) for c in eligible_arms]
         else:
-            if M > _MAX_SEED_DRAWS:
-                return True
-            last_vals = [_lazy_first_draw(N, seed, c) for c in range(M)]
-        max_u = min(paid_cells, len(set(last_vals)))
-        freqs = sorted(collections.Counter(last_vals).values(), reverse=True)
+            eligible_arms = range(M)
+        if len(eligible_arms) > _MAX_SINGLE_DRAW_ARMS:
+            return True
+        if paid_tasks == 1:
+            seen_c1: Dict[int, int] = {}
+            for c in eligible_arms:
+                v_e = _lazy_first_draw(N, seed, c)
+                cnt_e = seen_c1.get(v_e, 0) + 1
+                if cnt_e >= paid_cells:
+                    return True
+                seen_c1[v_e] = cnt_e
+            return False
+        if paid_tasks == paid_cells:
+            seen_sp: Set[int] = set()
+            for c in eligible_arms:
+                seen_sp.add(_lazy_first_draw(N, seed, c))
+                if len(seen_sp) >= paid_cells:
+                    return True
+            return False
+        counts_el: Dict[int, int] = {}
+        for c in eligible_arms:
+            v_e = _lazy_first_draw(N, seed, c)
+            counts_el[v_e] = counts_el.get(v_e, 0) + 1
+        max_u = min(paid_cells, len(counts_el))
+        freqs = sorted(counts_el.values(), reverse=True)
         rem_k = paid_cells
         min_u = 0
         for f_cnt in freqs:
@@ -2804,7 +2849,7 @@ def _seed_task_occupancy_feasible(
                     cnt_t[v_rem] = p_rem
         return False
 
-    if M <= 6 and total_ub <= _MAX_SEED_DRAWS:
+    if (M <= 6 or (M <= 12 and total_ub <= 4096)) and total_ub <= _MAX_SEED_DRAWS:
         reach_m: Optional[frozenset[Tuple[int, ...]]] = None
         allowed_vals_set: Optional[Set[int]] = None
         if method in ("UCB-E", "PULSE-ext") and max_executed_batch > 1 and paid_waves <= 2048:
@@ -2834,79 +2879,130 @@ def _seed_task_occupancy_feasible(
             if draws_ub is not None
             else _build_seed_draws_by_col(N, M, seed, max_need_per_arm)
         )
-        # For singleton waves (`max_executed_batch == 1`), ALL integer vectors summing to `paid_cells` are
-        # wave-reachable, so compress each arm's counts into maximal contiguous runs with identical
-        # colliding-task bitmask (collapses dense ranges like N=70_000, M=6, C=55 from ~10^6 nodes to ~16!).
-        if max_executed_batch == 1 and reach_m is None:
-            tid_arm_freq: Dict[int, int] = {}
-            for c in range(M):
-                for tid in draws_m[c]:
-                    tid_arm_freq[tid] = tid_arm_freq.get(tid, 0) + 1
-            coll_tid_to_bit: Dict[int, int] = {}
-            for tid, cnt in tid_arm_freq.items():
-                if cnt >= 2:
-                    coll_tid_to_bit[tid] = len(coll_tid_to_bit)
-            runs_per_arm: List[List[Tuple[int, int, int, int]]] = []
-            for c in range(M):
-                dc = draws_m[c]
-                cm = [0] * (len(dc) + 1)
-                for k_i, tid in enumerate(dc, 1):
-                    b_i = coll_tid_to_bit.get(tid)
-                    cm[k_i] = cm[k_i - 1] | (1 << b_i) if b_i is not None else cm[k_i - 1]
-                arm_runs: List[Tuple[int, int, int, int]] = []
-                step_c = d_arms[c] if method == "UCB-E" else 1
-                for nc in cands_per_arm[c]:
-                    msk = cm[nc]
-                    if arm_runs and arm_runs[-1][0] == msk:
-                        pm_old, lo_old, _, st_old = arm_runs[-1]
-                        arm_runs[-1] = (pm_old, lo_old, nc, st_old)
-                    else:
-                        arm_runs.append((msk, nc, nc, step_c))
-                runs_per_arm.append(arm_runs)
+        # Colliding-task run compression: collapses sparse high-N regimes (like N=70_000..800_000, M=6,
+        # C=55..300) from ~10^6 nodes to <100 nodes! Exact IFF for BOTH `reach_m is None` and
+        # `reach_m is not None` (matching candidate sorted states in `reach_m` against each run's values).
+        tid_arm_freq: Dict[int, int] = {}
+        for c in range(M):
+            for tid in draws_m[c]:
+                tid_arm_freq[tid] = tid_arm_freq.get(tid, 0) + 1
+        coll_tid_to_bit: Dict[int, int] = {}
+        for tid, cnt in tid_arm_freq.items():
+            if cnt >= 2:
+                coll_tid_to_bit[tid] = len(coll_tid_to_bit)
+        runs_per_arm: List[List[Tuple[int, int, int, int, frozenset[int]]]] = []
+        for c in range(M):
+            dc = draws_m[c]
+            cm = [0] * (len(dc) + 1)
+            for k_i, tid in enumerate(dc, 1):
+                b_i = coll_tid_to_bit.get(tid)
+                cm[k_i] = cm[k_i - 1] | (1 << b_i) if b_i is not None else cm[k_i - 1]
+            arm_runs_raw: List[Tuple[int, int, int, int, List[int]]] = []
+            step_c = d_arms[c] if method == "UCB-E" else 1
+            for nc in cands_per_arm[c]:
+                msk = cm[nc]
+                if arm_runs_raw and arm_runs_raw[-1][0] == msk:
+                    pm_old, lo_old, _, st_old, vs_old = arm_runs_raw[-1]
+                    vs_old.append(nc)
+                    arm_runs_raw[-1] = (pm_old, lo_old, nc, st_old, vs_old)
+                else:
+                    arm_runs_raw.append((msk, nc, nc, step_c, [nc]))
+            runs_per_arm.append(
+                [(msk, lo_v, hi_v, st_v, frozenset(vs_v)) for msk, lo_v, hi_v, st_v, vs_v in arm_runs_raw]
+            )
+        if max(len(r) for r in runs_per_arm) <= 12:
             rsuf_min = [0] * (M + 1)
             rsuf_max = [0] * (M + 1)
             for c in range(M - 1, -1, -1):
                 rsuf_min[c] = rsuf_min[c + 1] + runs_per_arm[c][0][1]
                 rsuf_max[c] = rsuf_max[c + 1] + runs_per_arm[c][-1][2]
-            if max(len(r) for r in runs_per_arm) <= 12:
-                run_nodes = [0]
-                run_aborted = [False]
-                chosen_runs: List[Tuple[int, int, int, int]] = [(0, 0, 0, 1)] * M
+            max_coll_allowed = paid_cells - paid_tasks
+            run_nodes = [0]
+            run_aborted = [False]
+            chosen_runs: List[Tuple[int, int, int, int, frozenset[int]]] = [(0, 0, 0, 1, frozenset())] * M
 
-                def _dfs_runs(c_idx: int, min_sum: int, max_sum: int, u_mask: int, sum_bits: int) -> bool:
-                    if min_sum + rsuf_min[c_idx] > paid_cells or max_sum + rsuf_max[c_idx] < paid_cells:
-                        return False
-                    if c_idx == M:
-                        if paid_cells - sum_bits + u_mask.bit_count() != paid_tasks:
-                            return False
-                        rem_target = paid_cells - min_sum
-                        if rem_target == 0:
+            def _reach_matches_chosen() -> bool:
+                assert reach_m is not None
+                min_lo_ch = min(r[1] for r in chosen_runs)
+                max_hi_ch = max(r[2] for r in chosen_runs)
+                r_sets = [r[4] for r in chosen_runs]
+                for st in reach_m:
+                    if st[0] < min_lo_ch or st[-1] > max_hi_ch:
+                        continue
+                    uniq_v: List[int] = []
+                    uniq_cnt: List[int] = []
+                    for v_s in st:
+                        if uniq_v and uniq_v[-1] == v_s:
+                            uniq_cnt[-1] += 1
+                        else:
+                            uniq_v.append(v_s)
+                            uniq_cnt.append(1)
+                    compat: List[List[int]] = []
+                    possible_st = True
+                    for c_i in range(M):
+                        rs_c = r_sets[c_i]
+                        c_opts = [u_i for u_i, v_s in enumerate(uniq_v) if v_s in rs_c]
+                        if not c_opts:
+                            possible_st = False
+                            break
+                        compat.append(c_opts)
+                    if not possible_st:
+                        continue
+                    compat.sort(key=len)
+
+                    def _bt_st(idx_a: int) -> bool:
+                        if idx_a == M:
                             return True
-                        non_unit = [(0, hi - lo, st) for _, lo, hi, st in chosen_runs if st > 1 and hi > lo]
-                        unit_slack = sum(hi - lo for _, lo, hi, st in chosen_runs if st == 1)
-                        if not non_unit:
-                            return 0 <= rem_target <= unit_slack
-                        return _mult_sum_feasible(non_unit, 1 if unit_slack > 0 else 0, 0, unit_slack, rem_target)
-                    run_nodes[0] += 1
-                    if run_nodes[0] > 65_536:
-                        run_aborted[0] = True
+                        for u_i in compat[idx_a]:
+                            if uniq_cnt[u_i] > 0:
+                                uniq_cnt[u_i] -= 1
+                                if _bt_st(idx_a + 1):
+                                    return True
+                                uniq_cnt[u_i] += 1
                         return False
-                    for r_tup in runs_per_arm[c_idx]:
-                        r_msk, r_lo, r_hi, _ = r_tup
-                        chosen_runs[c_idx] = r_tup
-                        if _dfs_runs(
-                            c_idx + 1,
-                            min_sum + r_lo,
-                            max_sum + r_hi,
-                            u_mask | r_msk,
-                            sum_bits + r_msk.bit_count(),
-                        ):
-                            return True
+
+                    if _bt_st(0):
+                        return True
+                return False
+
+            def _dfs_runs(c_idx: int, min_sum: int, max_sum: int, u_mask: int, sum_bits: int) -> bool:
+                if min_sum + rsuf_min[c_idx] > paid_cells or max_sum + rsuf_max[c_idx] < paid_cells:
                     return False
+                if sum_bits - u_mask.bit_count() > max_coll_allowed:
+                    return False
+                if c_idx == M:
+                    if paid_cells - sum_bits + u_mask.bit_count() != paid_tasks:
+                        return False
+                    if reach_m is not None:
+                        return _reach_matches_chosen()
+                    rem_target = paid_cells - min_sum
+                    if rem_target == 0:
+                        return True
+                    non_unit = [(0, hi - lo, st) for _, lo, hi, st, _ in chosen_runs if st > 1 and hi > lo]
+                    unit_slack = sum(hi - lo for _, lo, hi, st, _ in chosen_runs if st == 1)
+                    if not non_unit:
+                        return 0 <= rem_target <= unit_slack
+                    return _mult_sum_feasible(non_unit, 1 if unit_slack > 0 else 0, 0, unit_slack, rem_target)
+                run_nodes[0] += 1
+                if run_nodes[0] > 65_536:
+                    run_aborted[0] = True
+                    return False
+                for r_tup in runs_per_arm[c_idx]:
+                    r_msk, r_lo, r_hi, _, _ = r_tup
+                    chosen_runs[c_idx] = r_tup
+                    if _dfs_runs(
+                        c_idx + 1,
+                        min_sum + r_lo,
+                        max_sum + r_hi,
+                        u_mask | r_msk,
+                        sum_bits + r_msk.bit_count(),
+                    ):
+                        return True
+                return False
 
-                found_runs = _dfs_runs(0, 0, 0, 0, 0)
-                if not run_aborted[0]:
-                    return found_runs
+            found_runs = _dfs_runs(0, 0, 0, 0, 0)
+            if not run_aborted[0]:
+                return found_runs
 
         # Coordinate-compress drawn task IDs so bitmasks stay tiny even at N = 2^53+1,
         # and order arms by fewest candidates first (MRV heuristic; `reach_m` is permutation-invariant).

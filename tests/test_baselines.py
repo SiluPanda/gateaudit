@@ -1361,6 +1361,14 @@ def test_m2_4_evaluate_fixed_budget_curve_immutable_and_validates():
     with pytest.raises(ValueError, match="shuffle occupancy"):
         FixedBudgetResult("UCB-E", 0, 60, 27, 60, 1, 60, 60, (0.0,) * 6, False, 0, 0, 40)
     assert FixedBudgetResult("UCB-E", 0, 60, 28, 60, 1, 60, 60, (0.0,) * 6, False, 0, 0, 40).paid_tasks == 28
+    # S1-R56b M2 regressions: M=7..12 exact occupancy (`N=4, M=7, C=11, B=3, seed=3`) AND
+    # multi-batch sparse colliding-task run compression (`N=100_000, M=6, C=300, B=2, seed=0, T=298`)!
+    with pytest.raises(ValueError, match="shuffle occupancy"):
+        FixedBudgetResult("UCB-E", 0, 11, 3, 4, 3, 11, 11, (0.0,) * 7, False, 0, 3, 4)
+    assert FixedBudgetResult("UCB-E", 0, 11, 4, 4, 3, 11, 11, (0.0,) * 7, False, 0, 3, 4).paid_tasks == 4
+    with pytest.raises(ValueError, match="shuffle occupancy"):
+        FixedBudgetResult("UCB-E", 0, 300, 298, 150, 2, 300, 300, (0.0,) * 6, False, 0, 0, 100_000)
+    assert FixedBudgetResult("UCB-E", 0, 300, 299, 150, 2, 300, 300, (0.0,) * 6, False, 0, 0, 100_000).paid_tasks == 299
 
 
 def test_tie_broken_argmax_max_first_and_production_pulse_prefix_unbiasedness():

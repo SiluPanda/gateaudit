@@ -23,6 +23,7 @@ from __future__ import annotations
 
 from dataclasses import asdict, dataclass, fields as dataclass_fields
 import functools
+import gc
 import sys
 import hashlib
 import inspect
@@ -33,6 +34,7 @@ import operator
 import re
 import threading
 import time
+from types import MappingProxyType
 from typing import Any, Callable, Dict, Iterable, List, Mapping, Optional, Protocol, Sequence, Tuple
 
 from gateaudit.appworld_pool import (
@@ -723,9 +725,11 @@ def _run_subgroup_tree(
             # `LLMResponse.__post_init__` so post-init mutations (such as `completion_token_ids=(True,)`,
             # NaN/subclass timings, deleted fields, or concurrent `vars(resp).update(...)`) fail closed!
             resp_dict = object.__getattribute__(resp_raw, "__dict__")
-            if type(resp_dict) is not dict or not all(type(k) is str for k in dict.keys(resp_dict)):
+            if type(resp_dict) is not dict:
                 raise ValueError("LLMResponse __dict__ must be exact dict with exact str keys.")
             resp_copy = dict.copy(resp_dict)
+            if not all(type(k) is str for k in dict.keys(resp_copy)):
+                raise ValueError("LLMResponse __dict__ must be exact dict with exact str keys.")
             missing_rf = [f.name for f in dataclass_fields(LLMResponse) if f.name not in resp_copy]
             if missing_rf:
                 raise ValueError(f"LLMResponse missing required field(s): {missing_rf}")
@@ -1790,15 +1794,19 @@ def verify_fork_equivalence(
         )
 
     def _safe_snapshot_traces_map(m: Any) -> Optional[Dict[str, Any]]:
-        if not isinstance(m, Mapping):
-            return None
-        try:
-            items_t = list(m.items())
-            if any(type(k) is not str for k, _ in items_t):
+        tm = type(m)
+        if tm is dict:
+            snap_t = dict.copy(m)
+        elif tm is MappingProxyType:
+            refs_t = gc.get_referents(m)
+            if len(refs_t) != 1 or type(refs_t[0]) is not dict:
                 return None
-            return {k: v for k, v in items_t}
-        except Exception:
+            snap_t = dict.copy(refs_t[0])
+        else:
             return None
+        if not all(type(k) is str for k in dict.keys(snap_t)):
+            return None
+        return snap_t
 
     expected_names = set(ind_rnames)
     indep_traces_raw = _safe_exact_summary_field(indep, "traces") if "traces" not in indep_missing_fields else _MISSING_TOP

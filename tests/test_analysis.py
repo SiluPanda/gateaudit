@@ -1859,3 +1859,48 @@ def test_s1_r9_mixture_binding_cross_arm_intervention_pairing_and_sub_ulp_ni():
         object.__setattr__(_ch55, "__dict__", _fd55)
         _dec55 = evaluate_confirmatory_preregistered_decision(_b55)
         assert _dec55.precedence_row == 1 and _dec55.authorize_gpu_expansion is False
+
+    # 48. S1-R56b M8 regressions:
+    #   a) Extra/shadowed attributes (`__post_init__`, `arbitrary_extra`) on `ConfirmatoryStudyBundle`
+    #      AND out-of-range huge `n_bootstrap`/`seed` (`10**10000`) on components return Row-1 HOLD;
+    #   b) Detached `HypothesisHResult` exact CI lying outside the joint feasible `d_true = -rel * n_true`
+    #      binary64 pre-image interval is strictly rejected!
+    for _extra56 in ("__post_init__", "arbitrary_extra"):
+        _b56_ex = ConfirmatoryStudyBundle(
+            integrity_invariance_passed=True, dev_separation_and_proxy_passed=True,
+            regime_b_best_fixed=_cp30a.copy(bf), regime_b_utility=_cp30a.copy(ut_ok),
+            hypothesis_H=_cp30a.copy(hh_ok), hypothesis_X=_cp30a.copy(xx),
+            dev_screen_manifest_sha256="a" * 64, committed_regime_b_margin=Fr(1, 100),
+            required_fixed_menu=frozenset({"fixed_lazy_row", "fixed_atomic_cell", "fixed_full_no_proxy"}),
+        )
+        object.__setattr__(_b56_ex, _extra56, lambda: None)
+        _dec56_ex = evaluate_confirmatory_preregistered_decision(_b56_ex)
+        assert _dec56_ex.precedence_row == 1 and _dec56_ex.authorize_gpu_expansion is False
+    for _comp56, _fld56 in (
+        ("regime_b_best_fixed", "n_bootstrap"), ("regime_b_best_fixed", "seed"),
+        ("regime_b_utility", "n_bootstrap"), ("hypothesis_H", "seed"), ("hypothesis_X", "n_bootstrap"),
+    ):
+        _b56_hi = ConfirmatoryStudyBundle(
+            integrity_invariance_passed=True, dev_separation_and_proxy_passed=True,
+            regime_b_best_fixed=_cp30a.copy(bf), regime_b_utility=_cp30a.copy(ut_ok),
+            hypothesis_H=_cp30a.copy(hh_ok), hypothesis_X=_cp30a.copy(xx),
+            dev_screen_manifest_sha256="a" * 64, committed_regime_b_margin=Fr(1, 100),
+            required_fixed_menu=frozenset({"fixed_lazy_row", "fixed_atomic_cell", "fixed_full_no_proxy"}),
+        )
+        object.__setattr__(getattr(_b56_hi, _comp56), _fld56, 10**10000)
+        _dec56_hi = evaluate_confirmatory_preregistered_decision(_b56_hi)
+        assert _dec56_hi.precedence_row == 1 and _dec56_hi.authorize_gpu_expansion is False
+    _h56_ids = ("a", "b", "c", "d", "e", "f")
+    _h56_base = evaluate_hypothesis_H(
+        _h56_ids, {c: 96 for c in _h56_ids}, {c: 101 for c in _h56_ids}, {c: 1 for c in _h56_ids},
+        {c: Fr(1, 6) for c in _h56_ids}, n_bootstrap=100,
+    )
+    from dataclasses import replace as _rep56
+    _ci56_bad = -Fr(5) - Fr(1, 2_500_000_000_000_000)
+    with pytest.raises(ValueError, match="feasible exact regret difference pre-image"):
+        _rep56(
+            _h56_base,
+            prospective_regret_exact=None, naive_cell_only_regret_exact=None, regret_diff_exact=None,
+            regret_diff_ci_low_exact=_ci56_bad, regret_diff_ci_high_exact=_ci56_bad,
+            regret_diff_ci_low_ms=float(_ci56_bad), regret_diff_ci_high_ms=float(_ci56_bad),
+        )

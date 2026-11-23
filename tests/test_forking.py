@@ -2243,3 +2243,30 @@ def test_s1_r9_roster_hash_step_status_replay_completion_tokens_and_late_branch_
             ind38, dataclasses.replace(_f56_term, traces=_f56_term_trs), expected_roster=ro_2step38
         )
         assert _rep56_term.verdict == "inconclusive" and _rep56_term.mismatches == ()
+
+        # S1-R56b M5 regression: `MappingProxyType` wrapping a custom mapping raising `KeyboardInterrupt`
+        # in `verify_fork_equivalence` MUST return clean `inconclusive` with ZERO mapping dispatches!
+        import collections.abc as _cabc56
+        import types as _types56f
+
+        _mp56_hits: list[str] = []
+
+        class _BadMap56(_cabc56.Mapping):
+            def __iter__(self):
+                _mp56_hits.append("iter")
+                raise KeyboardInterrupt("unreadable mapping")
+            def __len__(self):
+                return 2
+            def __getitem__(self, k):
+                _mp56_hits.append("getitem")
+                raise KeyboardInterrupt("unreadable mapping")
+            def items(self):
+                _mp56_hits.append("items")
+                raise KeyboardInterrupt("unreadable mapping")
+
+        _rep56_mp = verify_fork_equivalence(
+            ind38,
+            dataclasses.replace(frk38, traces=_types56f.MappingProxyType(_BadMap56())),
+            expected_roster=ro_2step38,
+        )
+        assert _rep56_mp.verdict == "inconclusive" and _rep56_mp.mismatches == () and _mp56_hits == []
