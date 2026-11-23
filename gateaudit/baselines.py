@@ -2150,14 +2150,16 @@ def _seed_task_occupancy_feasible(
     paid_cells: int,
     paid_tasks: int,
     max_executed_batch: int,
+    scores_f: Optional[Tuple[float, ...]] = None,
 ) -> bool:
     """
     Exact seed-bound task-union occupancy check for UCB-E, PULSE-ext, and Native-PULSE-adapted
-    whenever `N * M <= 100_000`.
+    whenever `N * M <= 250_000`.
     All three methods initialize per-arm pools via `rng = random.Random(seed); shuffle(list(range(N)))`
-    and pop from the tail (`col[N - n_c :]`), deterministically pinning the initial-wave task union!
+    and pop from the tail (`col[N - n_c :]`), deterministically pinning the initial-wave task union
+    (and, for UCB-E, any score-forced minimum per-arm pull counts `d_min(score_c)`!).
     """
-    if N * M > 100_000:
+    if N * M > 250_000:
         return True
     cols = _build_seed_rem_by_col(N, M, seed)
     if paid_cells < M:
@@ -2181,22 +2183,42 @@ def _seed_task_occupancy_feasible(
         q_base = max(1, min(N, wave1_sz // M))
         r1 = (wave1_sz % M) if (wave1_sz >= M and q_base < N) else 0
 
+    lb_arms = [q_base] * M
+    if method == "UCB-E" and scores_f is not None:
+        # Since N * M <= 250_000 (N <= 125_000 << 2^26), Farey uniqueness holds strictly:
+        # every valid denominator `n_c <= N` realizing `scores_f[c]` is an exact multiple of `d_c`!
+        for c in range(M):
+            sc = scores_f[c]
+            if sc == 0.0 or sc == 1.0:
+                d_c = 1
+            else:
+                d_c = Fr(sc).limit_denominator(N).denominator
+                if d_c < 1 or d_c > N or not _is_exact_binary_mean(sc, d_c):
+                    return False
+            lb_c = ((q_base + d_c - 1) // d_c) * d_c
+            if lb_c > N:
+                return False
+            lb_arms[c] = lb_c
+        if sum(lb_arms) > paid_cells:
+            return False
+
     base_union: Set[int] = set()
-    for col in cols:
-        base_union.update(col[N - q_base :])
+    for c, col in enumerate(cols):
+        base_union.update(col[N - lb_arms[c] :])
     base_sz = len(base_union)
-    extra = paid_cells - q_base * M
+    extra = paid_cells - sum(lb_arms)
     if paid_tasks < base_sz or paid_tasks > min(N, base_sz + extra):
         return False
     if extra == 0:
         return paid_tasks == base_sz
-    if extra == 1 and q_base < N:
+    if extra == 1:
         possible_1 = {
-            base_sz + (0 if col[N - q_base - 1] in base_union else 1)
-            for col in cols
+            base_sz + (0 if cols[c][N - lb_arms[c] - 1] in base_union else 1)
+            for c in range(M)
+            if lb_arms[c] < N
         }
         return paid_tasks in possible_1
-    if r1 > 0 and q_base < N:
+    if r1 > 0 and q_base < N and all(lb == q_base for lb in lb_arms):
         next_elems = [col[N - q_base - 1] for col in cols]
         n_already_in = sum(1 for x in next_elems if x in base_union)
         fresh_vals = [x for x in next_elems if x not in base_union]
@@ -2388,21 +2410,28 @@ class FixedBudgetResult:
             if not self.is_external_adaptation:
                 raise ValueError("Contradictory PULSE-ext FixedBudgetResult: is_external_adaptation must be True.")
             # Sequential finite-population residual estimator with y, p in [0, 1] and beta in [0, 1]
-            # satisfies z_t in [-1.0, 2.0] for all t; when paid_tasks == 1, every pulled arm has n_obs == 1
-            # so beta == 0 and est in [0.0, 1.0] (and in {0.0, 1.0} if paid_cells == M, every arm pulled once)!
+            # satisfies z_t in [-1.0, 2.0] for all t; when paid_cells <= M (or paid_tasks == 1), every
+            # pulled arm has n_obs == 1 so beta == 0 and pulled arms have exact binary scores in {0.0, 1.0}
+            # (unpulled arms have proxy mean in [0.0, 1.0]) regardless of paid_tasks or N!
             if any(not (-1.0 <= s <= 2.0) for s in scores_f):
                 raise ValueError(
                     f"Contradictory PULSE-ext FixedBudgetResult: estimated_scores must lie in [-1.0, 2.0], got {scores_f!r}."
                 )
+            if self.paid_cells == m_cur and any(s not in (0.0, 1.0) for s in scores_f):
+                raise ValueError(
+                    f"Contradictory PULSE-ext FixedBudgetResult: paid_cells==M pulls every arm once "
+                    f"with beta=0, forcing scores in {{0.0, 1.0}}, got {scores_f!r}."
+                )
+            if self.paid_cells < m_cur:
+                if any(not (0.0 <= s <= 1.0) for s in scores_f) or sum(1 for s in scores_f if s in (0.0, 1.0)) < self.paid_cells:
+                    raise ValueError(
+                        f"Contradictory PULSE-ext FixedBudgetResult: paid_cells={self.paid_cells} < M={m_cur} "
+                        f"requires scores in [0, 1] with >= {self.paid_cells} binary first-round scores, got {scores_f!r}."
+                    )
             if self.paid_tasks == 1:
                 if any(not (0.0 <= s <= 1.0) for s in scores_f):
                     raise ValueError(
                         f"Contradictory PULSE-ext FixedBudgetResult: paid_tasks=1 forces beta=0 and scores in [0, 1], got {scores_f!r}."
-                    )
-                if self.paid_cells == m_cur and any(s not in (0.0, 1.0) for s in scores_f):
-                    raise ValueError(
-                        f"Contradictory PULSE-ext FixedBudgetResult: paid_cells==M with paid_tasks==1 pulls every arm once "
-                        f"with beta=0, forcing scores in {{0.0, 1.0}}, got {scores_f!r}."
                     )
             exp_waves = (self.paid_cells + self.max_executed_batch - 1) // self.max_executed_batch
             if self.paid_waves != exp_waves:
@@ -2481,6 +2510,7 @@ class FixedBudgetResult:
                 self.paid_cells,
                 self.paid_tasks,
                 self.max_executed_batch,
+                scores_f=scores_f,
             )
         ):
             raise ValueError(
@@ -4058,6 +4088,47 @@ def evaluate_fixed_budget_curve(
                                 f"budget={req_a} (paid_cells={r_a.paid_cells}, paid_tasks={r_a.paid_tasks}) "
                                 f"is a cell subset of budget={req_b} (paid_cells={r_b.paid_cells}, paid_tasks={r_b.paid_tasks})."
                             )
+                        # Same-seed PULSE-ext score-prefix consistency from first full round (paid_cells == M):
+                        # `k_extra = paid_cells_b - M` extra draws can touch at most `k_extra` arms, so at most
+                        # `k_extra` arms can change score; and when `k_extra == 1`, draw 2 still has `beta == 0`,
+                        # pinning the single changed arm's score to exact `((N-1)/N)/2` (from 0) or `(1 + 1/N)/2` (from 1)!
+                        if expected_method == "PULSE-ext" and r_a.paid_cells == expected_M and r_b.paid_cells > expected_M:
+                            k_extra_p = r_b.paid_cells - expected_M
+                            if k_extra_p < expected_M:
+                                changed_p = [
+                                    c_p
+                                    for c_p in range(expected_M)
+                                    if r_b.estimated_scores[c_p] != r_a.estimated_scores[c_p]
+                                ]
+                                if len(changed_p) > k_extra_p:
+                                    raise ValueError(
+                                        f"Inconsistent same-seed PULSE-ext curve scores on seed={seed_val}: "
+                                        f"budget={req_a} (paid_cells={expected_M}, scores={r_a.estimated_scores!r}) -> "
+                                        f"budget={req_b} (paid_cells={r_b.paid_cells}, scores={r_b.estimated_scores!r}) "
+                                        f"changed {len(changed_p)} arms with only {k_extra_p} extra cell(s)."
+                                    )
+                                if k_extra_p == 1 and len(changed_p) == 1:
+                                    c0_p = changed_p[0]
+                                    y1_p = r_a.estimated_scores[c0_p]
+                                    s2_p = r_b.estimated_scores[c0_p]
+                                    if expected_N is not None:
+                                        exp_s2 = (
+                                            (((expected_N - 1) / expected_N) / 2.0)
+                                            if y1_p == 0.0
+                                            else ((1.0 + (1.0 / expected_N)) / 2.0)
+                                        )
+                                        if abs(s2_p - exp_s2) > 1e-12:
+                                            raise ValueError(
+                                                f"Inconsistent same-seed PULSE-ext draw-2 score on seed={seed_val}: "
+                                                f"arm {c0_p} moved {y1_p} -> {s2_p} (expected {exp_s2} for N={expected_N})."
+                                            )
+                                    else:
+                                        ok_s2 = (0.0 < s2_p <= 0.5) if y1_p == 0.0 else (0.5 <= s2_p < 1.0)
+                                        if not ok_s2:
+                                            raise ValueError(
+                                                f"Inconsistent same-seed PULSE-ext draw-2 score on seed={seed_val}: "
+                                                f"arm {c0_p} moved {y1_p} -> {s2_p} with beta=0."
+                                            )
 
         # Same-seed UCB-E prefix consistency across budgets on the same fixed matrix:
         # `run_ucbe_fixed_budget` shuffles each arm's column permutation `rem_by_col[c]` solely from
@@ -4550,7 +4621,7 @@ def evaluate_fixed_budget_curve(
                     if (
                         expected_N is not None
                         and seed_val is not None
-                        and expected_N * expected_M <= 100_000
+                        and expected_N * expected_M <= 250_000
                     )
                     else None
                 )

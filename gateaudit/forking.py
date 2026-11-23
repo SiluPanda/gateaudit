@@ -1472,15 +1472,18 @@ def _safe_val_repr(val: Any) -> str:
 
 
 def _missing_dataclass_fields(obj: Any) -> Tuple[str, ...]:
-    """Detect dataclass fields deleted via `object.__delattr__` even when the class declares a default."""
+    """
+    Detect dataclass fields deleted via `object.__delattr__` (or corrupted non-exact `__dict__`
+    stores) without ever dispatching user code on custom `dict` subclasses!
+    """
     cls = type(obj)
     try:
         d = object.__getattribute__(obj, "__dict__")
-    except AttributeError:
-        d = None
-    if isinstance(d, dict):
-        return tuple(f.name for f in dataclass_fields(cls) if f.name not in d)
-    return tuple(f.name for f in dataclass_fields(cls) if not hasattr(obj, f.name))
+    except Exception:
+        return ("__corrupt_dict__",)
+    if type(d) is not dict:
+        return ("__corrupt_dict__",)
+    return tuple(f.name for f in dataclass_fields(cls) if not dict.__contains__(d, f.name))
 
 
 def verify_fork_equivalence(
@@ -2959,13 +2962,20 @@ def verify_fork_equivalence(
                     f"(total_llm={_safe_val_repr(summ.total_llm_calls)} vs {_safe_val_repr(exp_attr)}, issued={_safe_val_repr(summ.total_llm_calls_issued)} vs {_safe_val_repr(exp_iss)}, "
                     f"completed={_safe_val_repr(summ.total_llm_calls_completed)} vs {_safe_val_repr(exp_comp)}, replay_ms={_safe_val_repr(summ.total_fork_replay_ms)} vs {_safe_val_repr(exp_rms)})"
                 )
-        if not indep_missing_fields and (indep.shared_llm_generations != 0 or indep.shared_tool_turns != 0):
-            inconclusive.append("independent summary reports nonzero shared_llm_generations or shared_tool_turns")
+        if not indep_missing_fields and (
+            type(indep.shared_llm_generations) is not int
+            or type(indep.shared_tool_turns) is not int
+            or indep.shared_llm_generations != 0
+            or indep.shared_tool_turns != 0
+        ):
+            inconclusive.append("independent summary reports nonzero or malformed shared_llm_generations / shared_tool_turns")
         if (
             not forked_missing_fields
             and all_ok_traces
             and (
-                forked.shared_llm_generations != exp_shared_llm
+                type(forked.shared_llm_generations) is not int
+                or type(forked.shared_tool_turns) is not int
+                or forked.shared_llm_generations != exp_shared_llm
                 or forked.shared_tool_turns != exp_shared_tool_turns
             )
         ):

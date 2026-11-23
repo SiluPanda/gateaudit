@@ -1676,3 +1676,19 @@ def test_s1_r9_runner_entropy_protected_challenge_phase2_auth_hex_and_full_censu
             rec47_rp33, early_certificate=True, used_completion=False, globally_determined=False,
             determined_among_survivors=False, used_statistical_elimination=True,
         )
+
+    # S1-R49 M7 closure regression: two-arm `row_poll` completion with `paid_tasks < N` cannot have ANY
+    # short main OR completion wave — reject N=57, T=29, C=58, W=4, cap=16 (requires 64 cells) and N=3_000_000!
+    dev_57 = make_synthetic_appworld_split("dev")
+    rec49_rp57 = run_sealed_cohort_policy(
+        "dev_r49_rp57", dev_57, 2, [0, 1], "A_same_oracle_deterministic", "fixed_row_poll",
+        SimulatedServingBackend([[1, 0]] * 57, [[1, 0]] * 57, cm),
+        harness_roster_sha256=ROSTER_SHA, b_cells=16, delta=Fr(1, 20), audit_seed_provider=lambda _: 0,
+    )
+    for _n49, _c49, _t49, _w49 in ((57, 58, 29, 4), (3_000_000, 3_000_002, 1_500_001, 187_501)):
+        with pytest.raises(ValueError, match="completion wave capacity"):
+            replace(
+                rec49_rp57, n_tasks=_n49, n_families=_n49 // 3, paid_cells=_c49, paid_tasks=_t49,
+                paid_waves=_w49, max_executed_batch=16, used_completion=True, globally_determined=True,
+                determined_among_survivors=True, early_certificate=False, used_statistical_elimination=False,
+            )

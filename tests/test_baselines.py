@@ -1045,7 +1045,7 @@ def test_m2_4_evaluate_fixed_budget_curve_immutable_and_validates():
         evaluate_fixed_budget_curve([10, 14], [4402], 0, lambda b, s: _r44_map[b])
     with pytest.raises(ValueError, match="same-seed UCB-E curve prefix"):
         evaluate_fixed_budget_curve([6, 10, 14], [4402], 0, lambda b, s: _r44_map[b])
-    for _n44 in (6, 57, (1 << 53) + 1):
+    for _n44 in (6, 250_001, (1 << 53) + 1):
         for _m44 in (3, 8):
             _off44 = 5 * (_m44 - 3)
             _bs44 = [10 + _off44, 14 + _off44]
@@ -1053,9 +1053,8 @@ def test_m2_4_evaluate_fixed_budget_curve_immutable_and_validates():
                 (2 / 3, 0.0, 0.5) + (1 / 5,) * (_m44 - 3),
                 (2 / 3, 0.5, 2 / 3) + (1 / 5,) * (_m44 - 3),
             ]
-            _pt44_c = 7 if (_n44 == 57 and _m44 == 8) else 6
             _rs44 = {
-                b: FixedBudgetResult("UCB-E", 0, b, _pt44_c, b, 1, b, b, sc, False, 0, 4402, _n44)
+                b: FixedBudgetResult("UCB-E", 0, b, 6, b, 1, b, b, sc, False, 0, 4402, _n44)
                 for b, sc in zip(_bs44, _scs44)
             }
             with pytest.raises(ValueError, match="same-seed UCB-E curve prefix"):
@@ -1176,6 +1175,26 @@ def test_m2_4_evaluate_fixed_budget_curve_immutable_and_validates():
         evaluate_fixed_budget_curve(
             [2, 3, 4, 5], [48], 1,
             lambda b, s: FixedBudgetResult("UCB-E", 1 if b in (3, 5) else 0, b, _sub48_bad[b][0], b, 1, b, b, _sub48_bad[b][1], False, 0, s, 200_000),
+        )
+
+    # S1-R49 M2 closure regressions:
+    #   a) Score-forced per-arm minimum pulls inside seed occupancy reject N=5/57 M=2 (1/3,2/3) with paid_tasks=3 or 5
+    #      (accepting exact 4/6), and M=513 N=201 rejects paid_tasks=3;
+    #   b) PULSE-ext rejects non-binary first-round scores (0.5, 0.4) at paid_cells==M through N=2^53+3;
+    #   c) Same-seed PULSE-ext curve rejects (0, 0) -> (1, 1) after only 1 extra cell!
+    for _n49, _bad_t49 in ((5, 3), (5, 5), (57, 3)):
+        with pytest.raises(ValueError, match="shuffle occupancy"):
+            FixedBudgetResult("UCB-E", 1, 6, _bad_t49, 3, 2, 6, 6, (1 / 3, 2 / 3), False, 0, 0, _n49)
+    assert FixedBudgetResult("UCB-E", 1, 6, 4, 3, 2, 6, 6, (1 / 3, 2 / 3), False, 0, 0, 5).paid_tasks == 4
+    with pytest.raises(ValueError, match="shuffle occupancy"):
+        FixedBudgetResult("UCB-E", 0, 513, 3, 1, 513, 513, 513, (0.0,) * 513, False, 0, 0, 201)
+    for _np49 in (3, 57, (1 << 26) + 3, (1 << 53) + 3):
+        with pytest.raises(ValueError, match="forcing scores in"):
+            FixedBudgetResult("PULSE-ext", 0, 2, 2, 1, 2, 2, 2, (0.5, 0.4), True, 2, 0, _np49)
+    with pytest.raises(ValueError, match="Inconsistent same-seed PULSE-ext"):
+        evaluate_fixed_budget_curve(
+            [2, 3], [0], 0,
+            lambda b, s: FixedBudgetResult("PULSE-ext", 0, b, b, b, 1, b, b, (0.0, 0.0) if b == 2 else (1.0, 1.0), True, b, s, 57),
         )
 
 

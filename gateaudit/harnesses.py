@@ -880,24 +880,25 @@ class HarnessContextBuilder:
                         self.total_summarizer_completion_tokens = None
                     raise ValueError(f"Summarizer must return exact SummarizerOutput, got {type(s_out).__name__}.")
                 try:
-                    # Copy all dataclass fields out of `s_out.__dict__` ONCE into a brand-new private
-                    # validated SummarizerOutput snapshot so neither lazy iterables nor post-validation
-                    # mutations on the caller's object can ever poison consumer billing!
+                    # Take a SINGLE atomic C-level `dict.copy(so_dict)` snapshot of `s_out.__dict__`
+                    # so a concurrent writer performing `vars(s_out).update(...)` can NEVER cause a
+                    # torn read across fields (each read sees a single consistent receipt state)!
                     so_dict = object.__getattribute__(s_out, "__dict__")
                     if type(so_dict) is not dict:
                         raise ValueError("SummarizerOutput __dict__ must be exact dict.")
+                    so_copy = dict.copy(so_dict)
                     missing_so = [
-                        f.name for f in fields(SummarizerOutput) if f.name not in so_dict
+                        f.name for f in fields(SummarizerOutput) if f.name not in so_copy
                     ]
                     if missing_so:
                         raise ValueError(f"SummarizerOutput missing required field(s): {missing_so}")
                     s_snap = SummarizerOutput(
-                        summary_text=dict.__getitem__(so_dict, "summary_text"),
-                        prompt_tokens=dict.__getitem__(so_dict, "prompt_tokens"),
-                        completion_tokens=dict.__getitem__(so_dict, "completion_tokens"),
-                        wall_ms=dict.__getitem__(so_dict, "wall_ms"),
-                        is_mock=dict.__getitem__(so_dict, "is_mock"),
-                        completion_token_ids=dict.__getitem__(so_dict, "completion_token_ids"),
+                        summary_text=so_copy["summary_text"],
+                        prompt_tokens=so_copy["prompt_tokens"],
+                        completion_tokens=so_copy["completion_tokens"],
+                        wall_ms=so_copy["wall_ms"],
+                        is_mock=so_copy["is_mock"],
+                        completion_token_ids=so_copy["completion_token_ids"],
                     )
                 except BaseException as exc:
                     with self._summ_lock:

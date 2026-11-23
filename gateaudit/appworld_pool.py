@@ -2208,7 +2208,7 @@ def _canonicalize_value(
             reserved_val_ids=reserved_val_ids,
             detached_initial_builtins=detached_initial_builtins,
         )
-    if isinstance(val, types.CodeType):
+    if type(val) is types.CodeType:
         return _canonicalize_code(val, ref_ids, active, root_namespace, keepalive, reserved_val_ids, detached_initial_builtins)
 
     # Track object identity / aliasing for ALL non-singleton objects (int, str, bytes, float,
@@ -2309,7 +2309,7 @@ def _canonicalize_value(
         ]
         active.remove(oid)
         return ["dict", rid, val.__sizeof__(), items]
-    if isinstance(val, types.CellType):
+    if type(val) is types.CellType:
         rid = len(ref_ids)
         ref_ids[oid] = rid
         if keepalive is not None:
@@ -2327,7 +2327,7 @@ def _canonicalize_value(
         ]
         active.remove(oid)
         return out
-    if isinstance(val, types.FunctionType):
+    if type(val) is types.FunctionType:
         rid = len(ref_ids)
         ref_ids[oid] = rid
         if keepalive is not None:
@@ -3147,14 +3147,17 @@ class LocalSQLiteWorld:
         conn_dbconfig_vals = [val for _, val in orig_dbconfigs]
         saved_rf = sqlite3.Connection.row_factory.__get__(self.conn)
         saved_tf = sqlite3.Connection.text_factory.__get__(self.conn)
-        try:
-            conn_dict = object.__getattribute__(self.conn, "__dict__")
-        except AttributeError:
-            conn_dict = None
-        # Pure-C zero-dispatch inspection of `self.conn.__dict__`: require exact `dict` and exact
-        # `str` keys BEFORE any equality/hash/lookup so custom `dict` subclasses (`Attrs.keys`/`.get`)
-        # and custom `str` key subtypes (`K.__hash__`/`K.__eq__`) are NEVER invoked during observation!
-        conn_dict_is_exact = type(conn_dict) is dict
+        # Pure-C zero-dispatch inspection of `self.conn.__dict__`: check EXACT class
+        # `type(self.conn) is _TrackedSQLiteConnection` BEFORE touching `__dict__` so a custom
+        # connection subclass with `@property def __dict__` NEVER executes user code during observation!
+        conn_is_exact_tracked = type(self.conn) is _TrackedSQLiteConnection
+        conn_dict: Any = None
+        if conn_is_exact_tracked:
+            try:
+                conn_dict = object.__getattribute__(self.conn, "__dict__")
+            except AttributeError:
+                conn_dict = None
+        conn_dict_is_exact = conn_is_exact_tracked and type(conn_dict) is dict
         conn_keys_ok = False
         conn_hooks_flag: Any = None
         conn_last_sql_error: Any = "__missing__"
@@ -3388,7 +3391,7 @@ class LocalSQLiteWorld:
                 sql_complete = False
             if (
                 self._sqlite_hook_registered
-                or (isinstance(conn_dict, dict) and bool(conn_dict.get("_custom_hooks_registered")))
+                or (conn_hooks_flag is True)
                 or saved_rf is not None
                 or saved_tf is not str
                 or len(gc.get_referents(self.conn)) != self._init_conn_referent_count

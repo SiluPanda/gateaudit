@@ -89,6 +89,41 @@ def _fr_to_pos_display_float(f: Fr, *, allow_zero_underflow: bool = False) -> fl
     return v
 
 
+def _is_intact_fr(x: Any) -> bool:
+    """Return True iff `x` is an exact, undamaged `Fraction` with intact `_numerator` & positive `_denominator`."""
+    if type(x) is not Fr:
+        return False
+    try:
+        num = object.__getattribute__(x, "_numerator")
+        den = object.__getattribute__(x, "_denominator")
+        return type(num) is int and type(den) is int and den > 0
+    except Exception:
+        return False
+
+
+def _fr_to_signed_display_float(f: Fr) -> float:
+    """Convert exact signed Fraction to finite binary64 display float (clamping > float_max to +-float_max)."""
+    if f == 0:
+        return 0.0
+    if f > _MAX_FINITE_FR:
+        return sys.float_info.max
+    if f < -_MAX_FINITE_FR:
+        return -sys.float_info.max
+    try:
+        v = float(f)
+    except OverflowError:
+        return sys.float_info.max if f > 0 else -sys.float_info.max
+    if not math.isfinite(v):
+        return sys.float_info.max if f > 0 else -sys.float_info.max
+    return v
+
+
+def _signed_float_matches_exact_clamped(fval: Any, exact: Fr) -> bool:
+    if type(fval) is bool or not isinstance(fval, (int, float)) or not math.isfinite(float(fval)):
+        return False
+    return float(fval) == _fr_to_signed_display_float(exact)
+
+
 def _pos_float_matches_exact_clamped(fval: Any, exact: Fr, *, allow_zero_underflow: bool = False) -> bool:
     if type(fval) is bool or not isinstance(fval, (int, float)) or not math.isfinite(float(fval)):
         return False
@@ -111,6 +146,8 @@ def _to_exact_fr(x: Any, name: str, *, binary64_exact: bool = False) -> Fr:
     """
     tx = type(x)
     if tx is Fr:
+        if not _is_intact_fr(x):
+            raise ValueError(f"{name} is a damaged Fraction instance.")
         return x
     if tx is int:
         return Fr(x)
@@ -1665,12 +1702,12 @@ class HypothesisHResult:
         ):
             raise ValueError("Contradictory HypothesisHResult float regret CI bounds.")
         if self.regret_diff_ci_low_exact is not None:
-            if not isinstance(self.regret_diff_ci_low_exact, Fr) or self.regret_diff_ci_low_exact > self.regret_diff_ci_high_exact:
+            if not _is_intact_fr(self.regret_diff_ci_low_exact) or self.regret_diff_ci_low_exact > self.regret_diff_ci_high_exact:
                 raise ValueError("Contradictory HypothesisHResult regret CI bounds.")
-            if not _float_matches_exact(self.regret_diff_ci_low_ms, self.regret_diff_ci_low_exact):
+            if not _signed_float_matches_exact_clamped(self.regret_diff_ci_low_ms, self.regret_diff_ci_low_exact):
                 raise ValueError("Contradictory HypothesisHResult float vs exact regret_diff_ci_low.")
         if not (
-            _float_matches_exact(self.regret_diff_ci_high_ms, self.regret_diff_ci_high_exact)
+            _signed_float_matches_exact_clamped(self.regret_diff_ci_high_ms, self.regret_diff_ci_high_exact)
             and _float_matches_exact(self.min_relative_reduction, self.min_relative_reduction_exact)
             and _float_matches_exact(self.alpha, self.alpha_exact)
         ):
@@ -1836,15 +1873,15 @@ class HypothesisHResult:
             nr_ex = self.naive_cell_only_regret_exact
             rd_ex = self.regret_diff_exact
             if (
-                not isinstance(pr_ex, Fr)
-                or not isinstance(nr_ex, Fr)
-                or not isinstance(rd_ex, Fr)
+                not _is_intact_fr(pr_ex)
+                or not _is_intact_fr(nr_ex)
+                or not _is_intact_fr(rd_ex)
                 or pr_ex < 0
                 or nr_ex < 0
                 or rd_ex != (pr_ex - nr_ex)
-                or not _float_matches_exact(p_f, pr_ex)
-                or not _float_matches_exact(n_f, nr_ex)
-                or not _float_matches_exact(d_f, rd_ex)
+                or not _signed_float_matches_exact_clamped(p_f, pr_ex)
+                or not _signed_float_matches_exact_clamped(n_f, nr_ex)
+                or not _signed_float_matches_exact_clamped(d_f, rd_ex)
             ):
                 raise ValueError("Contradictory HypothesisHResult exact vs float regret fields.")
             exp_rel_ex = ((nr_ex - pr_ex) / nr_ex) if nr_ex > 0 else None
@@ -1922,9 +1959,9 @@ def _evaluate_hypothesis_H_impl(
         nc = _validate_positive_fr(naive_cell_only_costs[c], f"naive_cell_only_costs[{c!r}]", binary64_exact=True)
         oc = _validate_positive_fr(oracle_menu_best_costs[c], f"oracle_menu_best_costs[{c!r}]", binary64_exact=True)
         if pc < oc:
-            raise ValueError(f"Cohort {c!r}: prospective cost {float(pc)} < oracle_menu_best {float(oc)}.")
+            raise ValueError(f"Cohort {c!r}: prospective cost {_fr_str(pc)} < oracle_menu_best {_fr_str(oc)}.")
         if nc < oc:
-            raise ValueError(f"Cohort {c!r}: naive_cell_only cost {float(nc)} < oracle_menu_best {float(oc)}.")
+            raise ValueError(f"Cohort {c!r}: naive_cell_only cost {_fr_str(nc)} < oracle_menu_best {_fr_str(oc)}.")
         prosp_frs.append(pc)
         oracle_frs.append(oc)
         rp = pc - oc
@@ -1976,11 +2013,11 @@ def _evaluate_hypothesis_H_impl(
         prospective_costs_sha256=prosp_sha,
         locked_menu_sha256=locked_menu_sha256,
         oracle_derived_from_menu=bool(oracle_derived_from_menu),
-        prospective_regret_ms=_fr_to_float_checked(prosp_mix_reg_fr, "prospective_regret_ms"),
-        naive_cell_only_regret_ms=_fr_to_float_checked(naive_mix_reg_fr, "naive_cell_only_regret_ms"),
-        regret_diff_ms=_fr_to_float_checked(point_diff_fr, "regret_diff_ms"),
-        regret_diff_ci_low_ms=_fr_to_float_checked(ci_lo_fr, "regret_diff_ci_low_ms"),
-        regret_diff_ci_high_ms=_fr_to_float_checked(ci_hi_fr, "regret_diff_ci_high_ms"),
+        prospective_regret_ms=_fr_to_signed_display_float(prosp_mix_reg_fr),
+        naive_cell_only_regret_ms=_fr_to_signed_display_float(naive_mix_reg_fr),
+        regret_diff_ms=_fr_to_signed_display_float(point_diff_fr),
+        regret_diff_ci_low_ms=_fr_to_signed_display_float(ci_lo_fr),
+        regret_diff_ci_high_ms=_fr_to_signed_display_float(ci_hi_fr),
         regret_diff_ci_high_exact=ci_hi_fr,
         relative_regret_reduction=(
             (
@@ -3316,6 +3353,8 @@ def evaluate_confirmatory_preregistered_decision(bundle: ConfirmatoryStudyBundle
         if val is _MISSING:
             return "<missing>"
         if type(val) is Fr:
+            if not _is_intact_fr(val):
+                return "<damaged_Fraction>"
             try:
                 return repr(float(val))
             except OverflowError:
@@ -3485,10 +3524,10 @@ def evaluate_confirmatory_preregistered_decision(bundle: ConfirmatoryStudyBundle
         ("H", _ga(hh, "alpha_exact")),
         ("X", _ga(xx, "alpha_exact")),
     ):
-        if type(a_ex) is not Fr or a_ex != PREREGISTERED_ALPHA:
+        if not _is_intact_fr(a_ex) or a_ex != PREREGISTERED_ALPHA:
             reasons.append(f"non_preregistered_alpha({lbl}={_fmt_exact_safe(a_ex)})")
     ut_margin_ex = _ga(ut, "noninferiority_margin_exact")
-    if type(ut_margin_ex) is not Fr or ut_margin_ex > MAX_PREREGISTERED_UTILITY_MARGIN:
+    if not _is_intact_fr(ut_margin_ex) or ut_margin_ex > MAX_PREREGISTERED_UTILITY_MARGIN:
         reasons.append(f"relaxed_utility_margin({_fmt_exact_safe(ut_margin_ex)}>0.01)")
     comm_margin_raw = _ga(bundle, "committed_regime_b_margin")
     if comm_margin_raw is None or comm_margin_raw is _MISSING:
@@ -3497,15 +3536,15 @@ def evaluate_confirmatory_preregistered_decision(bundle: ConfirmatoryStudyBundle
         comm_m = _try_exact_pos_fr(comm_margin_raw)
         if comm_m is None or comm_m > MAX_PREREGISTERED_UTILITY_MARGIN:
             reasons.append("invalid_committed_regime_b_margin")
-        elif type(ut_margin_ex) is not Fr or ut_margin_ex != comm_m:
+        elif not _is_intact_fr(ut_margin_ex) or ut_margin_ex != comm_m:
             reasons.append(
                 f"utility_margin_mismatch_vs_committed_regime_b({_fmt_exact_safe(ut_margin_ex)}!={_fmt_exact_safe(comm_m)})"
             )
     hh_min_red = _ga(hh, "min_relative_reduction_exact")
-    if type(hh_min_red) is not Fr or hh_min_red < PREREGISTERED_MIN_EFFECT:
+    if not _is_intact_fr(hh_min_red) or hh_min_red < PREREGISTERED_MIN_EFFECT:
         reasons.append(f"relaxed_H_threshold({_fmt_exact_safe(hh_min_red)}<0.05)")
     xx_min_eff = _ga(xx, "min_relative_effect_exact")
-    if type(xx_min_eff) is not Fr or xx_min_eff < PREREGISTERED_MIN_EFFECT:
+    if not _is_intact_fr(xx_min_eff) or xx_min_eff < PREREGISTERED_MIN_EFFECT:
         reasons.append(f"relaxed_X_threshold({_fmt_exact_safe(xx_min_eff)}<0.05)")
 
     # 6. Provenance of H, X, dev screen manifest, and exact receipt attachment!
@@ -3614,8 +3653,8 @@ def evaluate_confirmatory_preregistered_decision(bundle: ConfirmatoryStudyBundle
     bf_ci_lo_in = _ga(bf, "ci_low_exact")
     bf_ci_hi_in = _ga(bf, "ci_high_exact")
     return _evaluate_decision_precedence_internal(
-        L_B=bf_ci_lo_in if type(bf_ci_lo_in) is Fr else None,
-        U_B=bf_ci_hi_in if type(bf_ci_hi_in) is Fr else None,
+        L_B=bf_ci_lo_in if _is_intact_fr(bf_ci_lo_in) else None,
+        U_B=bf_ci_hi_in if _is_intact_fr(bf_ci_hi_in) else None,
         H_holds=_safe_bool_or_none(_ga(hh, "holds")),
         native_X_holds=_safe_bool_or_none(_ga(xx, "native_X_holds")),
         same_oracle_X_holds=_safe_bool_or_none(_ga(xx, "same_oracle_X_holds")),

@@ -1996,3 +1996,23 @@ def test_s1_r9_roster_hash_step_status_replay_completion_tokens_and_late_branch_
             },
         )
         assert verify_fork_equivalence(ind38, _f48_rs, expected_roster=ro_2step38).verdict == "inconclusive"
+
+        # S1-R49 M5 closure regressions:
+        #   a) Exact `BranchExecutionTrace` with an unreadable `dict`-subclass `__dict__` MUST return 'inconclusive';
+        #   b) Raising `int` subclass on `shared_llm_generations` / `shared_tool_turns` MUST return 'inconclusive'!
+        import copy as _cp49f
+        class _BadDict49(dict):
+            def __contains__(self, key):
+                raise RuntimeError("corrupt dict contains")
+        _tr49_bd = _cp49f.copy(frk38.traces["A38"])
+        object.__setattr__(_tr49_bd, "__dict__", _BadDict49(_tr49_bd.__dict__))
+        _f49_bd = dataclasses.replace(frk38, traces={**frk38.traces, "A38": _tr49_bd})
+        assert verify_fork_equivalence(ind38, _f49_bd, expected_roster=ro_2step38).verdict == "inconclusive"
+        class _RaisingInt49(int):
+            def __ne__(self, other):
+                raise RuntimeError("raising int ne")
+            def __eq__(self, other):
+                raise RuntimeError("raising int eq")
+        for _sf49 in ("shared_llm_generations", "shared_tool_turns"):
+            _f49_ri = dataclasses.replace(frk38, **{_sf49: _RaisingInt49(0)})
+            assert verify_fork_equivalence(ind38, _f49_ri, expected_roster=ro_2step38).verdict == "inconclusive"

@@ -432,3 +432,6 @@ def test_s1_r12_summarize_records_rejects_impossible_max_executed_batch():
     }
     with pytest.raises(ValueError, match="Partial v2 stopping flags"):
         summarize_records_direct([partial_v2])
+    # S1-R49 M1 closure regression: single-wave completion (`used_completion=True`, `paid_waves=1`) MUST be rejected!
+    with pytest.raises(ValueError, match="paid_waves >= 2"):
+        summarize_records_direct([{**base_gd, "used_completion": True, "paid_waves": 1}])

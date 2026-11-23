@@ -1662,3 +1662,36 @@ def test_s1_r9_mixture_binding_cross_arm_intervention_pairing_and_sub_ulp_ni():
         _kw48[_env_k48] = _env_v48
         _dec48_env = evaluate_confirmatory_preregistered_decision(ConfirmatoryStudyBundle(**_kw48))
         assert _dec48_env.precedence_row == 1 and _dec48_env.authorize_gpu_expansion is False
+
+    # 42. S1-R49 M8 closure regressions:
+    #     a) Scaling valid Hypothesis H costs by 2**2000 (above float_max) preserves exact 1/2 reduction & holds=True
+    #        with finite clamped display floats (zero OverflowError!);
+    #     b) Damaged nested exact `Fraction` (with `_numerator` or `_denominator` deleted) MUST return Row-1 HOLD!
+    _k49 = Fr(1 << 2000)
+    _hh49_big = evaluate_hypothesis_H_from_menu(
+        c6, {c: 2 * _k49 for c in c6}, {c: 3 * _k49 for c in c6},
+        {"a": {c: _k49 for c in c6}, "b": {c: 4 * _k49 for c in c6}},
+        {c: Fr(1, 6) for c in c6}, n_bootstrap=100,
+    )
+    assert _hh49_big.relative_regret_reduction_exact == Fr(1, 2) and _hh49_big.holds is True
+    assert _m40a.isfinite(_hh49_big.prospective_regret_ms) and _m40a.isfinite(_hh49_big.regret_diff_ms)
+    for _comp49, _fld49 in (
+        ("regime_b_utility", "noninferiority_margin_exact"),
+        ("regime_b_best_fixed", "alpha_exact"),
+        ("hypothesis_H", "min_relative_reduction_exact"),
+        ("hypothesis_X", "min_relative_effect_exact"),
+    ):
+        for _slot_in49 in ("_numerator", "_denominator"):
+            _kw49 = dict(
+                integrity_invariance_passed=True, dev_separation_and_proxy_passed=True,
+                regime_b_best_fixed=_cp30a.copy(bf), regime_b_utility=_cp30a.copy(ut_ok),
+                hypothesis_H=_cp30a.copy(hh_ok), hypothesis_X=_cp30a.copy(xx),
+                dev_screen_manifest_sha256="a" * 64, committed_regime_b_margin=Fr(1, 100),
+                required_fixed_menu=frozenset({"fixed_lazy_row", "fixed_atomic_cell", "fixed_full_no_proxy"}),
+            )
+            _old_fr49 = getattr(_kw49[_comp49], _fld49)
+            _dmg_fr49 = Fr(_old_fr49.numerator, _old_fr49.denominator)
+            object.__delattr__(_dmg_fr49, _slot_in49)
+            object.__setattr__(_kw49[_comp49], _fld49, _dmg_fr49)
+            _dec49_dmg = evaluate_confirmatory_preregistered_decision(ConfirmatoryStudyBundle(**_kw49))
+            assert _dec49_dmg.precedence_row == 1 and _dec49_dmg.authorize_gpu_expansion is False

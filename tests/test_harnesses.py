@@ -527,3 +527,35 @@ def test_m4_7_divergence_step_alignment_and_censoring_distinction():
     snap48_l = b_r48_l.summarizer_usage_snapshot()
     assert snap48_l["completed"] == 0 and snap48_l["failed"] == 1 and snap48_l["has_unknown_usage"] is True
     assert snap48_l["prompt_tokens"] is None and snap48_l["completed_prompt_tokens"] == 0
+
+    # S1-R49 M4 closure regression: atomic `dict.copy` snapshot rejects torn receipt under synchronized
+    # concurrent `vars(so).update(summary_text='', prompt_tokens=4000)` where neither receipt is valid!
+    import sys as _sys49h, threading as _thr49h
+    _so49_torn = SummarizerOutput("S", 1, 1, 0.0, True, (1,))
+    object.__setattr__(_so49_torn, "prompt_tokens", 0)
+    _ev49_ready = _thr49h.Event()
+    _ev49_done = _thr49h.Event()
+    def _sw49():
+        if _ev49_ready.wait(2.0):
+            vars(_so49_torn).update(summary_text="", prompt_tokens=4000)
+            _ev49_done.set()
+    _th49 = _thr49h.Thread(target=_sw49)
+    _th49.start()
+    def _tr49(frame, event, arg):
+        if frame.f_code is HarnessContextBuilder.build_next_prompt.__code__ and event == "line" and not _ev49_done.is_set():
+            if "so_copy" in frame.f_locals:
+                _ev49_ready.set()
+                _ev49_done.wait(2.0)
+        return _tr49
+    b_r49_t = HarnessContextBuilder(cfg_r30, "dev_fam_000_1", "inst", tok_r30, summarizer=lambda *a: _so49_torn)
+    b_r49_t.record_turn(1, "a1", "o1 " * 20)
+    b_r49_t.record_turn(2, "a2", "o2 " * 20)
+    try:
+        _sys49h.settrace(_tr49)
+        with pytest.raises(ValueError):
+            b_r49_t.build_next_prompt()
+    finally:
+        _sys49h.settrace(None)
+        _ev49_ready.set()
+        _th49.join()
+    assert b_r49_t.summarizer_usage_snapshot()["completed"] == 0 and b_r49_t.summarizer_usage_snapshot()["failed"] == 1

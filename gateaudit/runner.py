@@ -1714,10 +1714,21 @@ class SealedCohortRecord:
                 )
             rem_waves = self.paid_waves - 1
             if wave1_is_full:
-                # At most 1 short final main wave + `max_comp_short` short completion waves among `rem_waves`:
-                max_rem_short = 1 + max_comp_short
+                # For unproxied `row_poll` / `cell_poll`, the main loop iterates over ALL N tasks,
+                # so a short final main wave is ONLY possible when all N tasks are opened (`paid_tasks == N`).
+                # When `paid_tasks < N`, BOTH `max_main_short == 0` AND `max_comp_short == 0`!
+                max_main_short = (
+                    0
+                    if (self.final_action in ("row_poll", "cell_poll") and self.paid_tasks < self.n_tasks)
+                    else 1
+                )
+                max_rem_short = max_main_short + max_comp_short
                 n_rem_full = max(0, rem_waves - max_rem_short)
-                min_comp_cells = fw_c + n_rem_full * full_wave_min + (rem_waves - n_rem_full)
+                if max_comp_short == 0 and n_rem_full >= 1:
+                    # At least one full wave among `rem_waves` is a full completion wave buying `self.b_cells` cells:
+                    min_comp_cells = fw_c + self.b_cells + (n_rem_full - 1) * full_wave_min + (rem_waves - n_rem_full)
+                else:
+                    min_comp_cells = fw_c + n_rem_full * full_wave_min + (rem_waves - n_rem_full)
                 if self.paid_cells < min_comp_cells or (max_comp_short == 0 and self.max_executed_batch != self.b_cells):
                     raise ValueError(
                         f"Impossible SealedCohortRecord completion wave capacity for final_action={self.final_action!r} "

@@ -2179,3 +2179,38 @@ def test_m3_3_m3_4_m3_7_parallel_isolation_timeout_error_accounting_and_transcri
                 assert _dk48 == LOCAL_DB_ONLY_DIGEST_VERSION and _obs48_ev == []
             finally:
                 _w48.close()
+
+        # S1-R49 M3 closure regressions: strict zero-dispatch observer neutrality on custom
+        # SQLite connection subclass with `@property def __dict__` and namespace `list` subclass
+        # with `@property def __class__` (0 getter invocations per digest, DB-only scope)!
+        from gateaudit.appworld_pool import _TrackedSQLiteConnection as _TSC49
+        import sqlite3 as _sq49
+        class _ObsConn49(_TSC49):
+            def __init__(self, *a, **kw):
+                super().__init__(*a, **kw)
+                self.hits = 0
+            @property
+            def __dict__(self):
+                self.hits += 1
+                return {}
+        class _ObsList49(list):
+            def __init__(self):
+                self.hits = 0
+            @property
+            def __class__(self):
+                self.hits += 1
+                return _ObsList49
+        _w49 = LocalSQLiteWorld("dev_fam_000_1", "obs49", pathlib.Path(_td48) / "fix49", pathlib.Path(_td48) / "wrk49")
+        _orig_c49 = _w49.conn
+        _sub_c49 = _sq49.connect(str(_w49.db_path), factory=_ObsConn49, cached_statements=0)
+        try:
+            _w49.conn = _sub_c49
+            assert _w49.state_digest_with_kind()[1] == LOCAL_DB_ONLY_DIGEST_VERSION and _sub_c49.hits == 0
+            _w49.conn = _orig_c49
+            _ol49 = _ObsList49()
+            _w49.namespace["obs_val49"] = _ol49
+            assert _w49.state_digest_with_kind()[1] == LOCAL_DB_ONLY_DIGEST_VERSION and _ol49.hits == 0
+        finally:
+            _sub_c49.close()
+            _w49.conn = _orig_c49
+            _w49.close()
