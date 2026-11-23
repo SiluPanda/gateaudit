@@ -1589,10 +1589,39 @@ def _ucbe_scores_jointly_feasible(
         max_init = max(init_counts)
         rem_post = max(0, paid_cells - w_tr * B)
         n_full, tail = divmod(rem_post, B)
-        zero_spill_div = all((eff_n_tasks - v) % B == 0 for v in set(init_counts))
+        w_post = max(0, paid_waves - w_tr)
+
+        # Universal post-init partial-arm bound (exact for ALL M, N, B, C — including M > 512!):
+        # Every post-init wave pulls arms sequentially to saturation N, leaving AT MOST ONE arm
+        # strictly between its initial count and N when that wave ends. Thus the last-wave map
+        # from {c : n_c not in init_set U {N}} to post-init waves is injective -> count <= w_post!
+        init_set = frozenset(init_counts)
+        init_or_sat = init_set | {eff_n_tasks}
+        forced_partial_arms = 0
+        for idx_p in range(m_cur):
+            lo_p, hi_p, d_p, sc_p = arm_lo[idx_p], arm_hi[idx_p], d_mins[idx_p], scores_f[idx_p]
+            if not any(
+                lo_p <= v <= hi_p and v % d_p == 0 and _is_exact_binary_mean(sc_p, v)
+                for v in init_or_sat
+            ):
+                forced_partial_arms += 1
+        if forced_partial_arms > w_post:
+            return False
+
+        # Exact zero-spillover characterization: spillover into another arm can ONLY occur if at least
+        # one arm reaches N (`can_saturate == True`). When no arm can realize its reported score at N,
+        # saturation spillover is mathematically impossible even when `paid_tasks == N`!
+        can_saturate = any(
+            arm_hi[c] == eff_n_tasks
+            and eff_n_tasks % d_mins[c] == 0
+            and _is_exact_binary_mean(scores_f[c], eff_n_tasks)
+            for c in range(m_cur)
+        )
+        zero_spill_div = all((eff_n_tasks - v) % B == 0 for v in init_set)
         if max_init <= eff_n_tasks and (
             paid_tasks < eff_n_tasks
             or (max_init + rem_post) <= eff_n_tasks
+            or not can_saturate
             or zero_spill_div
             or m_cur == 2
         ):
@@ -4142,101 +4171,123 @@ def evaluate_fixed_budget_curve(
                             f"prefix-tightened arm pull bounds (lo={run_los[idx_r]}, hi={run_his[idx_r]})."
                         )
 
-                # Step B: Exact joint multi-run witness verification whenever all runs in the same-seed
-                # group have compact discrete allocation sets (catches coupled multi-run contradictions
-                # where every arm is pairwise compatible individually but no single joint tuple exists!).
-                if n_sr <= 32 and all(all(d is not None for d in run_doms[i]) for i in range(n_sr)):
-                    max_allocs_per_run = 256
-                    per_run_allocs: List[List[Tuple[int, ...]]] = []
-                    can_joint_backtrack = True
-                    for idx_r, (req_r, r_r) in enumerate(s_runs):
-                        doms_r_exact = [d for d in run_doms[idx_r] if d is not None]
-                        suf_min = [0] * (expected_M + 1)
-                        suf_max = [0] * (expected_M + 1)
-                        for c_idx in range(expected_M - 1, -1, -1):
-                            suf_min[c_idx] = suf_min[c_idx + 1] + doms_r_exact[c_idx][0]
-                            suf_max[c_idx] = suf_max[c_idx + 1] + doms_r_exact[c_idx][-1]
-                        reach_states: Optional[Set[Tuple[int, ...]]] = None
-                        if (
-                            expected_N is not None
-                            and r_r.paid_cells >= expected_M
-                            and r_r.max_executed_batch > 1
-                            and expected_M <= 512
-                            and r_r.paid_waves <= 2048
-                        ):
-                            reach_states = _ucbe_reachable_states_bounded(
-                                expected_M, expected_N, r_r.paid_cells, r_r.max_executed_batch, max_states=4096
-                            )
-                        allocs_r: List[Tuple[int, ...]] = []
-                        cur_a = [0] * expected_M
-                        overflowed_r = False
+                # Step B: Exact joint multi-run witness verification over ALL runs in the same-seed
+                # group that admit a compact discrete allocation set (no artificial `n_sr <= 32` cliff,
+                # so padding an impossible core with 30+ extra budgets can NEVER disable joint verification!).
+                max_allocs_per_run = 256
+                compact_run_indices: List[int] = []
+                per_run_allocs_by_idx: Dict[int, List[Tuple[int, ...]]] = {}
+                for idx_r, (req_r, r_r) in enumerate(s_runs):
+                    if any(d is None for d in run_doms[idx_r]):
+                        continue
+                    doms_r_exact = [d for d in run_doms[idx_r] if d is not None]
+                    suf_min = [0] * (expected_M + 1)
+                    suf_max = [0] * (expected_M + 1)
+                    for c_idx in range(expected_M - 1, -1, -1):
+                        suf_min[c_idx] = suf_min[c_idx + 1] + doms_r_exact[c_idx][0]
+                        suf_max[c_idx] = suf_max[c_idx + 1] + doms_r_exact[c_idx][-1]
+                    reach_states: Optional[Set[Tuple[int, ...]]] = None
+                    if (
+                        expected_N is not None
+                        and r_r.paid_cells >= expected_M
+                        and r_r.max_executed_batch > 1
+                        and expected_M <= 512
+                        and r_r.paid_waves <= 2048
+                    ):
+                        reach_states = _ucbe_reachable_states_bounded(
+                            expected_M, expected_N, r_r.paid_cells, r_r.max_executed_batch, max_states=4096
+                        )
+                    allocs_r: List[Tuple[int, ...]] = []
+                    cur_a = [0] * expected_M
+                    overflowed_r = False
 
-                        def _enum_allocs(c_i: int, rem_sum: int) -> None:
-                            nonlocal overflowed_r
+                    def _enum_allocs(c_i: int, rem_sum: int) -> None:
+                        nonlocal overflowed_r
+                        if overflowed_r:
+                            return
+                        if c_i == expected_M:
+                            if rem_sum == 0:
+                                tup = tuple(cur_a)
+                                if max(tup) <= r_r.paid_tasks and (
+                                    reach_states is None or tuple(sorted(tup)) in reach_states
+                                ):
+                                    allocs_r.append(tup)
+                                    if len(allocs_r) > max_allocs_per_run:
+                                        overflowed_r = True
+                            return
+                        lo_rem = suf_min[c_i + 1]
+                        hi_rem = suf_max[c_i + 1]
+                        for v in doms_r_exact[c_i]:
+                            rem_next = rem_sum - v
+                            if rem_next < lo_rem:
+                                break
+                            if rem_next > hi_rem:
+                                continue
+                            cur_a[c_i] = v
+                            _enum_allocs(c_i + 1, rem_next)
                             if overflowed_r:
                                 return
-                            if c_i == expected_M:
-                                if rem_sum == 0:
-                                    tup = tuple(cur_a)
-                                    if max(tup) <= r_r.paid_tasks and (
-                                        reach_states is None or tuple(sorted(tup)) in reach_states
-                                    ):
-                                        allocs_r.append(tup)
-                                        if len(allocs_r) > max_allocs_per_run:
-                                            overflowed_r = True
-                                return
-                            lo_rem = suf_min[c_i + 1]
-                            hi_rem = suf_max[c_i + 1]
-                            for v in doms_r_exact[c_i]:
-                                rem_next = rem_sum - v
-                                if rem_next < lo_rem:
-                                    break
-                                if rem_next > hi_rem:
-                                    continue
-                                cur_a[c_i] = v
-                                _enum_allocs(c_i + 1, rem_next)
-                                if overflowed_r:
-                                    return
 
-                        _enum_allocs(0, r_r.paid_cells)
-                        if not allocs_r:
-                            raise ValueError(
-                                f"Inconsistent same-seed UCB-E curve prefix on seed={seed_val} at budget={req_r}: "
-                                f"zero reachable arm pull allocations survive prefix-tightened domains."
-                            )
-                        if overflowed_r:
-                            can_joint_backtrack = False
-                            break
-                        per_run_allocs.append(allocs_r)
+                    _enum_allocs(0, r_r.paid_cells)
+                    if not allocs_r:
+                        raise ValueError(
+                            f"Inconsistent same-seed UCB-E curve prefix on seed={seed_val} at budget={req_r}: "
+                            f"zero reachable arm pull allocations survive prefix-tightened domains."
+                        )
+                    if not overflowed_r:
+                        compact_run_indices.append(idx_r)
+                        per_run_allocs_by_idx[idx_r] = allocs_r
 
-                    if can_joint_backtrack:
-                        order_r = sorted(range(n_sr), key=lambda idx: len(per_run_allocs[idx]))
-                        arm_obs: List[List[Tuple[int, int, int]]] = [[] for _ in range(expected_M)]
-
-                        def _arm_prefix_realizable(obs_list: List[Tuple[int, int, int]]) -> bool:
-                            if len(obs_list) <= 1:
-                                return True
-                            pts = sorted(obs_list, key=lambda x: x[0])
-                            prev_n, lo_k, hi_k = pts[0]
-                            for nv, kl, kh in pts[1:]:
-                                dn = nv - prev_n
-                                lo_k = max(kl, lo_k)
-                                hi_k = min(kh, hi_k + dn)
-                                if lo_k > hi_k:
-                                    return False
-                                prev_n = nv
+                if len(compact_run_indices) >= 2:
+                    def _arm_prefix_realizable(obs_list: List[Tuple[int, int, int]]) -> bool:
+                        if len(obs_list) <= 1:
                             return True
+                        pts = sorted(obs_list, key=lambda x: x[0])
+                        prev_n, lo_k, hi_k = pts[0]
+                        for nv, kl, kh in pts[1:]:
+                            dn = nv - prev_n
+                            lo_k = max(kl, lo_k)
+                            hi_k = min(kh, hi_k + dn)
+                            if lo_k > hi_k:
+                                return False
+                            prev_n = nv
+                        return True
 
+                    # Try 3 complementary search orderings (singletons + ascending budget,
+                    # singletons + descending budget, and smallest-domain-first) so padding
+                    # an infeasible core at either end can never starve the DFS node budget!
+                    cand_orders = [
+                        sorted(
+                            compact_run_indices,
+                            key=lambda idx: (0 if len(per_run_allocs_by_idx[idx]) == 1 else 1, s_runs[idx][1].paid_cells, len(per_run_allocs_by_idx[idx])),
+                        ),
+                        sorted(
+                            compact_run_indices,
+                            key=lambda idx: (0 if len(per_run_allocs_by_idx[idx]) == 1 else 1, -s_runs[idx][1].paid_cells, len(per_run_allocs_by_idx[idx])),
+                        ),
+                        sorted(
+                            compact_run_indices,
+                            key=lambda idx: (len(per_run_allocs_by_idx[idx]), s_runs[idx][1].paid_cells),
+                        ),
+                    ]
+                    seen_orders: Set[Tuple[int, ...]] = set()
+                    n_compact = len(compact_run_indices)
+                    for order_r in cand_orders:
+                        ord_key = tuple(order_r)
+                        if ord_key in seen_orders:
+                            continue
+                        seen_orders.add(ord_key)
+                        arm_obs: List[List[Tuple[int, int, int]]] = [[] for _ in range(expected_M)]
                         dfs_nodes = 0
                         dfs_budget_hit = False
 
                         def _find_joint_witness(pos_o: int) -> bool:
                             nonlocal dfs_nodes, dfs_budget_hit
-                            if pos_o == n_sr:
+                            if pos_o == n_compact:
                                 return True
                             idx_r = order_r[pos_o]
                             sc_r = s_runs[idx_r][1].estimated_scores
-                            for alloc in per_run_allocs[idx_r]:
+                            for alloc in per_run_allocs_by_idx[idx_r]:
                                 dfs_nodes += 1
                                 if dfs_nodes > 50_000:
                                     dfs_budget_hit = True
@@ -4259,10 +4310,13 @@ def evaluate_fixed_budget_curve(
                                     arm_obs[c_idx].pop()
                             return False
 
-                        if not _find_joint_witness(0) and not dfs_budget_hit:
+                        found_or_capped = _find_joint_witness(0)
+                        if not found_or_capped and not dfs_budget_hit:
                             raise ValueError(
                                 f"Inconsistent same-seed UCB-E curve prefix on seed={seed_val}: "
-                                f"no joint per-run pull allocation across budgets {[rb for rb, _ in s_runs]} "
+                                f"no joint per-run pull allocation across budgets {[s_runs[i][0] for i in compact_run_indices]} "
                                 f"simultaneously admits a monotone binary outcome prefix on all {expected_M} arms."
                             )
+                        if found_or_capped and not dfs_budget_hit:
+                            break
     return out

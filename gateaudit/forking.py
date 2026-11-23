@@ -1299,7 +1299,7 @@ def _reconstruct_expected_fork_tree(
             for nm in active:
                 tr = traces[nm]
                 p_hashes = getattr(tr, "prompt_token_hashes", None)
-                if not isinstance(p_hashes, tuple):
+                if type(p_hashes) is not tuple:
                     shared_inconsistencies.append(f"{nm}: missing or non-tuple prompt_token_hashes")
                     p_hashes = ()
                 if idx < len(p_hashes):
@@ -1334,7 +1334,7 @@ def _reconstruct_expected_fork_tree(
             ref_nm = active[0]
             ref = traces[ref_nm]
             ref_p_hashes = getattr(ref, "prompt_token_hashes", None)
-            if not isinstance(ref_p_hashes, tuple) or idx >= len(ref_p_hashes):
+            if type(ref_p_hashes) is not tuple or idx >= len(ref_p_hashes):
                 break
             ref_acts = getattr(ref, "actions", None)
             ref_aouts = getattr(ref, "assistant_outputs", None)
@@ -1444,12 +1444,12 @@ def _safe_val_repr(val: Any) -> str:
     """Safe repr for arbitrary/corrupted fields without raising ValueError on >4300-digit ints."""
     if type(val) is int and val.bit_length() > 1024:
         return f"<int {val.bit_length()}b>"
-    if isinstance(val, tuple):
+    if type(val) is tuple:
         if len(val) > 8:
             return f"<tuple len={len(val)}>"
         inner = ", ".join(_safe_val_repr(x) for x in val)
         return f"({inner},)" if len(val) == 1 else f"({inner})"
-    if isinstance(val, list):
+    if type(val) is list:
         if len(val) > 8:
             return f"<list len={len(val)}>"
         return "[" + ", ".join(_safe_val_repr(x) for x in val) + "]"
@@ -1528,8 +1528,8 @@ def verify_fork_equivalence(
     ind_rcfgs = getattr(indep, "roster_configs", _MISSING_HDR)
     frk_rcfgs = getattr(forked, "roster_configs", _MISSING_HDR)
     if (
-        not isinstance(ind_rcfgs, tuple)
-        or not isinstance(frk_rcfgs, tuple)
+        type(ind_rcfgs) is not tuple
+        or type(frk_rcfgs) is not tuple
         or len(ind_rcfgs) != len(ind_rnames)
         or len(frk_rcfgs) != len(frk_rnames)
         or any(type(h) is not HarnessConfig or bool(_missing_dataclass_fields(h)) for h in ind_rcfgs)
@@ -1678,7 +1678,7 @@ def verify_fork_equivalence(
                     and att_x > cfg_x.compaction_keep_recent
                 )
                 has_terminal_comp_ev = (
-                    isinstance(cevs_x, tuple)
+                    type(cevs_x) is tuple
                     and len(cevs_x) >= 1
                     and type(cevs_x[-1]) is CompactionEvent
                     and getattr(cevs_x[-1], "step_index", None) == att_x + 1
@@ -1700,6 +1700,54 @@ def verify_fork_equivalence(
                 )
                 return main_ov or sum_ov
             return False
+
+        def _same_eval_provenance(e1: Any, e2: Any) -> bool:
+            for attr_e in (
+                "task_id",
+                "experiment_name",
+                "status",
+                "tgc_pass",
+                "collateral_intact",
+                "digest",
+                "digest_kind",
+                "attempted_steps",
+                "completed_steps",
+                "timed_out",
+                "error",
+                "worker_pid",
+                "callback_still_running",
+            ):
+                v1 = getattr(e1, attr_e, _MISSING_TOP)
+                v2 = getattr(e2, attr_e, _MISSING_TOP)
+                if type(v1) is not type(v2) or type(v1) not in (int, float, str, bool, type(None)):
+                    return False
+                if v1 != v2:
+                    return False
+            rse1 = getattr(e1, "recoverable_step_errors", _MISSING_TOP)
+            rse2 = getattr(e2, "recoverable_step_errors", _MISSING_TOP)
+            if (
+                type(rse1) is not tuple
+                or type(rse2) is not tuple
+                or any(type(x) is not str for x in rse1)
+                or any(type(x) is not str for x in rse2)
+                or rse1 != rse2
+            ):
+                return False
+            t1 = getattr(e1, "timing", _MISSING_TOP)
+            t2 = getattr(e2, "timing", _MISSING_TOP)
+            if type(t1) is not type(t2):
+                return False
+            if t1 is not None:
+                if type(t1) is not WorldTimingBreakdown or bool(_missing_dataclass_fields(t1)) or bool(_missing_dataclass_fields(t2)):
+                    return False
+                for tf_f in dataclass_fields(WorldTimingBreakdown):
+                    tv1 = getattr(t1, tf_f.name, _MISSING_TOP)
+                    tv2 = getattr(t2, tf_f.name, _MISSING_TOP)
+                    if type(tv1) is not type(tv2) or type(tv1) not in (int, float, str, bool, type(None)):
+                        return False
+                    if tv1 != tv2:
+                        return False
+            return True
 
         for name in indep.roster_names:
             ti = indep_traces[name]
@@ -1871,8 +1919,8 @@ def verify_fork_equivalence(
                         root_acts_r = getattr(root_tf, "actions", _MISSING_EV)
                         if (
                             tf.shared_worker_leader != root_name
-                            or not isinstance(tf_ph, tuple)
-                            or not isinstance(root_ph, tuple)
+                            or type(tf_ph) is not tuple
+                            or type(root_ph) is not tuple
                             or type(tf_acts_r) is not tuple
                             or type(root_acts_r) is not tuple
                             or tf_ph != root_ph
@@ -1882,6 +1930,12 @@ def verify_fork_equivalence(
                             inconclusive.append(
                                 f"{name}: missing fork/replay provenance (fork_step=None) on branch that "
                                 f"diverged from or did not share root worker {root_name!r}"
+                            )
+                        elif not _same_eval_provenance(tf.eval_result, root_tf.eval_result):
+                            inconclusive.append(
+                                f"{name}: contradictory shared-worker eval_result provenance vs root leader {root_name!r} "
+                                f"(pid={_safe_val_repr(tf.eval_result.worker_pid)} vs {_safe_val_repr(root_tf.eval_result.worker_pid)}, "
+                                f"experiment={_safe_val_repr(tf.eval_result.experiment_name)} vs {_safe_val_repr(root_tf.eval_result.experiment_name)})"
                             )
                 else:
                     if type(tf.fork_step) is not int:
@@ -1935,7 +1989,7 @@ def verify_fork_equivalence(
                                 else:
                                     ldr_ph = getattr(ldr, "prompt_token_hashes", None)
                                     tf_ph_l = getattr(tf, "prompt_token_hashes", None)
-                                    if not isinstance(ldr_ph, tuple) or not isinstance(tf_ph_l, tuple):
+                                    if type(ldr_ph) is not tuple or type(tf_ph_l) is not tuple:
                                         inconclusive.append(
                                             f"{name}: missing/malformed prompt_token_hashes on shared_worker_leader delegation"
                                         )
@@ -1949,6 +2003,12 @@ def verify_fork_equivalence(
                                     elif ldr_ph != tf_ph_l:
                                         inconclusive.append(
                                             f"{name}: incomplete/malformed prompt_token_hashes on shared_worker_leader delegation"
+                                        )
+                                    elif not _same_eval_provenance(tf.eval_result, ldr.eval_result):
+                                        inconclusive.append(
+                                            f"{name}: contradictory shared-worker eval_result provenance vs leader {_safe_val_repr(ldr_name)} "
+                                            f"(pid={_safe_val_repr(tf.eval_result.worker_pid)} vs {_safe_val_repr(ldr.eval_result.worker_pid)}, "
+                                            f"experiment={_safe_val_repr(tf.eval_result.experiment_name)} vs {_safe_val_repr(ldr.eval_result.experiment_name)})"
                                         )
                         else:
                             exp_comp = sum(1 for ok in tf_sstat_f[:req_prefix] if ok)
@@ -2283,7 +2343,7 @@ def verify_fork_equivalence(
                         cfg_h.strategy == "working_memory" and n_act > cfg_h.compaction_keep_recent
                     )
                     has_term_compact_ev = (
-                        isinstance(cevs_chk, tuple)
+                        type(cevs_chk) is tuple
                         and len(cevs_chk) >= 1
                         and type(cevs_chk[-1]) is CompactionEvent
                         and getattr(cevs_chk[-1], "step_index", None) == n_act + 1
@@ -2530,7 +2590,7 @@ def verify_fork_equivalence(
                             or ev.step_index <= prev_ev_step
                             or ev.step_index > cfg_h.max_steps
                             or ev.step_index > n_act + 1
-                            or not isinstance(ev.compacted_turn_indices, tuple)
+                            or type(ev.compacted_turn_indices) is not tuple
                             or not ev.compacted_turn_indices
                             or any(type(ti_idx) is not int for ti_idx in ev.compacted_turn_indices)
                             or ev.compacted_turn_indices != tuple(

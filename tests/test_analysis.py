@@ -1534,3 +1534,42 @@ def test_s1_r9_mixture_binding_cross_arm_intervention_pairing_and_sub_ulp_ni():
             relative_regret_reduction=0.25, relative_regret_reduction_exact=Fr(1, 4),
             holds=False,
         )
+
+    # 38. S1-R45 M8 closure regressions:
+    #     a) Exact joint binary64 pre-image reconciliation rejects (p=95, n=100, rel=1/20, d=-5.000005);
+    #     b) Unreadable/ambiguous tuple subclasses in ANY cohort_ids field return clean Row-1 HOLD (no throws)!
+    _hh45 = evaluate_hypothesis_H(
+        ("a", "b"), {"a": 96, "b": 96}, {"a": 101, "b": 101}, {"a": 1, "b": 1},
+        {"a": Fr(1, 2), "b": Fr(1, 2)}, n_bootstrap=100,
+    )
+    _no_ex45 = dict(prospective_regret_exact=None, naive_cell_only_regret_exact=None, regret_diff_exact=None)
+    assert dataclasses.replace(_hh45, **_no_ex45).holds is True
+    with pytest.raises(ValueError, match="Contradictory HypothesisHResult"):
+        dataclasses.replace(
+            _hh45, **_no_ex45,
+            regret_diff_ms=-5.000005, regret_diff_ci_low_ms=-5.00001, regret_diff_ci_low_exact=Fr(-500001, 100000),
+        )
+    class _UnreadableTup45(tuple):
+        def __iter__(self):
+            raise ValueError("closed tuple iterator")
+    class _AmbigCmpTup45(tuple):
+        def __ne__(self, other):
+            return _AmbigBool41()
+    for _slot45, _fld45 in (
+        ("regime_b_best_fixed", "cohort_ids"),
+        ("regime_b_utility", "cohort_ids"),
+        ("hypothesis_H", "cohort_ids"),
+        ("hypothesis_X", "row_wins_cohort_ids"),
+        ("hypothesis_X", "atom_wins_cohort_ids"),
+    ):
+        for _tcls45 in (_UnreadableTup45, _AmbigCmpTup45):
+            _kw45 = dict(
+                integrity_invariance_passed=True, dev_separation_and_proxy_passed=True,
+                regime_b_best_fixed=_cp30a.copy(bf), regime_b_utility=_cp30a.copy(ut_ok),
+                hypothesis_H=_cp30a.copy(hh_ok), hypothesis_X=_cp30a.copy(xx),
+                dev_screen_manifest_sha256="a" * 64, committed_regime_b_margin=Fr(1, 100),
+                required_fixed_menu=frozenset({"fixed_lazy_row", "fixed_atomic_cell", "fixed_full_no_proxy"}),
+            )
+            object.__setattr__(_kw45[_slot45], _fld45, _tcls45(getattr(_kw45[_slot45], _fld45)))
+            _dec45 = evaluate_confirmatory_preregistered_decision(ConfirmatoryStudyBundle(**_kw45))
+            assert _dec45.precedence_row == 1 and _dec45.authorize_gpu_expansion is False

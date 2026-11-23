@@ -1881,3 +1881,37 @@ def test_s1_r9_roster_hash_step_status_replay_completion_tokens_and_late_branch_
             assert verify_fork_equivalence(
                 ind38, dataclasses.replace(frk38, traces=_mp44_closed), expected_roster=ro_2step38
             ).verdict == "inconclusive"
+
+        # S1-R45 M5 closure regressions:
+        #   a) Contradictory shared-worker follower eval_result provenance (worker_pid / experiment_name differing
+        #      from its declared shared_worker_leader) MUST return verdict='inconclusive' (never 'equivalent');
+        #   b) Unreadable tuple subclass inside `compacted_turn_indices` returns clean 'inconclusive' (no RuntimeError)!
+        _f45_flw = frk38.traces["B38"]
+        assert _f45_flw.shared_worker_leader == "A38"
+        for _chg45 in (
+            dict(worker_pid=frk38.traces["A38"].eval_result.worker_pid + 1),
+            dict(experiment_name="unrelated_exp_45"),
+        ):
+            _f45_bad_prov = dataclasses.replace(
+                frk38,
+                traces={
+                    **frk38.traces,
+                    "B38": dataclasses.replace(_f45_flw, eval_result=dataclasses.replace(_f45_flw.eval_result, **_chg45)),
+                },
+            )
+            assert verify_fork_equivalence(ind38, _f45_bad_prov, expected_roster=ro_2step38).verdict == "inconclusive"
+        class _BadTuple45(tuple):
+            def __iter__(self):
+                raise RuntimeError("unreadable nested tuple")
+        _ev45_bad = dataclasses.replace(frk32.traces["C3"].compaction_events[0], compacted_turn_indices=_BadTuple45((1,)))
+        _f45_bt = dataclasses.replace(
+            frk32,
+            traces={
+                **frk32.traces,
+                "C3": dataclasses.replace(
+                    frk32.traces["C3"],
+                    compaction_events=(_ev45_bad,) + frk32.traces["C3"].compaction_events[1:],
+                ),
+            },
+        )
+        assert verify_fork_equivalence(ind32, _f45_bt, expected_roster=ro_r32).verdict == "inconclusive"

@@ -479,3 +479,22 @@ def test_s1_r9_exact_fraction_validation_and_pricing():
         d43_s0 = select_stage0_pre_proxy(3, 2, (0, 1), m41_huge_b, 0.0, b_cells=2, n_outer_mc=1, n_inner_select=1, n_inner_eval=1)
         d43_s1 = select_stage1_post_proxy([(1, 0)] * 3, (0, 1), m41_huge_b, 0.0, 0.0, b_cells=2, n_mc=1, selector_seed=0)
     assert d43_s0.selector_elapsed_ms >= 14.0 and d43_s1.selector_elapsed_ms >= 14.0
+
+    # S1-R45 M6 closure regressions:
+    #   a) Canonical-law normalization is strictly idempotent under dataclasses.replace() and block reversal
+    #      even for weights (1, 1, 15, 18)/35 and fitted 57x4 models;
+    #   b) High-precision rational residency (1 - 2^-16000) hashes cleanly via hex fallback (no 4300-digit error)!
+    from dataclasses import replace as _rep45s
+    import itertools as _it45s
+    _pats45 = tuple(_it45s.product((0, 1), repeat=2))
+    _blA45 = (((0, 0), (0, 1)), ((0, 0), (1, 1)), ((0, 0), (0, 0)))
+    _blB45 = (((1, 1), (1, 1)),) * 3
+    _w45 = (1, 1, 15, 18)
+    _raw45 = tuple(zip(_pats45, [Fr(k, sum(_w45)) for k in _w45]))
+    _tm45 = ConditionalBitTransitionModel(2, 6, dict.fromkeys(_pats45, _raw45), _raw45, (_blA45, _blB45), "a" * 64)
+    _tm45_rev = _rep45s(_tm45, dev_family_blocks=_tm45.dev_family_blocks[::-1])
+    assert _tm45.canonical_law_sha256 == _tm45_rev.canonical_law_sha256 == _rep45s(_tm45).canonical_law_sha256
+    _big45 = 1 << 16000
+    _cm45_hi = _rep45s(cm, expected_post_p1_residency=Fr(_big45 - 1, _big45))
+    _d45_hi = select_stage0_pre_proxy(3, 2, (0, 1), ProspectiveSelectorModel(_tm45, _cm45_hi), 0.0, n_outer_mc=1, n_inner_select=1, n_inner_eval=1)
+    assert len(_d45_hi.model_fingerprint_sha256) == 64

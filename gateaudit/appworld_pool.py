@@ -273,7 +273,8 @@ def _has_overridden_builtin_collation(conn: sqlite3.Connection) -> bool:
     prev = sys.getprofile()
     sys.setprofile(_probe_prof)
     try:
-        row = conn.execute(
+        row = sqlite3.Connection.execute(
+            conn,
             "SELECT ('a' < 'b' COLLATE BINARY), ('A' < 'a' COLLATE BINARY), "
             "('a' < 'b' COLLATE NOCASE), ('A' = 'a' COLLATE NOCASE), "
             "('a' < 'b' COLLATE RTRIM), ('a' = 'a   ' COLLATE RTRIM), "
@@ -373,7 +374,10 @@ def _deep_process_globals_digest(
     def _push_instance_state(obj_in: Any, t_in: type, stack_in: List[Any]) -> None:
         if t_in.__module__ != "builtins":
             stack_in.append(t_in)
-        obj_d = getattr(obj_in, "__dict__", None)
+        try:
+            obj_d = object.__getattribute__(obj_in, "__dict__")
+        except AttributeError:
+            obj_d = None
         if isinstance(obj_d, dict):
             instance_dict_ids.add(id(obj_d))
             stack_in.append(obj_d)
@@ -455,7 +459,7 @@ def _deep_process_globals_digest(
             h.update(b"T")
             h.update(t.__qualname__.encode("utf-8", "surrogatepass"))
             if isinstance(obj, int):
-                iv = int(obj)
+                iv = obj if t is int else int.__int__(obj)
                 blen = max(1, (iv.bit_length() + 8) // 8)
                 h.update(b"I")
                 h.update(blen.to_bytes(4, "little"))
@@ -464,28 +468,29 @@ def _deep_process_globals_digest(
                     _push_instance_state(obj, t, stack)
             elif isinstance(obj, float):
                 h.update(b"F")
-                h.update(struct.pack(">d", float(obj)))
+                fv = obj if t is float else float.__float__(obj)
+                h.update(struct.pack(">d", fv))
                 if t is not float:
                     _push_instance_state(obj, t, stack)
             elif isinstance(obj, str):
-                eb = str(obj).encode("utf-8", "surrogatepass")
+                eb = str.encode(obj, "utf-8", "surrogatepass")
                 h.update(b"S")
                 h.update(len(eb).to_bytes(4, "little"))
                 h.update(eb)
                 if t is not str:
                     _push_instance_state(obj, t, stack)
             elif isinstance(obj, bytes):
-                b_raw = bytes(obj)
+                b_raw = obj if t is bytes else bytes.__getitem__(obj, slice(None))
                 h.update(b"Y")
                 h.update(len(b_raw).to_bytes(4, "little"))
                 h.update(b_raw)
                 if t is not bytes:
                     _push_instance_state(obj, t, stack)
             elif isinstance(obj, bytearray):
-                b_obj = bytes(obj)
+                b_obj = bytes(memoryview(obj))
                 h.update(b"A")
                 h.update(len(b_obj).to_bytes(4, "little"))
-                h.update(obj.__sizeof__().to_bytes(8, "little"))
+                h.update(bytearray.__sizeof__(obj).to_bytes(8, "little"))
                 h.update(b_obj)
                 if t is not bytearray:
                     _push_instance_state(obj, t, stack)
@@ -520,12 +525,12 @@ def _deep_process_globals_digest(
                 stack.append(obj.stop)
                 stack.append(obj.step)
             elif isinstance(obj, array.array):
-                b_arr = obj.tobytes()
+                b_arr = array.array.tobytes(obj)
                 h.update(b"a")
-                h.update(obj.typecode.encode("ascii"))
+                h.update(str.encode(obj.typecode, "ascii"))
                 h.update(len(b_arr).to_bytes(4, "little"))
                 h.update(b_arr)
-                h.update(obj.__sizeof__().to_bytes(8, "little"))
+                h.update(array.array.__sizeof__(obj).to_bytes(8, "little"))
                 if t is not array.array:
                     _push_instance_state(obj, t, stack)
             elif lsw_cls is not None and isinstance(obj, lsw_cls):
@@ -731,16 +736,16 @@ def _deep_process_globals_digest(
                     stack.append(k)
             elif isinstance(obj, dict):
                 h.update(b"d")
-                h.update(len(obj).to_bytes(4, "little"))
+                h.update(dict.__len__(obj).to_bytes(4, "little"))
                 # Hash capacity __sizeof__() for regular dicts (catches dict_capacity shrink/grow),
                 # excluding CPython 3.12 PEP-412 managed instance __dict__s whose internal split-table
                 # header can shift by 8 bytes on unrelated read-only instantiations of the same class!
                 if oid not in instance_dict_ids:
-                    h.update(obj.__sizeof__().to_bytes(8, "little"))
+                    h.update(dict.__sizeof__(obj).to_bytes(8, "little"))
                 if isinstance(obj, collections.defaultdict):
                     h.update(b"DF")
-                    stack.append(obj.default_factory)
-                for k, v in obj.items():
+                    stack.append(collections.defaultdict.default_factory.__get__(obj))
+                for k, v in dict.items(obj):
                     stack.append(v)
                     stack.append(k)
                 if t is not dict:
@@ -753,27 +758,40 @@ def _deep_process_globals_digest(
                     stack.append(k)
             elif isinstance(obj, (list, tuple, collections.deque)):
                 h.update(b"l")
-                h.update(len(obj).to_bytes(4, "little"))
                 if isinstance(obj, list):
-                    h.update(obj.__sizeof__().to_bytes(8, "little"))
-                elif isinstance(obj, collections.deque):
-                    ml = obj.maxlen
+                    h.update(list.__len__(obj).to_bytes(4, "little"))
+                    h.update(list.__sizeof__(obj).to_bytes(8, "little"))
+                    it_seq = list.__iter__(obj)
+                elif isinstance(obj, tuple):
+                    h.update(tuple.__len__(obj).to_bytes(4, "little"))
+                    it_seq = tuple.__iter__(obj)
+                else:
+                    h.update(collections.deque.__len__(obj).to_bytes(4, "little"))
+                    ml = collections.deque.maxlen.__get__(obj)
                     if ml is None:
                         h.update(b"DN")
                     else:
                         h.update(b"DM")
-                        h.update(int(ml).to_bytes(8, "little", signed=True))
-                for item in obj:
+                        h.update(int.__int__(ml).to_bytes(8, "little", signed=True))
+                    it_seq = collections.deque.__iter__(obj)
+                for item in it_seq:
                     stack.append(item)
                 if t not in (list, tuple, collections.deque):
                     _push_instance_state(obj, t, stack)
             elif isinstance(obj, (set, frozenset)):
-                if isinstance(obj, set) and out_set_ids is not None:
-                    out_set_ids.add(oid)
-                h.update(b"s")
-                h.update(len(obj).to_bytes(4, "little"))
-                h.update(obj.__sizeof__().to_bytes(8, "little"))
-                for item in obj:
+                if isinstance(obj, set):
+                    if out_set_ids is not None:
+                        out_set_ids.add(oid)
+                    h.update(b"s")
+                    h.update(set.__len__(obj).to_bytes(4, "little"))
+                    h.update(set.__sizeof__(obj).to_bytes(8, "little"))
+                    it_set = set.__iter__(obj)
+                else:
+                    h.update(b"s")
+                    h.update(frozenset.__len__(obj).to_bytes(4, "little"))
+                    h.update(frozenset.__sizeof__(obj).to_bytes(8, "little"))
+                    it_set = frozenset.__iter__(obj)
+                for item in it_set:
                     stack.append(item)
                 if t not in (set, frozenset):
                     _push_instance_state(obj, t, stack)
@@ -2214,12 +2232,85 @@ _SQLITE_DBCONFIG_OPS: Tuple[int, ...] = tuple(
 )
 
 
+class _TrackedSQLiteCursor(sqlite3.Cursor):
+    """sqlite3.Cursor subclass tracking native SQLite last-error state on its connection."""
+
+    def execute(self, *args: Any, **kwargs: Any) -> Any:
+        try:
+            res = super().execute(*args, **kwargs)
+        except sqlite3.Error as exc:
+            conn = self.connection
+            if isinstance(conn, _TrackedSQLiteConnection):
+                object.__setattr__(
+                    conn,
+                    "_last_sql_error",
+                    (getattr(exc, "sqlite_errorcode", 1), type(exc).__name__, str(exc)),
+                )
+            raise
+        conn = self.connection
+        if isinstance(conn, _TrackedSQLiteConnection):
+            object.__setattr__(conn, "_last_sql_error", None)
+        return res
+
+    def executemany(self, *args: Any, **kwargs: Any) -> Any:
+        try:
+            res = super().executemany(*args, **kwargs)
+        except sqlite3.Error as exc:
+            conn = self.connection
+            if isinstance(conn, _TrackedSQLiteConnection):
+                object.__setattr__(
+                    conn,
+                    "_last_sql_error",
+                    (getattr(exc, "sqlite_errorcode", 1), type(exc).__name__, str(exc)),
+                )
+            raise
+        conn = self.connection
+        if isinstance(conn, _TrackedSQLiteConnection):
+            object.__setattr__(conn, "_last_sql_error", None)
+        return res
+
+    def executescript(self, *args: Any, **kwargs: Any) -> Any:
+        try:
+            res = super().executescript(*args, **kwargs)
+        except sqlite3.Error as exc:
+            conn = self.connection
+            if isinstance(conn, _TrackedSQLiteConnection):
+                object.__setattr__(
+                    conn,
+                    "_last_sql_error",
+                    (getattr(exc, "sqlite_errorcode", 1), type(exc).__name__, str(exc)),
+                )
+            raise
+        conn = self.connection
+        if isinstance(conn, _TrackedSQLiteConnection):
+            object.__setattr__(conn, "_last_sql_error", None)
+        return res
+
+
+_EXPECTED_TRACKED_CONN_ATTRS: FrozenSet[str] = frozenset({"_custom_hooks_registered", "_last_sql_error"})
+
+
 class _TrackedSQLiteConnection(sqlite3.Connection):
-    """sqlite3.Connection subclass recording opaque custom SQL hook registrations."""
+    """sqlite3.Connection subclass recording opaque custom SQL hooks and last-error state."""
 
     def __init__(self, *args: Any, **kwargs: Any) -> None:
         super().__init__(*args, **kwargs)
         self._custom_hooks_registered: bool = False
+        self._last_sql_error: Optional[Tuple[Any, ...]] = None
+
+    def cursor(self, factory: Any = _TrackedSQLiteCursor) -> Any:
+        if factory is not _TrackedSQLiteCursor:
+            self._custom_hooks_registered = True
+        return super().cursor(factory)
+
+    def execute(self, *args: Any, **kwargs: Any) -> Any:
+        return self.cursor().execute(*args, **kwargs)
+
+    def executemany(self, *args: Any, **kwargs: Any) -> Any:
+        return self.cursor().executemany(*args, **kwargs)
+
+    def executescript(self, *args: Any, **kwargs: Any) -> Any:
+        return self.cursor().executescript(*args, **kwargs)
 
     def create_function(self, *args: Any, **kwargs: Any) -> Any:
         self._custom_hooks_registered = True
@@ -2262,6 +2353,38 @@ class LocalSQLiteWorld:
       - Uses a unified Python execution namespace so ordinary function definitions & closures work.
       - Produces a canonical versioned state_digest independent of process/object memory addresses.
     """
+
+    _CLASS_EXPECTED_SELF_ATTRS: FrozenSet[str] = frozenset({
+        "_baseline_set_ids",
+        "_expected_self_attrs",
+        "_init_conn",
+        "_init_conn_referent_count",
+        "_init_globals_baseline",
+        "_init_isolation_level",
+        "_init_sqlite_collations",
+        "_init_sqlite_functions",
+        "_init_sqlite_modules",
+        "_initial_builtins_dict",
+        "_initial_builtins_key_by_eq",
+        "_initial_builtins_keys",
+        "_initial_builtins_sizeof",
+        "_initial_builtins_snapshot",
+        "_initial_ns_keys",
+        "_initial_reserved",
+        "_process_set_mutated",
+        "_sqlite_hook_registered",
+        "closed",
+        "conn",
+        "db_clone_reset_ms",
+        "db_path",
+        "experiment_name",
+        "fixture_load_ms",
+        "frozen_clock",
+        "namespace",
+        "run_dir",
+        "step_count",
+        "task_id",
+    })
 
     _RESERVED_KEYS = frozenset({
         "__builtins__",
@@ -2367,11 +2490,7 @@ class LocalSQLiteWorld:
                 )
             )
             self._baseline_set_ids: FrozenSet[int] = self._init_globals_baseline[-1]
-            self._expected_self_attrs: frozenset[str] = frozenset(self.__dict__.keys()) | {
-                "_expected_self_attrs",
-                "db_clone_reset_ms",
-                "closed",
-            }
+            self._expected_self_attrs: frozenset[str] = LocalSQLiteWorld._CLASS_EXPECTED_SELF_ATTRS
             t2 = time.perf_counter()
             self.db_clone_reset_ms = (t2 - t1) * 1000.0
         except Exception:
@@ -2757,18 +2876,33 @@ class LocalSQLiteWorld:
         conn_dbconfig_vals = [val for _, val in orig_dbconfigs]
         saved_rf = self.conn.row_factory
         saved_tf = self.conn.text_factory
+        try:
+            conn_dict = object.__getattribute__(self.conn, "__dict__")
+        except AttributeError:
+            conn_dict = None
+        conn_attr_drifted = (
+            type(self.conn) is not _TrackedSQLiteConnection
+            or not isinstance(conn_dict, dict)
+            or set(conn_dict.keys()) != _EXPECTED_TRACKED_CONN_ATTRS
+            or type(conn_dict.get("_custom_hooks_registered")) is not bool
+        )
+        conn_last_sql_error = (
+            conn_dict.get("_last_sql_error") if isinstance(conn_dict, dict) else "__missing__"
+        )
         if (
             self._sqlite_hook_registered
-            or getattr(self.conn, "_custom_hooks_registered", False)
-            or getattr(self.conn, "_ga_hooks_touched", False)
+            or conn_attr_drifted
+            or bool(conn_dict.get("_custom_hooks_registered"))
+            or conn_last_sql_error is not None
             or len(gc.get_referents(self.conn)) != self._init_conn_referent_count
             or saved_rf is not None
             or saved_tf is not str
         ):
             # Non-mutating DB-only fast path: NEVER execute SQL or `serialize()` on `self.conn`
-            # when a user trace callback / authorizer / progress handler / custom factory is attached
-            # (even `serialize()` invokes SQLite trace callbacks!). Read ONLY pure C getters on
-            # `self.conn` + on-disk DB bytes / separate read-only connection (0 callbacks on `self.conn`!).
+            # when a user trace callback / authorizer / progress handler / custom factory / extra
+            # Python connection attribute / pending native SQLite last-error state is present
+            # (running SQL would invoke hooks or clobber native `sqlite3_errcode`!). Read ONLY
+            # pure C getters on `self.conn` + on-disk DB bytes / separate read-only connection!
             disk_sha: Optional[str] = None
             try:
                 disk_sha = hashlib.sha256(self.db_path.read_bytes()).hexdigest()
@@ -2810,6 +2944,8 @@ class LocalSQLiteWorld:
                 "conn_total_changes": conn_total_changes,
                 "conn_limits": conn_limits,
                 "conn_dbconfigs": conn_dbconfig_vals,
+                "conn_last_sql_error": list(conn_last_sql_error) if isinstance(conn_last_sql_error, tuple) else str(conn_last_sql_error),
+                "conn_attr_drifted": bool(conn_attr_drifted),
                 "hook_disk_db_sha256": disk_sha,
                 "hook_ro_tables": ro_tables_hook,
             }
@@ -3034,7 +3170,10 @@ class LocalSQLiteWorld:
                 or bool(unexpected_attached_dbs)
                 or self._process_set_mutated
                 or _process_globals_drifted(self._init_globals_baseline)
-                or not set(self.__dict__.keys()).issubset(self._expected_self_attrs)
+                or type(self._expected_self_attrs) is not frozenset
+                or LocalSQLiteWorld._CLASS_EXPECTED_SELF_ATTRS is None
+                or self._expected_self_attrs != LocalSQLiteWorld._CLASS_EXPECTED_SELF_ATTRS
+                or set(object.__getattribute__(self, "__dict__").keys()) != LocalSQLiteWorld._CLASS_EXPECTED_SELF_ATTRS
             ):
                 raise TypeError("Process-global module, open transaction, or host-world state drifted; downgrading to DB-only digest.")
             ref_ids: Dict[int, int] = {}

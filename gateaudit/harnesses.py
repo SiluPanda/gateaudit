@@ -945,6 +945,26 @@ class HarnessContextBuilder:
                     )
 
                 with self._summ_lock:
+                    next_wall_ms = self.total_summarizer_wall_ms + billed_wall_ms
+                    next_obs_ms = self.total_summarizer_observed_wall_ms + elapsed_sum_ms
+                    next_rep_ms = self.total_summarizer_reported_wall_ms + rep_wall_ms
+                    if not (
+                        math.isfinite(next_wall_ms)
+                        and math.isfinite(next_obs_ms)
+                        and math.isfinite(next_rep_ms)
+                    ):
+                        self.total_summarizer_calls_failed += 1
+                        if math.isfinite(self.total_summarizer_wall_ms + elapsed_sum_ms):
+                            self.total_summarizer_wall_ms += elapsed_sum_ms
+                        if math.isfinite(next_obs_ms):
+                            self.total_summarizer_observed_wall_ms = next_obs_ms
+                        self._active_summarizer_started_ts = None
+                        self.has_unknown_summarizer_usage = True
+                        self.total_summarizer_prompt_tokens = None
+                        self.total_summarizer_completion_tokens = None
+                        raise ValueError(
+                            "Aggregate summarizer wall_ms overflowed finite float64 range."
+                        )
                     self.total_summarizer_calls_completed += 1
                     self.completed_summarizer_prompt_tokens += s_out.prompt_tokens
                     self.completed_summarizer_completion_tokens += s_out.completion_tokens
@@ -952,9 +972,9 @@ class HarnessContextBuilder:
                         self.total_summarizer_prompt_tokens += s_out.prompt_tokens
                     if self.total_summarizer_completion_tokens is not None:
                         self.total_summarizer_completion_tokens += s_out.completion_tokens
-                    self.total_summarizer_wall_ms += billed_wall_ms
-                    self.total_summarizer_observed_wall_ms += elapsed_sum_ms
-                    self.total_summarizer_reported_wall_ms += rep_wall_ms
+                    self.total_summarizer_wall_ms = next_wall_ms
+                    self.total_summarizer_observed_wall_ms = next_obs_ms
+                    self.total_summarizer_reported_wall_ms = next_rep_ms
                     self._active_summarizer_started_ts = None
                 comp_tok_hash: Optional[str] = None
                 if s_out.completion_token_ids is not None:

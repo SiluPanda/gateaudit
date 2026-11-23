@@ -573,7 +573,7 @@ class BestFixedComparisonResult:
                 f"got {self.family_disjointness_verified!r}."
             )
         if (
-            not isinstance(self.cohort_ids, tuple)
+            type(self.cohort_ids) is not tuple
             or not _is_strict_int(self.n_cohorts)
             or self.n_cohorts != len(self.cohort_ids)
             or self.n_cohorts < 2
@@ -675,7 +675,7 @@ class BestFixedComparisonResult:
                 or not isinstance(rv, (int, float))
                 or not math.isfinite(float(rv))
                 or float(rv) <= 0.0
-                or not (isinstance(ci_v, tuple) and len(ci_v) == 2)
+                or not (type(ci_v) is tuple and len(ci_v) == 2)
                 or type(ci_v[0]) is bool
                 or type(ci_v[1]) is bool
                 or not isinstance(ci_v[0], (int, float))
@@ -819,7 +819,7 @@ class BestFixedComparisonResult:
             or (
                 self.per_arm_simultaneous_ci_exact is not None
                 and any(
-                    isinstance(v, tuple) and len(v) == 2 and isinstance(v[0], Fr) and isinstance(v[1], Fr) and v[0] < v[1]
+                    type(v) is tuple and len(v) == 2 and isinstance(v[0], Fr) and isinstance(v[1], Fr) and v[0] < v[1]
                     for v in self.per_arm_simultaneous_ci_exact.values()
                 )
             )
@@ -871,7 +871,7 @@ class BestFixedComparisonResult:
                     or ac_ex <= 0
                     or not isinstance(ar_ex, Fr)
                     or ar_ex != (p_ex / ac_ex)
-                    or not (isinstance(aci_ex, tuple) and len(aci_ex) == 2 and isinstance(aci_ex[0], Fr) and isinstance(aci_ex[1], Fr))
+                    or not (type(aci_ex) is tuple and len(aci_ex) == 2 and isinstance(aci_ex[0], Fr) and isinstance(aci_ex[1], Fr))
                     or not (Fr(0) < aci_ex[0] <= ar_ex <= aci_ex[1])
                     or not _pos_float_matches_exact_clamped(arm_costs_f[arm], ac_ex, allow_zero_underflow=True)
                     or not _pos_float_matches_exact_clamped(arm_ratios_f[arm], ar_ex)
@@ -1348,7 +1348,7 @@ class UtilityNoninferiorityResult:
                 f"got {self.family_disjointness_verified!r}."
             )
         if (
-            not isinstance(self.cohort_ids, tuple)
+            type(self.cohort_ids) is not tuple
             or not _is_strict_int(self.n_cohorts)
             or self.n_cohorts != len(self.cohort_ids)
             or self.n_cohorts < 2
@@ -1609,7 +1609,7 @@ class HypothesisHResult:
                 f"got {self.oracle_derived_from_menu!r}."
             )
         if (
-            not isinstance(self.cohort_ids, tuple)
+            type(self.cohort_ids) is not tuple
             or not _is_strict_int(self.n_cohorts)
             or self.n_cohorts != len(self.cohort_ids)
             or self.n_cohorts < 2
@@ -1690,14 +1690,72 @@ class HypothesisHResult:
             raise ValueError(
                 f"Contradictory HypothesisHResult: regret_diff_ms={d_f} lies outside float CI [{ci_lo_f}, {ci_hi_f}]."
             )
-        # Scale-invariant regret difference check (ZERO fixed floor -> catches tiny 1e-301 sign flips!)
-        reg_scale = max(abs(p_f), abs(n_f))
-        if reg_scale == 0.0:
-            if d_f != 0.0:
-                raise ValueError("Contradictory HypothesisHResult: nonzero regret_diff_ms with zero regrets.")
+        # Exact binary64 pre-image reconciliation for (p_f, n_f, d_f) and relative_regret_reduction_exact:
+        # ZERO arbitrary padding (e.g. rejects p=95, n=100, rel=1/20, d=-5.000005 while accepting valid
+        # subnormal and clamped-maxfloat triplets)!
+        _max_u_h = Fr(math.nextafter(0.0, 1.0)) / 2
+
+        def _nonneg_preimage_opt_hi(xf: float) -> Tuple[Fr, bool, Optional[Fr], bool]:
+            if xf == 0.0:
+                return Fr(0), True, _max_u_h, True
+            lo_x, lo_cl_x, hi_x, hi_cl_x = _float_preimage_interval(xf)
+            if xf == sys.float_info.max:
+                return lo_x, lo_cl_x, None, False
+            return lo_x, lo_cl_x, hi_x, hi_cl_x
+
+        def _intersect_opt_hi(
+            a: Tuple[Fr, bool, Optional[Fr], bool],
+            b: Tuple[Fr, bool, Optional[Fr], bool],
+        ) -> Optional[Tuple[Fr, bool, Optional[Fr], bool]]:
+            a_lo, a_lcl, a_hi, a_hcl = a
+            b_lo, b_lcl, b_hi, b_hcl = b
+            if a_lo > b_lo:
+                lo_r, lcl_r = a_lo, a_lcl
+            elif b_lo > a_lo:
+                lo_r, lcl_r = b_lo, b_lcl
+            else:
+                lo_r, lcl_r = a_lo, (a_lcl and b_lcl)
+            if a_hi is None:
+                hi_r, hcl_r = b_hi, b_hcl
+            elif b_hi is None:
+                hi_r, hcl_r = a_hi, a_hcl
+            elif a_hi < b_hi:
+                hi_r, hcl_r = a_hi, a_hcl
+            elif b_hi < a_hi:
+                hi_r, hcl_r = b_hi, b_hcl
+            else:
+                hi_r, hcl_r = a_hi, (a_hcl and b_hcl)
+            if hi_r is not None and (lo_r > hi_r or (lo_r == hi_r and not (lcl_r and hcl_r))):
+                return None
+            return lo_r, lcl_r, hi_r, hcl_r
+
+        def _scale_opt_hi(
+            iv: Tuple[Fr, bool, Optional[Fr], bool], factor: Fr
+        ) -> Tuple[Fr, bool, Optional[Fr], bool]:
+            lo_i, lcl_i, hi_i, hcl_i = iv
+            return lo_i * factor, lcl_i, (None if hi_i is None else hi_i * factor), hcl_i
+
+        # First verify pairwise difference pre-image `d_f in float(I_nonneg(p_f) - I_nonneg(n_f))`:
+        p_iv_raw = _nonneg_preimage_opt_hi(p_f)
+        n_iv_raw = _nonneg_preimage_opt_hi(n_f)
+        if d_f == 0.0:
+            d_iv_signed: Tuple[Optional[Fr], bool, Optional[Fr], bool] = (-_max_u_h, True, _max_u_h, True)
+        elif d_f > 0.0:
+            d_lo_p, d_lcl_p, d_hi_p, d_hcl_p = _nonneg_preimage_opt_hi(d_f)
+            d_iv_signed = (d_lo_p, d_lcl_p, d_hi_p, d_hcl_p)
         else:
-            tol_diff = max(1e-7 * reg_scale, 4.0 * (math.ulp(p_f) + math.ulp(n_f)))
-            if abs((p_f - n_f) - d_f) > tol_diff:
+            d_lo_n, d_lcl_n, d_hi_n, d_hcl_n = _nonneg_preimage_opt_hi(-d_f)
+            d_iv_signed = (None if d_hi_n is None else -d_hi_n, d_hcl_n, -d_lo_n, d_lcl_n)
+        # Difference interval `I(p) - I(n)` has lo = p_lo - n_hi (or -inf if n_hi is None) and hi = p_hi - n_lo (or +inf if p_hi is None):
+        diff_lo = None if n_iv_raw[2] is None else (p_iv_raw[0] - n_iv_raw[2])
+        diff_lcl = p_iv_raw[1] and n_iv_raw[3]
+        diff_hi = None if p_iv_raw[2] is None else (p_iv_raw[2] - n_iv_raw[0])
+        diff_hcl = p_iv_raw[3] and n_iv_raw[1]
+        if d_iv_signed[0] is not None and diff_hi is not None:
+            if d_iv_signed[0] > diff_hi or (d_iv_signed[0] == diff_hi and not (d_iv_signed[1] and diff_hcl)):
+                raise ValueError("Contradictory HypothesisHResult regret_diff_ms vs prospective - naive regrets.")
+        if diff_lo is not None and d_iv_signed[2] is not None:
+            if diff_lo > d_iv_signed[2] or (diff_lo == d_iv_signed[2] and not (diff_lcl and d_iv_signed[3])):
                 raise ValueError("Contradictory HypothesisHResult regret_diff_ms vs prospective - naive regrets.")
 
         if self.relative_regret_reduction_exact is None:
@@ -1720,20 +1778,39 @@ class HypothesisHResult:
                     raise ValueError("Contradictory HypothesisHResult clamped display vs exact relative_regret_reduction.")
             elif not _float_matches_exact(self.relative_regret_reduction, _rel_ex):
                 raise ValueError("Contradictory HypothesisHResult float vs exact relative_regret_reduction.")
-            if n_f > 0.0:
-                # Exact binary64 pre-image reconciliation for `p / n = 1 - relative_regret_reduction`:
-                # exact across ALL normal and subnormal float64 scales (e.g. n_f = 5e-324, p_f = 1e-300)
-                # without false rejections from rounded subnormal denominators!
-                ratio_pn_ex = Fr(1) - _rel_ex
-                if p_f > 0.0:
-                    if not _positive_float_ratio_matches(p_f, n_f, ratio_pn_ex):
-                        raise ValueError("Contradictory HypothesisHResult regrets vs relative_regret_reduction_exact.")
-                else:
-                    n_lo, n_lo_cl, _, _ = _float_preimage_interval(n_f)
-                    max_underflow_p = Fr(math.nextafter(0.0, 1.0)) / 2
-                    max_ratio_pn = max_underflow_p / n_lo
-                    if ratio_pn_ex < 0 or (ratio_pn_ex > max_ratio_pn) or (ratio_pn_ex == max_ratio_pn and not n_lo_cl):
-                        raise ValueError("Contradictory HypothesisHResult regrets vs relative_regret_reduction_exact.")
+            # Joint binary64 pre-image intersection for scalar `n_true > 0` across ALL THREE
+            # displayed floats `(n_f, p_f, d_f)` coupled by `p_true = (1 - _rel_ex) * n_true` and
+            # `d_true = -_rel_ex * n_true`!
+            ratio_pn_ex = Fr(1) - _rel_ex
+            if ratio_pn_ex < 0:
+                raise ValueError("Contradictory HypothesisHResult regrets vs relative_regret_reduction_exact.")
+            n_joint: Optional[Tuple[Fr, bool, Optional[Fr], bool]] = (
+                n_iv_raw if n_f > 0.0 else (Fr(0), False, _max_u_h, True)
+            )
+            if ratio_pn_ex == 0:
+                if p_f != 0.0:
+                    raise ValueError("Contradictory HypothesisHResult regrets vs relative_regret_reduction_exact.")
+            else:
+                n_joint = _intersect_opt_hi(n_joint, _scale_opt_hi(p_iv_raw, Fr(1) / ratio_pn_ex))
+                if n_joint is None:
+                    raise ValueError("Contradictory HypothesisHResult regrets vs relative_regret_reduction_exact.")
+            if _rel_ex == 0:
+                if d_f != 0.0:
+                    raise ValueError("Contradictory HypothesisHResult regrets vs relative_regret_reduction_exact.")
+            elif _rel_ex > 0:
+                if d_f > 0.0:
+                    raise ValueError("Contradictory HypothesisHResult regrets vs relative_regret_reduction_exact.")
+                d_mag_iv = _nonneg_preimage_opt_hi(-d_f)
+                n_joint = _intersect_opt_hi(n_joint, _scale_opt_hi(d_mag_iv, Fr(1) / _rel_ex))
+                if n_joint is None:
+                    raise ValueError("Contradictory HypothesisHResult regrets vs relative_regret_reduction_exact.")
+            else:
+                if d_f < 0.0:
+                    raise ValueError("Contradictory HypothesisHResult regrets vs relative_regret_reduction_exact.")
+                d_mag_iv = _nonneg_preimage_opt_hi(d_f)
+                n_joint = _intersect_opt_hi(n_joint, _scale_opt_hi(d_mag_iv, Fr(1) / (-_rel_ex)))
+                if n_joint is None:
+                    raise ValueError("Contradictory HypothesisHResult regrets vs relative_regret_reduction_exact.")
 
         exact_reg_fields = (
             self.prospective_regret_exact,
@@ -2087,8 +2164,8 @@ class HypothesisXResult:
                 "Contradictory HypothesisXResult: intervention_receipts_digest_sha256 set when intervention_receipts_verified=False."
             )
         if (
-            not isinstance(self.row_wins_cohort_ids, tuple)
-            or not isinstance(self.atom_wins_cohort_ids, tuple)
+            type(self.row_wins_cohort_ids) is not tuple
+            or type(self.atom_wins_cohort_ids) is not tuple
             or not _is_strict_int(self.n_row_wins_cohorts)
             or not _is_strict_int(self.n_atom_wins_cohorts)
             or self.n_row_wins_cohorts != len(self.row_wins_cohort_ids)
@@ -3240,7 +3317,7 @@ def evaluate_confirmatory_preregistered_decision(bundle: ConfirmatoryStudyBundle
             return f"<{type(val).__name__}>"
 
     def _is_str_tuple(val: Any) -> bool:
-        return isinstance(val, tuple) and all(type(x) is str for x in val)
+        return type(val) is tuple and all(type(x) is str for x in val)
 
     # 1. Measured wall-clock provenance mandatory across ALL confirmatory evidence
     for lbl, prov in (

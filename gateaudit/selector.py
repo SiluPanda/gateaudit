@@ -44,7 +44,11 @@ APPWORLD_FAMILY_SIZE = 3
 
 def _exact_rational_str(val: int | float | Fr) -> str:
     f = val if isinstance(val, Fr) else Fr(val)
-    return f"{f.numerator}/{f.denominator}"
+    num, den = f.numerator, f.denominator
+    if num.bit_length() <= 14000 and den.bit_length() <= 14000:
+        return f"{num}/{den}"
+    sign = "-" if num < 0 else ""
+    return f"{sign}0x{abs(num):x}/0x{den:x}"
 
 
 def _validate_exact_nonneg_fr(val: Any, name: str) -> Fr:
@@ -383,6 +387,7 @@ def _normalize_and_validate_cdf_dist(
     *,
     require_unit_sum: bool = True,
     require_all_positive: bool = False,
+    preserve_unit_floats: bool = False,
 ) -> Tuple[Tuple[Tuple[int, ...], float], ...]:
     """
     Order-invariantly normalize a discrete distribution over `all_pats` via exact rational summation
@@ -400,10 +405,18 @@ def _normalize_and_validate_cdf_dist(
         tot_f = float(tot_fr)
         if not math.isfinite(tot_f) or abs(tot_f - 1.0) > 1e-6:
             raise ValueError(f"{label} probabilities must sum to 1.0, got {tot_f}.")
+    # Idempotence fix: if caller passed already-normalized float64 probabilities whose exact rational
+    # sum lies within the exact IEEE-754 half-ULP pre-image envelope of 1.0, preserve them verbatim
+    # without re-dividing by `tot_fr` (so `dataclasses.replace(model)` is strictly idempotent!).
+    already_unit_floats = False
+    if require_unit_sum and (preserve_unit_floats or all(type(probs_by_pat[v]) is float for v in all_pats)):
+        max_round_err = sum((Fr(math.ulp(float(exact_by_pat[v]))) / 2 for v in all_pats), Fr(0))
+        if abs(tot_fr - Fr(1)) <= max_round_err:
+            already_unit_floats = True
     norm_dist_list: List[Tuple[Tuple[int, ...], float]] = []
     for v in all_pats:
         p_ex = exact_by_pat[v]
-        p_f = float(p_ex / tot_fr)
+        p_f = float(p_ex) if already_unit_floats else float(p_ex / tot_fr)
         if p_ex > 0 and p_f <= 0.0:
             raise ValueError(
                 f"{label}[{v}] positive probability {p_ex} underflows to 0.0 in float64 (unsampleable)."
@@ -513,10 +526,13 @@ class ConditionalBitTransitionModel:
                 raise ValueError(f"transitions[{u}] must be a sequence of (target, prob) pairs.")
             dist_items = tuple(raw_dist)
             seen_targets: Dict[Tuple[int, ...], Fr] = {}
+            all_target_floats = True
             for item in dist_items:
                 if not isinstance(item, (tuple, list)) or len(item) != 2:
                     raise ValueError(f"transitions[{u}] entries must be (target, prob) pairs.")
                 target, prob = item
+                if type(prob) is not float:
+                    all_target_floats = False
                 tv = _validate_bitvector(target, self.M, f"transitions[{u}] target")
                 if tv in seen_targets:
                     raise ValueError(f"Duplicate target {tv} in transitions[{u}].")
@@ -525,7 +541,11 @@ class ConditionalBitTransitionModel:
             if set(seen_targets.keys()) != all_pats_set:
                 raise ValueError(f"transitions[{u}] must cover the complete {{0, 1}}^{self.M} target support.")
             frozen_trans[u] = _normalize_and_validate_cdf_dist(
-                seen_targets, all_pats, f"transitions[{u}]", require_unit_sum=True
+                seen_targets,
+                all_pats,
+                f"transitions[{u}]",
+                require_unit_sum=True,
+                preserve_unit_floats=all_target_floats,
             )
 
         # Validate complete {0,1}^M support for cheap_pattern_probs!
@@ -533,10 +553,13 @@ class ConditionalBitTransitionModel:
             raise ValueError("cheap_pattern_probs must be a sequence of (pattern, prob) pairs.")
         raw_cp = tuple(self.cheap_pattern_probs)
         seen_cp: Dict[Tuple[int, ...], Fr] = {}
+        all_cp_floats = True
         for item in raw_cp:
             if not isinstance(item, (tuple, list)) or len(item) != 2:
                 raise ValueError("cheap_pattern_probs entries must be (pattern, prob) pairs.")
             pat, prob = item
+            if type(prob) is not float:
+                all_cp_floats = False
             pv = _validate_bitvector(pat, self.M, "cheap_pattern_probs key")
             if pv in seen_cp:
                 raise ValueError(f"Duplicate pattern {pv} in cheap_pattern_probs.")
@@ -545,7 +568,11 @@ class ConditionalBitTransitionModel:
         if set(seen_cp.keys()) != all_pats_set:
             raise ValueError(f"cheap_pattern_probs must cover the complete {{0, 1}}^{self.M} support.")
         norm_cp = _normalize_and_validate_cdf_dist(
-            seen_cp, all_pats, "cheap_pattern_probs", require_unit_sum=True
+            seen_cp,
+            all_pats,
+            "cheap_pattern_probs",
+            require_unit_sum=True,
+            preserve_unit_floats=all_cp_floats,
         )
 
         # Validate & deeply freeze dev_family_blocks (strictly intact 3-variant AppWorld families!)

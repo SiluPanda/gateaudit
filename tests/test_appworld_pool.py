@@ -1873,3 +1873,57 @@ def test_m3_3_m3_4_m3_7_parallel_isolation_timeout_error_accounting_and_transcri
         ])
         assert r44_b[0].status == "ok" and r44_b[0].worker_pid != r44_a[0].worker_pid
         assert r44_b[0].digest_kind == LOCAL_STATE_DIGEST_VERSION
+
+    # S1-R45 M3 closure regressions:
+    #   a) Arbitrary Python attributes on `w.conn` (e.g. `w.conn.episode_tag = 'I'`) MUST downgrade to DB-only
+    #      (never certify `local_sqlite_state_v2`);
+    #   b) Unresolved SQL error on `w.conn` downgrades via non-mutating DB-only fast path preserving `_last_sql_error`;
+    #   c) Deep globals inspection invokes ZERO user-defined `__int__` / `__getattribute__` accessors!
+    import types as _ty45, sys as _sys45
+    with tempfile.TemporaryDirectory(dir="/tmp") as td45:
+        tp45 = pathlib.Path(td45)
+        w45_a = LocalSQLiteWorld("dev_fam_000_1", "r45_attr", tp45 / "f", tp45 / "w")
+        try:
+            _, k45_clean = w45_a.state_digest_with_kind()
+            assert k45_clean == LOCAL_STATE_DIGEST_VERSION
+            w45_a.conn.episode_tag = "I"
+            _, k45_attr = w45_a.state_digest_with_kind()
+            assert k45_attr == LOCAL_DB_ONLY_DIGEST_VERSION
+        finally:
+            w45_a.close()
+        w45_e = LocalSQLiteWorld("dev_fam_000_1", "r45_err", tp45 / "f", tp45 / "w")
+        try:
+            d45_ok, k45_ok = w45_e.state_digest_with_kind()
+            try:
+                w45_e.conn.execute("SELECT FROM")
+            except _sq32.OperationalError:
+                pass
+            d45_err, k45_err = w45_e.state_digest_with_kind()
+            assert k45_ok == LOCAL_STATE_DIGEST_VERSION and k45_err == LOCAL_DB_ONLY_DIGEST_VERSION
+            assert d45_ok != d45_err and w45_e.conn._last_sql_error is not None
+        finally:
+            w45_e.close()
+        _obs_calls45 = []
+        class _NoisyInt45(int):
+            def __int__(self):
+                _obs_calls45.append("__int__")
+                return int.__int__(self)
+        class _NoisyAttr45:
+            def __getattribute__(self, name):
+                if name == "__dict__":
+                    _obs_calls45.append("__dict__")
+                return object.__getattribute__(self, name)
+        _m45 = _ty45.ModuleType("_r45_obs_probe")
+        _m45.vals = (_NoisyInt45(7), _NoisyAttr45())
+        _sys45.modules[_m45.__name__] = _m45
+        try:
+            w45_o = LocalSQLiteWorld("dev_fam_000_1", "r45_obs", tp45 / "f", tp45 / "w")
+            try:
+                d45_o1, k45_o1 = w45_o.state_digest_with_kind()
+                d45_o2, k45_o2 = w45_o.state_digest_with_kind()
+                assert k45_o1 == k45_o2 == LOCAL_STATE_DIGEST_VERSION and d45_o1 == d45_o2
+                assert _obs_calls45 == []
+            finally:
+                w45_o.close()
+        finally:
+            del _sys45.modules[_m45.__name__]

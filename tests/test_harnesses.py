@@ -437,3 +437,22 @@ def test_m4_7_divergence_step_alignment_and_censoring_distinction():
         b_r44_sub.build_next_prompt()
     snap44_sub = b_r44_sub.summarizer_usage_snapshot()
     assert snap44_sub["completed"] == 0 and snap44_sub["failed"] == 1 and _m43h.isfinite(snap44_sub["wall_ms"])
+
+    # S1-R45 M4 nit regression: two individually finite max-float summarizer latencies overflowing aggregate wall_ms
+    # MUST be rejected with finite wall_ms retained and has_unknown_usage=True!
+    import sys as _sys45h
+    def _maxf_sum45(sys_p, inst, turns):
+        _, rids = tok_r30.render_and_tokenize(format_summarizer_messages(sys_p, inst, turns), False)
+        cids = tok_r30.encode_text("ok sum")
+        return SummarizerOutput("ok sum", len(rids), len(cids), _sys45h.float_info.max, True, tuple(cids))
+    b_r45_ov = HarnessContextBuilder(cfg_r30, "dev_fam_000_1", "inst", tok_r30, summarizer=_maxf_sum45)
+    b_r45_ov.record_turn(1, "a1", "o1 " * 20)
+    b_r45_ov.record_turn(2, "a2", "o2 " * 20)
+    b_r45_ov.build_next_prompt()
+    b_r45_ov.record_turn(3, "a3", "o3 " * 20)
+    b_r45_ov.record_turn(4, "a4", "o4 " * 20)
+    with pytest.raises(ValueError, match="overflowed finite float64"):
+        b_r45_ov.build_next_prompt()
+    snap45_ov = b_r45_ov.summarizer_usage_snapshot()
+    assert snap45_ov["completed"] == 1 and snap45_ov["failed"] == 1 and snap45_ov["has_unknown_usage"] is True
+    assert _m43h.isfinite(snap45_ov["wall_ms"])

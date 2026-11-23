@@ -1060,6 +1060,37 @@ def test_m2_4_evaluate_fixed_budget_curve_immutable_and_validates():
             with pytest.raises(ValueError, match="same-seed UCB-E curve prefix"):
                 evaluate_fixed_budget_curve(_bs44, [4402], 0, lambda b, s, _d=_rs44: _d[b])
 
+    # S1-R45 M2 closure regressions:
+    #   a) Exact zero-spillover (`not can_saturate`) rejects unsaturated mod-4 impossible receipts even when
+    #      paid_tasks == N across N in (5003, 2^26+3, 2^53+3) while accepting saturated (0,0,0,0);
+    #   b) Universal post-init partial-arm bound rejects M=513, N=3, B=513, C=1026 with two 0.5 scores;
+    #   c) Joint multi-run prefix verification has no n_sr<=32 cliff (rejects 3-budget impossible core padded to 33 budgets)!
+    for _n45 in (5003, (1 << 26) + 3, (1 << 53) + 3):
+        _m45_n = _n45 - 1
+        with pytest.raises(ValueError, match="not jointly realizable"):
+            FixedBudgetResult(
+                "UCB-E", 0, 4 * _m45_n, _n45, _m45_n, 4, 4 * _m45_n, 4 * _m45_n,
+                (1 / _m45_n,) * 4, False, 0, 4503, _n45,
+            )
+    assert run_ucbe_fixed_budget(5003, 4, lambda req: {ij: 0 for ij in req}, (0, 1, 2, 3), 20008, b_cells=4, ucb_a=0, seed=4503).paid_cells == 20008
+    with pytest.raises(ValueError, match="not jointly realizable"):
+        FixedBudgetResult(
+            "UCB-E", 0, 1026, 3, 2, 513, 1026, 1026, (0.5, 0.5) + (0.0,) * 511, False, 0, 45, 3
+        )
+    _raw45 = {17: (0.5, 1.0, 0.5), 18: (2 / 3, 2 / 3, 0.5), 21: (2 / 3, 1 / 3, 2 / 3)}
+    _rs45 = {
+        c: FixedBudgetResult("UCB-E", sc.index(max(sc)), c, 9, c, 1, c, c, sc, False, 0, 4503, 57)
+        for c, sc in _raw45.items()
+    }
+    for _np45 in range(15, 45):
+        _kp45 = 9 + (_np45 - 15) // 2
+        _rs45[3 * _np45] = FixedBudgetResult(
+            "UCB-E", 0, 3 * _np45, _np45, 3 * _np45, 1, 3 * _np45, 3 * _np45,
+            (_kp45 / _np45,) * 3, False, 0, 4503, 57,
+        )
+    with pytest.raises(ValueError, match="same-seed UCB-E curve prefix"):
+        evaluate_fixed_budget_curve(list(_rs45), [4503], 0, lambda b, s: _rs45[b])
+
 
 def test_tie_broken_argmax_max_first_and_production_pulse_prefix_unbiasedness():
     # S1-R2 polish: [1.5e-12, 0.75e-12, 0.0] with ranks (2, 1, 0) must NOT pick candidate 2 (> eps below max!)
