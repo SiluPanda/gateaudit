@@ -1661,8 +1661,11 @@ def verify_fork_equivalence(
         type(ind_rnames) is not tuple
         or type(frk_rnames) is not tuple
         or len(ind_rnames) < 2
+        or len(frk_rnames) < 2
         or any(type(rn) is not str or not rn for rn in ind_rnames)
+        or any(type(rn) is not str or not rn for rn in frk_rnames)
         or len(set(ind_rnames)) != len(ind_rnames)
+        or len(set(frk_rnames)) != len(frk_rnames)
     ):
         raise ValueError("verify_fork_equivalence requires a committed roster of >= 2 distinct harnesses.")
     _sha256_pat = re.compile(r"\A[0-9a-f]{64}\Z")
@@ -2442,6 +2445,8 @@ def verify_fork_equivalence(
 
             # Require complete, valid 64-hex prompt & completion token digests AND reconcile
             # trajectory lengths against world step counts, terminal_reason, and physical LLM counters!
+            term_reason_valid_by_side: Dict[str, bool] = {"indep": False, "forked": False}
+            cevs_valid_by_side: Dict[str, bool] = {"indep": False, "forked": False}
             for side_lbl, tr_s in (("indep", ti), ("forked", tf)):
                 s_aout = getattr(tr_s, "assistant_outputs", _MISSING_HASH_ATTR)
                 s_act = getattr(tr_s, "actions", _MISSING_HASH_ATTR)
@@ -2506,6 +2511,7 @@ def verify_fork_equivalence(
                 cfg_h = roster_by_name[name]
                 s_th = getattr(tr_s, "terminal_prompt_token_hash", _MISSING_HASH_ATTR)
                 s_tr = getattr(tr_s, "terminal_reason", _MISSING_HASH_ATTR)
+                _inc_before_tr1 = len(inconclusive)
                 if type(s_tr) is str and s_tr == "agent_done":
                     if n_gen != n_act + 1:
                         inconclusive.append(
@@ -2634,6 +2640,7 @@ def verify_fork_equivalence(
                         )
                 else:
                     inconclusive.append(f"{name} ({side_lbl}): unexpected terminal_reason={_safe_val_repr(tr_s.terminal_reason)} for ok trace")
+                _tr1_ok = len(inconclusive) == _inc_before_tr1
 
                 s_pcnt = getattr(tr_s, "prompt_token_counts", _MISSING_HASH_ATTR)
                 s_pcnt_valid = (
@@ -2753,6 +2760,7 @@ def verify_fork_equivalence(
                     inconclusive.append(
                         f"{name} ({side_lbl}): assistant generations count {n_gen} exceeds committed roster max_steps={cfg_h.max_steps}"
                     )
+                _inc_before_tr2 = len(inconclusive)
                 if type(s_tr) is str and s_tr == "step_limit_reached" and n_act != cfg_h.max_steps:
                     inconclusive.append(
                         f"{name} ({side_lbl}): terminal_reason='step_limit_reached' requires actions==max_steps "
@@ -2768,6 +2776,7 @@ def verify_fork_equivalence(
                         f"{name} ({side_lbl}): terminal_reason={s_tr!r} cannot occur at "
                         f"actions={n_act} >= max_steps={cfg_h.max_steps} (step_limit_reached takes precedence)"
                     )
+                term_reason_valid_by_side[side_lbl] = _tr1_ok and (len(inconclusive) == _inc_before_tr2)
                 ev_t = getattr(tr_s.eval_result, "timing", None)
                 eval_timing_ok = (
                     type(ev_t) is WorldTimingBreakdown
@@ -2803,6 +2812,7 @@ def verify_fork_equivalence(
                         f"(llm={_safe_val_repr(tr_s.has_unknown_llm_usage)}, summarizer={_safe_val_repr(tr_s.has_unknown_summarizer_usage)})"
                     )
                 s_cevs = getattr(tr_s, "compaction_events", _MISSING_HASH_ATTR)
+                _inc_before_cevs = len(inconclusive)
                 if (
                     type(s_cevs) is not tuple
                     or any(type(ev) is not CompactionEvent or bool(_missing_dataclass_fields(ev)) for ev in s_cevs)
@@ -2926,6 +2936,7 @@ def verify_fork_equivalence(
                                 f"{name} ({side_lbl}): contradictory summarizer wall_ms billing "
                                 f"(summarizer_wall_ms={_safe_val_repr(tr_s.summarizer_wall_ms)} vs sum(compaction_events)={exp_sw_ms})"
                             )
+                cevs_valid_by_side[side_lbl] = len(inconclusive) == _inc_before_cevs
 
             if (
                 type(ti.max_generation_tokens) is int
@@ -2940,7 +2951,9 @@ def verify_fork_equivalence(
 
             _valid_ok_reasons = ("agent_done", "step_limit_reached", "context_overflow", "compaction_overflow")
             if (
-                type(ti.terminal_reason) is str
+                term_reason_valid_by_side["indep"]
+                and term_reason_valid_by_side["forked"]
+                and type(ti.terminal_reason) is str
                 and type(tf.terminal_reason) is str
                 and ti.terminal_reason in _valid_ok_reasons
                 and tf.terminal_reason in _valid_ok_reasons
@@ -3008,13 +3021,15 @@ def verify_fork_equivalence(
                 )
 
             ti_cevs_ok = (
-                type(ti_cevs) is tuple
+                cevs_valid_by_side["indep"]
+                and type(ti_cevs) is tuple
                 and all(_cev_sig_fields_valid(ev) for ev in ti_cevs)
                 and type(ti.summarizer_calls) is int
                 and len(ti_cevs) == ti.summarizer_calls
             )
             tf_cevs_ok = (
-                type(tf_cevs) is tuple
+                cevs_valid_by_side["forked"]
+                and type(tf_cevs) is tuple
                 and all(_cev_sig_fields_valid(ev) for ev in tf_cevs)
                 and type(tf.summarizer_calls) is int
                 and len(tf_cevs) == tf.summarizer_calls

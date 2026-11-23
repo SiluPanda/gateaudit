@@ -1802,7 +1802,7 @@ def test_s1_r9_roster_hash_step_status_replay_completion_tokens_and_late_branch_
             },
         )
         _rep42_ct = verify_fork_equivalence(ind32, _f42_huge_ct, expected_roster=ro_r32)
-        assert _rep42_ct.verdict == "mismatch" and not _rep42_ct.equivalent
+        assert _rep42_ct.verdict == "inconclusive" and _rep42_ct.mismatches == () and not _rep42_ct.equivalent
         #   b) Deleted or non-tuple top-level summary headers (`task_id`, `mode`, `roster_names`, `roster_sha256`)
         #      and huge-int `task_id` / `mode` MUST raise clean semantic ValueError (never AttributeError / TypeError / 4300-digit)!
         for _hdr42 in ("task_id", "mode", "roster_names", "roster_sha256"):
@@ -2123,3 +2123,37 @@ def test_s1_r9_roster_hash_step_status_replay_completion_tokens_and_late_branch_
             object.__setattr__(_trf53_0, "compaction_events", (_bad_cev53,))
             object.__setattr__(_trf53_0, "summarizer_calls", 1)
             assert verify_fork_equivalence(_i53_c, _f53_c, expected_roster=ro_2step38).verdict == "inconclusive"
+
+        # S1-R54 M5 closure regressions:
+        #   a) Fork-side malformed `roster_names` element with raising `__eq__` raises clean `ValueError`
+        #      (never escapes as arbitrary `RuntimeError` from tuple equality);
+        #   b) One-sided domain-invalid `CompactionEvent` values (`step_index=-13`, `compacted_turn_indices=(-1,)`,
+        #      `prompt_tokens=-13`, `completion_tokens=-13`) and one-sided impossible `terminal_reason` return
+        #      `verdict == "inconclusive"` with `mismatches == ()` (not behavioral `mismatch`)!
+        _f54_bad_rn = dataclasses.replace(frk38, roster_names=(_RaiseEq53(), *frk38.roster_names[1:]))
+        with pytest.raises(ValueError, match="committed roster"):
+            verify_fork_equivalence(ind38, _f54_bad_rn, expected_roster=ro_2step38)
+        for _cf54, _bv54 in (
+            ("step_index", -13),
+            ("compacted_turn_indices", (-1,)),
+            ("prompt_tokens", -13),
+            ("completion_tokens", -13),
+        ):
+            _bad_cev54 = dataclasses.replace(_dummy_cev53)
+            object.__setattr__(_bad_cev54, _cf54, _bv54)
+            _i54_c = _cp49f.deepcopy(ind38)
+            _f54_c = _cp49f.deepcopy(frk38)
+            _tri54_0 = _i54_c.traces[ro_2step38[0].name]
+            _trf54_0 = _f54_c.traces[ro_2step38[0].name]
+            object.__setattr__(_tri54_0, "compaction_events", (_dummy_cev53,))
+            object.__setattr__(_tri54_0, "summarizer_calls", 1)
+            object.__setattr__(_trf54_0, "compaction_events", (_bad_cev54,))
+            object.__setattr__(_trf54_0, "summarizer_calls", 1)
+            _rep54_c = verify_fork_equivalence(_i54_c, _f54_c, expected_roster=ro_2step38)
+            assert _rep54_c.verdict == "inconclusive" and _rep54_c.mismatches == ()
+        _f54_tr = dataclasses.replace(
+            frk38,
+            traces={**frk38.traces, ro_2step38[0].name: dataclasses.replace(frk38.traces[ro_2step38[0].name], terminal_reason="step_limit_reached")},
+        )
+        _rep54_tr = verify_fork_equivalence(ind38, _f54_tr, expected_roster=ro_2step38)
+        assert _rep54_tr.verdict == "inconclusive" and _rep54_tr.mismatches == ()

@@ -35,6 +35,7 @@ import decimal
 import functools
 import gc
 import hashlib
+import _io
 import io
 import itertools
 import json
@@ -118,7 +119,10 @@ def _dict_items_drifted(
     ignore_keys: frozenset[str] = frozenset(),
 ) -> bool:
     raw_it = dict.items(cur_dict) if type(cur_dict) is dict else cur_dict.items()
-    cur_items = [(k, v) for k, v in raw_it if k not in ignore_keys]
+    if ignore_keys:
+        cur_items = [(k, v) for k, v in raw_it if type(k) is not str or k not in ignore_keys]
+    else:
+        cur_items = list(raw_it)
     if len(cur_items) != len(baseline):
         return True
     return any(ck is not bk or cv is not bv for (ck, cv), (bk, bv) in zip(cur_items, baseline))
@@ -161,11 +165,18 @@ def _snapshot_monitored_modules_and_classes(
 
     def _record_fn(obj: Any) -> None:
         t_obj = type(obj)
-        if issubclass(t_obj, (staticmethod, classmethod)):
-            obj = obj.__func__
+        if issubclass(t_obj, staticmethod):
+            obj = staticmethod.__func__.__get__(obj)
+            t_obj = type(obj)
+        elif issubclass(t_obj, classmethod):
+            obj = classmethod.__func__.__get__(obj)
             t_obj = type(obj)
         elif issubclass(t_obj, property):
-            for sub in (obj.fget, obj.fset, obj.fdel):
+            for sub in (
+                property.fget.__get__(obj),
+                property.fset.__get__(obj),
+                property.fdel.__get__(obj),
+            ):
                 if type(sub) is types.FunctionType:
                     _record_fn(sub)
             return
@@ -682,52 +693,45 @@ def _deep_process_globals_digest(
     instance_dict_ids: Set[int] = set()
     lsw_cls = globals().get("LocalSQLiteWorld")
     all_module_dict_ids: Dict[int, str] = {}
+    all_sys_mod_ids: Set[int] = set()
     for _mn, _mv in list(sys.modules.items()):
-        if _module_has_safe_native_dict(_mv):
-            _mvd = types.ModuleType.__getattribute__(_mv, "__dict__")
-            if type(_mvd) is dict:
-                all_module_dict_ids[id(_mvd)] = _mn
+        if issubclass(type(_mv), types.ModuleType):
+            all_sys_mod_ids.add(id(_mv))
+            if _module_has_safe_native_dict(_mv):
+                _mvd = types.ModuleType.__getattribute__(_mv, "__dict__")
+                if type(_mvd) is dict:
+                    all_module_dict_ids[id(_mvd)] = _mn
     mnames = sorted(sys.modules.keys())
     nodes_visited = 0
     max_nodes = 1_000_000
-    def _push_instance_state(obj_in: Any, t_in: type, stack_in: List[Any]) -> None:
+    def _push_instance_state(obj_in: Any, t_in: type, stack_in: List[Any], *, skip_dict: bool = False) -> None:
         if type.__getattribute__(t_in, "__module__") != "builtins":
             stack_in.append(t_in)
         t_mro = type.__getattribute__(t_in, "__mro__")
-        obj_d: Any = None
-        for cls_d in t_mro:
-            d_desc = type.__getattribute__(cls_d, "__dict__").get("__dict__")
-            if type(d_desc) is types.GetSetDescriptorType:
+        if not skip_dict:
+            obj_d: Any = None
+            for cls_d in t_mro:
+                d_desc = type.__getattribute__(cls_d, "__dict__").get("__dict__")
+                if type(d_desc) is types.GetSetDescriptorType:
+                    try:
+                        obj_d = d_desc.__get__(obj_in, cls_d)
+                    except Exception:
+                        obj_d = None
+                    break
+            if obj_d is None and not any("__dict__" in type.__getattribute__(cls_d, "__dict__") for cls_d in t_mro):
                 try:
-                    obj_d = d_desc.__get__(obj_in, cls_d)
-                except Exception:
+                    obj_d = object.__getattribute__(obj_in, "__dict__")
+                except AttributeError:
                     obj_d = None
-                break
-        if obj_d is None and not any("__dict__" in type.__getattribute__(cls_d, "__dict__") for cls_d in t_mro):
-            try:
-                obj_d = object.__getattribute__(obj_in, "__dict__")
-            except AttributeError:
-                obj_d = None
-        if issubclass(type(obj_d), dict):
-            instance_dict_ids.add(id(obj_d))
-            stack_in.append(obj_d)
+            if issubclass(type(obj_d), dict):
+                instance_dict_ids.add(id(obj_d))
+                stack_in.append(obj_d)
         for cls_m in t_mro:
             cls_m_dict = type.__getattribute__(cls_m, "__dict__")
-            sl = cls_m_dict.get("__slots__")
-            if not sl:
-                continue
-            sl_names = (sl,) if type(sl) is str else sl
-            for raw_sname in sl_names:
-                if raw_sname in ("__dict__", "__weakref__"):
-                    continue
-                # Apply Python's private-attribute name mangling for double-underscore slots (e.g. `__value` -> `_Cls__value`)!
-                sname = raw_sname
-                if sname.startswith("__") and not sname.endswith("__"):
-                    cname = str(type.__getattribute__(cls_m, "__name__")).lstrip("_")
-                    if cname:
-                        sname = f"_{cname}{sname}"
-                slot_desc = cls_m_dict.get(sname)
+            for sname, slot_desc in cls_m_dict.items():
                 if type(slot_desc) is not types.MemberDescriptorType:
+                    continue
+                if type(sname) is not str or sname in ("__dict__", "__weakref__"):
                     continue
                 try:
                     sval = slot_desc.__get__(obj_in, cls_m)
@@ -761,14 +765,21 @@ def _deep_process_globals_digest(
         stack: List[Any] = [root_obj]
         while stack:
             obj = stack.pop()
-            if issubclass(type(obj), types.ModuleType) and obj is not mod:
+            if issubclass(type(obj), types.ModuleType) and obj is not mod and id(obj) in all_sys_mod_ids:
                 h.update(b"m")
-                _mod_nm_obj = (
-                    object.__getattribute__(obj, "__name__")
-                    if type(obj) is types.ModuleType
-                    else type(obj).__qualname__
-                )
-                h.update(str(_mod_nm_obj).encode("utf-8", "surrogatepass"))
+                if _module_has_safe_native_dict(obj):
+                    try:
+                        _mod_nm_obj = types.ModuleType.__getattribute__(obj, "__name__")
+                    except AttributeError:
+                        _mod_nm_obj = ""
+                    _mod_nm_str = (
+                        _mod_nm_obj
+                        if type(_mod_nm_obj) is str
+                        else type.__getattribute__(type(_mod_nm_obj), "__qualname__")
+                    )
+                else:
+                    _mod_nm_str = type.__getattribute__(type(obj), "__qualname__")
+                h.update(_mod_nm_str.encode("utf-8", "surrogatepass"))
                 continue
             oid = id(obj)
             if oid in ignore_obj_ids:
@@ -1087,13 +1098,18 @@ def _deep_process_globals_digest(
                     h.update(b"MS")
                     h.update(id(obj).to_bytes(8, "little", signed=False))
                     continue
-                if obj is not mod:
+                if obj is not mod and id(obj) in all_sys_mod_ids:
                     h.update(b"m")
                     try:
                         _m_nm = types.ModuleType.__getattribute__(obj, "__name__")
                     except AttributeError:
                         _m_nm = ""
-                    h.update(str(_m_nm).encode("utf-8", "surrogatepass"))
+                    _m_nm_s = (
+                        _m_nm
+                        if type(_m_nm) is str
+                        else type.__getattribute__(type(_m_nm), "__qualname__")
+                    )
+                    h.update(_m_nm_s.encode("utf-8", "surrogatepass"))
                     continue
                 md = types.ModuleType.__getattribute__(obj, "__dict__")
                 if type(md) is not dict:
@@ -1102,19 +1118,22 @@ def _deep_process_globals_digest(
                     h.update(b"MD")
                     h.update(id(md).to_bytes(8, "little", signed=False))
                     continue
+                if obj is not mod and t is not types.ModuleType:
+                    _push_instance_state(obj, t, stack, skip_dict=True)
                 for k, v in dict.items(md):
-                    if mname == "builtins" and k == "_":
-                        continue
-                    if mname == __name__ and k in ("_PROCESS_ACTIVE_WORLD", "_PROCESS_OUTSTANDING_CALLBACKS"):
-                        continue
-                    if mname == "threading" and k in ("_active", "_limbo", "_dangling"):
-                        continue
-                    if mname == "multiprocessing.process" and k == "_children":
-                        continue
-                    if mname == "multiprocessing.util" and k in ("_finalizer_registry", "_finalizer_counter"):
-                        continue
-                    if mname == "multiprocessing.queues" and k == "_sentinel":
-                        continue
+                    if obj is mod and type(k) is str:
+                        if mname == "builtins" and k == "_":
+                            continue
+                        if mname == __name__ and k in ("_PROCESS_ACTIVE_WORLD", "_PROCESS_OUTSTANDING_CALLBACKS"):
+                            continue
+                        if mname == "threading" and k in ("_active", "_limbo", "_dangling"):
+                            continue
+                        if mname == "multiprocessing.process" and k == "_children":
+                            continue
+                        if mname == "multiprocessing.util" and k in ("_finalizer_registry", "_finalizer_counter"):
+                            continue
+                        if mname == "multiprocessing.queues" and k == "_sentinel":
+                            continue
                     stack.append(v)
                     stack.append(k)
             elif issubclass(t, type):
@@ -1132,7 +1151,12 @@ def _deep_process_globals_digest(
                     type.__getattribute__(obj, "__qualname__"),
                     type.__getattribute__(obj, "__module__"),
                 ):
-                    eb_m = str(meta_s).encode("utf-8", "surrogatepass")
+                    _ms_str = (
+                        meta_s
+                        if type(meta_s) is str
+                        else type.__getattribute__(type(meta_s), "__qualname__")
+                    )
+                    eb_m = _ms_str.encode("utf-8", "surrogatepass")
                     h.update(b"M")
                     h.update(len(eb_m).to_bytes(4, "little"))
                     h.update(eb_m)
@@ -1143,7 +1167,7 @@ def _deep_process_globals_digest(
                 if tp_c:
                     stack.append(tp_c)
                 for k, v in type.__getattribute__(obj, "__dict__").items():
-                    if k in ("__weakref__", "__dict__", "_abc_impl"):
+                    if type(k) is str and k in ("__weakref__", "__dict__", "_abc_impl"):
                         continue
                     stack.append(v)
                     stack.append(k)
@@ -1227,7 +1251,12 @@ def _deep_process_globals_digest(
                     h.update(b"gd")
                     stack.append(g_dict)
                 for meta_s in (obj.__name__, obj.__qualname__, obj.__module__):
-                    eb_m = str(meta_s).encode("utf-8", "surrogatepass")
+                    _fms = (
+                        meta_s
+                        if type(meta_s) is str
+                        else type.__getattribute__(type(meta_s), "__qualname__")
+                    )
+                    eb_m = _fms.encode("utf-8", "surrogatepass")
                     h.update(b"M")
                     h.update(len(eb_m).to_bytes(4, "little"))
                     h.update(eb_m)
@@ -1244,12 +1273,15 @@ def _deep_process_globals_digest(
                 h.update(b"b")
                 stack.append(obj.__func__)
                 stack.append(obj.__self__)
-            elif t in (types.BuiltinMethodType, types.MethodWrapperType):
+            elif t is types.BuiltinMethodType or t is types.MethodWrapperType:
                 h.update(b"BM")
                 nm_bm = getattr(obj, "__name__", "")
-                h.update(str(nm_bm).encode("utf-8", "surrogatepass"))
+                _nm_bm_s = nm_bm if type(nm_bm) is str else type.__getattribute__(type(nm_bm), "__qualname__")
+                h.update(_nm_bm_s.encode("utf-8", "surrogatepass"))
                 slf_bm = getattr(obj, "__self__", None)
-                if slf_bm is not None and not issubclass(type(slf_bm), types.ModuleType):
+                if slf_bm is not None and (
+                    not issubclass(type(slf_bm), types.ModuleType) or id(slf_bm) not in all_sys_mod_ids
+                ):
                     stack.append(slf_bm)
             elif issubclass(t, _LRU_CACHE_WRAPPER_TYPE):
                 h.update(b"LRU")
@@ -1456,8 +1488,7 @@ def _deep_process_globals_digest(
                 _push_instance_state(obj, t, stack)
             elif (
                 type(t) is type
-                and hasattr(collections.abc, "Buffer")
-                and issubclass(t, collections.abc.Buffer)
+                and any("__buffer__" in type.__getattribute__(_bc, "__dict__") for _bc in type.__getattribute__(t, "__mro__"))
                 and (
                     type(getattr(t, "__buffer__", None)) is types.WrapperDescriptorType
                     or type.__getattribute__(t, "__module__") in ("mmap", "ctypes", "_ctypes", "builtins")
@@ -1527,14 +1558,25 @@ def _deep_process_globals_digest(
                         stack.append(_aref)
                 stack.append(obj.ag_code)
             elif (
-                (issubclass(t, collections.abc.Iterator) or t.__module__ == "itertools")
-                and not issubclass(t, io.IOBase)
+                not issubclass(t, _io._IOBase)
+                and (
+                    type.__getattribute__(t, "__module__") == "itertools"
+                    or (
+                        any("__next__" in type.__getattribute__(_bc, "__dict__") for _bc in type.__getattribute__(t, "__mro__"))
+                        and any("__iter__" in type.__getattribute__(_bc, "__dict__") for _bc in type.__getattribute__(t, "__mro__"))
+                    )
+                )
             ):
                 h.update(b"IT")
                 reduced_ok = False
-                c_reduce = getattr(t, "__reduce__", None)
-                if c_reduce is not object.__reduce__ and isinstance(c_reduce, types.MethodDescriptorType):
-                    is_itertools = t.__module__ == "itertools"
+                c_reduce = None
+                for _bc_r in type.__getattribute__(t, "__mro__"):
+                    _bc_d = type.__getattribute__(_bc_r, "__dict__")
+                    if "__reduce__" in _bc_d:
+                        c_reduce = _bc_d["__reduce__"]
+                        break
+                if c_reduce is not object.__reduce__ and type(c_reduce) is types.MethodDescriptorType:
+                    is_itertools = type.__getattribute__(t, "__module__") == "itertools"
                     _ign_it: Any = ("ignore", None, DeprecationWarning, None, 0)
                     _mod_g = globals()
                     _had_wreg = is_itertools and ("__warningregistry__" in _mod_g)
@@ -1580,7 +1622,7 @@ def _snapshot_stdio_and_sqlite_process_state() -> Tuple[Any, ...]:
     stdio_snap = tuple(
         (
             id(s),
-            type(s),
+            id(type(s)),
             getattr(s, "closed", None),
             getattr(s, "encoding", None),
             getattr(s, "errors", None),
@@ -1619,7 +1661,7 @@ def _snapshot_stdio_and_sqlite_process_state() -> Tuple[Any, ...]:
     for cv_var, cv_val in contextvars.copy_context().items():
         t_cv = type(cv_val)
         if t_cv is int or t_cv is float or t_cv is str or t_cv is bytes or t_cv is bool or t_cv is type(None):
-            cv_val_rep: Any = (t_cv, cv_val)
+            cv_val_rep: Any = (id(t_cv), cv_val)
         elif t_cv is decimal.Context:
             cv_val_rep = (
                 "decimal.Context",
@@ -1628,7 +1670,7 @@ def _snapshot_stdio_and_sqlite_process_state() -> Tuple[Any, ...]:
                 tuple(sorted((k.__name__, bool(v)) for k, v in cv_val.flags.items())),
             )
         else:
-            cv_val_rep = (type(cv_val), id(cv_val))
+            cv_val_rep = (id(t_cv), id(cv_val))
         cv_items.append((cv_var.name, id(cv_var), cv_val_rep))
     cv_items.sort(key=lambda x: (x[0], x[1]))
     mon_api_s = getattr(sys, "monitoring", None)
@@ -1962,8 +2004,10 @@ def _process_globals_drifted(
         return True
     if (
         tuple(sys.path) != path_bl
-        or tuple(sys.meta_path) != meta_path_bl
-        or tuple(sys.path_hooks) != path_hooks_bl
+        or len(sys.meta_path) != len(meta_path_bl)
+        or any(a is not b for a, b in zip(sys.meta_path, meta_path_bl))
+        or len(sys.path_hooks) != len(path_hooks_bl)
+        or any(a is not b for a, b in zip(sys.path_hooks, path_hooks_bl))
         or tuple(sys.argv) != argv_bl
         or tuple(sqlite3.converters.items()) != sql_conv_bl
         or tuple(sqlite3.adapters.items()) != sql_adap_bl
@@ -2026,7 +2070,8 @@ def _process_globals_drifted(
                 return True
             cur_kw = tuple(dict.items(raw_kw))
             if len(cur_kw) != len(orig_kwdefs) or any(
-                type(ck) is not type(bk) or ck != bk or type(cv) is not type(bv) or cv is not bv
+                (ck is not bk and (type(ck) is not str or type(bk) is not str or ck != bk))
+                or cv is not bv
                 for (ck, cv), (bk, bv) in zip(cur_kw, orig_kwdefs)
             ):
                 return True

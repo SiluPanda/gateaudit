@@ -1075,28 +1075,52 @@ class SealedCohortRecord:
                     f"Impossible SealedCohortRecord p1_lazy_row_w2_excess={self.p1_lazy_row_w2_excess!r} "
                     f"for final_action='lazy_row': must be strict int in [0, {max_w2_exc}]."
                 )
-            # Exact P1 lazy-row weight-2 excess geometry:
-            # - For ANY M >= 2, a rival achieving `w2_exc > 0` requires at least one weight-1 row
-            #   `n_zero(rv) = P_rv - n_plus(rv) <= 2*P_rv - N - h_min <= 2*K_max - N - h_min`, where
-            #   `h_min = 1` if every rival outranks `w_hat` (`h_p1_rivals == M - 1`), else `0`.
-            # - For M == 2, `n_minus = N - P`, `n_plus >= n_minus + h`, so `w2_exc > 0` is realizable
-            #   IFF `max(1, N - P + h) <= w2_exc <= P - 1` (e.g. N=6, P=3, h=0 forces n_zero=0 => w2_exc=0!).
-            h_min_lr = 1 if h_p1_rivals == self.n_candidates - 1 else 0
-            if self.p1_lazy_row_w2_excess > 0:
-                if 2 * self.p1_cpps_max_rival_pos_units - self.n_tasks - h_min_lr < 1:
+            # Exact O(1) IFF P1 lazy-row `(P_1, K_max, w2_excess)` geometry for ALL N >= 1, M >= 2:
+            # Let `r = M - 1` rivals (`h = h_p1_rivals` outranking `w_hat`) and `S` be the count of
+            # cheap-winner 1-rows (`W_1`). Every rival's positive support includes all `S` rows of `W_1`
+            # plus `b_rv = K_rv - S <= K_max - S` rows of `W_0`. Cheap dominance `a_rv + b_rv >= N - S + h_rv`
+            # with `a_rv <= S` forces `S >= S_lo = max(0, N - K_max + (1 if h > 0 else 0))`, while the union
+            # `P_1 - S <= r * (K_max - S)` forces `S <= S_hi = K_max if r == 1 else min(K_max, (r * K_max - P_1) // (r - 1))`.
+            # Moreover, every `design == 2` row lies in `W_1` (where every rival has `u_rv > 0`), so:
+            #   - `E == 0` with `K_max >= 2` is realizable IFF `P_1 == K_max`;
+            #   - `E >= 1` is realizable IFF either `S < K_max` (`S_lo <= S_lt`, `E <= S_lt`, and `E == K_max - 1 or E >= S_lo`
+            #     with `S_lt = min(S_hi, K_max - 1)`) or `S == K_max` (`S_hi == K_max`, `2 * K_max - N - h_min >= 1`,
+            #     and `E == K_max - 1 or E >= S_lo`).
+            r_rivals_lr = self.n_candidates - 1
+            p_lr = self.p1_wave1_positive_units
+            k_lr = self.p1_cpps_max_rival_pos_units
+            e_lr = self.p1_lazy_row_w2_excess
+            s_lo_lr = max(0, self.n_tasks - k_lr + (1 if h_p1_rivals > 0 else 0))
+            s_hi_lr = k_lr if r_rivals_lr == 1 else min(k_lr, (r_rivals_lr * k_lr - p_lr) // (r_rivals_lr - 1))
+            if s_lo_lr > s_hi_lr:
+                max_p1_allowed = min(self.n_tasks, r_rivals_lr * k_lr - (r_rivals_lr - 1) * s_lo_lr)
+                raise ValueError(
+                    f"Impossible SealedCohortRecord lazy_row support geometry "
+                    f"(N={self.n_tasks}, M={self.n_candidates}, h={h_p1_rivals}, P_1={p_lr}, K_max={k_lr}): "
+                    f"winner-1 rows S >= {s_lo_lr} are shared by all {r_rivals_lr} rivals, bounding union P_1 <= {max_p1_allowed}."
+                )
+            h_min_lr = 1 if h_p1_rivals == r_rivals_lr else 0
+            if e_lr == 0:
+                if k_lr >= 2 and p_lr != k_lr:
                     raise ValueError(
-                        f"Impossible SealedCohortRecord p1_lazy_row_w2_excess={self.p1_lazy_row_w2_excess} "
-                        f"for final_action='lazy_row' (N={self.n_tasks}, K_max={self.p1_cpps_max_rival_pos_units}, "
-                        f"h_min={h_min_lr}): no rival can have any u_rv==1 row, forcing p1_lazy_row_w2_excess=0."
+                        f"Impossible SealedCohortRecord p1_lazy_row_w2_excess=0 for final_action='lazy_row' "
+                        f"(N={self.n_tasks}, M={self.n_candidates}, P_1={p_lr}, K_max={k_lr}): "
+                        f"P_1 > K_max with K_max >= 2 forces a weight-1 row on a K_max rival and at least one weight-2 row (w2_excess >= 1)."
                     )
-                if self.n_candidates == 2:
-                    min_pos_exc_m2 = max(1, self.n_tasks - self.p1_wave1_positive_units + h_min_lr)
-                    if not (min_pos_exc_m2 <= self.p1_lazy_row_w2_excess <= self.p1_wave1_positive_units - 1):
-                        raise ValueError(
-                            f"Impossible SealedCohortRecord p1_lazy_row_w2_excess={self.p1_lazy_row_w2_excess} "
-                            f"for M=2 final_action='lazy_row' (N={self.n_tasks}, P={self.p1_wave1_positive_units}, "
-                            f"h={h_min_lr}): non-zero excess must lie in [{min_pos_exc_m2}, {self.p1_wave1_positive_units - 1}]."
-                        )
+            else:
+                s_lt_lr = min(s_hi_lr, k_lr - 1)
+                can_lt_lr = (s_lo_lr <= s_lt_lr) and (e_lr <= s_lt_lr) and (e_lr == k_lr - 1 or e_lr >= s_lo_lr)
+                can_eq_lr = (
+                    (s_hi_lr == k_lr)
+                    and (2 * k_lr - self.n_tasks - h_min_lr >= 1)
+                    and (e_lr == k_lr - 1 or e_lr >= s_lo_lr)
+                )
+                if not (can_lt_lr or can_eq_lr):
+                    raise ValueError(
+                        f"Impossible SealedCohortRecord p1_lazy_row_w2_excess={e_lr} "
+                        f"for final_action='lazy_row' (N={self.n_tasks}, M={self.n_candidates}, h={h_p1_rivals}, "
+                        f"P_1={p_lr}, K_max={k_lr}): no binary cheap matrix realizes (P_1, K_max, w2_excess)."
+                    )
             if self.early_certificate and self.winner != self.p1_cheap_winner:
                 # For M=2, eliminating w_hat deterministically makes the sole rival globally_determined=True
                 # (never early_certificate=True). For M>=3, a non-P1 singleton can survive with

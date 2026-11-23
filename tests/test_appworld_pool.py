@@ -2451,3 +2451,87 @@ def test_m3_3_m3_4_m3_7_parallel_isolation_timeout_error_accounting_and_transcri
         finally:
             _fn53.__kwdefaults__ = _orig_kw53
             _w53_obs.close()
+
+        # S1-R54 M3 closure regressions:
+        #   a) Detached nested `types.ModuleType` (not in `sys.modules`) held by a monitored module MUST be
+        #      traversed: mutating `m.nested.value` changes digest, downgrades to DB-only, and respawns the
+        #      worker in `IsolatedAppWorldPool` so the successor episode observes clean state (`tgc_pass == 1`);
+        #   b) Detached `ModuleType` subclass with metaclass `__qualname__` spy AND class with metaclass `__eq__`
+        #      spy trigger ZERO callbacks during `state_digest_with_kind()` and never mutate SQLite state!
+        _det_mod54 = _types50.ModuleType("gateaudit_r54_detached_holder")
+        _det_inner54 = _types50.ModuleType("gateaudit_r54_detached_inner")
+        _det_inner54.value = 0
+        _det_mod54.nested = _det_inner54
+        _sys45.modules[_det_mod54.__name__] = _det_mod54
+        _w54_det = LocalSQLiteWorld("dev_fam_000_1", "r54_det", pathlib.Path(_td48) / "fix54", pathlib.Path(_td48) / "wrk54")
+        try:
+            _d54_0, _k54_0 = _w54_det.state_digest_with_kind()
+            _det_inner54.value = 999
+            _d54_1, _k54_1 = _w54_det.state_digest_with_kind()
+            assert _k54_0 == LOCAL_STATE_DIGEST_VERSION and _k54_1 == LOCAL_DB_ONLY_DIGEST_VERSION and _d54_0 != _d54_1
+        finally:
+            _sys45.modules.pop(_det_mod54.__name__, None)
+            _w54_det.close()
+        _meta_hits54 = []
+        class _MetaSpy54(type):
+            def __getattribute__(cls, name):
+                if name == "__qualname__":
+                    _meta_hits54.append(("qualname", name))
+                return type.__getattribute__(cls, name)
+            def __eq__(cls, other):
+                _meta_hits54.append(("eq",))
+                return type.__eq__(cls, other)
+            __hash__ = type.__hash__
+        class _ModMeta54(_types50.ModuleType, metaclass=_MetaSpy54):
+            pass
+        class _ClsMeta54(metaclass=_MetaSpy54):
+            pass
+        _obs_mod54 = _types50.ModuleType("gateaudit_r54_meta_eq_probe")
+        _obs_mod54.nested_mod = _ModMeta54("r54_det_sub")
+        _obs_mod54.nested_cls = _ClsMeta54()
+        _sys45.modules[_obs_mod54.__name__] = _obs_mod54
+        _w54_obs = LocalSQLiteWorld("dev_fam_000_1", "r54_obs_meta", pathlib.Path(_td48) / "fix54", pathlib.Path(_td48) / "wrk54")
+        try:
+            _meta_hits54.clear()
+            _do54_1, _ko54_1 = _w54_obs.state_digest_with_kind()
+            _do54_2, _ko54_2 = _w54_obs.state_digest_with_kind()
+            assert _meta_hits54 == [] and _ko54_1 == _ko54_2 == LOCAL_STATE_DIGEST_VERSION and _do54_1 == _do54_2
+        finally:
+            _sys45.modules.pop(_obs_mod54.__name__, None)
+            _w54_obs.close()
+        _site54 = pathlib.Path(_td48) / "site54"
+        _site54.mkdir()
+        (_site54 / "r54_det_fix.py").write_text(
+            "import types\nnested = types.ModuleType('r54_det_child')\nnested.value = 0\n",
+            encoding="utf-8",
+        )
+        _prev_pp54 = _os47.environ.get("PYTHONPATH")
+        _sys45.path.insert(0, str(_site54))
+        _os47.environ["PYTHONPATH"] = str(_site54) + (":" + _prev_pp54 if _prev_pp54 else "")
+        try:
+            with IsolatedAppWorldPool(num_workers=1, backend="local_sqlite") as _p54:
+                _init54, _ = _p54.run_episodes_parallel([
+                    ("dev_fam_000_1", "r54_load", [
+                        "__import__('r54_det_fix'); api_set('status', 'done:' + TASK_ID)"
+                    ])
+                ])
+                _pid54_0 = _p54.worker_pids[0]
+                _mut54, _ = _p54.run_episodes_parallel([
+                    ("dev_fam_000_1", "r54_mut", [
+                        "m = api_set.__func__.__globals__['builtins'].__import__('r54_det_fix'); m.nested.value = 999"
+                    ])
+                ])
+                assert _mut54[0].digest_kind == LOCAL_DB_ONLY_DIGEST_VERSION
+                assert _p54.worker_pids[0] != _pid54_0
+                _aft54, _ = _p54.run_episodes_parallel([
+                    ("dev_fam_000_1", "r54_aft", [
+                        "m = api_set.__func__.__globals__['builtins'].__import__('r54_det_fix'); api_set('status', 'done:' + TASK_ID if m.nested.value == 0 else 'leaked')"
+                    ])
+                ])
+                assert _aft54[0].status == "ok" and _aft54[0].tgc_pass == 1
+        finally:
+            _sys45.path.remove(str(_site54))
+            if _prev_pp54 is None:
+                _os47.environ.pop("PYTHONPATH", None)
+            else:
+                _os47.environ["PYTHONPATH"] = _prev_pp54

@@ -1856,3 +1856,20 @@ def test_s1_r9_runner_entropy_protected_challenge_phase2_auth_hex_and_full_censu
             early_certificate=False, used_completion=False, globally_determined=False,
             determined_among_survivors=True, used_statistical_elimination=True,
         )
+
+    # S1-R54 M7 closure regressions: exact O(1) IFF multi-rival `lazy_row` `(P_1, K_max, w2_excess)`
+    # geometry rejects impossible union support claims `(6, 3, P=6, K=3, E=0)`, `(9, 4, P=9, K=5, E=0)`,
+    # `(57, 4, P=57, K=29, E=0)`, and `P_1 > K_max` with `E=0`!
+    for _n54, _m54, _k54 in ((6, 3, 3), (9, 4, 5), (57, 4, 29)):
+        _z54 = [[0] * _m54 for _ in range(_n54)]
+        _rec54_lr = run_sealed_cohort_policy(
+            f"dev_r54_lr_{_n54}x{_m54}", make_synthetic_appworld_split("dev")[:_n54], _m54, tuple(range(_m54)),
+            "A_same_oracle_deterministic", "fixed_lazy_row",
+            SimulatedServingBackend(_z54, _z54, cm),
+            harness_roster_sha256=ROSTER_SHA, audit_seed_provider=lambda _: 0,
+        )
+        assert _rec54_lr.p1_wave1_positive_units == _n54 and _rec54_lr.p1_cpps_max_rival_pos_units == _n54
+        with pytest.raises(ValueError, match="lazy_row"):
+            replace(_rec54_lr, p1_cpps_max_rival_pos_units=_k54)
+        with pytest.raises(ValueError, match="p1_lazy_row_w2_excess=0"):
+            replace(_rec54_lr, p1_cpps_max_rival_pos_units=_n54 - 1, p1_lazy_row_w2_excess=0)

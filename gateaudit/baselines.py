@@ -2437,39 +2437,46 @@ def _seed_task_occupancy_feasible(
     """
     _MAX_SEED_DRAWS = 250_000
     if paid_cells < M:
-        if M > _MAX_SEED_DRAWS:
-            return True
-        draws = _build_seed_draws_by_col(N, M, seed, (1,) * M)
         if method == "UCB-E" and scores_f is not None:
             forced_arms = [c for c in range(M) if scores_f[c] > 0.0]
             if len(forced_arms) > paid_cells:
                 return False
-            forced_tasks = {draws[c][0] for c in forced_arms}
-            rem_pick = paid_cells - len(forced_arms)
-            if rem_pick == 0:
-                return paid_tasks == len(forced_tasks)
-            unforced_vals = [draws[c][0] for c in range(M) if c not in forced_arms]
-            n_in = sum(1 for v in unforced_vals if v in forced_tasks)
-            fresh = [v for v in unforced_vals if v not in forced_tasks]
-            max_u = len(forced_tasks) + min(rem_pick, len(set(fresh)))
-            need_fresh = max(0, rem_pick - n_in)
-            min_new = 0
-            if need_fresh > 0:
-                freqs = sorted(collections.Counter(fresh).values(), reverse=True)
-                rem_k = need_fresh
-                for f_cnt in freqs:
-                    if rem_k <= 0:
-                        break
-                    rem_k -= f_cnt
-                    min_new += 1
-            return len(forced_tasks) + min_new <= paid_tasks <= max_u
+            if len(forced_arms) <= _MAX_SEED_DRAWS:
+                forced_tasks = {_LazyArmPool(N, seed, c).pop() for c in forced_arms}
+                rem_pick = paid_cells - len(forced_arms)
+                if rem_pick == 0:
+                    return paid_tasks == len(forced_tasks)
+                if paid_tasks < len(forced_tasks) or paid_tasks > min(N, len(forced_tasks) + rem_pick):
+                    return False
+                if M <= _MAX_SEED_DRAWS:
+                    forced_set = set(forced_arms)
+                    unforced_vals = [_LazyArmPool(N, seed, c).pop() for c in range(M) if c not in forced_set]
+                    n_in = sum(1 for v in unforced_vals if v in forced_tasks)
+                    fresh = [v for v in unforced_vals if v not in forced_tasks]
+                    max_u = len(forced_tasks) + min(rem_pick, len(set(fresh)))
+                    need_fresh = max(0, rem_pick - n_in)
+                    min_new = 0
+                    if need_fresh > 0:
+                        freqs = sorted(collections.Counter(fresh).values(), reverse=True)
+                        rem_k = need_fresh
+                        for f_cnt in freqs:
+                            if rem_k <= 0:
+                                break
+                            rem_k -= f_cnt
+                            min_new += 1
+                    return len(forced_tasks) + min_new <= paid_tasks <= max_u
+            return True
         if method in ("PULSE-ext", "Native PULSE") and scores_f is not None:
             eligible_arms = [c for c in range(M) if scores_f[c] in (0.0, 1.0)]
             if len(eligible_arms) < paid_cells:
                 return False
-            last_vals = [draws[c][0] for c in eligible_arms]
+            if len(eligible_arms) > _MAX_SEED_DRAWS:
+                return True
+            last_vals = [_LazyArmPool(N, seed, c).pop() for c in eligible_arms]
         else:
-            last_vals = [d[0] for d in draws]
+            if M > _MAX_SEED_DRAWS:
+                return True
+            last_vals = [_LazyArmPool(N, seed, c).pop() for c in range(M)]
         max_u = min(paid_cells, len(set(last_vals)))
         freqs = sorted(collections.Counter(last_vals).values(), reverse=True)
         rem_k = paid_cells
@@ -2538,6 +2545,49 @@ def _seed_task_occupancy_feasible(
                 if lb_arms[c] < ub_arm_global and (method != "UCB-E" or d_arms[c] == 1)
             }
             return paid_tasks in possible_1
+
+    # Universal O(sum(ub_c)) sound seed-collision envelope across ALL M, N, paid_cells, and methods
+    # (runs BEFORE M<=6 DFS and eliminates M>6 / paid_cells>256 / DFS-abort blind spots!):
+    # Every valid count vector satisfies `lb_arms[c] <= n_c <= ub_arms[c]`, where
+    # `ub_arms[c] = min(N, ub_arm_global, lb_arms[c] + extra)` (aligned to `d_arms[c]` for UCB-E).
+    ub_arms: List[int] = []
+    for c in range(M):
+        ub_c = min(N, ub_arm_global, lb_arms[c] + extra)
+        if method == "UCB-E" and d_arms[c] > 1:
+            ub_c = (ub_c // d_arms[c]) * d_arms[c]
+        if ub_c < lb_arms[c]:
+            return False
+        ub_arms.append(ub_c)
+    if sum(ub_arms) < paid_cells:
+        return False
+    total_ub = sum(ub_arms)
+    if total_ub <= _MAX_SEED_DRAWS:
+        draws_ub = _build_seed_draws_by_col(N, M, seed, ub_arms)
+        base_union_ub: Set[int] = set()
+        for c in range(M):
+            base_union_ub.update(draws_ub[c][: lb_arms[c]])
+        base_sz_ub = len(base_union_ub)
+        if paid_tasks < base_sz_ub or paid_tasks > min(N, base_sz_ub + extra):
+            return False
+        extra_freq: Dict[int, int] = {}
+        for c in range(M):
+            for tid in draws_ub[c][lb_arms[c] : ub_arms[c]]:
+                extra_freq[tid] = extra_freq.get(tid, 0) + 1
+        max_extra_collisions = 0
+        n_fresh_avail = 0
+        for tid, cnt in extra_freq.items():
+            if tid in base_union_ub:
+                max_extra_collisions += cnt
+            else:
+                n_fresh_avail += 1
+                if cnt > 1:
+                    max_extra_collisions += cnt - 1
+        if max_extra_collisions > extra:
+            max_extra_collisions = extra
+        min_tasks_env = base_sz_ub + (extra - max_extra_collisions)
+        max_tasks_env = min(N, base_sz_ub + min(extra, n_fresh_avail))
+        if not (min_tasks_env <= paid_tasks <= max_tasks_env):
+            return False
 
     # Exact joint `(wave_reachable_counts, seed_occupancy, score_constraints)` verification:
     # - For M == 2 (paid_cells <= 250_000, ANY N!): exact O(paid_cells) incremental counter sweep!
@@ -2637,7 +2687,8 @@ def _seed_task_occupancy_feasible(
         cur_counts = [0] * M
 
         def _dfs_occ(c_idx: int, rem_c: int, cur_mask: int) -> bool:
-            if cur_mask.bit_count() > paid_tasks:
+            cur_bits = cur_mask.bit_count()
+            if cur_bits > paid_tasks or cur_bits + rem_c < paid_tasks:
                 return False
             if c_idx == M - 1:
                 if rem_c < lb_arms[c_idx] or rem_c > ub_arm:
@@ -2906,6 +2957,71 @@ class FixedBudgetResult:
                     raise ValueError(
                         f"Contradictory PULSE-ext FixedBudgetResult: paid_tasks=1 forces beta=0 and scores in [0, 1], got {scores_f!r}."
                     )
+            if self.paid_cells > m_cur:
+                def _pulse_draw2_scores(n_val: int) -> Optional[frozenset[float]]:
+                    if n_val < 2:
+                        return None
+                    if n_val == 2:
+                        return frozenset({0.0, 0.5, 1.0})
+                    vals_d2: Set[float] = set()
+                    for y1_d in (0, 1):
+                        for y2_d in (0, 1):
+                            try:
+                                z1_d = (0 + n_val * float(y1_d)) / n_val
+                                z2_d = (y1_d + (n_val - 1) * float(y2_d)) / n_val
+                                mu_d = (z1_d + z2_d) / 2
+                                est_d = (0 + n_val * mu_d) / n_val
+                            except OverflowError:
+                                return None
+                            vals_d2.add(est_d)
+                    return frozenset(vals_d2)
+
+                k_extra_p = self.paid_cells - m_cur
+                n_bin_scores = sum(1 for s in scores_f if s in (0.0, 1.0))
+                n_nonbin_scores = m_cur - n_bin_scores
+                if k_extra_p < m_cur:
+                    min_single_arms = m_cur - k_extra_p
+                    if n_bin_scores < min_single_arms:
+                        raise ValueError(
+                            f"Contradictory PULSE-ext FixedBudgetResult: paid_cells={self.paid_cells} with M={m_cur} "
+                            f"leaves >= {min_single_arms} single-pull arm(s) (scores in {{0.0, 1.0}}), "
+                            f"got only {n_bin_scores} binary score(s) in {scores_f!r}."
+                        )
+                if eff_n_tasks == 2:
+                    if any(s not in (0.0, 0.5, 1.0) for s in scores_f):
+                        raise ValueError(
+                            f"Contradictory PULSE-ext FixedBudgetResult for N=2: every arm has n_c in {{1, 2}}, "
+                            f"forcing scores in {{0.0, 0.5, 1.0}}, got {scores_f!r}."
+                        )
+                    n_half_scores = sum(1 for s in scores_f if s == 0.5)
+                    if n_half_scores > k_extra_p:
+                        raise ValueError(
+                            f"Contradictory PULSE-ext FixedBudgetResult for N=2: at most {k_extra_p} arm(s) can have "
+                            f"2 pulls (score 0.5), got {n_half_scores} in {scores_f!r}."
+                        )
+                all_arms_le_2 = (
+                    k_extra_p == 1
+                    or self.paid_tasks <= 2
+                    or (self.paid_waves == 1 and self.paid_cells <= 2 * m_cur)
+                    or (n_nonbin_scores == k_extra_p)
+                )
+                if all_arms_le_2:
+                    if eff_n_tasks is not None:
+                        d2_allowed = _pulse_draw2_scores(eff_n_tasks)
+                        if d2_allowed is not None and any(s not in d2_allowed for s in scores_f):
+                            raise ValueError(
+                                f"Contradictory PULSE-ext FixedBudgetResult: every arm has n_c in {{1, 2}} (beta=0), "
+                                f"forcing scores in exact draw-2 set {sorted(d2_allowed)!r} for N={eff_n_tasks}, got {scores_f!r}."
+                            )
+                    else:
+                        if any(
+                            s not in (0.0, 1.0) and not ((1.0 / 3.0) - 1e-12 <= s <= (2.0 / 3.0) + 1e-12)
+                            for s in scores_f
+                        ):
+                            raise ValueError(
+                                f"Contradictory PULSE-ext FixedBudgetResult: every arm has n_c in {{1, 2}} (beta=0), "
+                                f"forcing non-binary scores into [1/3, 2/3], got {scores_f!r}."
+                            )
             exp_waves = (self.paid_cells + self.max_executed_batch - 1) // self.max_executed_batch
             if self.paid_waves != exp_waves:
                 raise ValueError(
