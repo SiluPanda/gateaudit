@@ -1721,12 +1721,19 @@ class HypothesisHResult:
             elif not _float_matches_exact(self.relative_regret_reduction, _rel_ex):
                 raise ValueError("Contradictory HypothesisHResult float vs exact relative_regret_reduction.")
             if n_f > 0.0:
-                # Reconcile down to ALL positive float64 values in exact Fraction arithmetic (zero float overflow!)
-                obs_rel = Fr(n_f - p_f) / Fr(n_f)
-                ulp_rel = (Fr(4) * (Fr(math.ulp(p_f)) + Fr(math.ulp(n_f)))) / Fr(n_f)
-                rel_bound = max(Fr(1, 1_000_000) * max(Fr(1), abs(_rel_ex)), ulp_rel)
-                if abs(obs_rel - _rel_ex) > rel_bound:
-                    raise ValueError("Contradictory HypothesisHResult regrets vs relative_regret_reduction_exact.")
+                # Exact binary64 pre-image reconciliation for `p / n = 1 - relative_regret_reduction`:
+                # exact across ALL normal and subnormal float64 scales (e.g. n_f = 5e-324, p_f = 1e-300)
+                # without false rejections from rounded subnormal denominators!
+                ratio_pn_ex = Fr(1) - _rel_ex
+                if p_f > 0.0:
+                    if not _positive_float_ratio_matches(p_f, n_f, ratio_pn_ex):
+                        raise ValueError("Contradictory HypothesisHResult regrets vs relative_regret_reduction_exact.")
+                else:
+                    n_lo, n_lo_cl, _, _ = _float_preimage_interval(n_f)
+                    max_underflow_p = Fr(math.nextafter(0.0, 1.0)) / 2
+                    max_ratio_pn = max_underflow_p / n_lo
+                    if ratio_pn_ex < 0 or (ratio_pn_ex > max_ratio_pn) or (ratio_pn_ex == max_ratio_pn and not n_lo_cl):
+                        raise ValueError("Contradictory HypothesisHResult regrets vs relative_regret_reduction_exact.")
 
         exact_reg_fields = (
             self.prospective_regret_exact,

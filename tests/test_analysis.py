@@ -1510,3 +1510,27 @@ def test_s1_r9_mixture_binding_cross_arm_intervention_pairing_and_sub_ulp_ni():
         {"a": Fr(1, 2), "b": Fr(1, 2)}, n_bootstrap=100,
     )
     assert _m40a.isfinite(_bf43_rat.point_ratio) and _bf43_rat.point_ratio_exact == Fr(10**600)
+
+    # 37. S1-R44 M8 closure regression: HypothesisHResult exact binary64 pre-image ratio reconciliation accepts
+    #     valid subnormal naive regret denominators (p=1e-300, n=1e-323 -> n_f=5e-324, o=5e-324) consistently with
+    #     10^300 rescaling while still rejecting genuinely contradictory float vs exact relative regret!
+    for _sc44 in (Fr(1), Fr(10**300)):
+        _hh44_sub = evaluate_hypothesis_H(
+            ("a", "b"),
+            {"a": Fr(1, 10**300) * _sc44, "b": Fr(1, 10**300) * _sc44},
+            {"a": Fr(1, 10**323) * _sc44, "b": Fr(1, 10**323) * _sc44},
+            {"a": Fr(5, 10**324) * _sc44, "b": Fr(5, 10**324) * _sc44},
+            {"a": Fr(1, 2), "b": Fr(1, 2)},
+            n_bootstrap=100,
+        )
+        assert _hh44_sub.holds is False and _hh44_sub.relative_regret_reduction_exact == Fr(-199999999999999999999998)
+    with pytest.raises(ValueError, match="relative_regret_reduction_exact"):
+        dataclasses.replace(
+            hh_ok,
+            prospective_regret_ms=1.0, naive_cell_only_regret_ms=2.0,
+            regret_diff_ms=-1.0, regret_diff_ci_low_ms=-1.0, regret_diff_ci_high_ms=-1.0,
+            prospective_regret_exact=None, naive_cell_only_regret_exact=None, regret_diff_exact=None,
+            regret_diff_ci_low_exact=Fr(-1), regret_diff_ci_high_exact=Fr(-1),
+            relative_regret_reduction=0.25, relative_regret_reduction_exact=Fr(1, 4),
+            holds=False,
+        )

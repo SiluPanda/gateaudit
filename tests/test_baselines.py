@@ -1031,6 +1031,35 @@ def test_m2_4_evaluate_fixed_budget_curve_immutable_and_validates():
     with pytest.raises(ValueError, match="same-seed UCB-E curve prefix"):
         evaluate_fixed_budget_curve([6, 8], [7], 0, lambda b, s: _r43_6 if b == 6 else _r43_8)
 
+    # S1-R44 M2 closure regressions: exact per-run bitset domain tightening + joint multi-run witness
+    # verification rejects infeasible discrete prefix curves across N in [6, 57, 2^53+1] and M in [3, 8]
+    # while accepting the feasible [6, 10] and [6, 14] sub-curves!
+    _s44_map = {6: (1.0, 0.0, 2 / 3), 10: (2 / 3, 0.0, 0.5), 14: (2 / 3, 0.5, 2 / 3)}
+    _r44_map = {
+        b: FixedBudgetResult("UCB-E", sc.index(max(sc)), b, 6, b, 1, b, b, sc, False, 0, 4402, 6)
+        for b, sc in _s44_map.items()
+    }
+    assert len(evaluate_fixed_budget_curve([6, 10], [4402], 0, lambda b, s: _r44_map[b])) == 2
+    assert len(evaluate_fixed_budget_curve([6, 14], [4402], 0, lambda b, s: _r44_map[b])) == 2
+    with pytest.raises(ValueError, match="same-seed UCB-E curve prefix"):
+        evaluate_fixed_budget_curve([10, 14], [4402], 0, lambda b, s: _r44_map[b])
+    with pytest.raises(ValueError, match="same-seed UCB-E curve prefix"):
+        evaluate_fixed_budget_curve([6, 10, 14], [4402], 0, lambda b, s: _r44_map[b])
+    for _n44 in (6, 57, (1 << 53) + 1):
+        for _m44 in (3, 8):
+            _off44 = 5 * (_m44 - 3)
+            _bs44 = [10 + _off44, 14 + _off44]
+            _scs44 = [
+                (2 / 3, 0.0, 0.5) + (1 / 5,) * (_m44 - 3),
+                (2 / 3, 0.5, 2 / 3) + (1 / 5,) * (_m44 - 3),
+            ]
+            _rs44 = {
+                b: FixedBudgetResult("UCB-E", 0, b, 6, b, 1, b, b, sc, False, 0, 4402, _n44)
+                for b, sc in zip(_bs44, _scs44)
+            }
+            with pytest.raises(ValueError, match="same-seed UCB-E curve prefix"):
+                evaluate_fixed_budget_curve(_bs44, [4402], 0, lambda b, s, _d=_rs44: _d[b])
+
 
 def test_tie_broken_argmax_max_first_and_production_pulse_prefix_unbiasedness():
     # S1-R2 polish: [1.5e-12, 0.75e-12, 0.0] with ranks (2, 1, 0) must NOT pick candidate 2 (> eps below max!)

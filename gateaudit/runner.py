@@ -1691,29 +1691,35 @@ class SealedCohortRecord:
                     f"(fw_cells={fw_c}, used_completion=True): requires paid_waves >= 2 and paid_cells >= {fw_c + 1}, "
                     f"got paid_waves={self.paid_waves}, paid_cells={self.paid_cells}."
                 )
-            # Inside `_chunked_survivor_completion`, each completion phase has at most 1 short wave (< b_cells);
-            # Phase-2 fallback (`used_stat_elim -> False`) can only happen for M >= 3, lazy_row/atomic_cell,
-            # and final `used_statistical_elimination=False`.
-            max_comp_short = (
-                1
-                if (
-                    self.n_candidates == 2
-                    or self.final_action in ("row_poll", "cell_poll")
-                    or self.used_statistical_elimination
+            # A completion wave inside `_chunked_survivor_completion` can only be short (< b_cells)
+            # when `len(missing) < b_cells`, which reveals ALL remaining cells for >= 2 survivors,
+            # forcing `paid_tasks == N` and `paid_cells >= 2 * N`. Thus if `paid_tasks < N` or
+            # `paid_cells < 2 * N`, ZERO completion waves can be short (`max_comp_short = 0`)!
+            if self.paid_tasks < self.n_tasks or self.paid_cells < 2 * self.n_tasks:
+                max_comp_short = 0
+            else:
+                max_comp_short = (
+                    1
+                    if (
+                        self.n_candidates == 2
+                        or self.final_action in ("row_poll", "cell_poll")
+                        or self.used_statistical_elimination
+                    )
+                    else 2
                 )
-                else 2
-            )
             rem_waves = self.paid_waves - 1
             if wave1_is_full:
                 # At most 1 short final main wave + `max_comp_short` short completion waves among `rem_waves`:
                 max_rem_short = 1 + max_comp_short
                 n_rem_full = max(0, rem_waves - max_rem_short)
                 min_comp_cells = fw_c + n_rem_full * full_wave_min + (rem_waves - n_rem_full)
-                if self.paid_cells < min_comp_cells:
+                if self.paid_cells < min_comp_cells or (max_comp_short == 0 and self.max_executed_batch != self.b_cells):
                     raise ValueError(
                         f"Impossible SealedCohortRecord completion wave capacity for final_action={self.final_action!r} "
                         f"(N={self.n_tasks}, M={self.n_candidates}, b_cells={self.b_cells}, used_completion=True): "
-                        f"paid_waves={self.paid_waves} requires paid_cells >= {min_comp_cells}, got paid_cells={self.paid_cells}."
+                        f"paid_waves={self.paid_waves} requires paid_cells >= {min_comp_cells}"
+                        f"{' and max_executed_batch == b_cells' if max_comp_short == 0 else ''}, "
+                        f"got paid_cells={self.paid_cells}, max_executed_batch={self.max_executed_batch}."
                     )
             else:
                 # Wave 1 already exhausted positive main-loop units (used the 1 allowed short main wave);
@@ -1813,6 +1819,13 @@ class SealedCohortRecord:
             if self.used_completion and fw_rows_full >= 1:
                 min_mid_cells = min((self.b_cells // s) * s for s in range(2, self.n_candidates + 1))
                 _validate_completion_wave_capacity(fw_cells, min_mid_cells, fw_rows == fw_rows_full)
+                if self.n_candidates == 2 and (self.used_statistical_elimination or not self.globally_determined):
+                    raise ValueError(
+                        f"Impossible SealedCohortRecord M=2 completion for final_action='row_poll': "
+                        f"with M=2, used_completion=True requires globally_determined=True and "
+                        f"used_statistical_elimination=False, got globally_determined={self.globally_determined}, "
+                        f"used_statistical_elimination={self.used_statistical_elimination}."
+                    )
             if not self.used_completion and self.paid_waves >= 2 and fw_rows_full >= 1:
                 min_mid_cells = min((self.b_cells // s) * s for s in range(2, self.n_candidates + 1))
                 min_w_cells = fw_rows_full * self.n_candidates + (self.paid_waves - 2) * min_mid_cells + 2
@@ -1896,6 +1909,23 @@ class SealedCohortRecord:
                         f"got paid_waves={self.paid_waves}, paid_cells={self.paid_cells}."
                     )
                 _validate_completion_wave_capacity(fw_cells, self.b_cells, fw_cells == self.b_cells)
+                if self.n_candidates == 2:
+                    exp_w_cp2 = (self.paid_cells + self.b_cells - 1) // self.b_cells
+                    if (
+                        self.used_statistical_elimination
+                        or not self.globally_determined
+                        or self.paid_waves != exp_w_cp2
+                        or self.max_executed_batch != self.b_cells
+                        or (self.paid_cells < 2 * self.n_tasks and self.paid_cells % self.b_cells != 0)
+                    ):
+                        raise ValueError(
+                            f"Impossible SealedCohortRecord M=2 completion for final_action='cell_poll' "
+                            f"(N={self.n_tasks}, b_cells={self.b_cells}): requires globally_determined=True, "
+                            f"used_statistical_elimination=False, paid_waves={exp_w_cp2}, max_executed_batch={self.b_cells}"
+                            f"{' and paid_cells % b_cells == 0' if self.paid_cells < 2 * self.n_tasks else ''}, "
+                            f"got paid_waves={self.paid_waves}, paid_cells={self.paid_cells}, "
+                            f"max_executed_batch={self.max_executed_batch}."
+                        )
             else:
                 exp_waves_nc = (self.paid_cells + self.b_cells - 1) // self.b_cells
                 if self.paid_waves != exp_waves_nc or (self.paid_waves >= 2 and self.max_executed_batch != self.b_cells):
@@ -1958,6 +1988,63 @@ class SealedCohortRecord:
                     f"(N={self.n_tasks}, M=2, p1_pos_rows={self.p1_wave1_positive_units} == N): "
                     f"with a single rival and full positive row support, used_completion=True is unreachable."
                 )
+            elif (
+                self.used_completion
+                and self.n_candidates == 2
+                and self.p1_wave1_positive_units < self.n_tasks
+                and fw_rows_full >= 1
+            ):
+                # Exact M=2 lazy_row completion theorem (certifier.py:410-468, 859-990):
+                # With a single rival, completion runs iff the sole rival never latches and the
+                # main loop exhausts all P_1 positive rows in W_main = ceil(P_1 / r_full) waves
+                # (2 * P_1 cells), then `_chunked_survivor_completion` reveals missing rows in
+                # chunks of b_cells (touching exact `(C_comp + 1) // 2` new rows).
+                w_main_lr = (self.p1_wave1_positive_units + fw_rows_full - 1) // fw_rows_full
+                c_main_lr = 2 * self.p1_wave1_positive_units
+                w_comp_lr = self.paid_waves - w_main_lr
+                c_comp_lr = self.paid_cells - c_main_lr
+                rem_missing_lr = 2 * (self.n_tasks - self.p1_wave1_positive_units)
+                exp_tasks_lr = self.p1_wave1_positive_units + (c_comp_lr + 1) // 2
+                if (
+                    self.used_statistical_elimination
+                    or not self.globally_determined
+                    or w_comp_lr < 1
+                    or c_comp_lr < 1
+                    or c_comp_lr > rem_missing_lr
+                    or self.paid_tasks != exp_tasks_lr
+                ):
+                    raise ValueError(
+                        f"Impossible SealedCohortRecord M=2 completion for final_action='lazy_row' "
+                        f"(N={self.n_tasks}, P_1={self.p1_wave1_positive_units}, b_cells={self.b_cells}): "
+                        f"requires globally_determined=True, used_statistical_elimination=False, "
+                        f"W_comp >= 1, 1 <= C_comp <= {rem_missing_lr}, paid_tasks={exp_tasks_lr}, "
+                        f"got paid_waves={self.paid_waves} (W_main={w_main_lr}), paid_cells={self.paid_cells} "
+                        f"(C_main={c_main_lr}), paid_tasks={self.paid_tasks}."
+                    )
+                if self.paid_cells < 2 * self.n_tasks:
+                    if c_comp_lr != w_comp_lr * self.b_cells or self.max_executed_batch != self.b_cells:
+                        raise ValueError(
+                            f"Impossible SealedCohortRecord M=2 non-exhausting completion wave size for "
+                            f"final_action='lazy_row' (N={self.n_tasks}, P_1={self.p1_wave1_positive_units}, "
+                            f"b_cells={self.b_cells}): every completion wave before full 2*N exhaustion MUST "
+                            f"buy exactly b_cells={self.b_cells} cells (requires C_comp={w_comp_lr * self.b_cells} "
+                            f"and max_executed_batch={self.b_cells}), got C_comp={c_comp_lr}, "
+                            f"max_executed_batch={self.max_executed_batch}."
+                        )
+                else:
+                    exp_w_comp_lr = (rem_missing_lr + self.b_cells - 1) // self.b_cells
+                    exp_mx_lr = max(
+                        min(fw_rows_full, self.p1_wave1_positive_units) * 2,
+                        min(self.b_cells, rem_missing_lr),
+                    )
+                    if w_comp_lr != exp_w_comp_lr or self.max_executed_batch != exp_mx_lr:
+                        raise ValueError(
+                            f"Impossible SealedCohortRecord M=2 full-exhaustion completion for "
+                            f"final_action='lazy_row' (N={self.n_tasks}, P_1={self.p1_wave1_positive_units}, "
+                            f"b_cells={self.b_cells}): requires paid_waves={w_main_lr + exp_w_comp_lr} and "
+                            f"max_executed_batch={exp_mx_lr}, got paid_waves={self.paid_waves}, "
+                            f"max_executed_batch={self.max_executed_batch}."
+                        )
             if not self.used_completion and (
                 self.paid_tasks > self.p1_wave1_positive_units
                 or self.paid_cells > self.p1_wave1_positive_units * self.n_candidates
@@ -2073,6 +2160,53 @@ class SealedCohortRecord:
                             f"full-support used_completion=True requires paid_waves >= {min_comp_waves_ac} and "
                             f"paid_cells >= {t_stat_ac_comp + 1}, got paid_waves={self.paid_waves}, paid_cells={self.paid_cells}."
                         )
+                elif self.n_candidates == 2:
+                    # Exact M=2 atomic_cell completion theorem (certifier.py:410-468, 1036-1152):
+                    # With a single rival and P_1 < 2*N, completion runs iff the sole rival never latches
+                    # and the main loop exhausts all P_1 positive cells in W_main = ceil(P_1 / b_cells)
+                    # waves, then `_chunked_survivor_completion` reveals missing cells in chunks of b_cells.
+                    w_main_ac = (self.p1_wave1_positive_units + self.b_cells - 1) // self.b_cells
+                    w_comp_ac = self.paid_waves - w_main_ac
+                    c_comp_ac = self.paid_cells - self.p1_wave1_positive_units
+                    rem_missing_ac = 2 * self.n_tasks - self.p1_wave1_positive_units
+                    if (
+                        self.used_statistical_elimination
+                        or not self.globally_determined
+                        or w_comp_ac < 1
+                        or c_comp_ac < 1
+                        or c_comp_ac > rem_missing_ac
+                    ):
+                        raise ValueError(
+                            f"Impossible SealedCohortRecord M=2 completion for final_action='atomic_cell' "
+                            f"(N={self.n_tasks}, P_1={self.p1_wave1_positive_units}, b_cells={self.b_cells}): "
+                            f"requires globally_determined=True, used_statistical_elimination=False, "
+                            f"W_comp >= 1, 1 <= C_comp <= {rem_missing_ac}, got paid_waves={self.paid_waves} "
+                            f"(W_main={w_main_ac}), paid_cells={self.paid_cells} (C_main={self.p1_wave1_positive_units})."
+                        )
+                    if self.paid_cells < 2 * self.n_tasks:
+                        if c_comp_ac != w_comp_ac * self.b_cells or self.max_executed_batch != self.b_cells:
+                            raise ValueError(
+                                f"Impossible SealedCohortRecord M=2 non-exhausting completion wave size for "
+                                f"final_action='atomic_cell' (N={self.n_tasks}, P_1={self.p1_wave1_positive_units}, "
+                                f"b_cells={self.b_cells}): every completion wave before full 2*N exhaustion MUST "
+                                f"buy exactly b_cells={self.b_cells} cells (requires C_comp={w_comp_ac * self.b_cells} "
+                                f"and max_executed_batch={self.b_cells}), got C_comp={c_comp_ac}, "
+                                f"max_executed_batch={self.max_executed_batch}."
+                            )
+                    else:
+                        exp_w_comp_ac = (rem_missing_ac + self.b_cells - 1) // self.b_cells
+                        exp_mx_ac = max(
+                            min(self.b_cells, self.p1_wave1_positive_units),
+                            min(self.b_cells, rem_missing_ac),
+                        )
+                        if w_comp_ac != exp_w_comp_ac or self.max_executed_batch != exp_mx_ac:
+                            raise ValueError(
+                                f"Impossible SealedCohortRecord M=2 full-exhaustion completion for "
+                                f"final_action='atomic_cell' (N={self.n_tasks}, P_1={self.p1_wave1_positive_units}, "
+                                f"b_cells={self.b_cells}): requires paid_waves={w_main_ac + exp_w_comp_ac} and "
+                                f"max_executed_batch={exp_mx_ac}, got paid_waves={self.paid_waves}, "
+                                f"max_executed_batch={self.max_executed_batch}."
+                            )
             else:
                 exp_waves_nc = (self.paid_cells + self.b_cells - 1) // self.b_cells
                 if self.paid_waves != exp_waves_nc or (self.paid_waves >= 2 and self.max_executed_batch != self.b_cells):

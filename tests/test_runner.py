@@ -1598,3 +1598,30 @@ def test_s1_r9_runner_entropy_protected_challenge_phase2_auth_hex_and_full_censu
     assert rec43_4.p1_wave1_positive_units == 12 and rec43_4.used_completion is False
     with pytest.raises(ValueError, match="completion"):
         replace(rec43_4, used_completion=True)
+
+    # S1-R44 M7 closure regressions: exact completion wave-size invariants for M=2 (`atomic_cell` and `lazy_row`)
+    # and universal `paid_tasks < N or paid_cells < 2*N => max_comp_short == 0` reject short non-exhausting
+    # completion waves from N=3 up to N=3*(2^53+1) while accepting genuine 2*N completions!
+    rec44_base = run_sealed_cohort_policy(
+        "dev_r44_ac2", dev_3, 2, [0, 1], "A_same_oracle_deterministic", "fixed_atomic_cell",
+        SimulatedServingBackend([[0, 0]] * 3, [[1, 1]] * 3, cm),
+        harness_roster_sha256=ROSTER_SHA, b_cells=6, audit_seed_provider=lambda _: 4407,
+    )
+    assert (rec44_base.paid_cells, rec44_base.paid_waves, rec44_base.max_executed_batch, rec44_base.used_completion) == (6, 2, 3, True)
+    for bad_c44 in (4, 5):
+        with pytest.raises(ValueError, match="completion"):
+            replace(rec44_base, paid_cells=bad_c44)
+    for n44 in (57, 3_000_003, 3 * ((1 << 53) + 1)):
+        for b44 in (2, 7, 2 * n44):
+            if b44 == 2 * n44:
+                c44, w44, mx44 = n44 + 1, 2, n44
+            else:
+                t44 = max(1, n44 // (2 * b44))
+                c44, w44, mx44 = n44 + t44 * b44 - 1, (n44 + b44 - 1) // b44 + t44, b44
+            if c44 < 2 * n44:
+                with pytest.raises(ValueError, match="completion"):
+                    replace(
+                        rec44_base, n_tasks=n44, n_families=n44 // 3, b_cells=b44,
+                        p1_wave1_positive_units=n44, paid_cells=c44, paid_tasks=n44,
+                        paid_waves=w44, max_executed_batch=mx44,
+                    )

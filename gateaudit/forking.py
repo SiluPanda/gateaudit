@@ -1601,11 +1601,21 @@ def verify_fork_equivalence(
             f"(expected 'recursive_tree_fork_sequential_replay')"
         )
 
+    def _safe_snapshot_traces_map(m: Any) -> Optional[Dict[Any, Any]]:
+        if not isinstance(m, Mapping):
+            return None
+        try:
+            return dict(m.items())
+        except Exception:
+            return None
+
     expected_names = set(indep.roster_names)
-    indep_traces = getattr(indep, "traces", _MISSING_TOP) if "traces" not in indep_missing_fields else _MISSING_TOP
-    forked_traces = getattr(forked, "traces", _MISSING_TOP) if "traces" not in forked_missing_fields else _MISSING_TOP
-    if not isinstance(indep_traces, Mapping) or not isinstance(forked_traces, Mapping):
-        inconclusive.append("Missing or non-mapping traces container.")
+    indep_traces_raw = getattr(indep, "traces", _MISSING_TOP) if "traces" not in indep_missing_fields else _MISSING_TOP
+    forked_traces_raw = getattr(forked, "traces", _MISSING_TOP) if "traces" not in forked_missing_fields else _MISSING_TOP
+    indep_traces = _safe_snapshot_traces_map(indep_traces_raw)
+    forked_traces = _safe_snapshot_traces_map(forked_traces_raw)
+    if indep_traces is None or forked_traces is None:
+        inconclusive.append("Missing, non-mapping, or unreadable traces container.")
     elif set(indep_traces.keys()) != expected_names or set(forked_traces.keys()) != expected_names:
         inconclusive.append("Missing or incomplete trace(s) relative to committed roster_names.")
     elif any(
@@ -1682,10 +1692,11 @@ def verify_fork_equivalence(
                 )
                 sum_ov = (
                     has_turns_to_compact
+                    and not has_terminal_comp_ev
                     and type(tso) is int
                     and tso > cfg_x.max_summarizer_input_tokens
                     and type(tc) is int
-                    and tc >= 1
+                    and tc > cfg_x.compaction_trigger_tokens
                 )
                 return main_ov or sum_ov
             return False
@@ -1846,7 +1857,7 @@ def verify_fork_equivalence(
                             f"({_safe_val_repr(ri)}, {_safe_val_repr(rc)}, {_safe_val_repr(rv)})"
                         )
                     root_name = indep.roster_names[0]
-                    root_tf = forked.traces[root_name]
+                    root_tf = forked_traces[root_name]
                     if name == root_name:
                         if tf.shared_worker_leader is not None:
                             if type(tf.shared_worker_leader) is str:
@@ -1904,7 +1915,7 @@ def verify_fork_equivalence(
                                     f"{name}: malformed non-str shared_worker_leader={_safe_val_repr(ldr_name)}"
                                 )
                             else:
-                                ldr = forked.traces.get(ldr_name)
+                                ldr = forked_traces.get(ldr_name)
                                 ldr_acts_f = getattr(ldr, "actions", _MISSING_EV) if ldr is not None else _MISSING_EV
                                 if ldr is not None and (type(ldr_acts_f) is not tuple or any(type(x) is not str for x in ldr_acts_f)):
                                     inconclusive.append(
@@ -2286,18 +2297,21 @@ def verify_fork_equivalence(
                     )
                     sum_input_overflow = (
                         has_turns_for_compact
+                        and not has_term_compact_ev
                         and type(tr_s.terminal_summarizer_overflow_input_tokens) is int
                         and tr_s.terminal_summarizer_overflow_input_tokens > cfg_h.max_summarizer_input_tokens
                         and type(tr_s.terminal_prompt_token_count) is int
-                        and tr_s.terminal_prompt_token_count >= 1
+                        and tr_s.terminal_prompt_token_count > cfg_h.compaction_trigger_tokens
                     )
                     if not (main_prompt_overflow or sum_input_overflow):
                         inconclusive.append(
                             f"{name} ({side_lbl}): terminal_reason='compaction_overflow' requires "
                             f"actions ({n_act}) > compaction_keep_recent ({cfg_h.compaction_keep_recent}) and either "
                             f"a terminal-step compaction event with terminal_prompt_token_count > admissible_prompt_tokens "
-                            f"({cfg_h.admissible_prompt_tokens}) or terminal_summarizer_overflow_input_tokens > "
-                            f"max_summarizer_input_tokens ({cfg_h.max_summarizer_input_tokens}), got "
+                            f"({cfg_h.admissible_prompt_tokens}) or (without terminal compaction) "
+                            f"terminal_prompt_token_count > compaction_trigger_tokens ({cfg_h.compaction_trigger_tokens}) "
+                            f"and terminal_summarizer_overflow_input_tokens > max_summarizer_input_tokens "
+                            f"({cfg_h.max_summarizer_input_tokens}), got "
                             f"(prompt={_safe_val_repr(tr_s.terminal_prompt_token_count)}, sum_in={_safe_val_repr(tr_s.terminal_summarizer_overflow_input_tokens)}, "
                             f"terminal_compaction_event={has_term_compact_ev})"
                         )
@@ -2803,7 +2817,8 @@ def verify_fork_equivalence(
         eq_scope = "unverified"
     else:
         verdict = "equivalent"
-        observed_kinds = {indep.traces[nm].eval_result.digest_kind for nm in indep.roster_names}
+        assert indep_traces is not None
+        observed_kinds = {indep_traces[nm].eval_result.digest_kind for nm in indep.roster_names}
         if observed_kinds == {LOCAL_STATE_DIGEST_VERSION}:
             eq_scope = "canonical_python_db_state"
         elif APPWORLD_TRANSCRIPT_DIGEST_VERSION in observed_kinds:

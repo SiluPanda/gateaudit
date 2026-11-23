@@ -14,7 +14,7 @@ Four explicitly distinct harnesses sharing identical protected system/task promp
 """
 from __future__ import annotations
 
-from dataclasses import asdict, dataclass, replace
+from dataclasses import asdict, dataclass, fields, replace
 import functools
 import hashlib
 import itertools
@@ -860,7 +860,7 @@ class HarnessContextBuilder:
                         raise
 
                 elapsed_sum_ms = (time.perf_counter() - t_sum0) * 1000.0
-                if not isinstance(s_out, SummarizerOutput):
+                if type(s_out) is not SummarizerOutput:
                     with self._summ_lock:
                         self.total_summarizer_calls_failed += 1
                         self.total_summarizer_wall_ms += elapsed_sum_ms
@@ -869,12 +869,17 @@ class HarnessContextBuilder:
                         self.has_unknown_summarizer_usage = True
                         self.total_summarizer_prompt_tokens = None
                         self.total_summarizer_completion_tokens = None
-                    raise ValueError(f"Summarizer must return SummarizerOutput, got {type(s_out).__name__}.")
+                    raise ValueError(f"Summarizer must return exact SummarizerOutput, got {type(s_out).__name__}.")
                 try:
-                    # Re-validate at consumer boundary so post-init damaged receipts (e.g. wall_ms=NaN,
-                    # mutated token counts, or corrupted completion_token_ids) are rejected with finite
-                    # observed elapsed latency billed!
-                    s_out.__post_init__()
+                    # Re-validate exact dataclass fields directly in __dict__ (catching deleted defaulted
+                    # fields like `is_mock`!) and call SummarizerOutput.__post_init__ explicitly so post-init
+                    # damaged receipts (e.g. wall_ms=NaN) are rejected with finite observed elapsed latency billed!
+                    missing_so = [
+                        f.name for f in fields(SummarizerOutput) if f.name not in s_out.__dict__
+                    ]
+                    if missing_so:
+                        raise ValueError(f"SummarizerOutput missing required field(s): {missing_so}")
+                    SummarizerOutput.__post_init__(s_out)
                 except BaseException as exc:
                     with self._summ_lock:
                         self.total_summarizer_calls_failed += 1

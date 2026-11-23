@@ -407,3 +407,33 @@ def test_m4_7_divergence_step_alignment_and_censoring_distinction():
     snap43 = b_r43.summarizer_usage_snapshot()
     assert snap43["completed"] == 0 and snap43["failed"] == 1
     assert _m43h.isfinite(snap43["wall_ms"]) and _m43h.isfinite(snap43["observed_wall_ms"])
+
+    # S1-R44 M4 regressions: deleted defaulted `is_mock` on exact-class SummarizerOutput AND subclass
+    # overriding `__post_init__` to pass `wall_ms=NaN` MUST BOTH be rejected cleanly with finite billing!
+    def _del_mock_sum44(sys_p, inst, turns):
+        _, rids = tok_r30.render_and_tokenize(format_summarizer_messages(sys_p, inst, turns), False)
+        cids = tok_r30.encode_text("ok sum")
+        so = SummarizerOutput("ok sum", len(rids), len(cids), 0.1, True, tuple(cids))
+        object.__delattr__(so, "is_mock")
+        return so
+    b_r44_del = HarnessContextBuilder(cfg_r30, "dev_fam_000_1", "inst", tok_r30, summarizer=_del_mock_sum44)
+    b_r44_del.record_turn(1, "a1", "o1 " * 20)
+    b_r44_del.record_turn(2, "a2", "o2 " * 20)
+    with pytest.raises(ValueError, match="missing required field"):
+        b_r44_del.build_next_prompt()
+    assert b_r44_del.summarizer_usage_snapshot()["failed"] == 1
+
+    class _SubSumOut44(SummarizerOutput):
+        def __post_init__(self):
+            pass
+    def _sub_nan_sum44(sys_p, inst, turns):
+        _, rids = tok_r30.render_and_tokenize(format_summarizer_messages(sys_p, inst, turns), False)
+        cids = tok_r30.encode_text("ok sum")
+        return _SubSumOut44("ok sum", len(rids), len(cids), float("nan"), True, tuple(cids))
+    b_r44_sub = HarnessContextBuilder(cfg_r30, "dev_fam_000_1", "inst", tok_r30, summarizer=_sub_nan_sum44)
+    b_r44_sub.record_turn(1, "a1", "o1 " * 20)
+    b_r44_sub.record_turn(2, "a2", "o2 " * 20)
+    with pytest.raises(ValueError, match="exact SummarizerOutput"):
+        b_r44_sub.build_next_prompt()
+    snap44_sub = b_r44_sub.summarizer_usage_snapshot()
+    assert snap44_sub["completed"] == 0 and snap44_sub["failed"] == 1 and _m43h.isfinite(snap44_sub["wall_ms"])

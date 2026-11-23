@@ -3757,6 +3757,45 @@ def evaluate_fixed_budget_curve(
                         break
                 return los, his
 
+            def _exact_score_modulus(sc_v: float, hi_bound: int) -> int:
+                if sc_v <= 0.0 or sc_v >= 1.0 or hi_bound < 1:
+                    return 1
+                if hi_bound <= 67_108_864:
+                    return Fr(sc_v).limit_denominator(hi_bound).denominator
+                lo_s = (Fr(math.nextafter(sc_v, 0.0)) + Fr(sc_v)) / 2
+                hi_s = (Fr(sc_v) + Fr(math.nextafter(sc_v, 1.0))) / 2
+                simp = _min_denom_fraction_in_interval(
+                    lo_s, float(lo_s) == sc_v, hi_s, float(hi_s) == sc_v
+                )
+                if simp is not None and Fr(1, hi_bound * simp[1]) > (hi_s - lo_s):
+                    return simp[1]
+                return 1
+
+            def _snap_interval_by_score(sc_v: float, lo_v: int, hi_v: int) -> Optional[Tuple[int, int]]:
+                if lo_v > hi_v:
+                    return None
+                if 0.0 < sc_v < 1.0:
+                    d_s = _exact_score_modulus(sc_v, hi_v)
+                    if d_s > 1:
+                        lo_v = max(d_s, ((lo_v + d_s - 1) // d_s) * d_s)
+                        hi_v = (hi_v // d_s) * d_s
+                        if lo_v > hi_v:
+                            return None
+                if lo_v == hi_v and lo_v >= 1 and not _is_exact_binary_mean(sc_v, lo_v):
+                    return None
+                return lo_v, hi_v
+
+            def _ucbe_pair_pulls_compatible(
+                sc_a: float, n_a: int, sc_b: float, n_b: int
+            ) -> bool:
+                if n_a == 0 or n_b == 0:
+                    return True
+                ka1, ka2 = _ucbe_k_bounds_at_n(sc_a, n_a)
+                kb1, kb2 = _ucbe_k_bounds_at_n(sc_b, n_b)
+                if n_a <= n_b:
+                    return ka1 <= kb2 and kb1 <= ka2 + (n_b - n_a)
+                return kb1 <= ka2 and ka1 <= kb2 + (n_a - n_b)
+
             def _tighten_ucbe_arm_against_peer(
                 sc_a: float, lo_a: int, hi_a: int, sc_b: float, lo_b: int, hi_b: int
             ) -> Optional[Tuple[int, int]]:
@@ -3816,14 +3855,94 @@ def evaluate_fixed_budget_curve(
                     return None
                 new_lo = lo_a if has_le else best_lo_ge
                 new_hi = hi_a if has_ge else best_hi_le
-                if 0.0 < sc_a < 1.0 and new_hi <= 67_108_864:
-                    d_snap = Fr(sc_a).limit_denominator(new_hi).denominator
-                    if d_snap >= 1:
-                        new_lo = ((new_lo + d_snap - 1) // d_snap) * d_snap
-                        new_hi = (new_hi // d_snap) * d_snap
-                if new_lo > new_hi:
-                    return None
-                return new_lo, new_hi
+                return _snap_interval_by_score(sc_a, new_lo, new_hi)
+
+            def _tighten_run_domains_bitset(
+                r_r: FixedBudgetResult,
+                los_r: List[int],
+                his_r: List[int],
+                doms_r: List[Optional[Tuple[int, ...]]],
+            ) -> Tuple[bool, bool]:
+                s_lo = sum(los_r)
+                s_hi = sum(his_r)
+                if s_lo > r_r.paid_cells or s_hi < r_r.paid_cells:
+                    return False, False
+                target = r_r.paid_cells - s_lo
+                if target > 4096 or any(his_r[c] - los_r[c] > 4096 for c in range(expected_M)):
+                    return True, False
+
+                shifts_per_arm: List[List[int]] = []
+                cand_doms: List[List[int]] = []
+                for c_idx in range(expected_M):
+                    lo_c, hi_c = los_r[c_idx], his_r[c_idx]
+                    sc_c = r_r.estimated_scores[c_idx]
+                    prev_dom = doms_r[c_idx]
+                    if prev_dom is not None:
+                        vals_c = [v for v in prev_dom if lo_c <= v <= hi_c]
+                    else:
+                        vals_c = []
+                        if lo_c == 0 and r_r.paid_cells < expected_M and sc_c == 0.0:
+                            vals_c.append(0)
+                        start_v = max(1, lo_c)
+                        if start_v <= hi_c:
+                            d_c = _exact_score_modulus(sc_c, hi_c)
+                            if d_c > 1:
+                                first_v = ((start_v + d_c - 1) // d_c) * d_c
+                                for v in range(first_v, hi_c + 1, d_c):
+                                    if _is_exact_binary_mean(sc_c, v):
+                                        vals_c.append(v)
+                            else:
+                                for v in range(start_v, hi_c + 1):
+                                    if sc_c in (0.0, 1.0) or _is_exact_binary_mean(sc_c, v):
+                                        vals_c.append(v)
+                    if not vals_c:
+                        return False, False
+                    cand_doms.append(vals_c)
+                    shifts_per_arm.append([v - lo_c for v in vals_c])
+
+                full_mask = (1 << (target + 1)) - 1
+                pref = [0] * (expected_M + 1)
+                pref[0] = 1
+                for c_idx in range(expected_M):
+                    pc = pref[c_idx]
+                    nxt = 0
+                    for sh in shifts_per_arm[c_idx]:
+                        if sh <= target:
+                            nxt |= pc << sh
+                    pref[c_idx + 1] = nxt & full_mask
+                if not ((pref[expected_M] >> target) & 1):
+                    return False, False
+
+                suff = [0] * (expected_M + 1)
+                suff[expected_M] = 1
+                for c_idx in range(expected_M - 1, -1, -1):
+                    sc_mask = suff[c_idx + 1]
+                    nxt = 0
+                    for sh in shifts_per_arm[c_idx]:
+                        if sh <= target:
+                            nxt |= sc_mask << sh
+                    suff[c_idx] = nxt & full_mask
+
+                changed_any = False
+                bit_w = target + 1
+                for c_idx in range(expected_M):
+                    pc = pref[c_idx]
+                    rev_s = int(f"{suff[c_idx + 1]:0{bit_w}b}"[::-1], 2)
+                    lo_c = los_r[c_idx]
+                    kept_vs = tuple(
+                        v for v, sh in zip(cand_doms[c_idx], shifts_per_arm[c_idx])
+                        if sh <= target and ((pc << sh) & rev_s) != 0
+                    )
+                    if not kept_vs:
+                        return False, False
+                    if doms_r[c_idx] != kept_vs:
+                        doms_r[c_idx] = kept_vs
+                        changed_any = True
+                    if kept_vs[0] != los_r[c_idx] or kept_vs[-1] != his_r[c_idx]:
+                        los_r[c_idx] = kept_vs[0]
+                        his_r[c_idx] = kept_vs[-1]
+                        changed_any = True
+                return True, changed_any
 
             by_seed_runs: Dict[int, List[Tuple[int, FixedBudgetResult]]] = {}
             for req_b_i, _, grp_results in all_curve_points:
@@ -3837,10 +3956,12 @@ def evaluate_fixed_budget_curve(
                 n_sr = len(s_runs)
                 run_los: List[List[int]] = []
                 run_his: List[List[int]] = []
+                run_doms: List[List[Optional[Tuple[int, ...]]]] = []
                 for _, r_i in s_runs:
                     los_i, his_i = _ucbe_run_arm_bounds(r_i)
                     run_los.append(los_i)
                     run_his.append(his_i)
+                    run_doms.append([None] * expected_M)
 
                 if n_sr <= 64:
                     pair_indices = [(i_p, j_p) for i_p in range(n_sr) for j_p in range(i_p + 1, n_sr)]
@@ -3852,52 +3973,119 @@ def evaluate_fixed_budget_curve(
                         pair_set.add((i_p, n_sr - 1))
                     pair_indices = sorted(pair_set)
 
-                for _iter_fp in range(8):
+                for _iter_fp in range(16):
                     any_tightened = False
+                    # 1. Exact per-run prefix/suffix bitset domain tightening when slack is bounded:
+                    for idx_r, (req_r, r_r) in enumerate(s_runs):
+                        ok_bs, ch_bs = _tighten_run_domains_bitset(
+                            r_r, run_los[idx_r], run_his[idx_r], run_doms[idx_r]
+                        )
+                        if not ok_bs:
+                            raise ValueError(
+                                f"Inconsistent same-seed UCB-E curve prefix on seed={seed_val} at budget={req_r}: "
+                                f"no discrete arm pull allocation within prefix-constrained domains "
+                                f"(lo={run_los[idx_r]}, hi={run_his[idx_r]}) sums to paid_cells={r_r.paid_cells}."
+                            )
+                        if ch_bs:
+                            any_tightened = True
+
+                    # 2. Pairwise prefix-compatibility tightening (exact discrete domains when available):
                     for i_p, j_p in pair_indices:
                         req_a, r_a = s_runs[i_p]
                         req_b, r_b = s_runs[j_p]
                         for c_idx in range(expected_M):
+                            sc_a = r_a.estimated_scores[c_idx]
+                            sc_b = r_b.estimated_scores[c_idx]
+                            dom_a = run_doms[i_p][c_idx]
+                            dom_b = run_doms[j_p][c_idx]
+                            if dom_a is not None and dom_b is not None:
+                                new_dom_a = tuple(
+                                    va for va in dom_a
+                                    if any(_ucbe_pair_pulls_compatible(sc_a, va, sc_b, vb) for vb in dom_b)
+                                )
+                                if not new_dom_a:
+                                    raise ValueError(
+                                        f"Inconsistent same-seed UCB-E curve prefix on seed={seed_val}, arm={c_idx}: "
+                                        f"budget={req_a} (paid_cells={r_a.paid_cells}, score={sc_a!r}, "
+                                        f"domain={dom_a}) contradicts budget={req_b} "
+                                        f"(paid_cells={r_b.paid_cells}, score={sc_b!r}, domain={dom_b})."
+                                    )
+                                if new_dom_a != dom_a:
+                                    run_doms[i_p][c_idx] = new_dom_a
+                                    run_los[i_p][c_idx] = new_dom_a[0]
+                                    run_his[i_p][c_idx] = new_dom_a[-1]
+                                    dom_a = new_dom_a
+                                    any_tightened = True
+                                new_dom_b = tuple(
+                                    vb for vb in dom_b
+                                    if any(_ucbe_pair_pulls_compatible(sc_b, vb, sc_a, va) for va in dom_a)
+                                )
+                                if not new_dom_b:
+                                    raise ValueError(
+                                        f"Inconsistent same-seed UCB-E curve prefix on seed={seed_val}, arm={c_idx}: "
+                                        f"budget={req_b} (paid_cells={r_b.paid_cells}, score={sc_b!r}, "
+                                        f"domain={dom_b}) contradicts budget={req_a} "
+                                        f"(paid_cells={r_a.paid_cells}, score={sc_a!r}, domain={dom_a})."
+                                    )
+                                if new_dom_b != dom_b:
+                                    run_doms[j_p][c_idx] = new_dom_b
+                                    run_los[j_p][c_idx] = new_dom_b[0]
+                                    run_his[j_p][c_idx] = new_dom_b[-1]
+                                    any_tightened = True
+                                continue
+
                             lo_a, hi_a = run_los[i_p][c_idx], run_his[i_p][c_idx]
                             lo_b, hi_b = run_los[j_p][c_idx], run_his[j_p][c_idx]
                             if lo_a < 1 or lo_b < 1:
                                 continue
-                            res_a = _tighten_ucbe_arm_against_peer(
-                                r_a.estimated_scores[c_idx], lo_a, hi_a,
-                                r_b.estimated_scores[c_idx], lo_b, hi_b,
-                            )
+                            res_a = _tighten_ucbe_arm_against_peer(sc_a, lo_a, hi_a, sc_b, lo_b, hi_b)
                             if res_a is None:
                                 raise ValueError(
                                     f"Inconsistent same-seed UCB-E curve prefix on seed={seed_val}, arm={c_idx}: "
-                                    f"budget={req_a} (paid_cells={r_a.paid_cells}, score={r_a.estimated_scores[c_idx]!r}, "
+                                    f"budget={req_a} (paid_cells={r_a.paid_cells}, score={sc_a!r}, "
                                     f"pulls in [{lo_a}, {hi_a}]) contradicts budget={req_b} "
-                                    f"(paid_cells={r_b.paid_cells}, score={r_b.estimated_scores[c_idx]!r}, "
-                                    f"pulls in [{lo_b}, {hi_b}])."
+                                    f"(paid_cells={r_b.paid_cells}, score={sc_b!r}, pulls in [{lo_b}, {hi_b}])."
                                 )
                             if res_a != (lo_a, hi_a):
                                 run_los[i_p][c_idx], run_his[i_p][c_idx] = res_a
                                 lo_a, hi_a = res_a
+                                if dom_a is not None:
+                                    clipped_a = tuple(v for v in dom_a if lo_a <= v <= hi_a)
+                                    if not clipped_a:
+                                        raise ValueError(
+                                            f"Inconsistent same-seed UCB-E curve prefix on seed={seed_val}, arm={c_idx}: "
+                                            f"budget={req_a} discrete pull domain emptied against budget={req_b}."
+                                        )
+                                    run_doms[i_p][c_idx] = clipped_a
+                                    run_los[i_p][c_idx], run_his[i_p][c_idx] = clipped_a[0], clipped_a[-1]
+                                    lo_a, hi_a = clipped_a[0], clipped_a[-1]
                                 any_tightened = True
-                            res_b = _tighten_ucbe_arm_against_peer(
-                                r_b.estimated_scores[c_idx], lo_b, hi_b,
-                                r_a.estimated_scores[c_idx], lo_a, hi_a,
-                            )
+                            res_b = _tighten_ucbe_arm_against_peer(sc_b, lo_b, hi_b, sc_a, lo_a, hi_a)
                             if res_b is None:
                                 raise ValueError(
                                     f"Inconsistent same-seed UCB-E curve prefix on seed={seed_val}, arm={c_idx}: "
-                                    f"budget={req_b} (paid_cells={r_b.paid_cells}, score={r_b.estimated_scores[c_idx]!r}, "
+                                    f"budget={req_b} (paid_cells={r_b.paid_cells}, score={sc_b!r}, "
                                     f"pulls in [{lo_b}, {hi_b}]) contradicts budget={req_a} "
-                                    f"(paid_cells={r_a.paid_cells}, score={r_a.estimated_scores[c_idx]!r}, "
-                                    f"pulls in [{lo_a}, {hi_a}])."
+                                    f"(paid_cells={r_a.paid_cells}, score={sc_a!r}, pulls in [{lo_a}, {hi_a}])."
                                 )
                             if res_b != (lo_b, hi_b):
                                 run_los[j_p][c_idx], run_his[j_p][c_idx] = res_b
+                                if dom_b is not None:
+                                    clipped_b = tuple(v for v in dom_b if res_b[0] <= v <= res_b[1])
+                                    if not clipped_b:
+                                        raise ValueError(
+                                            f"Inconsistent same-seed UCB-E curve prefix on seed={seed_val}, arm={c_idx}: "
+                                            f"budget={req_b} discrete pull domain emptied against budget={req_a}."
+                                        )
+                                    run_doms[j_p][c_idx] = clipped_b
+                                    run_los[j_p][c_idx], run_his[j_p][c_idx] = clipped_b[0], clipped_b[-1]
                                 any_tightened = True
 
-                    # Propagate per-run total paid_cells conservation across the tightened arm intervals!
+                    # 3. Propagate per-run total paid_cells conservation + score-modulus snapping:
                     for idx_r, (req_r, r_r) in enumerate(s_runs):
                         los_r = run_los[idx_r]
                         his_r = run_his[idx_r]
+                        doms_r = run_doms[idx_r]
                         s_lo = sum(los_r)
                         s_hi = sum(his_r)
                         if s_lo > r_r.paid_cells or s_hi < r_r.paid_cells or any(los_r[c] > his_r[c] for c in range(expected_M)):
@@ -3907,19 +4095,32 @@ def evaluate_fixed_budget_curve(
                                 f"paid_cells={r_r.paid_cells}."
                             )
                         for c_idx in range(expected_M):
-                            hc = r_r.paid_cells - (s_lo - los_r[c_idx])
-                            lc = r_r.paid_cells - (s_hi - his_r[c_idx])
+                            hc = min(his_r[c_idx], r_r.paid_cells - (s_lo - los_r[c_idx]))
+                            lc = max(los_r[c_idx], r_r.paid_cells - (s_hi - his_r[c_idx]))
+                            snapped = _snap_interval_by_score(r_r.estimated_scores[c_idx], lc, hc)
+                            if snapped is None:
+                                raise ValueError(
+                                    f"Inconsistent same-seed UCB-E curve prefix on seed={seed_val} at budget={req_r}: "
+                                    f"arm {c_idx} tightened pull interval [{lc}, {hc}] is empty."
+                                )
+                            lc, hc = snapped
+                            if doms_r[c_idx] is not None:
+                                clipped = tuple(v for v in doms_r[c_idx] if lc <= v <= hc)
+                                if not clipped:
+                                    raise ValueError(
+                                        f"Inconsistent same-seed UCB-E curve prefix on seed={seed_val} at budget={req_r}: "
+                                        f"arm {c_idx} discrete domain emptied after paid_cells conservation."
+                                    )
+                                if clipped != doms_r[c_idx]:
+                                    doms_r[c_idx] = clipped
+                                    any_tightened = True
+                                lc, hc = clipped[0], clipped[-1]
                             if hc < his_r[c_idx]:
                                 his_r[c_idx] = hc
                                 any_tightened = True
                             if lc > los_r[c_idx]:
                                 los_r[c_idx] = lc
                                 any_tightened = True
-                            if los_r[c_idx] > his_r[c_idx]:
-                                raise ValueError(
-                                    f"Inconsistent same-seed UCB-E curve prefix on seed={seed_val} at budget={req_r}: "
-                                    f"arm {c_idx} tightened pull interval [{los_r[c_idx]}, {his_r[c_idx]}] is empty."
-                                )
                     if not any_tightened:
                         break
 
@@ -3940,4 +4141,128 @@ def evaluate_fixed_budget_curve(
                             f"no reachable UCB-E wave allocation realizes scores {r_r.estimated_scores!r} within "
                             f"prefix-tightened arm pull bounds (lo={run_los[idx_r]}, hi={run_his[idx_r]})."
                         )
+
+                # Step B: Exact joint multi-run witness verification whenever all runs in the same-seed
+                # group have compact discrete allocation sets (catches coupled multi-run contradictions
+                # where every arm is pairwise compatible individually but no single joint tuple exists!).
+                if n_sr <= 32 and all(all(d is not None for d in run_doms[i]) for i in range(n_sr)):
+                    max_allocs_per_run = 256
+                    per_run_allocs: List[List[Tuple[int, ...]]] = []
+                    can_joint_backtrack = True
+                    for idx_r, (req_r, r_r) in enumerate(s_runs):
+                        doms_r_exact = [d for d in run_doms[idx_r] if d is not None]
+                        suf_min = [0] * (expected_M + 1)
+                        suf_max = [0] * (expected_M + 1)
+                        for c_idx in range(expected_M - 1, -1, -1):
+                            suf_min[c_idx] = suf_min[c_idx + 1] + doms_r_exact[c_idx][0]
+                            suf_max[c_idx] = suf_max[c_idx + 1] + doms_r_exact[c_idx][-1]
+                        reach_states: Optional[Set[Tuple[int, ...]]] = None
+                        if (
+                            expected_N is not None
+                            and r_r.paid_cells >= expected_M
+                            and r_r.max_executed_batch > 1
+                            and expected_M <= 512
+                            and r_r.paid_waves <= 2048
+                        ):
+                            reach_states = _ucbe_reachable_states_bounded(
+                                expected_M, expected_N, r_r.paid_cells, r_r.max_executed_batch, max_states=4096
+                            )
+                        allocs_r: List[Tuple[int, ...]] = []
+                        cur_a = [0] * expected_M
+                        overflowed_r = False
+
+                        def _enum_allocs(c_i: int, rem_sum: int) -> None:
+                            nonlocal overflowed_r
+                            if overflowed_r:
+                                return
+                            if c_i == expected_M:
+                                if rem_sum == 0:
+                                    tup = tuple(cur_a)
+                                    if max(tup) <= r_r.paid_tasks and (
+                                        reach_states is None or tuple(sorted(tup)) in reach_states
+                                    ):
+                                        allocs_r.append(tup)
+                                        if len(allocs_r) > max_allocs_per_run:
+                                            overflowed_r = True
+                                return
+                            lo_rem = suf_min[c_i + 1]
+                            hi_rem = suf_max[c_i + 1]
+                            for v in doms_r_exact[c_i]:
+                                rem_next = rem_sum - v
+                                if rem_next < lo_rem:
+                                    break
+                                if rem_next > hi_rem:
+                                    continue
+                                cur_a[c_i] = v
+                                _enum_allocs(c_i + 1, rem_next)
+                                if overflowed_r:
+                                    return
+
+                        _enum_allocs(0, r_r.paid_cells)
+                        if not allocs_r:
+                            raise ValueError(
+                                f"Inconsistent same-seed UCB-E curve prefix on seed={seed_val} at budget={req_r}: "
+                                f"zero reachable arm pull allocations survive prefix-tightened domains."
+                            )
+                        if overflowed_r:
+                            can_joint_backtrack = False
+                            break
+                        per_run_allocs.append(allocs_r)
+
+                    if can_joint_backtrack:
+                        order_r = sorted(range(n_sr), key=lambda idx: len(per_run_allocs[idx]))
+                        arm_obs: List[List[Tuple[int, int, int]]] = [[] for _ in range(expected_M)]
+
+                        def _arm_prefix_realizable(obs_list: List[Tuple[int, int, int]]) -> bool:
+                            if len(obs_list) <= 1:
+                                return True
+                            pts = sorted(obs_list, key=lambda x: x[0])
+                            prev_n, lo_k, hi_k = pts[0]
+                            for nv, kl, kh in pts[1:]:
+                                dn = nv - prev_n
+                                lo_k = max(kl, lo_k)
+                                hi_k = min(kh, hi_k + dn)
+                                if lo_k > hi_k:
+                                    return False
+                                prev_n = nv
+                            return True
+
+                        dfs_nodes = 0
+                        dfs_budget_hit = False
+
+                        def _find_joint_witness(pos_o: int) -> bool:
+                            nonlocal dfs_nodes, dfs_budget_hit
+                            if pos_o == n_sr:
+                                return True
+                            idx_r = order_r[pos_o]
+                            sc_r = s_runs[idx_r][1].estimated_scores
+                            for alloc in per_run_allocs[idx_r]:
+                                dfs_nodes += 1
+                                if dfs_nodes > 50_000:
+                                    dfs_budget_hit = True
+                                    return True
+                                pushed: List[int] = []
+                                ok_all = True
+                                for c_idx in range(expected_M):
+                                    nv = alloc[c_idx]
+                                    if nv == 0:
+                                        continue
+                                    kl, kh = _ucbe_k_bounds_at_n(sc_r[c_idx], nv)
+                                    arm_obs[c_idx].append((nv, kl, kh))
+                                    pushed.append(c_idx)
+                                    if not _arm_prefix_realizable(arm_obs[c_idx]):
+                                        ok_all = False
+                                        break
+                                if ok_all and _find_joint_witness(pos_o + 1):
+                                    return True
+                                for c_idx in pushed:
+                                    arm_obs[c_idx].pop()
+                            return False
+
+                        if not _find_joint_witness(0) and not dfs_budget_hit:
+                            raise ValueError(
+                                f"Inconsistent same-seed UCB-E curve prefix on seed={seed_val}: "
+                                f"no joint per-run pull allocation across budgets {[rb for rb, _ in s_runs]} "
+                                f"simultaneously admits a monotone binary outcome prefix on all {expected_M} arms."
+                            )
     return out

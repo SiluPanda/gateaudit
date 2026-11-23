@@ -1845,3 +1845,31 @@ def test_m3_3_m3_4_m3_7_parallel_isolation_timeout_error_accounting_and_transcri
                 assert kh43 == LOCAL_DB_ONLY_DIGEST_VERSION and hits43 == []
             finally:
                 w43_h.close()
+
+    # S1-R44 M3 regressions:
+    #   a) Clean LocalSQLiteWorld digest leaves SQLite statement cache currsize == 0 across repeated digests;
+    #   b) Process-global `PRAGMA temp_store_directory='/tmp'` downgrades to DB-only & respawns worker so the
+    #      next episode observes clean None (zero cross-episode leak)!
+    with tempfile.TemporaryDirectory(dir="/tmp") as td44:
+        tp44 = pathlib.Path(td44)
+        w44 = LocalSQLiteWorld("dev_fam_000_1", "r44_stmt", tp44 / "f", tp44 / "w")
+        try:
+            _, k44_1 = w44.state_digest_with_kind()
+            _, k44_2 = w44.state_digest_with_kind()
+            assert k44_1 == k44_2 == LOCAL_STATE_DIGEST_VERSION
+            for obj44 in __import__("gc").get_referents(w44.conn):
+                ci44 = getattr(obj44, "cache_info", None)
+                if callable(ci44):
+                    assert ci44().currsize == 0
+        finally:
+            w44.close()
+    with IsolatedAppWorldPool(num_workers=1, backend="local_sqlite") as p44:
+        r44_a, _ = p44.run_episodes_parallel([
+            ("dev_fam_000_1", "r44_td1", ["api_set.__self__.conn.execute(\"PRAGMA temp_store_directory='/tmp'\")"]),
+        ])
+        assert r44_a[0].status == "ok" and r44_a[0].digest_kind == LOCAL_DB_ONLY_DIGEST_VERSION
+        r44_b, _ = p44.run_episodes_parallel([
+            ("dev_fam_000_1", "r44_td2", ["assert api_set.__self__.conn.execute('PRAGMA temp_store_directory').fetchall() in ([], [(None,)], [('',)])"]),
+        ])
+        assert r44_b[0].status == "ok" and r44_b[0].worker_pid != r44_a[0].worker_pid
+        assert r44_b[0].digest_kind == LOCAL_STATE_DIGEST_VERSION

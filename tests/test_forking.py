@@ -1842,3 +1842,42 @@ def test_s1_r9_roster_hash_step_status_replay_completion_tokens_and_late_branch_
         object.__setattr__(_f43_huge.roster_configs[0], "temperature", 10**5000)
         with pytest.raises(ValueError, match="roster_configs"):
             verify_fork_equivalence(_i43_huge, _f43_huge)
+
+        # S1-R44 M5 closure regressions:
+        #   a) `compaction_overflow` via `sum_input_overflow` with `terminal_prompt_token_count == compaction_trigger_tokens`
+        #      (exact trigger, where compaction cannot enter!) MUST return verdict='inconclusive' on BOTH sides;
+        #   b) Closed `MappingProxyType(shelve)` in `traces` on either side returns clean verdict='inconclusive' (0 exceptions)!
+        import shelve as _sh44, tempfile as _tf44, pathlib as _pl44
+        from types import MappingProxyType as _MPT44
+        _i44_trig = dataclasses.replace(
+            ind_sov,
+            traces={
+                **ind_sov.traces,
+                "C3_s": dataclasses.replace(
+                    ind_sov.traces["C3_s"],
+                    terminal_prompt_token_count=c3_sum_ov_h[1].compaction_trigger_tokens,
+                ),
+            },
+        )
+        _f44_trig = dataclasses.replace(
+            frk_sov,
+            traces={
+                **frk_sov.traces,
+                "C3_s": dataclasses.replace(
+                    frk_sov.traces["C3_s"],
+                    terminal_prompt_token_count=c3_sum_ov_h[1].compaction_trigger_tokens,
+                ),
+            },
+        )
+        assert verify_fork_equivalence(_i44_trig, _f44_trig, expected_roster=c3_sum_ov_h).verdict == "inconclusive"
+        with _tf44.TemporaryDirectory(dir="/tmp") as _td44:
+            _db44 = str(_pl44.Path(_td44) / "tr_sh")
+            with _sh44.open(_db44) as _s44:
+                _s44.update(dict(ind38.traces))
+                _mp44_closed = _MPT44(_s44)
+            assert verify_fork_equivalence(
+                dataclasses.replace(ind38, traces=_mp44_closed), frk38, expected_roster=ro_2step38
+            ).verdict == "inconclusive"
+            assert verify_fork_equivalence(
+                ind38, dataclasses.replace(frk38, traces=_mp44_closed), expected_roster=ro_2step38
+            ).verdict == "inconclusive"

@@ -1105,10 +1105,18 @@ def _snapshot_stdio_and_sqlite_process_state() -> Tuple[Any, ...]:
         )
         for s in (sys.stdin, sys.stdout, sys.stderr)
     )
-    mem_c = sqlite3.connect(":memory:")
+    mem_c = sqlite3.connect(":memory:", cached_statements=0)
     try:
         soft_hl = int(mem_c.execute("PRAGMA soft_heap_limit").fetchone()[0])
         hard_hl = int(mem_c.execute("PRAGMA hard_heap_limit").fetchone()[0])
+        try:
+            temp_dir_pr = tuple(tuple(r) for r in mem_c.execute("PRAGMA temp_store_directory").fetchall())
+        except sqlite3.Error:
+            temp_dir_pr = ("__err__",)
+        try:
+            data_dir_pr = tuple(tuple(r) for r in mem_c.execute("PRAGMA data_store_directory").fetchall())
+        except sqlite3.Error:
+            data_dir_pr = ("__err__",)
     finally:
         mem_c.close()
     dctx = decimal.getcontext()
@@ -1293,6 +1301,8 @@ def _snapshot_stdio_and_sqlite_process_state() -> Tuple[Any, ...]:
         tm_snap,
         np_snap,
         csv_fsl_snap,
+        temp_dir_pr,
+        data_dir_pr,
     )
     return stdio_snap, soft_hl, hard_hl, hooks_snap
 
@@ -2304,7 +2314,7 @@ class LocalSQLiteWorld:
             self.db_path = run_dir / "world.sqlite3"
             shutil.copyfile(base_db, self.db_path)
             os.chmod(self.db_path, 0o600)
-            self.conn = sqlite3.connect(str(self.db_path), factory=_TrackedSQLiteConnection)
+            self.conn = sqlite3.connect(str(self.db_path), factory=_TrackedSQLiteConnection, cached_statements=0)
             self._init_conn = self.conn
             self._init_isolation_level = self.conn.isolation_level
             self._init_sqlite_functions = sorted(
