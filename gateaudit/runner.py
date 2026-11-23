@@ -24,7 +24,7 @@ Compliance & scientific guarantees:
 """
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, fields as dataclass_fields
 import decimal
 from decimal import Decimal
 from fractions import Fraction as Fr
@@ -416,6 +416,26 @@ class RegimeBConfig:
             raise ValueError("RegimeBConfig requires a valid 64-hex SHA-256 serving_engine_manifest_sha256.")
 
 
+def _revalidate_exact_dataclass(obj: Any, expected_cls: type) -> None:
+    """
+    Safely re-validate an exact dataclass instance at consumer boundaries without allowing
+    post-construction missing fields, non-exact `__dict__`, or instance-dict `__post_init__` shadowing!
+    """
+    if type(obj) is not expected_cls:
+        raise TypeError(f"Expected exact {expected_cls.__name__}, got {type(obj).__name__}.")
+    obj_d = object.__getattribute__(obj, "__dict__")
+    exp_fnames = tuple(f.name for f in dataclass_fields(expected_cls))
+    if (
+        type(obj_d) is not dict
+        or dict.__contains__(obj_d, "__post_init__")
+        or any(not dict.__contains__(obj_d, fn) for fn in exp_fnames)
+    ):
+        raise ValueError(
+            f"Damaged or shadowed {expected_cls.__name__} field store (missing attributes, __post_init__ shadow, or non-exact __dict__)."
+        )
+    expected_cls.__post_init__(obj)
+
+
 @dataclass(frozen=True)
 class CacheResidencySnapshot:
     phase: str  # "pre_p1" | "post_p1" | "post_exec"
@@ -464,7 +484,7 @@ class FullExecutionReceipt:
         _validate_finite_nonneg(self.reported_elapsed_ms, "reported_elapsed_ms", allow_fraction=False)
         if type(self.post_exec_cache) is not CacheResidencySnapshot or self.post_exec_cache.phase != "post_exec":
             raise ValueError("post_exec_cache must be CacheResidencySnapshot with phase='post_exec'.")
-        self.post_exec_cache.__post_init__()
+        _revalidate_exact_dataclass(self.post_exec_cache, CacheResidencySnapshot)
         if type(self.outcome_digest_sha256) is not str or not _SHA256_RE.match(self.outcome_digest_sha256):
             raise ValueError("outcome_digest_sha256 must be a strict 64-hex SHA-256 digest.")
         if type(self.full_census_verified) is not bool:
@@ -1012,7 +1032,16 @@ class SealedCohortRecord:
                     f"p1_cpps_max_rival_pos_units={self.p1_cpps_max_rival_pos_units!r}, p1_lazy_row_w2_excess={self.p1_lazy_row_w2_excess!r})."
                 )
         elif self.final_action == "lazy_row":
-            min_pos_rows = (self.n_tasks + 1) // 2
+            if not _is_strict_int(self.p1_cheap_winner) or not (0 <= self.p1_cheap_winner < self.n_candidates):
+                raise ValueError(
+                    f"Contradictory SealedCohortRecord: final_action='lazy_row' requires committed "
+                    f"p1_cheap_winner in [0, {self.n_candidates - 1}], got {self.p1_cheap_winner!r}."
+                )
+            h_p1_rivals = sum(
+                1 for rv in range(self.n_candidates)
+                if rv != self.p1_cheap_winner and self.tie_ranks[rv] < self.tie_ranks[self.p1_cheap_winner]
+            )
+            min_pos_rows = (self.n_tasks // 2) + 1 if h_p1_rivals > 0 else (self.n_tasks + 1) // 2
             if self.p1_wave1_positive_units is None:
                 raise ValueError(
                     "Contradictory SealedCohortRecord: final_action='lazy_row' requires committed "
@@ -1025,11 +1054,6 @@ class SealedCohortRecord:
                 raise ValueError(
                     f"Impossible SealedCohortRecord p1_wave1_positive_units={self.p1_wave1_positive_units!r} "
                     f"for final_action='lazy_row' (N={self.n_tasks}): must be strict int in [{min_pos_rows}, {self.n_tasks}]."
-                )
-            if not _is_strict_int(self.p1_cheap_winner) or not (0 <= self.p1_cheap_winner < self.n_candidates):
-                raise ValueError(
-                    f"Contradictory SealedCohortRecord: final_action='lazy_row' requires committed "
-                    f"p1_cheap_winner in [0, {self.n_candidates - 1}], got {self.p1_cheap_winner!r}."
                 )
             if (
                 not _is_strict_int(self.p1_cpps_max_rival_pos_units)
@@ -1051,6 +1075,28 @@ class SealedCohortRecord:
                     f"Impossible SealedCohortRecord p1_lazy_row_w2_excess={self.p1_lazy_row_w2_excess!r} "
                     f"for final_action='lazy_row': must be strict int in [0, {max_w2_exc}]."
                 )
+            # Exact P1 lazy-row weight-2 excess geometry:
+            # - For ANY M >= 2, a rival achieving `w2_exc > 0` requires at least one weight-1 row
+            #   `n_zero(rv) = P_rv - n_plus(rv) <= 2*P_rv - N - h_min <= 2*K_max - N - h_min`, where
+            #   `h_min = 1` if every rival outranks `w_hat` (`h_p1_rivals == M - 1`), else `0`.
+            # - For M == 2, `n_minus = N - P`, `n_plus >= n_minus + h`, so `w2_exc > 0` is realizable
+            #   IFF `max(1, N - P + h) <= w2_exc <= P - 1` (e.g. N=6, P=3, h=0 forces n_zero=0 => w2_exc=0!).
+            h_min_lr = 1 if h_p1_rivals == self.n_candidates - 1 else 0
+            if self.p1_lazy_row_w2_excess > 0:
+                if 2 * self.p1_cpps_max_rival_pos_units - self.n_tasks - h_min_lr < 1:
+                    raise ValueError(
+                        f"Impossible SealedCohortRecord p1_lazy_row_w2_excess={self.p1_lazy_row_w2_excess} "
+                        f"for final_action='lazy_row' (N={self.n_tasks}, K_max={self.p1_cpps_max_rival_pos_units}, "
+                        f"h_min={h_min_lr}): no rival can have any u_rv==1 row, forcing p1_lazy_row_w2_excess=0."
+                    )
+                if self.n_candidates == 2:
+                    min_pos_exc_m2 = max(1, self.n_tasks - self.p1_wave1_positive_units + h_min_lr)
+                    if not (min_pos_exc_m2 <= self.p1_lazy_row_w2_excess <= self.p1_wave1_positive_units - 1):
+                        raise ValueError(
+                            f"Impossible SealedCohortRecord p1_lazy_row_w2_excess={self.p1_lazy_row_w2_excess} "
+                            f"for M=2 final_action='lazy_row' (N={self.n_tasks}, P={self.p1_wave1_positive_units}, "
+                            f"h={h_min_lr}): non-zero excess must lie in [{min_pos_exc_m2}, {self.p1_wave1_positive_units - 1}]."
+                        )
             if self.early_certificate and self.winner != self.p1_cheap_winner:
                 # For M=2, eliminating w_hat deterministically makes the sole rival globally_determined=True
                 # (never early_certificate=True). For M>=3, a non-P1 singleton can survive with
@@ -1101,12 +1147,46 @@ class SealedCohortRecord:
                     f"Impossible SealedCohortRecord p1_cpps_max_rival_pos_units={self.p1_cpps_max_rival_pos_units!r} "
                     f"for final_action='atomic_cell': must be strict int in [{self.n_tasks}, {max_ac_rival_pos}]."
                 )
-            if self.n_candidates == 2 and self.p1_cpps_max_rival_pos_units != self.p1_wave1_positive_units:
+            # Exact O(1) necessary-and-sufficient integer characterization of `(P_1, K_max)` for atomic_cell:
+            # With `S_w = tots_p1[w_hat] in [0, N]` and `d_rv = N - tots_p1[rv] in [N - S_w + I[rv higher], N]`,
+            # `P_1 = S_w + sum d_rv` and `K_max = S_w + max d_rv` are jointly realizable by a binary cheap
+            # matrix IFF the exact linear integer interval `[sw_lo, sw_hi]` for `S_w` is non-empty!
+            h_ac_rivals = sum(
+                1 for rv in range(self.n_candidates)
+                if rv != self.p1_cheap_winner and self.tie_ranks[rv] < self.tie_ranks[self.p1_cheap_winner]
+            )
+            p1_ac = self.p1_wave1_positive_units
+            k_ac = self.p1_cpps_max_rival_pos_units
+            if k_ac < self.n_tasks + (1 if h_ac_rivals > 0 else 0):
                 raise ValueError(
-                    f"Contradictory SealedCohortRecord for M=2 final_action='atomic_cell': sole-rival support "
-                    f"p1_cpps_max_rival_pos_units={self.p1_cpps_max_rival_pos_units} must equal union support "
-                    f"p1_wave1_positive_units={self.p1_wave1_positive_units}."
+                    f"Impossible SealedCohortRecord p1_cpps_max_rival_pos_units={k_ac} for final_action='atomic_cell' "
+                    f"(N={self.n_tasks}, higher_priority_rivals={h_ac_rivals}): requires K_max >= {self.n_tasks + (1 if h_ac_rivals > 0 else 0)}."
                 )
+            if self.n_candidates == 2:
+                if k_ac != p1_ac:
+                    raise ValueError(
+                        f"Contradictory SealedCohortRecord for M=2 final_action='atomic_cell': sole-rival support "
+                        f"p1_cpps_max_rival_pos_units={k_ac} must equal union support p1_wave1_positive_units={p1_ac}."
+                    )
+            else:
+                m2_ac = self.n_candidates - 2
+                def _cdiv_ac(a_v: int, b_v: int) -> int:
+                    return -((-a_v) // b_v)
+                sw_lo = max(
+                    1 if h_ac_rivals > 0 else 0,
+                    k_ac - self.n_tasks,
+                    p1_ac - (self.n_candidates - 1) * self.n_tasks,
+                    _cdiv_ac((self.n_candidates - 1) * self.n_tasks + h_ac_rivals - p1_ac, m2_ac),
+                    _cdiv_ac(k_ac + m2_ac * self.n_tasks + max(0, h_ac_rivals - 1) - p1_ac, m2_ac),
+                )
+                sw_hi = min(self.n_tasks, ((self.n_candidates - 1) * k_ac - p1_ac) // m2_ac)
+                if sw_lo > sw_hi:
+                    raise ValueError(
+                        f"Impossible SealedCohortRecord atomic_cell P1 geometry: union support "
+                        f"p1_wave1_positive_units={p1_ac} and max rival support p1_cpps_max_rival_pos_units={k_ac} "
+                        f"are not jointly realizable by any binary cheap matrix for N={self.n_tasks}, "
+                        f"M={self.n_candidates}, higher_priority_rivals={h_ac_rivals}."
+                    )
             if self.p1_lazy_row_w2_excess is not None:
                 raise ValueError(
                     f"Contradictory SealedCohortRecord: final_action='atomic_cell' must have "
@@ -1130,7 +1210,7 @@ class SealedCohortRecord:
                         f"p1_cheap_winner deterministically (paid_cells >= {min_cells_beat_what}), got paid_cells={self.paid_cells}."
                     )
 
-        def _min_stat_elim_steps(max_steps: int) -> Tuple[Optional[int], Fr]:
+        def _min_stat_elim_steps(max_steps: int, force_d0: Optional[int] = None) -> Tuple[Optional[int], Fr]:
             """
             Exact universal statistical-elimination minimum-step floor under unit row weights (Theorem 1 / certifier.py):
             Returns `(min_step, stat_thresh)` where `min_step` is the smallest draw count `1 <= t <= max_steps`
@@ -1158,7 +1238,10 @@ class SealedCohortRecord:
             # Exact attainable initial D_0 values across active pairs / rivals:
             # For CPPS (`lazy_row` / `atomic_cell`), D_0(rv) = N if tie_better(rv, w_hat) else N - 1.
             # For polling (`row_poll` / `cell_poll`), both orientations exist across pairs, so {N - 1, N}.
-            if self.final_action in ("lazy_row", "atomic_cell"):
+            if force_d0 is not None:
+                d0_vals = (force_d0,)
+                d0_min = force_d0
+            elif self.final_action in ("lazy_row", "atomic_cell"):
                 assert self.p1_cheap_winner is not None
                 w_rank = self.tie_ranks[self.p1_cheap_winner]
                 has_better_rv = any(
@@ -1167,7 +1250,7 @@ class SealedCohortRecord:
                 has_worse_rv = any(
                     self.tie_ranks[rv] > w_rank for rv in range(self.n_candidates) if rv != self.p1_cheap_winner
                 )
-                d0_vals: Tuple[int, ...] = tuple(
+                d0_vals = tuple(
                     d_v for d_v, cond in ((self.n_tasks - 1, has_worse_rv), (self.n_tasks, has_better_rv)) if cond
                 )
                 d0_min = d0_vals[0]
@@ -1265,7 +1348,7 @@ class SealedCohortRecord:
                     return e_comp * den_s + e_num * r_k, e_den * den_s
                 peak_candidates = (self.n_tasks - 1, self.n_tasks, self.n_tasks + 1)
 
-            exact_cap = min(max_steps, 4096)
+            exact_cap = min(max_steps, 128 if self.n_tasks > 10_000 else 4096)
             w_num = 1
             w_den = 1
             for step_idx in range(1, exact_cap + 1):
@@ -1286,7 +1369,7 @@ class SealedCohortRecord:
             if g_w > 1:
                 w_num //= g_w
                 w_den //= g_w
-            dec_step_cap = min(max_steps, 100_000)
+            dec_step_cap = min(max_steps, 2048)
             rem_after_dec = max_steps - dec_step_cap
             f_peak_pq: Optional[Tuple[int, int]] = None
             if rem_after_dec > 0:
@@ -1302,8 +1385,6 @@ class SealedCohortRecord:
                         best_f = fr_c
                         f_peak_pq = (fr_c.numerator, fr_c.denominator)
             max_bits = max(
-                w_num.bit_length(),
-                w_den.bit_length(),
                 th_num.bit_length(),
                 th_den.bit_length(),
                 (f_peak_pq[0].bit_length() if f_peak_pq else 0),
@@ -2140,6 +2221,30 @@ class SealedCohortRecord:
                             f"delta={self.delta_rational}, eta={self.eta_rational}): exact non-deterministic pairwise "
                             f"supermartingale wealth cannot reach threshold {_th_rp} without prior deterministic elimination."
                         )
+                if self.early_certificate:
+                    _rp_has_higher_rv = any(
+                        self.tie_ranks[c] < self.tie_ranks[self.winner]
+                        for c in range(self.n_candidates)
+                        if c != self.winner
+                    )
+                    if _rp_has_higher_rv and self.paid_tasks < (self.n_tasks // 2) + 1:
+                        # Winner cannot deterministically eliminate a higher-priority rival in < floor(N/2)+1 rows,
+                        # so that rival MUST be eliminated statistically under kappa=0!
+                        if _rp_nondet_first_hit(self.paid_tasks, 0) is None:
+                            raise ValueError(
+                                f"Impossible SealedCohortRecord early_certificate=True for final_action='row_poll' "
+                                f"(N={self.n_tasks}, M={self.n_candidates}, winner={self.winner}, paid_tasks={self.paid_tasks}, "
+                                f"delta={self.delta_rational}, eta={self.eta_rational}): cannot eliminate higher-priority rival "
+                                f"deterministically (< {(self.n_tasks // 2) + 1} rows) or statistically (kappa=0 wealth < {_th_rp})."
+                            )
+                    elif (not _rp_has_higher_rv) and self.paid_tasks < (self.n_tasks + 1) // 2:
+                        if _rp_nondet_first_hit(self.paid_tasks, 1) is None:
+                            raise ValueError(
+                                f"Impossible SealedCohortRecord early_certificate=True for final_action='row_poll' "
+                                f"(N={self.n_tasks}, M={self.n_candidates}, winner={self.winner}, paid_tasks={self.paid_tasks}, "
+                                f"delta={self.delta_rational}, eta={self.eta_rational}): cannot eliminate lower-priority rivals "
+                                f"deterministically (< {(self.n_tasks + 1) // 2} rows) or statistically (kappa=1 wealth < {_th_rp})."
+                            )
 
                 if self.n_candidates == 2 and not self.used_completion and (self.early_certificate or self.globally_determined):
                     _other_2 = 1 - self.winner
@@ -2747,6 +2852,23 @@ class SealedCohortRecord:
         # (with D_0 = N - kappa >= N - 1 identically across all cheap matrices and tie ranks), reject
         # any receipt claiming `used_statistical_elimination=True` whose universal max attainable wealth
         # is strictly below `thresh`.
+        if self.final_action == "row_poll":
+            if self.paid_tasks == self.n_tasks and self.early_certificate:
+                raise ValueError(
+                    f"Contradictory SealedCohortRecord for final_action='row_poll': when paid_tasks == n_tasks "
+                    f"({self.n_tasks}), every survivor has all rows evaluated so early_certificate must be False."
+                )
+            if (
+                not self.used_completion
+                and self.determined_among_survivors
+                and not self.globally_determined
+                and self.paid_cells == self.n_candidates * self.paid_tasks
+            ):
+                raise ValueError(
+                    f"Impossible SealedCohortRecord for final_action='row_poll': paid_cells={self.paid_cells} "
+                    f"equals M*paid_tasks ({self.n_candidates}*{self.paid_tasks}), so no arm was dropped on any "
+                    f"prior wave and determined_among_survivors=True implies globally_determined=True."
+                )
         if self.used_statistical_elimination and self.final_action in (
             "row_poll", "cell_poll", "lazy_row", "atomic_cell"
         ):
@@ -2767,6 +2889,20 @@ class SealedCohortRecord:
                     f"N={self.n_tasks}, M={self.n_candidates}, delta={self.delta_rational}, eta={self.eta_rational}, "
                     f"paid_tasks={self.paid_tasks}, paid_cells={self.paid_cells} cannot attain threshold {stat_thresh}."
                 )
+            if self.final_action == "row_poll" and self.early_certificate:
+                _rp_has_hi_u = any(
+                    self.tie_ranks[c] < self.tie_ranks[self.winner]
+                    for c in range(self.n_candidates)
+                    if c != self.winner
+                )
+                if _rp_has_hi_u and self.paid_tasks < (self.n_tasks // 2) + 1:
+                    _hi_min_st, _hi_th = _min_stat_elim_steps(self.paid_tasks, force_d0=self.n_tasks)
+                    if _hi_min_st is None:
+                        raise ValueError(
+                            f"Impossible SealedCohortRecord early_certificate=True for final_action='row_poll' "
+                            f"(N={self.n_tasks}, M={self.n_candidates}, winner={self.winner}, paid_tasks={self.paid_tasks}): "
+                            f"cannot statistically eliminate higher-priority rival (d0=N wealth < {_hi_th})."
+                        )
         if self.predicted_post_p1_residency is not None:
             f_pred = _validate_unit_float(
                 self.predicted_post_p1_residency, "predicted_post_p1_residency", allow_fraction=False
@@ -2822,14 +2958,14 @@ class SealedCohortRecord:
             _validate_finite_nonneg(self.reference_eval_wall_ms, "reference_eval_wall_ms", allow_fraction=False)
         if type(self.pre_p1_cache) is not CacheResidencySnapshot or self.pre_p1_cache.phase != "pre_p1":
             raise ValueError("pre_p1_cache must be exact CacheResidencySnapshot(phase='pre_p1').")
-        self.pre_p1_cache.__post_init__()
+        _revalidate_exact_dataclass(self.pre_p1_cache, CacheResidencySnapshot)
         if self.post_p1_cache is not None:
             if type(self.post_p1_cache) is not CacheResidencySnapshot or self.post_p1_cache.phase != "post_p1":
                 raise ValueError("post_p1_cache must be None or exact CacheResidencySnapshot(phase='post_p1').")
-            self.post_p1_cache.__post_init__()
+            _revalidate_exact_dataclass(self.post_p1_cache, CacheResidencySnapshot)
         if type(self.post_exec_cache) is not CacheResidencySnapshot or self.post_exec_cache.phase != "post_exec":
             raise ValueError("post_exec_cache must be exact CacheResidencySnapshot(phase='post_exec').")
-        self.post_exec_cache.__post_init__()
+        _revalidate_exact_dataclass(self.post_exec_cache, CacheResidencySnapshot)
 
 
 class CohortExecutionBackend:
@@ -3480,7 +3616,7 @@ def _run_sealed_cohort_policy_internal(
         if type(regime_b_config) is not RegimeBConfig:
             raise ValueError("Regime 'B_deployment_normal' requires an explicit exact RegimeBConfig.")
         # Re-validate at consumer boundary so post-construction field edits cannot bypass RegimeBConfig invariants!
-        regime_b_config.__post_init__()
+        _revalidate_exact_dataclass(regime_b_config, RegimeBConfig)
         m_rb = regime_b_config.utility_noninferiority_margin
         regime_b_manifest_hash = hashlib.sha256(
             json.dumps(
@@ -3527,7 +3663,7 @@ def _run_sealed_cohort_policy_internal(
                 f"Phase2ReleaseAuthorization (approved_split={split_name!r}, phase1_dev_gate_passed=True)."
             )
         # Re-validate authorization invariants & cryptographic manifest_sha256 at the consumer boundary!
-        release_authorization.__post_init__()
+        _revalidate_exact_dataclass(release_authorization, Phase2ReleaseAuthorization)
         if release_authorization.approved_split != split_name:
             raise ProtectedSplitComplianceError(
                 f"HOLD on protected AppWorld split {split_name!r}: refusing backend execution without a verified "
@@ -3601,7 +3737,7 @@ def _run_sealed_cohort_policy_internal(
     pre_cache = backend.observe_cache("pre_p1")
     if type(pre_cache) is not CacheResidencySnapshot or pre_cache.phase != "pre_p1":
         raise ValueError("backend.observe_cache('pre_p1') must return CacheResidencySnapshot(phase='pre_p1').")
-    pre_cache.__post_init__()
+    _revalidate_exact_dataclass(pre_cache, CacheResidencySnapshot)
 
     post_p1_cache: Optional[CacheResidencySnapshot] = None
     stage0_wall_ms = 0.0
@@ -3625,7 +3761,7 @@ def _run_sealed_cohort_policy_internal(
         rep_ms_f = _validate_finite_nonneg(rep_ms, "p1_reported_ms")
         if type(p1_cache) is not CacheResidencySnapshot or p1_cache.phase != "post_p1":
             raise ValueError("backend.run_p1_proxy must return CacheResidencySnapshot(phase='post_p1').")
-        p1_cache.__post_init__()
+        _revalidate_exact_dataclass(p1_cache, CacheResidencySnapshot)
         return ch_mat, rep_ms_f, p1_cache, _hash_binary_matrix(ch_mat)
 
     if policy_arm == "prospective":
@@ -3780,7 +3916,7 @@ def _run_sealed_cohort_policy_internal(
         receipt = backend.run_full_forked_cohort(task_snap, tr_snap, b_cells=b_cells)
         if type(receipt) is not FullExecutionReceipt:
             raise ValueError(f"run_full_forked_cohort must return FullExecutionReceipt, got {type(receipt).__name__}.")
-        receipt.__post_init__()
+        _revalidate_exact_dataclass(receipt, FullExecutionReceipt)
         if not (0 <= receipt.winner < M):
             raise ValueError(f"FullExecutionReceipt.winner={receipt.winner} out of range 0..{M-1}.")
         tot_cells = sum(receipt.wave_sizes)
@@ -3907,7 +4043,7 @@ def _run_sealed_cohort_policy_internal(
         post_exec_cache = backend.observe_cache("post_exec")
         if type(post_exec_cache) is not CacheResidencySnapshot or post_exec_cache.phase != "post_exec":
             raise ValueError("backend.observe_cache('post_exec') must return CacheResidencySnapshot(phase='post_exec').")
-        post_exec_cache.__post_init__()
+        _revalidate_exact_dataclass(post_exec_cache, CacheResidencySnapshot)
         winner = ares.winner
         p_cells = ares.paid_cells
         p_tasks = ares.paid_tasks
@@ -4228,8 +4364,8 @@ class ResidencyInterventionResult:
                 raise ValueError(f"ResidencyInterventionResult.{bname} must be strict bool.")
         if type(self.warm_record) is not SealedCohortRecord or type(self.cold_record) is not SealedCohortRecord:
             raise ValueError("warm_record and cold_record must be exact SealedCohortRecord instances.")
-        self.warm_record.__post_init__()
-        self.cold_record.__post_init__()
+        _revalidate_exact_dataclass(self.warm_record, SealedCohortRecord)
+        _revalidate_exact_dataclass(self.cold_record, SealedCohortRecord)
         if not verify_record_route_commit(self.warm_record) or not verify_record_route_commit(self.cold_record):
             raise ValueError(
                 "Contradictory ResidencyInterventionResult: warm_record or cold_record failed route-commit verification."
@@ -4649,7 +4785,7 @@ def run_same_matrix_residency_intervention(
                 f"Phase2ReleaseAuthorization bound to this harness_roster_sha256."
             )
         # Re-validate authorization invariants & cryptographic manifest_sha256 BEFORE touching backend residency!
-        release_authorization.__post_init__()
+        _revalidate_exact_dataclass(release_authorization, Phase2ReleaseAuthorization)
         if (
             release_authorization.approved_split != split_name
             or release_authorization.harness_roster_sha256 != harness_roster_sha256
@@ -4679,7 +4815,7 @@ def run_same_matrix_residency_intervention(
         try:
             if type(treat_snap) is not CacheResidencySnapshot:
                 raise ValueError("apply_residency_treatment must return a CacheResidencySnapshot.")
-            treat_snap.__post_init__()
+            _revalidate_exact_dataclass(treat_snap, CacheResidencySnapshot)
             rec, b_out = _run_sealed_cohort_policy_internal(
                 cohort_id=f"{clean_cohort_id}_{state_name}",
                 tasks=task_snap,
@@ -4939,7 +5075,7 @@ def _serialize_cache_snapshot_allowlist(snap: CacheResidencySnapshot) -> Dict[st
     if type(snap) is not CacheResidencySnapshot:
         raise TypeError(f"Expected exact CacheResidencySnapshot, got {type(snap).__name__}.")
     # Re-validate nested snapshot invariants before export (rejects post-construction bool/Fraction corruption!)
-    snap.__post_init__()
+    _revalidate_exact_dataclass(snap, CacheResidencySnapshot)
     return {
         "phase": snap.phase,
         "estimated_task_residency": snap.estimated_task_residency,
@@ -4955,7 +5091,7 @@ def _serialize_sealed_record_allowlist(rec: SealedCohortRecord) -> Dict[str, Any
     if type(rec) is not SealedCohortRecord:
         raise TypeError(f"Only exact SealedCohortRecord may be exported, got {type(rec).__name__}.")
     # Re-validate invariants in case object was constructed via object.__new__
-    rec.__post_init__()
+    _revalidate_exact_dataclass(rec, SealedCohortRecord)
     return {
         "cohort_id": rec.cohort_id,
         "split": rec.split,
@@ -5038,7 +5174,7 @@ def write_sealed_ledger_jsonl(path: pathlib.Path, records: Sequence[SealedCohort
             for rec in records:
                 payload = _serialize_sealed_record_allowlist(rec)
                 # Re-verify census & consistency invariants on export (catches post-init tampering!)
-                rec.__post_init__()
+                _revalidate_exact_dataclass(rec, SealedCohortRecord)
                 if not verify_serialized_record_route_commit(payload):
                     raise ValueError(
                         f"Refusing to export SealedCohortRecord for {rec.cohort_id!r}: route_commit_sha256 verification failed."

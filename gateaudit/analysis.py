@@ -499,6 +499,26 @@ def _float_preimage_interval(x: float) -> Tuple[Fr, bool, Fr, bool]:
     return lo, lo_closed, hi, hi_closed
 
 
+def _unit_float_preimage_interval(x: float) -> Tuple[Fr, bool, Fr, bool]:
+    """
+    Exact IEEE-754 binary64 round-to-nearest-even pre-image interval of a finite unit-interval
+    float `x in [0.0, 1.0]`, clamped cleanly to `[0, 1]` with exact closed/open endpoint flags.
+    """
+    if x == 0.0:
+        hi = Fr(math.nextafter(0.0, math.inf)) / 2
+        return Fr(0), True, hi, (float(hi) == 0.0)
+    lo, c_lo, hi, c_hi = _float_preimage_interval(x)
+    if lo < 0:
+        lo, c_lo = Fr(0), True
+    elif lo == 0:
+        c_lo = True
+    if hi > 1:
+        hi, c_hi = Fr(1), True
+    elif hi == 1:
+        c_hi = True
+    return lo, c_lo, hi, c_hi
+
+
 def _positive_float_ratio_matches(num: float, den: float, expected_ratio: Fr) -> bool:
     """
     Exact IEEE-754 binary64 round-to-nearest-even pre-image ratio check for an EXACT rational
@@ -1464,16 +1484,8 @@ class UtilityNoninferiorityResult:
         u_r_f = float(self.reference_mean_utility)
         # Exact binary64 pre-image difference interval: any p in [0, 1] rounding to u_p_f and
         # any r in [0, 1] rounding to u_r_f MUST satisfy (p - r) in [lo_p - hi_r, hi_p - lo_r]!
-        lo_p, c_lo_p, hi_p, c_hi_p = _float_preimage_interval(u_p_f)
-        lo_r, c_lo_r, hi_r, c_hi_r = _float_preimage_interval(u_r_f)
-        cl_lo_p = Fr(0) if lo_p < 0 else lo_p
-        cl_hi_p = Fr(1) if hi_p > 1 else hi_p
-        cl_lo_r = Fr(0) if lo_r < 0 else lo_r
-        cl_hi_r = Fr(1) if hi_r > 1 else hi_r
-        c_cl_lo_p = True if lo_p < 0 else c_lo_p
-        c_cl_hi_p = True if hi_p > 1 else c_hi_p
-        c_cl_lo_r = True if lo_r < 0 else c_lo_r
-        c_cl_hi_r = True if hi_r > 1 else c_hi_r
+        cl_lo_p, c_cl_lo_p, cl_hi_p, c_cl_hi_p = _unit_float_preimage_interval(u_p_f)
+        cl_lo_r, c_cl_lo_r, cl_hi_r, c_cl_hi_r = _unit_float_preimage_interval(u_r_f)
         diff_lo = cl_lo_p - cl_hi_r
         diff_hi = cl_hi_p - cl_lo_r
         ok_diff_lo = (self.point_delta_exact >= diff_lo) if (c_cl_lo_p and c_cl_hi_r) else (self.point_delta_exact > diff_lo)
@@ -2744,9 +2756,15 @@ def evaluate_hypothesis_X_from_interventions(
     if len(r_list) < 2 or len(r_list) != len(a_list):
         raise ValueError("Need >= 2 paired row and atomic ResidencyInterventionResult entries.")
     def _verify_one_intervention(iv: Any, expected_arm: str) -> Dict[Tuple[int, int], int]:
-        if type(iv) is not ResidencyInterventionResult or iv.policy_arm != expected_arm:
+        if type(iv) is not ResidencyInterventionResult:
             raise ValueError(f"Expected {expected_arm} ResidencyInterventionResult instance.")
-        iv.__post_init__()
+        iv_d = object.__getattribute__(iv, "__dict__")
+        iv_fnames = tuple(f.name for f in fields(ResidencyInterventionResult))
+        if type(iv_d) is not dict or len(iv_d) != len(iv_fnames) or any(not dict.__contains__(iv_d, fn) for fn in iv_fnames):
+            raise ValueError(f"Damaged or shadowed ResidencyInterventionResult field store for {expected_arm}.")
+        ResidencyInterventionResult.__post_init__(iv)
+        if iv.policy_arm != expected_arm:
+            raise ValueError(f"Expected {expected_arm} ResidencyInterventionResult instance.")
         if (
             not iv.observed_path_invariance_verified
             or not iv.full_matrix_invariance_verified
@@ -3356,14 +3374,20 @@ def evaluate_confirmatory_preregistered_decision(bundle: ConfirmatoryStudyBundle
         return _evaluate_decision_precedence_internal(extra_hold_reasons=reasons, confirmatory_eligible=False)
 
     # 0. Re-verify internal self-consistency of ALL FOUR receipts upfront (never throwing on post-init
-    #    corrupted or deleted attributes), then run defensive cross-component checks via _ga() so all
-    #    hold reasons are surfaced without ever raising AttributeError!
+    #    corrupted, deleted, or instance-shadowed attributes), invoking exact-class `__post_init__`
+    #    directly so an injected `obj.__dict__["__post_init__"]` can NEVER bypass revalidation!
     for lbl, obj in (("best_fixed", bf), ("utility", ut), ("H", hh), ("X", xx)):
         try:
+            cls_obj = type(obj)
             obj_d = object.__getattribute__(obj, "__dict__")
-            if type(obj_d) is not dict or any(not dict.__contains__(obj_d, f.name) for f in fields(type(obj))):
-                raise ValueError("missing or corrupt dataclass field store")
-            obj.__post_init__()
+            cls_fnames = tuple(f.name for f in fields(cls_obj))
+            if (
+                type(obj_d) is not dict
+                or len(obj_d) != len(cls_fnames)
+                or any(not dict.__contains__(obj_d, fn) for fn in cls_fnames)
+            ):
+                raise ValueError("missing, extra, or corrupt dataclass field store")
+            cls_obj.__post_init__(obj)
         except Exception:
             reasons.append(f"internally_contradictory_{lbl}_result")
 

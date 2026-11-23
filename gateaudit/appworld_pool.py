@@ -117,10 +117,31 @@ def _dict_items_drifted(
     *,
     ignore_keys: frozenset[str] = frozenset(),
 ) -> bool:
-    cur_items = [(k, v) for k, v in cur_dict.items() if k not in ignore_keys]
+    raw_it = dict.items(cur_dict) if type(cur_dict) is dict else cur_dict.items()
+    cur_items = [(k, v) for k, v in raw_it if k not in ignore_keys]
     if len(cur_items) != len(baseline):
         return True
     return any(ck is not bk or cv is not bv for (ck, cv), (bk, bv) in zip(cur_items, baseline))
+
+
+def _module_has_safe_native_dict(mod: Any) -> bool:
+    """
+    Return True iff `mod` is an exact `types.ModuleType` or a `ModuleType` subclass that does NOT
+    override `__dict__` or `__getattribute__` (so `types.ModuleType.__getattribute__(mod, '__dict__')`
+    reads C-level module storage with ZERO user-code dispatch).
+    """
+    t_m = type(mod)
+    if t_m is types.ModuleType:
+        return True
+    if not issubclass(t_m, types.ModuleType):
+        return False
+    for base_m in type.__getattribute__(t_m, "__mro__"):
+        if base_m is object or base_m is types.ModuleType:
+            continue
+        bd = type.__getattribute__(base_m, "__dict__")
+        if "__dict__" in bd or "__getattribute__" in bd:
+            return False
+    return True
 
 
 def _snapshot_monitored_modules_and_classes(
@@ -152,13 +173,26 @@ def _snapshot_monitored_modules_and_classes(
             fid = id(obj)
             if fid not in seen_fn_ids:
                 seen_fn_ids.add(fid)
+                _fd_snap = tuple(dict.items(obj.__dict__)) if type(obj.__dict__) is dict else None
+                _kw_o = obj.__kwdefaults__
+                _kw_snap = (
+                    None
+                    if _kw_o is None
+                    else (tuple(dict.items(_kw_o)) if type(_kw_o) is dict else ("__non_exact_kw__", id(_kw_o)))
+                )
+                _ann_o = obj.__annotations__
+                _ann_snap = (
+                    ()
+                    if _ann_o is None
+                    else (tuple(dict.items(_ann_o)) if type(_ann_o) is dict else ("__non_exact_ann__", id(_ann_o)))
+                )
                 fn_snaps.append((
                     obj,
-                    tuple(dict.items(obj.__dict__)) if type(obj.__dict__) is dict else (),
+                    _fd_snap,
                     obj.__doc__,
                     obj.__defaults__,
-                    tuple(dict.items(obj.__kwdefaults__)) if type(obj.__kwdefaults__) is dict else obj.__kwdefaults__,
-                    tuple(dict.items(obj.__annotations__)) if type(obj.__annotations__) is dict else (),
+                    _kw_snap,
+                    _ann_snap,
                     obj.__code__,
                     obj.__name__,
                     obj.__qualname__,
@@ -169,14 +203,22 @@ def _snapshot_monitored_modules_and_classes(
     for mname, mod in list(sys.modules.items()):
         if not issubclass(type(mod), types.ModuleType) or not _should_monitor_module(mname, include_main=include_main):
             continue
-        md = mod.__dict__
+        orig_mtype = type(mod)
+        if not _module_has_safe_native_dict(mod):
+            # Never dispatch custom ModuleType subclass `__getattribute__` / `@property __dict__` during observation!
+            mod_snaps.append((mname, mod, orig_mtype, None))
+            continue
+        md = types.ModuleType.__getattribute__(mod, "__dict__")
+        if type(md) is not dict:
+            mod_snaps.append((mname, mod, orig_mtype, None))
+            continue
         if mname == "builtins":
-            items = tuple((k, v) for k, v in md.items() if k != "_")
+            items = tuple((k, v) for k, v in dict.items(md) if k != "_")
         elif mname == __name__:
-            items = tuple((k, v) for k, v in md.items() if k != "_PROCESS_ACTIVE_WORLD")
+            items = tuple((k, v) for k, v in dict.items(md) if k != "_PROCESS_ACTIVE_WORLD")
         else:
-            items = tuple(md.items())
-        mod_snaps.append((mname, mod, items))
+            items = tuple(dict.items(md))
+        mod_snaps.append((mname, mod, orig_mtype, items))
         for _k, v in items:
             if issubclass(type(v), type):
                 cid = id(v)
@@ -641,8 +683,10 @@ def _deep_process_globals_digest(
     lsw_cls = globals().get("LocalSQLiteWorld")
     all_module_dict_ids: Dict[int, str] = {}
     for _mn, _mv in list(sys.modules.items()):
-        if issubclass(type(_mv), types.ModuleType):
-            all_module_dict_ids[id(_mv.__dict__)] = _mn
+        if _module_has_safe_native_dict(_mv):
+            _mvd = types.ModuleType.__getattribute__(_mv, "__dict__")
+            if type(_mvd) is dict:
+                all_module_dict_ids[id(_mvd)] = _mn
     mnames = sorted(sys.modules.keys())
     nodes_visited = 0
     max_nodes = 1_000_000
@@ -1037,16 +1081,28 @@ def _deep_process_globals_digest(
                 if t is not sqlite3.Cursor:
                     _push_instance_state(obj, t, stack)
             elif issubclass(t, types.ModuleType):
+                if not _module_has_safe_native_dict(obj):
+                    if out_opaque is not None:
+                        out_opaque.append("module_subclass")
+                    h.update(b"MS")
+                    h.update(id(obj).to_bytes(8, "little", signed=False))
+                    continue
                 if obj is not mod:
                     h.update(b"m")
                     try:
-                        _m_nm = object.__getattribute__(obj, "__name__")
+                        _m_nm = types.ModuleType.__getattribute__(obj, "__name__")
                     except AttributeError:
                         _m_nm = ""
                     h.update(str(_m_nm).encode("utf-8", "surrogatepass"))
                     continue
-                md = object.__getattribute__(obj, "__dict__")
-                for k, v in md.items():
+                md = types.ModuleType.__getattribute__(obj, "__dict__")
+                if type(md) is not dict:
+                    if out_opaque is not None:
+                        out_opaque.append("non_exact_module_dict")
+                    h.update(b"MD")
+                    h.update(id(md).to_bytes(8, "little", signed=False))
+                    continue
+                for k, v in dict.items(md):
                     if mname == "builtins" and k == "_":
                         continue
                     if mname == __name__ and k in ("_PROCESS_ACTIVE_WORLD", "_PROCESS_OUTSTANDING_CALLBACKS"):
@@ -1109,10 +1165,17 @@ def _deep_process_globals_digest(
                     _push_instance_state(obj, t, stack)
             elif t is types.MappingProxyType:
                 h.update(b"MP")
-                h.update(len(obj).to_bytes(4, "little"))
-                for k, v in obj.items():
-                    stack.append(v)
-                    stack.append(k)
+                _mp_refs = gc.get_referents(obj)
+                if len(_mp_refs) == 1 and type(_mp_refs[0]) is dict:
+                    _mp_bk = _mp_refs[0]
+                    h.update(dict.__len__(_mp_bk).to_bytes(4, "little"))
+                    for k, v in dict.items(_mp_bk):
+                        stack.append(v)
+                        stack.append(k)
+                else:
+                    if out_opaque is not None:
+                        out_opaque.append("mappingproxy_non_exact_dict")
+                    h.update(id(obj).to_bytes(8, "little", signed=False))
             elif issubclass(t, (list, tuple, collections.deque)):
                 h.update(b"l")
                 if issubclass(t, list):
@@ -1133,7 +1196,7 @@ def _deep_process_globals_digest(
                     it_seq = collections.deque.__iter__(obj)
                 for item in it_seq:
                     stack.append(item)
-                if t not in (list, tuple, collections.deque):
+                if t is not list and t is not tuple and t is not collections.deque:
                     _push_instance_state(obj, t, stack)
             elif issubclass(t, (set, frozenset)):
                 if issubclass(t, set):
@@ -1150,7 +1213,7 @@ def _deep_process_globals_digest(
                     it_set = frozenset.__iter__(obj)
                 for item in it_set:
                     stack.append(item)
-                if t not in (set, frozenset):
+                if t is not set and t is not frozenset:
                     _push_instance_state(obj, t, stack)
             elif t is types.FunctionType:
                 h.update(b"f")
@@ -1911,16 +1974,19 @@ def _process_globals_drifted(
     ):
         return True
     # Check EVERY monitored module's __dict__ for attribute additions, deletions, or rebindings!
-    for mname, orig_mod, orig_items in mod_snaps:
+    for mname, orig_mod, orig_mtype, orig_items in mod_snaps:
         cur_mod = sys.modules.get(mname)
-        if cur_mod is not orig_mod:
+        if orig_items is None or cur_mod is not orig_mod or type(cur_mod) is not orig_mtype or not _module_has_safe_native_dict(cur_mod):
+            return True
+        cur_md = types.ModuleType.__getattribute__(cur_mod, "__dict__")
+        if type(cur_md) is not dict:
             return True
         ign = (
             frozenset({"_"})
             if mname == "builtins"
             else (frozenset({"_PROCESS_ACTIVE_WORLD"}) if mname == __name__ else frozenset())
         )
-        if _dict_items_drifted(cur_mod.__dict__, orig_items, ignore_keys=ign):
+        if _dict_items_drifted(cur_md, orig_items, ignore_keys=ign):
             return True
     # Check EVERY monitored class's __dict__ and __bases__ for class-level mutations via C-level
     # `type.__getattribute__` (ZERO metaclass `__getattribute__` or `__eq__` dispatch)!
@@ -1935,7 +2001,8 @@ def _process_globals_drifted(
         fn_obj, orig_fdict, orig_doc, orig_defs, orig_kwdefs, orig_ann,
         orig_code, orig_name, orig_qname, orig_mod, orig_tparams,
     ) in fn_snaps:
-        if _dict_items_drifted(fn_obj.__dict__, orig_fdict):
+        cur_fdict = fn_obj.__dict__
+        if orig_fdict is None or type(cur_fdict) is not dict or _dict_items_drifted(cur_fdict, orig_fdict):
             return True
         if (
             fn_obj.__doc__ is not orig_doc
@@ -1947,18 +2014,37 @@ def _process_globals_drifted(
             or getattr(fn_obj, "__type_params__", ()) is not orig_tparams
         ):
             return True
-        cur_kw = tuple(fn_obj.__kwdefaults__.items()) if isinstance(fn_obj.__kwdefaults__, dict) else fn_obj.__kwdefaults__
-        if cur_kw != orig_kwdefs or (
-            isinstance(cur_kw, tuple)
-            and isinstance(orig_kwdefs, tuple)
-            and any(type(cv) is not type(bv) or cv is not bv for (_ck, cv), (_bk, bv) in zip(cur_kw, orig_kwdefs))
-        ):
+        raw_kw = fn_obj.__kwdefaults__
+        if raw_kw is None:
+            if orig_kwdefs is not None:
+                return True
+        elif type(raw_kw) is not dict:
+            # Never dispatch `.items()` on custom dict subclasses in `__kwdefaults__`!
             return True
-        cur_ann = tuple(fn_obj.__annotations__.items()) if isinstance(fn_obj.__annotations__, dict) else ()
-        if len(cur_ann) != len(orig_ann) or any(
-            ck is not bk or cv is not bv for (ck, cv), (bk, bv) in zip(cur_ann, orig_ann)
-        ):
+        else:
+            if type(orig_kwdefs) is not tuple or (orig_kwdefs and orig_kwdefs[0] == "__non_exact_kw__"):
+                return True
+            cur_kw = tuple(dict.items(raw_kw))
+            if len(cur_kw) != len(orig_kwdefs) or any(
+                type(ck) is not type(bk) or ck != bk or type(cv) is not type(bv) or cv is not bv
+                for (ck, cv), (bk, bv) in zip(cur_kw, orig_kwdefs)
+            ):
+                return True
+        raw_ann = fn_obj.__annotations__
+        if raw_ann is None:
+            if orig_ann != ():
+                return True
+        elif type(raw_ann) is not dict:
+            # Never dispatch `.items()` on custom dict subclasses in `__annotations__`!
             return True
+        else:
+            if type(orig_ann) is not tuple or (orig_ann and orig_ann[0] == "__non_exact_ann__"):
+                return True
+            cur_ann = tuple(dict.items(raw_ann))
+            if len(cur_ann) != len(orig_ann) or any(
+                ck is not bk or cv is not bv for (ck, cv), (bk, bv) in zip(cur_ann, orig_ann)
+            ):
+                return True
     # Deep structural object-graph check catches arbitrarily nested mutations inside modules/classes/functions/closures/properties/ContextVars!
     # Fail closed if any uninspectable process-global object (e.g. a live C sqlite3.Cursor) is present!
     opaque_found: List[str] = []
@@ -4528,15 +4614,15 @@ class IsolatedAppWorldPool:
                 self._slots.append(
                     _WorkerSlot(i, self._ctx, backend, self.fixture_root, self.work_root, self.appworld_data_root)
                 )
-        except Exception:
+            self.pool_startup_wall_ms = (self._clock() - t0) * 1000.0
+            self.worker_startup_ms: Tuple[float, ...] = tuple(s.startup_ms for s in self._slots)
+        except BaseException:
             for s in self._slots:
                 s.kill()
             self._slots.clear()
             if self._tmp_dir is not None:
                 self._tmp_dir.cleanup()
             raise
-        self.pool_startup_wall_ms = (self._clock() - t0) * 1000.0
-        self.worker_startup_ms: Tuple[float, ...] = tuple(s.startup_ms for s in self._slots)
 
     @property
     def worker_pids(self) -> Tuple[int, ...]:

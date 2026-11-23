@@ -74,6 +74,27 @@ def _validate_exact_nonneg_fr(val: Any, name: str) -> Fr:
     return Fr(val)
 
 
+def _validate_exact_nonneg_fr_unbounded(val: Any, name: str) -> Fr:
+    """Validate arbitrary-magnitude nonnegative exact int | Fraction (or finite float) without float64 cap."""
+    if type(val) is bool or not isinstance(val, (int, float, Fr)):
+        raise ValueError(f"{name} must be finite nonnegative number, got {val!r}.")
+    if type(val) is int:
+        if val < 0:
+            raise ValueError(f"{name} must be finite nonnegative number, got {val!r}.")
+        return Fr(val)
+    if isinstance(val, Fr):
+        if val < 0:
+            raise ValueError(f"{name} must be finite nonnegative number, got {val!r}.")
+        return val
+    try:
+        f = float(val)
+    except OverflowError as exc:
+        raise ValueError(f"{name} overflows float range, got {val!r}.") from exc
+    if not math.isfinite(f) or f < 0.0:
+        raise ValueError(f"{name} must be finite nonnegative number, got {val!r}.")
+    return Fr(val)
+
+
 def _validate_exact_unit_fr(val: Any, name: str) -> Fr:
     fr = _validate_exact_nonneg_fr(val, name)
     if fr > Fr(1):
@@ -181,7 +202,7 @@ class ServingCostModel:
         """
         if isinstance(wave_sizes, (str, bytes)):
             raise ValueError("wave_sizes must be a sequence of positive strict ints.")
-        tasks_fr = _validate_exact_nonneg_fr(paid_tasks, "paid_tasks")
+        tasks_fr = _validate_exact_nonneg_fr_unbounded(paid_tasks, "paid_tasks")
         rm_fr = _validate_exact_nonneg_fr(rollout_multiplier, "rollout_multiplier")
         res_default = _validate_exact_unit_fr(cache_residency, "cache_residency")
         if opened_task_indices is not None:

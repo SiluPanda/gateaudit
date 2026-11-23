@@ -506,3 +506,8 @@ def test_s1_r9_exact_fraction_validation_and_pricing():
         _rep45s(_tm45, transitions=dict.fromkeys(_pats45, _sparse51), dev_family_blocks=())
     with pytest.raises(ValueError, match="zero-mass CDF bin"):
         _rep45s(_tm45, cheap_pattern_probs=_sparse51, dev_family_blocks=())
+
+    # S1-R53 M6 closure regression: exact-Fraction wave pricing matches full-cohort exact pricing at N=2^2000!
+    _cm53 = ServingCostModel(0, 1, 0, 1, 0)
+    _n53_big = 1 << 2000
+    assert _cm53.predict_wave_sequence_wall_exact((2 * _n53_big,), _n53_big, 0) == _cm53.predict_full_forked_wall_exact(_n53_big, 2, 2 * _n53_big, 0) == 3 * _n53_big

@@ -1801,3 +1801,58 @@ def test_s1_r9_runner_entropy_protected_challenge_phase2_auth_hex_and_full_censu
         assert _rec52_m2.p1_cpps_max_rival_pos_units == _rec52_m2.p1_wave1_positive_units
         with pytest.raises(ValueError, match="p1_cpps_max_rival_pos_units"):
             replace(_rec52_m2, p1_cpps_max_rival_pos_units=_rec52_m2.p1_wave1_positive_units + 1)
+
+    # S1-R53 M7 closure regressions:
+    #   a) Exact O(1) IFF `atomic_cell` `(P_1, K_max)` geometry rejects impossible `K_max=N` on `P_1=4*N`
+    #      at BOTH N=9 (36 / 9) and full dev N=57 (228 / 57);
+    #   b) Exact `lazy_row` `M=2` `(P_1, E)` geometry rejects `N=6, P_1=3, E=1` (forces E=0);
+    #   c) Exact `row_poll` higher-priority rival check rejects 1-wave `winner=1` early certificate at
+    #      N=3, M=3, B=3, delta=eta=0.99, AND rejects `T==N` early_certificate=True and `C==M*T` non-global!
+    for _n53_ac in (9, 57):
+        _ch53_ac = [[1, 0, 0, 0]] * _n53_ac
+        _fu53_ac = [[0, 1, 1, 1]] * _n53_ac
+        _rec53_ac = run_sealed_cohort_policy(
+            f"dev_r53_ac_{_n53_ac}", make_synthetic_appworld_split("dev")[:_n53_ac], 4, (0, 1, 2, 3),
+            "A_same_oracle_deterministic", "fixed_atomic_cell",
+            SimulatedServingBackend(_ch53_ac, _fu53_ac, cm),
+            harness_roster_sha256=ROSTER_SHA, audit_seed_provider=lambda _: 0,
+        )
+        assert _rec53_ac.p1_wave1_positive_units == 4 * _n53_ac and _rec53_ac.p1_cpps_max_rival_pos_units == 2 * _n53_ac
+        with pytest.raises(ValueError, match="atomic_cell P1 geometry"):
+            replace(_rec53_ac, p1_cpps_max_rival_pos_units=_n53_ac)
+    _ch53_lr = [[1, 0]] * 3 + [[0, 1]] * 3
+    _rec53_lr = run_sealed_cohort_policy(
+        "dev_r53_lr", make_synthetic_appworld_split("dev")[:6], 2, (0, 1),
+        "A_same_oracle_deterministic", "fixed_lazy_row",
+        SimulatedServingBackend(_ch53_lr, _ch53_lr, cm),
+        harness_roster_sha256=ROSTER_SHA, audit_seed_provider=lambda _: 0,
+    )
+    assert _rec53_lr.p1_wave1_positive_units == 3 and _rec53_lr.p1_lazy_row_w2_excess == 0
+    with pytest.raises(ValueError, match="p1_lazy_row_w2_excess"):
+        replace(_rec53_lr, p1_lazy_row_w2_excess=1)
+    _z53_33 = [[0, 0, 0]] * 3
+    _rec53_rp = run_sealed_cohort_policy(
+        "dev_r53_rp", dev_3, 3, (0, 1, 2),
+        "A_same_oracle_deterministic", "fixed_row_poll",
+        SimulatedServingBackend(_z53_33, _z53_33, cm),
+        harness_roster_sha256=ROSTER_SHA, b_cells=3, delta=Fr(99, 100), eta=Fr(99, 100),
+        audit_seed_provider=lambda _: 0,
+    )
+    with pytest.raises(ValueError, match="higher-priority rival"):
+        replace(
+            _rec53_rp, winner=1, paid_cells=3, paid_tasks=1, paid_waves=1, max_executed_batch=3,
+            early_certificate=True, used_completion=False, globally_determined=False,
+            determined_among_survivors=False, used_statistical_elimination=True,
+        )
+    with pytest.raises(ValueError, match="early_certificate must be False"):
+        replace(
+            _rec53_rp, winner=0, paid_cells=7, paid_tasks=3, paid_waves=3, max_executed_batch=3,
+            early_certificate=True, used_completion=False, globally_determined=False,
+            determined_among_survivors=False, used_statistical_elimination=True,
+        )
+    with pytest.raises(ValueError, match="implies globally_determined=True"):
+        replace(
+            _rec53_rp, winner=0, paid_cells=6, paid_tasks=2, paid_waves=2, max_executed_batch=3,
+            early_certificate=False, used_completion=False, globally_determined=False,
+            determined_among_survivors=True, used_statistical_elimination=True,
+        )

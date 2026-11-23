@@ -2407,3 +2407,47 @@ def test_m3_3_m3_4_m3_7_parallel_isolation_timeout_error_accounting_and_transcri
             _r52_ok2 = _p52.run_interactive_session(0, "dev_fam_000_1", "r52_clk_ok2", lambda i, o: None)
             assert _r52_ok1.status == "ok" and _r52_ok2.status == "ok" and _r52_ok1.worker_pid != _pid52_0
             assert not _p52._leased_slots and not _p52._active_keys
+
+        # S1-R53 M3 closure regressions:
+        #   a) Constructor final startup clock exception cleans up spawned worker processes (0 leaked children);
+        #   b) Monitored `ModuleType` subclass with `__getattribute__` spy on `__dict__` triggers 0 dispatches;
+        #   c) Monitored function `__kwdefaults__` `dict` subclass triggers 0 `.items()` dispatches!
+        import math as _math53, multiprocessing as _mp53
+        _pre_pids53 = {p.pid for p in _mp53.active_children()}
+        _clk53_n = [0]
+        def _fail_end_clk53():
+            _clk53_n[0] += 1
+            if _clk53_n[0] == 2:
+                raise RuntimeError("startup end clock fault")
+            return time.perf_counter()
+        with pytest.raises(RuntimeError, match="startup end clock fault"):
+            IsolatedAppWorldPool(num_workers=1, backend="local_sqlite", clock=_fail_end_clk53)
+        assert [p.pid for p in _mp53.active_children() if p.pid not in _pre_pids53] == []
+        _mod_hits53 = []
+        class _ModSpy53(_types50.ModuleType):
+            def __getattribute__(self, name):
+                if name == "__dict__":
+                    _mod_hits53.append(name)
+                return _types50.ModuleType.__getattribute__(self, name)
+        _w53_obs = LocalSQLiteWorld("dev_fam_000_1", "r53_obs", pathlib.Path(_td48) / "fix53", pathlib.Path(_td48) / "wrk53")
+        _orig_mcls53 = _math53.__class__
+        try:
+            _math53.__class__ = _ModSpy53
+            _mod_hits53.clear()
+            assert _w53_obs.state_digest_with_kind()[1] == LOCAL_DB_ONLY_DIGEST_VERSION and _mod_hits53 == []
+        finally:
+            _math53.__class__ = _orig_mcls53
+        _kw_hits53 = []
+        class _DictSpy53(dict):
+            def items(self):
+                _kw_hits53.append("items")
+                return dict.items(self)
+        _fn53 = _ap50._capture_process_globals_baseline
+        _orig_kw53 = _fn53.__kwdefaults__
+        try:
+            _fn53.__kwdefaults__ = _DictSpy53(_orig_kw53)
+            _kw_hits53.clear()
+            assert _w53_obs.state_digest_with_kind()[1] == LOCAL_DB_ONLY_DIGEST_VERSION and _kw_hits53 == []
+        finally:
+            _fn53.__kwdefaults__ = _orig_kw53
+            _w53_obs.close()

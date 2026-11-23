@@ -1803,3 +1803,28 @@ def test_s1_r9_mixture_binding_cross_arm_intervention_pairing_and_sub_ulp_ni():
         required_fixed_menu=frozenset({"fixed_lazy_row", "fixed_atomic_cell", "fixed_full_no_proxy"}),
     ))
     assert _dec52_del.precedence_row == 1 and _dec52_del.authorize_gpu_expansion is False
+
+    # 46. S1-R53 M8 closure regressions:
+    #     a) Legitimate boundary utility means `1.0 vs 0.0` and `0.0 vs 1.0` pass pre-image check cleanly;
+    #     b) Post-construction shadowing `obj.__dict__["__post_init__"] = lambda: None` alongside a tampered
+    #        `passed=True` on a failed utility check (delta=-1/4) MUST return Row-1 HOLD (NEVER Row 2)!
+    _ut53_10 = check_regime_b_utility_noninferiority(c6, {c: 1 for c in c6}, {c: 0 for c in c6}, w_even, n_bootstrap=100)
+    _ut53_01 = check_regime_b_utility_noninferiority(c6, {c: 0 for c in c6}, {c: 1 for c in c6}, w_even, n_bootstrap=100)
+    assert _ut53_10.passed is True and _ut53_01.passed is False
+    _ut53_fail = check_regime_b_utility_noninferiority(
+        c6, {c: Fr(1, 2) for c in c6}, {c: Fr(3, 4) for c in c6}, w_even,
+        cohort_family_ids=fams6, cohort_strata=strata6,
+        regime="B_deployment_normal", timing_provenance="measured_wall", n_bootstrap=100, seed=11,
+    )
+    assert _ut53_fail.passed is False
+    _ut53_sh = _cp30a.copy(_ut53_fail)
+    object.__setattr__(_ut53_sh, "passed", True)
+    object.__setattr__(_ut53_sh, "__post_init__", lambda: None)
+    _dec53_sh = evaluate_confirmatory_preregistered_decision(ConfirmatoryStudyBundle(
+        integrity_invariance_passed=True, dev_separation_and_proxy_passed=True,
+        regime_b_best_fixed=_cp30a.copy(bf), regime_b_utility=_ut53_sh,
+        hypothesis_H=_cp30a.copy(hh_ok), hypothesis_X=_cp30a.copy(xx),
+        dev_screen_manifest_sha256="a" * 64, committed_regime_b_margin=Fr(1, 100),
+        required_fixed_menu=frozenset({"fixed_lazy_row", "fixed_atomic_cell", "fixed_full_no_proxy"}),
+    ))
+    assert _dec53_sh.precedence_row == 1 and _dec53_sh.authorize_gpu_expansion is False

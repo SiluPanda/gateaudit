@@ -1561,7 +1561,20 @@ def verify_fork_equivalence(
         )
     _MISSING_HDR = object()
 
+    def _has_subclass_dict_descriptor(obj: Any) -> bool:
+        cls_o = type(obj)
+        if cls_o is TaskExecutionSummary:
+            return False
+        for base_c in type.__getattribute__(cls_o, "__mro__"):
+            if base_c is object or base_c is TaskExecutionSummary:
+                continue
+            if "__dict__" in type.__getattribute__(base_c, "__dict__"):
+                return True
+        return False
+
     def _safe_hdr_get(obj: Any, attr: str) -> Any:
+        if _has_subclass_dict_descriptor(obj):
+            return _MISSING_HDR
         try:
             d = object.__getattribute__(obj, "__dict__")
             if issubclass(type(d), dict) and dict.__contains__(d, attr):
@@ -1579,13 +1592,13 @@ def verify_fork_equivalence(
         return float(v) if _is_valid_nonneg_ms(v) else 0.0
 
     def _has_exact_dict(obj: Any) -> bool:
+        if _has_subclass_dict_descriptor(obj):
+            return False
         try:
             return type(object.__getattribute__(obj, "__dict__")) is dict
         except Exception:
             return False
 
-    ind_tid = _safe_hdr_get(indep, "task_id")
-    frk_tid = _safe_hdr_get(forked, "task_id")
     if (
         type(indep) is not TaskExecutionSummary
         or type(forked) is not TaskExecutionSummary
@@ -1593,7 +1606,8 @@ def verify_fork_equivalence(
         or not _has_exact_dict(forked)
     ):
         # Fail closed to `inconclusive` for non-exact `TaskExecutionSummary` subclasses or corrupted
-        # non-exact `__dict__` stores without dispatching subclass `__getattribute__` or dict methods!
+        # non-exact `__dict__` stores with ZERO dispatch on subclass `__getattribute__`, `@property def __dict__`,
+        # or dict subclass methods!
         sub_reasons: List[str] = []
         if type(indep) is not TaskExecutionSummary:
             sub_reasons.append(
@@ -1607,6 +1621,8 @@ def verify_fork_equivalence(
             )
         elif not _has_exact_dict(forked):
             sub_reasons.append("forked summary has corrupted non-exact __dict__ store")
+        ind_tid = _safe_hdr_get(indep, "task_id")
+        frk_tid = _safe_hdr_get(forked, "task_id")
         safe_tid = (
             ind_tid
             if (type(ind_tid) is str and ind_tid)
@@ -1627,6 +1643,8 @@ def verify_fork_equivalence(
             total_fork_replay_ms=_safe_nonneg_ms_out(forked, "total_fork_replay_ms"),
             equivalence_scope="unverified",
         )
+    ind_tid = _safe_hdr_get(indep, "task_id")
+    frk_tid = _safe_hdr_get(forked, "task_id")
     if type(ind_tid) is not str or type(frk_tid) is not str or ind_tid != frk_tid or not ind_tid:
         raise ValueError(
             f"Mismatched or empty task_id: {_safe_val_repr(ind_tid)} vs {_safe_val_repr(frk_tid)}."
@@ -1672,9 +1690,13 @@ def verify_fork_equivalence(
         or any(type(h) is not HarnessConfig or bool(_missing_dataclass_fields(h)) for h in frk_rcfgs)
     ):
         raise ValueError("TaskExecutionSummary.roster_configs missing, malformed, or incomplete across summaries.")
+    _hcfg_fnames = tuple(f.name for f in dataclass_fields(HarnessConfig))
     for h_cfg in (*ind_rcfgs, *frk_rcfgs):
         try:
-            h_cfg.__post_init__()
+            hc_d = object.__getattribute__(h_cfg, "__dict__")
+            if type(hc_d) is not dict or len(hc_d) != len(_hcfg_fnames) or any(not dict.__contains__(hc_d, fn) for fn in _hcfg_fnames):
+                raise ValueError("corrupt HarnessConfig field store")
+            HarnessConfig.__post_init__(h_cfg)
         except Exception as exc:
             raise ValueError(
                 f"TaskExecutionSummary.roster_configs contains invalid HarnessConfig ({type(exc).__name__})."
@@ -2969,15 +2991,31 @@ def verify_fork_equivalence(
                 mismatches.append(f"{name}: prompt_token_counts differ")
             ti_cevs = getattr(ti, "compaction_events", _MISSING_HASH_ATTR)
             tf_cevs = getattr(tf, "compaction_events", _MISSING_HASH_ATTR)
+
+            def _cev_sig_fields_valid(ev: Any) -> bool:
+                if type(ev) is not CompactionEvent or bool(_missing_dataclass_fields(ev)):
+                    return False
+                si_e = getattr(ev, "step_index", _MISSING_HASH_ATTR)
+                cti_e = getattr(ev, "compacted_turn_indices", _MISSING_HASH_ATTR)
+                pt_e = getattr(ev, "prompt_tokens", _MISSING_HASH_ATTR)
+                ct_e = getattr(ev, "completion_tokens", _MISSING_HASH_ATTR)
+                return (
+                    type(si_e) is int
+                    and type(cti_e) is tuple
+                    and all(type(x_c) is int for x_c in cti_e)
+                    and type(pt_e) is int
+                    and type(ct_e) is int
+                )
+
             ti_cevs_ok = (
                 type(ti_cevs) is tuple
-                and all(type(ev) is CompactionEvent and not _missing_dataclass_fields(ev) for ev in ti_cevs)
+                and all(_cev_sig_fields_valid(ev) for ev in ti_cevs)
                 and type(ti.summarizer_calls) is int
                 and len(ti_cevs) == ti.summarizer_calls
             )
             tf_cevs_ok = (
                 type(tf_cevs) is tuple
-                and all(type(ev) is CompactionEvent and not _missing_dataclass_fields(ev) for ev in tf_cevs)
+                and all(_cev_sig_fields_valid(ev) for ev in tf_cevs)
                 and type(tf.summarizer_calls) is int
                 and len(tf_cevs) == tf.summarizer_calls
             )

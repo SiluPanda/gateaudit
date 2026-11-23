@@ -13,8 +13,9 @@ Competitive statistical comparators for GateAudit:
 from __future__ import annotations
 
 import collections
-from dataclasses import dataclass
+from dataclasses import dataclass, fields as dataclass_fields
 from fractions import Fraction as Fr
+import hashlib
 import math
 import random
 import struct
@@ -2368,15 +2369,53 @@ def _ucbe_scores_jointly_feasible(
     return _mult_sum_feasible(non_ones, 1, 0, sum(unit_caps_fb), rem_c)
 
 
+class _LazyArmPool:
+    """
+    Exact uniform without-replacement per-arm task pool over `0..N-1` using lazy sparse
+    Fisher-Yates seeded independently per `(seed, arm, N)` via SHA-256.
+    Drawing `k` tasks takes O(k) time and O(k) memory regardless of `N` (even at `N = 2^53+1`),
+    with an identical uniform distribution over all `N! / (N - k)!` ordered `k`-tuples.
+    """
+    __slots__ = ("_rng", "_rem", "_swaps")
+
+    def __init__(self, N: int, seed: int, arm: int) -> None:
+        key = hashlib.sha256(f"gateaudit_arm_pool_v1:{seed}:{arm}:{N}".encode("ascii")).digest()
+        self._rng = random.Random(key)
+        self._rem = N
+        self._swaps: Dict[int, int] = {}
+
+    def __len__(self) -> int:
+        return self._rem
+
+    def __bool__(self) -> bool:
+        return self._rem > 0
+
+    def pop(self) -> int:
+        i = self._rem - 1
+        j = self._rng.randrange(i + 1)
+        val = self._swaps.get(j, j)
+        self._swaps[j] = self._swaps.pop(i, i)
+        self._rem = i
+        return val
+
+
+def _build_seed_draws_by_col(N: int, M: int, seed: int, counts: Sequence[int]) -> Tuple[Tuple[int, ...], ...]:
+    """
+    Reconstruct the exact first `counts[c]` popped task indices for each arm `c in 0..M-1`
+    in O(sum(counts)) time & memory — valid for arbitrary `N` with ZERO `N`-cutoff!
+    """
+    out: List[Tuple[int, ...]] = []
+    for c in range(M):
+        k = min(N, max(0, counts[c]))
+        pool = _LazyArmPool(N, seed, c)
+        out.append(tuple(pool.pop() for _ in range(k)))
+    return tuple(out)
+
+
 def _build_seed_rem_by_col(N: int, M: int, seed: int) -> Tuple[Tuple[int, ...], ...]:
-    """Reconstruct the exact per-arm without-replacement shuffle used by UCB-E, PULSE-ext, and Native-PULSE."""
-    rng = random.Random(seed)
-    cols: List[Tuple[int, ...]] = []
-    for _ in range(M):
-        col = list(range(N))
-        rng.shuffle(col)
-        cols.append(tuple(col))
-    return tuple(cols)
+    """Reconstruct the full per-arm without-replacement stack (`col[-1]` = 1st pop) for small/dev `N`."""
+    draws = _build_seed_draws_by_col(N, M, seed, (N,) * M)
+    return tuple(tuple(reversed(d)) for d in draws)
 
 
 def _seed_task_occupancy_feasible(
@@ -2387,28 +2426,29 @@ def _seed_task_occupancy_feasible(
     paid_cells: int,
     paid_tasks: int,
     max_executed_batch: int,
+    paid_waves: int = 1,
     scores_f: Optional[Tuple[float, ...]] = None,
 ) -> bool:
     """
     Exact seed-bound task-union occupancy check for UCB-E, PULSE-ext, and Native-PULSE-adapted
-    whenever `N * M <= 250_000`.
-    All three methods initialize per-arm pools via `rng = random.Random(seed); shuffle(list(range(N)))`
-    and pop from the tail (`col[N - n_c :]`), deterministically pinning the initial-wave task union
-    (and, for UCB-E, any score-forced minimum per-arm pull counts `d_min(score_c)`!).
+    using O(k) lazy sparse Fisher-Yates draws (ZERO `N`-cutoff — exact even at `N = 2^53+1`!).
+    Jointly enforces wave-reachable per-arm pull counts, UCB-E score denominators, and exact
+    seeded task-union cardinality.
     """
-    if N * M > 250_000:
-        return True
-    cols = _build_seed_rem_by_col(N, M, seed)
+    _MAX_SEED_DRAWS = 250_000
     if paid_cells < M:
+        if M > _MAX_SEED_DRAWS:
+            return True
+        draws = _build_seed_draws_by_col(N, M, seed, (1,) * M)
         if method == "UCB-E" and scores_f is not None:
             forced_arms = [c for c in range(M) if scores_f[c] > 0.0]
             if len(forced_arms) > paid_cells:
                 return False
-            forced_tasks = {cols[c][N - 1] for c in forced_arms}
+            forced_tasks = {draws[c][0] for c in forced_arms}
             rem_pick = paid_cells - len(forced_arms)
             if rem_pick == 0:
                 return paid_tasks == len(forced_tasks)
-            unforced_vals = [cols[c][N - 1] for c in range(M) if c not in forced_arms]
+            unforced_vals = [draws[c][0] for c in range(M) if c not in forced_arms]
             n_in = sum(1 for v in unforced_vals if v in forced_tasks)
             fresh = [v for v in unforced_vals if v not in forced_tasks]
             max_u = len(forced_tasks) + min(rem_pick, len(set(fresh)))
@@ -2427,9 +2467,9 @@ def _seed_task_occupancy_feasible(
             eligible_arms = [c for c in range(M) if scores_f[c] in (0.0, 1.0)]
             if len(eligible_arms) < paid_cells:
                 return False
-            last_vals = [cols[c][N - 1] for c in eligible_arms]
+            last_vals = [draws[c][0] for c in eligible_arms]
         else:
-            last_vals = [col[N - 1] for col in cols]
+            last_vals = [d[0] for d in draws]
         max_u = min(paid_cells, len(set(last_vals)))
         freqs = sorted(collections.Counter(last_vals).values(), reverse=True)
         rem_k = paid_cells
@@ -2451,92 +2491,97 @@ def _seed_task_occupancy_feasible(
 
     lb_arms = [q_base] * M
     d_arms = [1] * M
+    ub_arm_global = min(N, paid_tasks)
+    if paid_waves == 1 and method != "Native-PULSE-adapted":
+        q_w, r_w = divmod(paid_cells, M)
+        ub_arm_global = min(ub_arm_global, q_w + (1 if r_w > 0 else 0))
     if method == "UCB-E" and scores_f is not None:
-        # Since N * M <= 250_000 (N <= 125_000 << 2^26), Farey uniqueness holds strictly:
-        # every valid denominator `n_c <= N` realizing `scores_f[c]` is an exact multiple of `d_c`!
-        for c in range(M):
-            sc = scores_f[c]
-            if sc == 0.0 or sc == 1.0:
-                d_c = 1
-            else:
-                d_c = Fr(sc).limit_denominator(N).denominator
-                if d_c < 1 or d_c > N or not _is_exact_binary_mean(sc, d_c):
+        if ub_arm_global <= 67_108_864:
+            for c in range(M):
+                sc = scores_f[c]
+                if sc == 0.0 or sc == 1.0:
+                    d_c = 1
+                else:
+                    d_c = Fr(sc).limit_denominator(ub_arm_global).denominator
+                    if d_c < 1 or d_c > ub_arm_global or not _is_exact_binary_mean(sc, d_c):
+                        return False
+                d_arms[c] = d_c
+                lb_c = ((q_base + d_c - 1) // d_c) * d_c
+                if lb_c > ub_arm_global:
                     return False
-            d_arms[c] = d_c
-            lb_c = ((q_base + d_c - 1) // d_c) * d_c
-            if lb_c > N:
+                lb_arms[c] = lb_c
+            if sum(lb_arms) > paid_cells:
                 return False
-            lb_arms[c] = lb_c
-        if sum(lb_arms) > paid_cells:
-            return False
 
-    base_union: Set[int] = set()
-    for c, col in enumerate(cols):
-        base_union.update(col[N - lb_arms[c] :])
-    base_sz = len(base_union)
-    extra = paid_cells - sum(lb_arms)
-    if paid_tasks < base_sz or paid_tasks > min(N, base_sz + extra):
+    sum_lb = sum(lb_arms)
+    extra = paid_cells - sum_lb
+    if extra < 0:
         return False
-    if extra == 0:
-        return paid_tasks == base_sz
-    if extra == 1:
-        possible_1 = {
-            base_sz + (0 if cols[c][N - lb_arms[c] - 1] in base_union else 1)
-            for c in range(M)
-            if lb_arms[c] < N and (method != "UCB-E" or d_arms[c] == 1)
-        }
-        return paid_tasks in possible_1
 
-    # Exact joint `(arm_count_vector, seed_occupancy, score_constraints)` verification:
-    # - For M == 2: exact O(N) sweep over all feasible `(n_0, paid_cells - n_0)` pairs!
-    # - For M <= 6, N <= 64: exact O(1)-bitmask pruned DFS over all score-compatible arm count vectors!
-    ub_arm = min(N, paid_tasks)
-    if M == 2:
+    if sum_lb <= _MAX_SEED_DRAWS:
+        if extra == 0:
+            draws_0 = _build_seed_draws_by_col(N, M, seed, lb_arms)
+            base_union_0: Set[int] = set()
+            for d_c_tup in draws_0:
+                base_union_0.update(d_c_tup)
+            return paid_tasks == len(base_union_0)
+        if extra == 1 and sum_lb + M <= _MAX_SEED_DRAWS:
+            req_1 = [min(N, lb_arms[c] + 1) for c in range(M)]
+            draws_1 = _build_seed_draws_by_col(N, M, seed, req_1)
+            base_union_1: Set[int] = set()
+            for c in range(M):
+                base_union_1.update(draws_1[c][: lb_arms[c]])
+            base_sz_1 = len(base_union_1)
+            possible_1 = {
+                base_sz_1 + (0 if draws_1[c][lb_arms[c]] in base_union_1 else 1)
+                for c in range(M)
+                if lb_arms[c] < ub_arm_global and (method != "UCB-E" or d_arms[c] == 1)
+            }
+            return paid_tasks in possible_1
+
+    # Exact joint `(wave_reachable_counts, seed_occupancy, score_constraints)` verification:
+    # - For M == 2 (paid_cells <= 250_000, ANY N!): exact O(paid_cells) incremental counter sweep!
+    # - For M <= 6 and paid_cells <= 256 (ANY N!): exact coordinate-compressed bitmask DFS over
+    #   wave-reachable & score-compatible arm count vectors!
+    ub_arm = ub_arm_global
+    if M == 2 and paid_cells <= _MAX_SEED_DRAWS:
         n0_lo = max(lb_arms[0], paid_cells - ub_arm)
         n0_hi = min(ub_arm, paid_cells - lb_arms[1])
         if n0_lo > n0_hi:
             return False
-        if N <= 256:
-            pm0 = [0] * (N + 1)
-            pm1 = [0] * (N + 1)
-            for k in range(1, N + 1):
-                pm0[k] = pm0[k - 1] | (1 << cols[0][N - k])
-                pm1[k] = pm1[k - 1] | (1 << cols[1][N - k])
-            for n0 in range(n0_lo, n0_hi + 1):
-                n1 = paid_cells - n0
-                if method == "UCB-E" and (n0 % d_arms[0] != 0 or n1 % d_arms[1] != 0):
-                    continue
-                if (pm0[n0] | pm1[n1]).bit_count() == paid_tasks:
-                    return True
-            return False
-        # Incremental O(N) exact sweep for large M=2:
+        reach_2: Optional[frozenset[Tuple[int, ...]]] = None
+        if method in ("UCB-E", "PULSE-ext") and paid_waves <= 2048:
+            reach_2 = _ucbe_reachable_states_bounded(2, N, paid_cells, max_executed_batch, max_states=2048)
+        n1_hi = paid_cells - n0_lo
+        draws_2 = _build_seed_draws_by_col(N, 2, seed, (n0_hi, n1_hi))
+        d0, d1 = draws_2[0], draws_2[1]
         cnt_t: Dict[int, int] = {}
         uniq_t = 0
-        for i_k in range(n0_lo):
-            v = cols[0][N - 1 - i_k]
+        for v in d0[:n0_lo]:
             prev = cnt_t.get(v, 0)
             cnt_t[v] = prev + 1
             if prev == 0:
                 uniq_t += 1
-        n1_cur = paid_cells - n0_lo
-        for i_k in range(n1_cur):
-            v = cols[1][N - 1 - i_k]
+        for v in d1[:n1_hi]:
             prev = cnt_t.get(v, 0)
             cnt_t[v] = prev + 1
             if prev == 0:
                 uniq_t += 1
         for n0 in range(n0_lo, n0_hi + 1):
             n1 = paid_cells - n0
-            if (method != "UCB-E" or (n0 % d_arms[0] == 0 and n1 % d_arms[1] == 0)) and uniq_t == paid_tasks:
+            if (
+                uniq_t == paid_tasks
+                and (method != "UCB-E" or (n0 % d_arms[0] == 0 and n1 % d_arms[1] == 0))
+                and (reach_2 is None or ((n0, n1) if n0 <= n1 else (n1, n0)) in reach_2)
+            ):
                 return True
             if n0 < n0_hi:
-                # Advance n0 -> n0 + 1, n1 -> n1 - 1
-                v_add = cols[0][N - 1 - n0]
+                v_add = d0[n0]
                 p_add = cnt_t.get(v_add, 0)
                 cnt_t[v_add] = p_add + 1
                 if p_add == 0:
                     uniq_t += 1
-                v_rem = cols[1][N - n1]
+                v_rem = d1[n1 - 1]
                 p_rem = cnt_t[v_rem] - 1
                 if p_rem == 0:
                     del cnt_t[v_rem]
@@ -2545,20 +2590,42 @@ def _seed_task_occupancy_feasible(
                     cnt_t[v_rem] = p_rem
         return False
 
-    if M <= 6 and N <= 64:
+    if M <= 6 and paid_cells <= 256:
+        reach_m: Optional[frozenset[Tuple[int, ...]]] = None
+        allowed_vals_set: Optional[Set[int]] = None
+        if method in ("UCB-E", "PULSE-ext") and paid_waves <= 2048:
+            reach_m = _ucbe_reachable_states_bounded(M, N, paid_cells, max_executed_batch, max_states=2048)
+            if reach_m is not None:
+                if not reach_m:
+                    return False
+                allowed_vals_set = {v for st in reach_m for v in st}
         cands_per_arm: List[List[int]] = []
         for c in range(M):
             step_c = d_arms[c] if method == "UCB-E" else 1
-            c_list = list(range(lb_arms[c], ub_arm + 1, step_c))
+            if allowed_vals_set is not None:
+                c_list = sorted(
+                    v for v in allowed_vals_set
+                    if lb_arms[c] <= v <= ub_arm and (v % step_c == 0)
+                )
+            else:
+                c_list = list(range(lb_arms[c], ub_arm + 1, step_c))
             if not c_list:
                 return False
             cands_per_arm.append(c_list)
-        pmasks = []
+        max_need_per_arm = [c_list[-1] for c_list in cands_per_arm]
+        draws_m = _build_seed_draws_by_col(N, M, seed, max_need_per_arm)
+        # Coordinate-compress drawn task IDs so bitmasks stay tiny even at N = 2^53+1!
+        tid_to_bit: Dict[int, int] = {}
+        pmasks: List[List[int]] = []
         for c in range(M):
-            pm = [0] * (N + 1)
-            col_c = cols[c]
-            for k in range(1, N + 1):
-                pm[k] = pm[k - 1] | (1 << col_c[N - k])
+            dc = draws_m[c]
+            pm = [0] * (len(dc) + 1)
+            for k, tid in enumerate(dc, 1):
+                bit_idx = tid_to_bit.get(tid)
+                if bit_idx is None:
+                    bit_idx = len(tid_to_bit)
+                    tid_to_bit[tid] = bit_idx
+                pm[k] = pm[k - 1] | (1 << bit_idx)
             pmasks.append(pm)
         suf_min = [0] * (M + 1)
         suf_max = [0] * (M + 1)
@@ -2567,6 +2634,7 @@ def _seed_task_occupancy_feasible(
             suf_max[c] = suf_max[c + 1] + cands_per_arm[c][-1]
         dfs_nodes = [0]
         dfs_aborted = [False]
+        cur_counts = [0] * M
 
         def _dfs_occ(c_idx: int, rem_c: int, cur_mask: int) -> bool:
             if cur_mask.bit_count() > paid_tasks:
@@ -2576,7 +2644,14 @@ def _seed_task_occupancy_feasible(
                     return False
                 if method == "UCB-E" and (rem_c % d_arms[c_idx] != 0):
                     return False
-                return (cur_mask | pmasks[c_idx][rem_c]).bit_count() == paid_tasks
+                if allowed_vals_set is not None and rem_c not in allowed_vals_set:
+                    return False
+                if (cur_mask | pmasks[c_idx][rem_c]).bit_count() != paid_tasks:
+                    return False
+                if reach_m is not None:
+                    cur_counts[c_idx] = rem_c
+                    return tuple(sorted(cur_counts)) in reach_m
+                return True
             dfs_nodes[0] += 1
             if dfs_nodes[0] > 32_768:
                 dfs_aborted[0] = True
@@ -2591,6 +2666,7 @@ def _seed_task_occupancy_feasible(
                     continue
                 if nc > hi_need:
                     break
+                cur_counts[c_idx] = nc
                 if _dfs_occ(c_idx + 1, rem_c - nc, cur_mask | pm_c[nc]):
                     return True
             return False
@@ -2599,26 +2675,36 @@ def _seed_task_occupancy_feasible(
         if not dfs_aborted[0]:
             return found_occ
 
-    if r1 > 0 and q_base < N and all(lb == q_base for lb in lb_arms):
-        next_elems = [col[N - q_base - 1] for col in cols]
-        n_already_in = sum(1 for x in next_elems if x in base_union)
-        fresh_vals = [x for x in next_elems if x not in base_union]
-        need_fresh = max(0, r1 - n_already_in)
-        if need_fresh > 0:
-            f_freqs = sorted(collections.Counter(fresh_vals).values(), reverse=True)
-            rem_f = need_fresh
-            min_new = 0
-            for fc in f_freqs:
-                if rem_f <= 0:
-                    break
-                rem_f -= fc
-                min_new += 1
-            if paid_tasks < base_sz + min_new:
-                return False
-        if extra == r1:
-            max_new = min(r1, len(set(fresh_vals)))
-            if paid_tasks > base_sz + max_new:
-                return False
+    # General fallback when M > 6 or paid_cells > 256 (still exact base + r1 check whenever sum_lb + M <= 250_000):
+    if sum_lb + (M if r1 > 0 and q_base < N else 0) <= _MAX_SEED_DRAWS:
+        req_g = [min(N, lb_arms[c] + (1 if (r1 > 0 and q_base < N and lb_arms[c] == q_base) else 0)) for c in range(M)]
+        draws_g = _build_seed_draws_by_col(N, M, seed, req_g)
+        base_union: Set[int] = set()
+        for c in range(M):
+            base_union.update(draws_g[c][: lb_arms[c]])
+        base_sz = len(base_union)
+        if paid_tasks < base_sz or paid_tasks > min(N, base_sz + extra):
+            return False
+        if r1 > 0 and q_base < N and all(lb == q_base for lb in lb_arms):
+            next_elems = [draws_g[c][q_base] for c in range(M)]
+            n_already_in = sum(1 for x in next_elems if x in base_union)
+            fresh_vals = [x for x in next_elems if x not in base_union]
+            need_fresh = max(0, r1 - n_already_in)
+            if need_fresh > 0:
+                f_freqs = sorted(collections.Counter(fresh_vals).values(), reverse=True)
+                rem_f = need_fresh
+                min_new = 0
+                for fc in f_freqs:
+                    if rem_f <= 0:
+                        break
+                    rem_f -= fc
+                    min_new += 1
+                if paid_tasks < base_sz + min_new:
+                    return False
+            if extra == r1:
+                max_new = min(r1, len(set(fresh_vals)))
+                if paid_tasks > base_sz + max_new:
+                    return False
     return True
 
 
@@ -2897,6 +2983,7 @@ class FixedBudgetResult:
                 self.paid_cells,
                 self.paid_tasks,
                 self.max_executed_batch,
+                paid_waves=self.paid_waves,
                 scores_f=scores_f,
             )
         ):
@@ -3368,12 +3455,7 @@ def run_ucbe_fixed_budget(
     if not _is_strict_int(seed):
         raise ValueError("Explicit strict int seed is mandatory.")
 
-    rng = random.Random(seed)
-    rem_by_col: List[List[int]] = []
-    for c in range(M):
-        col = list(range(N))
-        rng.shuffle(col)
-        rem_by_col.append(col)
+    rem_by_col: List[_LazyArmPool] = [_LazyArmPool(N, seed, c) for c in range(M)]
 
     revealed: Dict[Tuple[int, int], int] = {}
     obs_cnt = [0] * M
@@ -3741,11 +3823,10 @@ def _run_pulse_core(
     rng = random.Random(seed)
     eff_budget = min(requested_budget, N * M)
 
-    rem_by_col: List[List[int]] = []
-    for c in range(M):
-        col = list(range(N))
-        rng.shuffle(col)
-        rem_by_col.append(col)
+    rem_by_col: List[List[int]] = [
+        list(reversed([pool.pop() for _ in range(N)]))
+        for pool in (_LazyArmPool(N, seed, c) for c in range(M))
+    ]
 
     revealed: Dict[Tuple[int, int], int] = {}
     paid_cells = 0
@@ -4083,7 +4164,15 @@ def evaluate_fixed_budget_curve(
             res = runner_factory(req_b, s)
             if type(res) is not FixedBudgetResult:
                 raise ValueError(f"runner_factory must return FixedBudgetResult, got {type(res).__name__}.")
-            res.__post_init__()
+            res_d = object.__getattribute__(res, "__dict__")
+            fbr_fnames = tuple(f.name for f in dataclass_fields(FixedBudgetResult))
+            if (
+                type(res_d) is not dict
+                or dict.__contains__(res_d, "__post_init__")
+                or any(not dict.__contains__(res_d, fn) for fn in fbr_fnames)
+            ):
+                raise ValueError("Damaged or shadowed FixedBudgetResult field store.")
+            FixedBudgetResult.__post_init__(res)
             if expected_method is None:
                 expected_method = res.method
             elif res.method != expected_method:
@@ -5001,12 +5090,37 @@ def evaluate_fixed_budget_curve(
                     if not any_tightened:
                         break
 
-                # Universal same-seed `paid_tasks` prefix consistency across budgets:
+                # Universal same-seed `paid_tasks` & pre-round-1 score prefix consistency across budgets:
                 # Whenever `r_a` opens a subset of `r_b`'s cells (`paid_cells_a <= M` and `paid_cells_b >= paid_cells_a`),
                 # OR more generally via `paid_tasks(A) - paid_tasks(B) <= sum_c max(0, n_A[c] - n_B[c])`!
                 for i_p, j_p in pair_indices:
                     req_a, r_a = s_runs[i_p]
                     req_b, r_b = s_runs[j_p]
+                    if r_a.paid_cells < expected_M and r_b.paid_cells > r_a.paid_cells:
+                        # Any arm with score == 1.0 in pre-round-1 `r_a` was pulled once with outcome 1;
+                        # under the same seed & oracle, `r_b` pulls a superset of those round-1 arms,
+                        # so that arm can NEVER drop to 0.0 (and MUST remain 1.0 while paid_cells_b <= M)!
+                        for c_pre in range(expected_M):
+                            sa_pre = float(r_a.estimated_scores[c_pre])
+                            sb_pre = float(r_b.estimated_scores[c_pre])
+                            if sa_pre == 1.0:
+                                if sb_pre == 0.0 or (r_b.paid_cells <= expected_M and sb_pre != 1.0):
+                                    raise ValueError(
+                                        f"Inconsistent same-seed UCB-E pre-round-1 curve scores on seed={seed_val}: "
+                                        f"budget={req_a} (paid_cells={r_a.paid_cells}, arm {c_pre} score=1.0) "
+                                        f"cannot regress to score={sb_pre} at budget={req_b} (paid_cells={r_b.paid_cells})."
+                                    )
+                        if r_b.paid_cells <= expected_M:
+                            n_newly_one = sum(
+                                1 for c_pre in range(expected_M)
+                                if float(r_a.estimated_scores[c_pre]) == 0.0 and float(r_b.estimated_scores[c_pre]) == 1.0
+                            )
+                            if n_newly_one > r_b.paid_cells - r_a.paid_cells:
+                                raise ValueError(
+                                    f"Inconsistent same-seed UCB-E pre-round-1 curve scores on seed={seed_val}: "
+                                    f"budget={req_a} -> budget={req_b} flipped {n_newly_one} arms from 0.0 to 1.0 "
+                                    f"with only {r_b.paid_cells - r_a.paid_cells} extra cell(s)."
+                                )
                     if r_a.paid_cells <= expected_M and r_b.paid_cells >= r_a.paid_cells:
                         if r_b.paid_tasks < r_a.paid_tasks or r_b.paid_tasks > r_a.paid_tasks + (r_b.paid_cells - r_a.paid_cells):
                             raise ValueError(
@@ -5047,12 +5161,16 @@ def evaluate_fixed_budget_curve(
                 max_allocs_per_run = 256
                 compact_run_indices: List[int] = []
                 per_run_allocs_by_idx: Dict[int, List[Tuple[int, ...]]] = {}
-                seed_cols: Optional[Tuple[Tuple[int, ...], ...]] = (
-                    _build_seed_rem_by_col(expected_N, expected_M, seed_val)
+                max_need_stepb = [
+                    max((run_his[idx_r][c_i] for idx_r in range(len(s_runs))), default=0)
+                    for c_i in range(expected_M)
+                ]
+                seed_draws_stepb: Optional[Tuple[Tuple[int, ...], ...]] = (
+                    _build_seed_draws_by_col(expected_N, expected_M, seed_val, max_need_stepb)
                     if (
                         expected_N is not None
                         and seed_val is not None
-                        and expected_N * expected_M <= 250_000
+                        and sum(max_need_stepb) <= 250_000
                     )
                     else None
                 )
@@ -5090,11 +5208,11 @@ def evaluate_fixed_budget_curve(
                                 if max(tup) <= r_r.paid_tasks and (
                                     reach_states is None or tuple(sorted(tup)) in reach_states
                                 ):
-                                    if seed_cols is not None and expected_N is not None:
+                                    if seed_draws_stepb is not None:
                                         occ_set: Set[int] = set()
                                         for _c_o, _n_o in enumerate(tup):
                                             if _n_o > 0:
-                                                occ_set.update(seed_cols[_c_o][expected_N - _n_o :])
+                                                occ_set.update(seed_draws_stepb[_c_o][:_n_o])
                                         if len(occ_set) != r_r.paid_tasks:
                                             continue
                                     allocs_r.append(tup)

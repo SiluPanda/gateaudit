@@ -2091,3 +2091,35 @@ def test_s1_r9_roster_hash_step_status_replay_completion_tokens_and_late_branch_
                         raise RuntimeError(f"unreadable {_h}")
                     return super().__getattribute__(name)
             assert verify_fork_equivalence(ind38, _UnrHdr52(**frk38.__dict__), expected_roster=ro_2step38).verdict == "inconclusive"
+
+        # S1-R53 M5 closure regressions:
+        #   a) Subclass with raising `@property def __dict__` returns `inconclusive` with ZERO getter dispatches;
+        #   b) Malformed `CompactionEvent` signature fields (`step_index`, `compacted_turn_indices`,
+        #      `prompt_tokens`, `completion_tokens`) containing raising-`__eq__` objects return `inconclusive` (0 crashes)!
+        _dict_hits53 = []
+        class _PropDictSub53(_TES51):
+            @property
+            def __dict__(self):
+                _dict_hits53.append("dict")
+                raise RuntimeError("opaque dict property")
+        _s53_p = object.__new__(_PropDictSub53)
+        assert verify_fork_equivalence(_s53_p, _s53_p).verdict == "inconclusive" and _dict_hits53 == []
+        class _RaiseEq53:
+            def __eq__(self, other):
+                raise RuntimeError("raising eq on malformed compaction field")
+            def __ne__(self, other):
+                raise RuntimeError("raising ne on malformed compaction field")
+        from gateaudit.harnesses import CompactionEvent as _CEV53
+        _dummy_cev53 = _CEV53("ev53", 1, (1,), "s", 10, 5, 1.0, True, "a" * 64)
+        for _cf53 in ("step_index", "compacted_turn_indices", "prompt_tokens", "completion_tokens"):
+            _bad_cev53 = dataclasses.replace(_dummy_cev53)
+            object.__setattr__(_bad_cev53, _cf53, _RaiseEq53())
+            _i53_c = _cp49f.deepcopy(ind38)
+            _f53_c = _cp49f.deepcopy(frk38)
+            _tri53_0 = _i53_c.traces[ro_2step38[0].name]
+            _trf53_0 = _f53_c.traces[ro_2step38[0].name]
+            object.__setattr__(_tri53_0, "compaction_events", (_dummy_cev53,))
+            object.__setattr__(_tri53_0, "summarizer_calls", 1)
+            object.__setattr__(_trf53_0, "compaction_events", (_bad_cev53,))
+            object.__setattr__(_trf53_0, "summarizer_calls", 1)
+            assert verify_fork_equivalence(_i53_c, _f53_c, expected_roster=ro_2step38).verdict == "inconclusive"
