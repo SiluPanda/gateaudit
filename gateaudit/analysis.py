@@ -692,23 +692,62 @@ class BestFixedComparisonResult:
                     f"Contradictory BestFixedComparisonResult: displayed point_ratio={float(self.point_ratio)} "
                     f"disagrees with prospective/best_fixed mixture cost ({prosp_f}/{best_f})."
                 )
+        # Joint shared-numerator binary64 pre-image consistency across ALL arms:
+        # a single exact prospective cost `p in I(prosp_f)` must simultaneously satisfy
+        # `p in point_ratio_exact * I(best_f)` AND `p in I(per_arm_point_ratio[arm]) * I(arm_cost[arm])`
+        # (plus any attached `per_arm_point_ratio_exact[arm] * I(arm_cost[arm])`) for every arm!
+        if prosp_f > 0.0:
+            p_lo, p_lo_cl, p_hi, p_hi_cl = _float_preimage_interval(prosp_f)
+
+            def _intersect_p(q_lo: Fr, q_lo_cl: bool, q_hi: Fr, q_hi_cl: bool) -> bool:
+                nonlocal p_lo, p_lo_cl, p_hi, p_hi_cl
+                if q_lo > p_lo:
+                    p_lo, p_lo_cl = q_lo, q_lo_cl
+                elif q_lo == p_lo:
+                    p_lo_cl = p_lo_cl and q_lo_cl
+                if q_hi < p_hi:
+                    p_hi, p_hi_cl = q_hi, q_hi_cl
+                elif q_hi == p_hi:
+                    p_hi_cl = p_hi_cl and q_hi_cl
+                return (p_lo < p_hi) or (p_lo == p_hi and p_lo_cl and p_hi_cl)
+
+            if best_f > 0.0:
+                b_lo, b_lo_cl, b_hi, b_hi_cl = _float_preimage_interval(best_f)
+                if not _intersect_p(self.point_ratio_exact * b_lo, b_lo_cl, self.point_ratio_exact * b_hi, b_hi_cl):
+                    raise ValueError(
+                        "Contradictory BestFixedComparisonResult: no shared exact prospective cost satisfies "
+                        "prospective_mixture_cost and best_fixed point_ratio_exact."
+                    )
         for arm, ac_f in arm_costs_f.items():
             if prosp_f > 0.0 and ac_f > 0.0:
+                a_lo, a_lo_cl, a_hi, a_hi_cl = _float_preimage_interval(ac_f)
                 if (
                     self.per_arm_point_ratio_exact is not None
                     and isinstance(self.per_arm_point_ratio_exact, Mapping)
                     and arm in self.per_arm_point_ratio_exact
                     and isinstance(self.per_arm_point_ratio_exact[arm], Fr)
                 ):
-                    if not _positive_float_ratio_matches(prosp_f, ac_f, self.per_arm_point_ratio_exact[arm]):
+                    r_arm_ex = self.per_arm_point_ratio_exact[arm]
+                    if not _positive_float_ratio_matches(prosp_f, ac_f, r_arm_ex):
                         raise ValueError(
                             f"Contradictory BestFixedComparisonResult: per_arm_point_ratio_exact[{arm!r}]="
-                            f"{self.per_arm_point_ratio_exact[arm]} disagrees with prospective/arm mixture cost ({prosp_f}/{ac_f})."
+                            f"{r_arm_ex} disagrees with prospective/arm mixture cost ({prosp_f}/{ac_f})."
+                        )
+                    if not _intersect_p(r_arm_ex * a_lo, a_lo_cl, r_arm_ex * a_hi, a_hi_cl):
+                        raise ValueError(
+                            f"Contradictory BestFixedComparisonResult: no shared exact prospective cost satisfies "
+                            f"all per-arm exact ratios (failed at arm {arm!r})."
                         )
                 if not _positive_float_rounded_ratio_matches(prosp_f, ac_f, arm_ratios_f[arm]):
                     raise ValueError(
                         f"Contradictory BestFixedComparisonResult: per_arm_point_ratio[{arm!r}]={arm_ratios_f[arm]} "
                         f"disagrees with prospective/arm mixture cost ({prosp_f}/{ac_f})."
+                    )
+                r_lo, r_lo_cl, r_hi, r_hi_cl = _float_preimage_interval(arm_ratios_f[arm])
+                if not _intersect_p(r_lo * a_lo, r_lo_cl and a_lo_cl, r_hi * a_hi, r_hi_cl and a_hi_cl):
+                    raise ValueError(
+                        f"Contradictory BestFixedComparisonResult: no shared exact prospective cost satisfies "
+                        f"joint binary64 pre-images across arms (conflict at arm {arm!r})."
                     )
 
         pr_f = float(self.point_ratio_exact)
@@ -3251,8 +3290,8 @@ def evaluate_confirmatory_preregistered_decision(bundle: ConfirmatoryStudyBundle
             not _is_str_tuple(xx_row_cids)
             or not _is_str_tuple(xx_atom_cids)
             or not _is_str_tuple(bf_cids)
-            or not isinstance(bf_fdigs, Mapping)
-            or not isinstance(xx_fdigs, Mapping)
+            or type(bf_fdigs) not in (dict, MappingProxyType)
+            or type(xx_fdigs) not in (dict, MappingProxyType)
         ):
             reasons.append("invalid_native_X_cohort_or_family_metadata")
         else:
@@ -3277,15 +3316,19 @@ def evaluate_confirmatory_preregistered_decision(bundle: ConfirmatoryStudyBundle
         or len(req_menu) < len(CANONICAL_REQUIRED_FIXED_ARMS)
     ):
         reasons.append(f"invalid_required_fixed_menu(must_include={sorted(CANONICAL_REQUIRED_FIXED_ARMS)})")
-    elif not isinstance(bf_fmc, Mapping):
+    elif type(bf_fmc) not in (dict, MappingProxyType):
         reasons.append("invalid_fixed_arm_mixture_costs_mapping")
     else:
         missing_canonical_req = CANONICAL_REQUIRED_FIXED_ARMS - req_menu
         if missing_canonical_req:
             reasons.append(f"required_menu_omits_canonical_arms(missing={sorted(missing_canonical_req)})")
-        missing_arms = (req_menu | CANONICAL_REQUIRED_FIXED_ARMS) - set(bf_fmc.keys())
-        if missing_arms:
-            reasons.append(f"incomplete_fixed_comparator_menu(missing={sorted(missing_arms)})")
+        bf_fmc_keys = {k for k in bf_fmc.keys() if type(k) is str}
+        if len(bf_fmc_keys) != len(bf_fmc):
+            reasons.append("invalid_fixed_arm_mixture_costs_mapping")
+        else:
+            missing_arms = (req_menu | CANONICAL_REQUIRED_FIXED_ARMS) - bf_fmc_keys
+            if missing_arms:
+                reasons.append(f"incomplete_fixed_comparator_menu(missing={sorted(missing_arms)})")
 
     # 5. Locked preregistered thresholds & mandatory committed Regime-B margin match
     for lbl, a_ex in (

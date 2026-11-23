@@ -1562,8 +1562,8 @@ def _ucbe_scores_jointly_feasible(
     arm_hi = tuple(arm_hi_mut)
 
     # 3. Exact reachable-state BFS whenever N is known and the wave-state graph fits within 4096 states
-    #    (governed by `max_states=4096`, covering small/dev/saturated M up to 64 including long 2-arm waves!).
-    if eff_n_tasks is not None and m_cur <= 64 and paid_waves <= 2048:
+    #    (governed by `max_states=4096`, covering small/dev/saturated M up to 512 including multi-arm waves!).
+    if eff_n_tasks is not None and m_cur <= 512 and paid_waves <= 2048:
         reach = _ucbe_reachable_states_bounded(m_cur, eff_n_tasks, paid_cells, max_batch, max_states=4096)
         if reach is not None:
             for st in reach:
@@ -1571,9 +1571,13 @@ def _ucbe_scores_jointly_feasible(
                     return True
             return False
 
-    # 4. Unified exact analytic wave-block allocation solver for BOTH `B >= M` and `B < M`
-    #    whenever saturation spillover is mathematically impossible (`paid_tasks < N` OR
-    #    `max_init + rem_post <= N`): works for arbitrarily large `paid_cells` and `n_full`!
+    # 4. Unified exact analytic wave-block allocation solver for BOTH `B >= M` and `B < M`:
+    #    - Whenever saturation spillover is mathematically impossible (`paid_tasks < N`,
+    #      `max_init + rem_post <= N`, OR every initial arm residual `N - init_a` is divisible by `B`),
+    #      every post-init wave stays within a single arm with zero spillover for arbitrary `M, N, B, C`!
+    #    - For `M == 2`, any spillover immediately saturates the spilling arm at `N` permanently, so
+    #      every reachable count pair is EITHER a saturated pair `(N, C - N)`/`(C - N, N)` (when
+    #      `paid_tasks == N` and `N + min(init_counts) <= C <= 2*N`) OR a non-spillover wave-block pair!
     if eff_n_tasks is not None:
         B = max_batch
         w_tr = (m_cur + B - 1) // B
@@ -1585,7 +1589,30 @@ def _ucbe_scores_jointly_feasible(
         max_init = max(init_counts)
         rem_post = max(0, paid_cells - w_tr * B)
         n_full, tail = divmod(rem_post, B)
-        if max_init <= eff_n_tasks and (paid_tasks < eff_n_tasks or (max_init + rem_post) <= eff_n_tasks):
+        zero_spill_div = all((eff_n_tasks - v) % B == 0 for v in set(init_counts))
+        if max_init <= eff_n_tasks and (
+            paid_tasks < eff_n_tasks
+            or (max_init + rem_post) <= eff_n_tasks
+            or zero_spill_div
+            or m_cur == 2
+        ):
+            if (
+                m_cur == 2
+                and not zero_spill_div
+                and paid_tasks == eff_n_tasks
+                and eff_n_tasks + min(init_counts) <= paid_cells <= 2 * eff_n_tasks
+            ):
+                other_c = paid_cells - eff_n_tasks
+                for c0, c1 in ((eff_n_tasks, other_c), (other_c, eff_n_tasks)):
+                    if (
+                        arm_lo[0] <= c0 <= arm_hi[0]
+                        and arm_lo[1] <= c1 <= arm_hi[1]
+                        and c0 % d_mins[0] == 0
+                        and c1 % d_mins[1] == 0
+                        and _is_exact_binary_mean(scores_f[0], c0)
+                        and _is_exact_binary_mean(scores_f[1], c1)
+                    ):
+                        return True
             def _check_bv_tuple(bvs: Tuple[int, ...]) -> bool:
                 arm_progs: List[Tuple[int, int, int]] = []
                 exact_k_sets: List[Optional[Tuple[int, ...]]] = []
@@ -3656,4 +3683,136 @@ def evaluate_fixed_budget_curve(
                         f"Budget violation across curve: requested={req_b_i} reported effective={eff_b_i} < "
                         f"min(requested, observed_N*M={min_observed_N * expected_M})."
                     )
+
+        # Same-seed UCB-E prefix consistency across budgets on the same fixed matrix:
+        # `run_ucbe_fixed_budget` shuffles each arm's column permutation `rem_by_col[c]` solely from
+        # `(N, M, seed)`, so every run on the same `seed` draws a prefix of the exact same binary
+        # sequence `y_{c,1}, ..., y_{c,N}` per arm! Whenever an arm is pulled >= 1 time in two runs
+        # on the same seed, one pull count MUST be a prefix of the other (`n_a <= n_b` or `n_b <= n_a`),
+        # enforcing exact monotone binary64 pre-image bounds on both 1-counts and 0-counts.
+        if expected_method == "UCB-E":
+            def _ucbe_k_bounds_at_n(sc: float, n_val: int) -> Tuple[int, int]:
+                if sc == 0.0:
+                    p_hi = (Fr(math.nextafter(0.0, 1.0)) / 2) * n_val
+                    return 0, min(n_val, p_hi.numerator // p_hi.denominator)
+                if sc == 1.0:
+                    p_lo = ((Fr(math.nextafter(1.0, 0.0)) + Fr(1)) / 2) * n_val
+                    return max(0, (p_lo.numerator + p_lo.denominator - 1) // p_lo.denominator), n_val
+                lo_r = (Fr(math.nextafter(sc, 0.0)) + Fr(sc)) / 2
+                hi_r = (Fr(sc) + Fr(math.nextafter(sc, 1.0))) / 2
+                lo_cl = float(lo_r) == sc
+                hi_cl = float(hi_r) == sc
+                p_lo = lo_r * n_val
+                p_hi = hi_r * n_val
+                k_lo = (
+                    (p_lo.numerator + p_lo.denominator - 1) // p_lo.denominator
+                    if lo_cl
+                    else (p_lo.numerator // p_lo.denominator + 1)
+                )
+                k_hi = (
+                    p_hi.numerator // p_hi.denominator
+                    if hi_cl
+                    else ((p_hi.numerator - 1) // p_hi.denominator)
+                )
+                return max(0, k_lo), min(n_val, k_hi)
+
+            def _ucbe_run_arm_bounds(r_run: FixedBudgetResult) -> Tuple[List[int], List[int]]:
+                if r_run.paid_cells < expected_M:
+                    los = [1 if sc > 0.0 else 0 for sc in r_run.estimated_scores]
+                    his = [1] * expected_M
+                    return los, his
+                b_lo = max(1, min(r_run.max_executed_batch, r_run.paid_cells) // expected_M)
+                b_hi = min(r_run.paid_tasks, r_run.paid_cells - (expected_M - 1) * b_lo)
+                if expected_N is not None:
+                    b_hi = min(b_hi, expected_N)
+                los = [b_lo] * expected_M
+                his = [b_hi] * expected_M
+                for c_idx, sc in enumerate(r_run.estimated_scores):
+                    if 0.0 < sc < 1.0:
+                        if b_hi <= 67_108_864:
+                            d_c = Fr(sc).limit_denominator(b_hi).denominator
+                        else:
+                            lo_s = (Fr(math.nextafter(sc, 0.0)) + Fr(sc)) / 2
+                            hi_s = (Fr(sc) + Fr(math.nextafter(sc, 1.0))) / 2
+                            simp = _min_denom_fraction_in_interval(
+                                lo_s, float(lo_s) == sc, hi_s, float(hi_s) == sc
+                            )
+                            d_c = simp[1] if simp is not None else b_lo
+                        if d_c > los[c_idx]:
+                            los[c_idx] = d_c
+                for _ in range(2):
+                    s_lo = sum(los)
+                    s_hi = sum(his)
+                    changed = False
+                    for c_idx in range(expected_M):
+                        hc = r_run.paid_cells - (s_lo - los[c_idx])
+                        lc = r_run.paid_cells - (s_hi - his[c_idx])
+                        if hc < his[c_idx]:
+                            his[c_idx] = hc
+                            changed = True
+                        if lc > los[c_idx]:
+                            los[c_idx] = lc
+                            changed = True
+                    if not changed:
+                        break
+                return los, his
+
+            by_seed_runs: Dict[int, List[Tuple[int, FixedBudgetResult]]] = {}
+            for req_b_i, _, grp_results in all_curve_points:
+                for r_i in grp_results:
+                    by_seed_runs.setdefault(r_i.seed, []).append((req_b_i, r_i))
+
+            for seed_val, s_runs in by_seed_runs.items():
+                if len(s_runs) < 2:
+                    continue
+                s_runs.sort(key=lambda item: (item[1].paid_cells, item[0]))
+                # Precompute per-arm (lo, hi, kmin_lo, kmax_hi, zmin_lo, zmax_hi) once per run:
+                run_meta: List[Tuple[int, FixedBudgetResult, List[Tuple[int, int, int, int, int, int]]]] = []
+                for req_b_i, r_i in s_runs:
+                    los, his = _ucbe_run_arm_bounds(r_i)
+                    arm_info: List[Tuple[int, int, int, int, int, int]] = []
+                    for c_idx, sc in enumerate(r_i.estimated_scores):
+                        lo_c, hi_c = los[c_idx], his[c_idx]
+                        if lo_c >= 1 and lo_c <= hi_c:
+                            kmin_lo, kmax_lo = _ucbe_k_bounds_at_n(sc, lo_c)
+                            if hi_c == lo_c:
+                                kmin_hi, kmax_hi = kmin_lo, kmax_lo
+                            else:
+                                kmin_hi, kmax_hi = _ucbe_k_bounds_at_n(sc, hi_c)
+                            zmin_lo = lo_c - kmax_lo
+                            zmax_hi = hi_c - kmin_hi
+                            arm_info.append((lo_c, hi_c, kmin_lo, kmax_hi, zmin_lo, zmax_hi))
+                        else:
+                            arm_info.append((lo_c, hi_c, 0, hi_c, 0, hi_c))
+                    run_meta.append((req_b_i, r_i, arm_info))
+
+                n_sr = len(run_meta)
+                if n_sr <= 64:
+                    pair_indices = [(i_p, j_p) for i_p in range(n_sr) for j_p in range(i_p + 1, n_sr)]
+                else:
+                    pair_set: Set[Tuple[int, int]] = set()
+                    for i_p in range(n_sr - 1):
+                        pair_set.add((i_p, i_p + 1))
+                        pair_set.add((0, i_p + 1))
+                        pair_set.add((i_p, n_sr - 1))
+                    pair_indices = sorted(pair_set)
+
+                for i_p, j_p in pair_indices:
+                    req_a, r_a, info_a = run_meta[i_p]
+                    req_b, r_b, info_b = run_meta[j_p]
+                    for c_idx in range(expected_M):
+                        lo_a, hi_a, kmin_a, kmax_a, zmin_a, zmax_a = info_a[c_idx]
+                        lo_b, hi_b, kmin_b, kmax_b, zmin_b, zmax_b = info_b[c_idx]
+                        if lo_a < 1 or lo_b < 1:
+                            continue
+                        can_a_le_b = (lo_a <= hi_b) and (kmin_a <= kmax_b) and (zmin_a <= zmax_b)
+                        can_b_le_a = (lo_b <= hi_a) and (kmin_b <= kmax_a) and (zmin_b <= zmax_a)
+                        if not (can_a_le_b or can_b_le_a):
+                            raise ValueError(
+                                f"Inconsistent same-seed UCB-E curve prefix on seed={seed_val}, arm={c_idx}: "
+                                f"budget={req_a} (paid_cells={r_a.paid_cells}, score={r_a.estimated_scores[c_idx]!r}, "
+                                f"pulls in [{lo_a}, {hi_a}]) contradicts budget={req_b} "
+                                f"(paid_cells={r_b.paid_cells}, score={r_b.estimated_scores[c_idx]!r}, "
+                                f"pulls in [{lo_b}, {hi_b}])."
+                            )
     return out

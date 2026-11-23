@@ -1023,8 +1023,154 @@ class SealedCohortRecord:
                     f"must be strict int in [{self.n_tasks}, {self.n_tasks * self.n_candidates}]."
                 )
 
+        def _min_stat_elim_steps(max_steps: int) -> Tuple[Optional[int], Fr]:
+            """
+            Exact universal statistical-elimination minimum-step floor under unit row weights (Theorem 1 / certifier.py):
+            Returns `(min_step, stat_thresh)` where `min_step` is the smallest draw count `1 <= t <= max_steps`
+            at which the universal per-step upper bound on supermartingale wealth reaches `stat_thresh`
+            (`(M-1)/delta` for polling, `1/delta` for CPPS), or `None` if unattainable in `<= max_steps` draws.
+            Bit-exact integer rational product up to 4,096 steps; conservative ROUND_UP Decimal beyond (never overestimates).
+            """
+            d_rec = Fr(self.delta_rational)
+            e_rec = Fr(self.eta_rational)
+            e_num = e_rec.numerator
+            e_den = e_rec.denominator
+            e_comp = e_den - e_num
+            if self.final_action in ("row_poll", "cell_poll"):
+                stat_thresh = Fr(self.n_candidates - 1, 1) / d_rec
+            else:
+                stat_thresh = Fr(1, 1) / d_rec
+            if max_steps < 1:
+                return None, stat_thresh
+            th_num = stat_thresh.numerator
+            th_den = stat_thresh.denominator
+
+            if self.final_action == "row_poll":
+                def _stat_step_pq(step_idx: int) -> Tuple[int, int]:
+                    num_s = 2 * (self.n_tasks - step_idx + 1)
+                    den_s = max(1, self.n_tasks + 1 - 2 * step_idx)
+                    return e_comp * den_s + e_num * num_s, e_den * den_s
+                peak_candidates = (
+                    (self.n_tasks + 1) // 2,
+                    self.n_tasks // 2,
+                    (self.n_tasks + 3) // 2,
+                )
+            elif self.final_action == "cell_poll":
+                def _stat_step_pq(step_idx: int) -> Tuple[int, int]:
+                    num_s = 2 * self.n_tasks - step_idx + 1
+                    den_s = max(1, self.n_tasks - step_idx)
+                    return e_comp * den_s + e_num * num_s, e_den * den_s
+                peak_candidates = (self.n_tasks - 1, self.n_tasks, self.n_tasks + 1)
+            elif self.final_action == "lazy_row":
+                assert self.p1_wave1_positive_units is not None
+                p1_pos_rows = min(self.n_tasks, self.p1_wave1_positive_units)
+                def _stat_step_pq(step_idx: int) -> Tuple[int, int]:
+                    r_t = p1_pos_rows - step_idx + 1
+                    num_s = 2 * (2 * r_t - 1)
+                    den_s = max(1, self.n_tasks + 1 - 2 * step_idx)
+                    return e_comp * den_s + e_num * num_s, e_den * den_s
+                peak_candidates = (
+                    (self.n_tasks + 1) // 2,
+                    self.n_tasks // 2,
+                    (self.n_tasks + 3) // 2,
+                )
+            else:  # atomic_cell
+                assert self.p1_wave1_positive_units is not None
+                p1_pos_pair = min(2 * self.n_tasks, self.p1_wave1_positive_units)
+                def _stat_step_pq(step_idx: int) -> Tuple[int, int]:
+                    r_k = p1_pos_pair - step_idx + 1
+                    den_s = max(1, self.n_tasks - step_idx)
+                    return e_comp * den_s + e_num * r_k, e_den * den_s
+                peak_candidates = (self.n_tasks - 1, self.n_tasks, self.n_tasks + 1)
+
+            exact_cap = min(max_steps, 4096)
+            w_num = 1
+            w_den = 1
+            for step_idx in range(1, exact_cap + 1):
+                p_st, q_st = _stat_step_pq(step_idx)
+                w_num *= p_st
+                w_den *= q_st
+                if w_num * th_den >= th_num * w_den:
+                    return step_idx, stat_thresh
+                if (step_idx & 63) == 0:
+                    g_w = math.gcd(w_num, w_den)
+                    if g_w > 1:
+                        w_num //= g_w
+                        w_den //= g_w
+            if max_steps <= exact_cap:
+                return None, stat_thresh
+
+            g_w = math.gcd(w_num, w_den)
+            if g_w > 1:
+                w_num //= g_w
+                w_den //= g_w
+            dec_step_cap = min(max_steps, 100_000)
+            rem_after_dec = max_steps - dec_step_cap
+            f_peak_pq: Optional[Tuple[int, int]] = None
+            if rem_after_dec > 0:
+                cand_idxs = [dec_step_cap + 1, max_steps]
+                for pk in peak_candidates:
+                    if dec_step_cap + 1 <= pk <= max_steps:
+                        cand_idxs.append(pk)
+                best_f: Optional[Fr] = None
+                for idx_c in cand_idxs:
+                    p_c, q_c = _stat_step_pq(idx_c)
+                    fr_c = Fr(p_c, q_c)
+                    if best_f is None or fr_c > best_f:
+                        best_f = fr_c
+                        f_peak_pq = (fr_c.numerator, fr_c.denominator)
+            max_bits = max(
+                w_num.bit_length(),
+                w_den.bit_length(),
+                th_num.bit_length(),
+                th_den.bit_length(),
+                (f_peak_pq[0].bit_length() if f_peak_pq else 0),
+                (f_peak_pq[1].bit_length() if f_peak_pq else 0),
+                e_den.bit_length() + self.n_tasks.bit_length() + 4,
+            )
+            prec_need = max(80, int(max_bits * 0.30103) + 24)
+            with decimal.localcontext() as ctx_dn:
+                ctx_dn.prec = prec_need
+                ctx_dn.rounding = decimal.ROUND_DOWN
+                th_lower_dec = decimal.Decimal(th_num) / decimal.Decimal(th_den)
+            with decimal.localcontext() as ctx_up:
+                ctx_up.prec = prec_need
+                ctx_up.rounding = decimal.ROUND_UP
+                ctx_up.traps[decimal.Overflow] = False
+                w_dec = decimal.Decimal(w_num) / decimal.Decimal(w_den)
+                for step_idx in range(exact_cap + 1, dec_step_cap + 1):
+                    p_st, q_st = _stat_step_pq(step_idx)
+                    w_dec *= decimal.Decimal(p_st) / decimal.Decimal(q_st)
+                    if w_dec >= th_lower_dec:
+                        return step_idx, stat_thresh
+                if rem_after_dec > 0 and f_peak_pq is not None:
+                    f_dec = decimal.Decimal(f_peak_pq[0]) / decimal.Decimal(f_peak_pq[1])
+
+                    def _dec_pow_up(base_d: decimal.Decimal, exp_n: int) -> decimal.Decimal:
+                        res_d = decimal.Decimal(1)
+                        b_cur = base_d
+                        e_cur = exp_n
+                        while e_cur > 0:
+                            if e_cur & 1:
+                                res_d *= b_cur
+                            e_cur >>= 1
+                            if e_cur > 0:
+                                b_cur *= b_cur
+                        return res_d
+
+                    if w_dec * _dec_pow_up(f_dec, rem_after_dec) >= th_lower_dec:
+                        lo_e, hi_e = 1, rem_after_dec
+                        while lo_e < hi_e:
+                            mid_e = (lo_e + hi_e) // 2
+                            if w_dec * _dec_pow_up(f_dec, mid_e) >= th_lower_dec:
+                                hi_e = mid_e
+                            else:
+                                lo_e = mid_e + 1
+                        return dec_step_cap + lo_e, stat_thresh
+            return None, stat_thresh
+
         def _row_noncompletion_waves_feasible(
-            w_cnt: int, t_cnt: int, c_cnt: int, max_b: int, fw_r: int, fw_c: int
+            w_cnt: int, t_cnt: int, c_cnt: int, max_b: int, fw_r: int, fw_c: int, locked_m_waves: int = 1
         ) -> bool:
             is_row_poll = self.final_action == "row_poll"
             is_lazy_row = self.final_action == "lazy_row"
@@ -1049,9 +1195,18 @@ class SealedCohortRecord:
                     return r_last == r_full
                 return True
 
-            if w_cnt == 2:
-                r2 = t_cnt - fw_r
-                w2 = c_cnt - fw_c
+            if w_cnt < locked_m_waves:
+                return False
+            prefix_r = min(self.n_tasks, locked_m_waves * fw_r)
+            prefix_c = prefix_r * self.n_candidates
+            if w_cnt == locked_m_waves:
+                return t_cnt == prefix_r and c_cnt == prefix_c and max_b == fw_c
+            if prefix_r >= self.n_tasks:
+                return False
+
+            if w_cnt == locked_m_waves + 1:
+                r2 = t_cnt - prefix_r
+                w2 = c_cnt - prefix_c
                 if r2 < 1 or w2 % r2 != 0:
                     return False
                 k2 = w2 // r2
@@ -1059,9 +1214,10 @@ class SealedCohortRecord:
                     return False
                 return max_b == max(fw_c, w2)
 
-            w_mid = w_cnt - 2
-            t_rem = t_cnt - fw_r
-            c_rem = c_cnt - fw_c
+            w_mid = w_cnt - locked_m_waves - 1
+            rem_waves_after_lock = w_mid + 1
+            t_rem = t_cnt - prefix_r
+            c_rem = c_cnt - prefix_c
             valid_levels: List[Tuple[int, int, int]] = []
             for k in range(self.n_candidates, 1, -1):
                 r_fk = self.b_cells // k
@@ -1074,10 +1230,10 @@ class SealedCohortRecord:
             max_r_non_fw = max(self.b_cells // k for k in range(2, self.n_candidates + 1))
             max_c_non_fw = min(max_b, max((self.b_cells // s) * s for s in range(2, self.n_candidates + 1)))
             if (
-                t_rem < w_cnt - 1
-                or c_rem < 2 * (w_cnt - 1)
-                or t_rem > (w_cnt - 1) * max_r_non_fw
-                or c_rem > (w_cnt - 1) * max_c_non_fw
+                t_rem < rem_waves_after_lock
+                or c_rem < 2 * rem_waves_after_lock
+                or t_rem > rem_waves_after_lock * max_r_non_fw
+                or c_rem > rem_waves_after_lock * max_c_non_fw
             ):
                 return False
 
@@ -1578,6 +1734,17 @@ class SealedCohortRecord:
             fw_rows_full = self.b_cells // self.n_candidates
             fw_rows = min(self.n_tasks, fw_rows_full)
             fw_cells = fw_rows * self.n_candidates
+            # Exact first-elimination locked prefix theorem (certifier.py:504-624):
+            # Under unit weights, NO candidate can be eliminated deterministically before ceil(N/2) rows,
+            # and NO candidate can be eliminated statistically before `t_stat_before_det` rows where the
+            # universal max supermartingale wealth reaches (M-1)/delta. Hence the first `w_lock` waves
+            # MUST ALL run at full k = M survivors (buying `locked_rows` rows and `locked_cells` cells)!
+            t_det_min_rp = (self.n_tasks + 1) // 2
+            t_stat_before_det_rp, _ = _min_stat_elim_steps(t_det_min_rp)
+            t_first_elim_rp = t_stat_before_det_rp if t_stat_before_det_rp is not None else t_det_min_rp
+            w_lock_rp = (t_first_elim_rp + fw_rows_full - 1) // fw_rows_full if fw_rows_full >= 1 else 1
+            locked_rows_rp = min(self.n_tasks, w_lock_rp * fw_rows_full)
+            locked_cells_rp = locked_rows_rp * self.n_candidates
             # Wave 1 opens fw_rows full rows of M cells; every additional non-completion row opens >= 2
             # surviving candidates (and >= 1 cell even under chunked survivor completion)!
             extra_rows = max(0, self.paid_tasks - fw_rows)
@@ -1595,9 +1762,6 @@ class SealedCohortRecord:
                     f"paid_cells >= {min_total_row_cells}, got paid_tasks={self.paid_tasks}, "
                     f"paid_cells={self.paid_cells}, paid_waves={self.paid_waves}, max_executed_batch={self.max_executed_batch}."
                 )
-            if self.used_completion and fw_rows_full >= 1:
-                min_mid_cells = min((self.b_cells // s) * s for s in range(2, self.n_candidates + 1))
-                _validate_completion_wave_capacity(fw_cells, min_mid_cells, fw_rows == fw_rows_full)
             if not self.used_completion and self.paid_cells > 0:
                 if not any(self.max_executed_batch % k == 0 for k in range(2, self.n_candidates + 1)):
                     raise ValueError(
@@ -1605,6 +1769,50 @@ class SealedCohortRecord:
                         f"(M={self.n_candidates}, b_cells={self.b_cells}, used_completion=False): "
                         f"max_executed_batch={self.max_executed_batch} is not divisible by any valid survivor count k in 2..{self.n_candidates}."
                     )
+            if (
+                self.paid_waves < w_lock_rp
+                or self.paid_tasks < locked_rows_rp
+                or self.paid_cells < locked_cells_rp
+                or (
+                    self.paid_waves == w_lock_rp
+                    and (
+                        self.paid_tasks != locked_rows_rp
+                        or self.paid_cells != locked_cells_rp
+                        or self.max_executed_batch != fw_cells
+                    )
+                )
+            ):
+                raise ValueError(
+                    f"Impossible SealedCohortRecord locked-prefix wave floor for final_action='row_poll' "
+                    f"(N={self.n_tasks}, M={self.n_candidates}, b_cells={self.b_cells}, delta={self.delta_rational}, "
+                    f"eta={self.eta_rational}): no elimination is possible before {t_first_elim_rp} row(s), so the "
+                    f"first {w_lock_rp} wave(s) MUST run at k={self.n_candidates} (requires paid_waves >= {w_lock_rp}, "
+                    f"paid_tasks >= {locked_rows_rp}, paid_cells >= {locked_cells_rp}), got paid_waves={self.paid_waves}, "
+                    f"paid_tasks={self.paid_tasks}, paid_cells={self.paid_cells}, max_executed_batch={self.max_executed_batch}."
+                )
+            if self.used_completion:
+                # Without a main-loop statistical elimination, the true full-matrix winner never leaves `live`,
+                # so `live` never empties and at `pos == N` every survivor already has all N rows revealed
+                # (`missing == []`, `did_complete=False`). Thus `used_completion=True` requires an attainable
+                # main-loop statistical elimination plus at least one post-lock completion wave/cell!
+                t_stat_comp_rp, stat_thresh_comp_rp = _min_stat_elim_steps(min(self.n_tasks, self.paid_tasks))
+                if (
+                    t_stat_comp_rp is None
+                    or locked_rows_rp >= self.n_tasks
+                    or self.paid_waves < w_lock_rp + 1
+                    or self.paid_cells < locked_cells_rp + 1
+                ):
+                    raise ValueError(
+                        f"Impossible SealedCohortRecord completion for final_action='row_poll' "
+                        f"(N={self.n_tasks}, M={self.n_candidates}, b_cells={self.b_cells}, delta={self.delta_rational}, "
+                        f"eta={self.eta_rational}, paid_tasks={self.paid_tasks}, paid_cells={self.paid_cells}, "
+                        f"paid_waves={self.paid_waves}): used_completion=True requires an attainable main-loop "
+                        f"statistical elimination (threshold {stat_thresh_comp_rp}) and >= {w_lock_rp + 1} waves / "
+                        f">= {locked_cells_rp + 1} cells."
+                    )
+            if self.used_completion and fw_rows_full >= 1:
+                min_mid_cells = min((self.b_cells // s) * s for s in range(2, self.n_candidates + 1))
+                _validate_completion_wave_capacity(fw_cells, min_mid_cells, fw_rows == fw_rows_full)
             if not self.used_completion and self.paid_waves >= 2 and fw_rows_full >= 1:
                 min_mid_cells = min((self.b_cells // s) * s for s in range(2, self.n_candidates + 1))
                 min_w_cells = fw_rows_full * self.n_candidates + (self.paid_waves - 2) * min_mid_cells + 2
@@ -1617,14 +1825,21 @@ class SealedCohortRecord:
                         f"got paid_cells={self.paid_cells}, paid_tasks={self.paid_tasks}."
                     )
                 if not _row_noncompletion_waves_feasible(
-                    self.paid_waves, self.paid_tasks, self.paid_cells, self.max_executed_batch, fw_rows, fw_cells
+                    self.paid_waves,
+                    self.paid_tasks,
+                    self.paid_cells,
+                    self.max_executed_batch,
+                    fw_rows,
+                    fw_cells,
+                    locked_m_waves=w_lock_rp,
                 ):
                     part_lbl = "2-wave partition" if self.paid_waves == 2 else "wave/task/survivor partition"
                     raise ValueError(
                         f"Impossible SealedCohortRecord {part_lbl} for final_action={self.final_action!r} "
-                        f"(N={self.n_tasks}, M={self.n_candidates}, b_cells={self.b_cells}, fw_rows={fw_rows}, fw_cells={fw_cells}): "
-                        f"no non-increasing survivor wave sequence realizes paid_waves={self.paid_waves}, "
-                        f"paid_tasks={self.paid_tasks}, paid_cells={self.paid_cells}, max_executed_batch={self.max_executed_batch}."
+                        f"(N={self.n_tasks}, M={self.n_candidates}, b_cells={self.b_cells}, fw_rows={fw_rows}, "
+                        f"fw_cells={fw_cells}, locked_m_waves={w_lock_rp}): no non-increasing survivor wave sequence "
+                        f"realizes paid_waves={self.paid_waves}, paid_tasks={self.paid_tasks}, "
+                        f"paid_cells={self.paid_cells}, max_executed_batch={self.max_executed_batch}."
                     )
                 if self.paid_waves >= 3:
                     if fw_cells + (self.paid_waves - 1) * self.max_executed_batch < self.paid_cells:
@@ -1660,6 +1875,26 @@ class SealedCohortRecord:
                     f"paid_cells={self.paid_cells}, paid_waves={self.paid_waves}, max_executed_batch={self.max_executed_batch}."
                 )
             if self.used_completion:
+                # Without a main-loop statistical elimination, the true full-matrix winner never leaves `live`,
+                # so `live` never empties and when `pool == []` every survivor already has all N rows revealed
+                # (`missing == []`, `did_complete=False`). Since completion buys >= 1 additional cell & wave,
+                # a statistical elimination MUST be attainable in <= min(2*N, paid_cells - 1) main-loop cells!
+                t_stat_comp_cp, stat_thresh_comp_cp = _min_stat_elim_steps(min(2 * self.n_tasks, self.paid_cells - 1))
+                if t_stat_comp_cp is None:
+                    raise ValueError(
+                        f"Impossible SealedCohortRecord completion for final_action='cell_poll' "
+                        f"(N={self.n_tasks}, M={self.n_candidates}, b_cells={self.b_cells}, delta={self.delta_rational}, "
+                        f"eta={self.eta_rational}, paid_cells={self.paid_cells}): used_completion=True requires an "
+                        f"attainable main-loop statistical elimination (threshold {stat_thresh_comp_cp}) within <= {self.paid_cells - 1} cells."
+                    )
+                min_comp_waves_cp = ((t_stat_comp_cp + self.b_cells - 1) // self.b_cells) + 1
+                if self.paid_waves < min_comp_waves_cp or self.paid_cells < t_stat_comp_cp + 1:
+                    raise ValueError(
+                        f"Impossible SealedCohortRecord completion wave/cell floor for final_action='cell_poll' "
+                        f"(N={self.n_tasks}, M={self.n_candidates}, b_cells={self.b_cells}, t_stat_min={t_stat_comp_cp}): "
+                        f"used_completion=True requires paid_waves >= {min_comp_waves_cp} and paid_cells >= {t_stat_comp_cp + 1}, "
+                        f"got paid_waves={self.paid_waves}, paid_cells={self.paid_cells}."
+                    )
                 _validate_completion_wave_capacity(fw_cells, self.b_cells, fw_cells == self.b_cells)
             else:
                 exp_waves_nc = (self.paid_cells + self.b_cells - 1) // self.b_cells
@@ -1834,137 +2069,18 @@ class SealedCohortRecord:
         if self.used_statistical_elimination and self.final_action in (
             "row_poll", "cell_poll", "lazy_row", "atomic_cell"
         ):
-            d_rec = Fr(self.delta_rational)
-            e_rec = Fr(self.eta_rational)
-            e_num = e_rec.numerator
-            e_den = e_rec.denominator
-            e_comp = e_den - e_num
-            if self.final_action in ("row_poll", "cell_poll"):
-                stat_thresh = Fr(self.n_candidates - 1, 1) / d_rec
-            else:
-                stat_thresh = Fr(1, 1) / d_rec
-            th_num = stat_thresh.numerator
-            th_den = stat_thresh.denominator
-
             if self.final_action == "row_poll":
                 n_stat_steps = self.paid_tasks
-                def _stat_step_pq(step_idx: int) -> Tuple[int, int]:
-                    num_s = 2 * (self.n_tasks - step_idx + 1)
-                    den_s = max(1, self.n_tasks + 1 - 2 * step_idx)
-                    return e_comp * den_s + e_num * num_s, e_den * den_s
-                peak_candidates = (
-                    (self.n_tasks + 1) // 2,
-                    self.n_tasks // 2,
-                    (self.n_tasks + 3) // 2,
-                )
             elif self.final_action == "cell_poll":
                 n_stat_steps = min(self.paid_cells, 2 * self.n_tasks)
-                def _stat_step_pq(step_idx: int) -> Tuple[int, int]:
-                    num_s = 2 * self.n_tasks - step_idx + 1
-                    den_s = max(1, self.n_tasks - step_idx)
-                    return e_comp * den_s + e_num * num_s, e_den * den_s
-                peak_candidates = (self.n_tasks - 1, self.n_tasks, self.n_tasks + 1)
             elif self.final_action == "lazy_row":
                 assert self.p1_wave1_positive_units is not None
-                p1_pos_rows = min(self.n_tasks, self.p1_wave1_positive_units)
-                n_stat_steps = min(self.paid_tasks, p1_pos_rows)
-                def _stat_step_pq(step_idx: int) -> Tuple[int, int]:
-                    r_t = p1_pos_rows - step_idx + 1
-                    num_s = 2 * (2 * r_t - 1)
-                    den_s = max(1, self.n_tasks + 1 - 2 * step_idx)
-                    return e_comp * den_s + e_num * num_s, e_den * den_s
-                peak_candidates = (
-                    (self.n_tasks + 1) // 2,
-                    self.n_tasks // 2,
-                    (self.n_tasks + 3) // 2,
-                )
+                n_stat_steps = min(self.paid_tasks, self.p1_wave1_positive_units)
             else:  # atomic_cell
                 assert self.p1_wave1_positive_units is not None
-                p1_pos_pair = min(2 * self.n_tasks, self.p1_wave1_positive_units)
-                n_stat_steps = min(self.paid_cells, p1_pos_pair)
-                def _stat_step_pq(step_idx: int) -> Tuple[int, int]:
-                    r_k = p1_pos_pair - step_idx + 1
-                    den_s = max(1, self.n_tasks - step_idx)
-                    return e_comp * den_s + e_num * r_k, e_den * den_s
-                peak_candidates = (self.n_tasks - 1, self.n_tasks, self.n_tasks + 1)
-
-            # Bit-exact integer numerator/denominator rational product up to 4,096 steps
-            # (with periodic GCD reduction), then per-step ROUND_UP Decimal up to 100,000 steps!
-            exact_cap = min(n_stat_steps, 4096)
-            w_num = 1
-            w_den = 1
-            stat_reachable = False
-            for step_idx in range(1, exact_cap + 1):
-                p_st, q_st = _stat_step_pq(step_idx)
-                w_num *= p_st
-                w_den *= q_st
-                if w_num * th_den >= th_num * w_den:
-                    stat_reachable = True
-                    break
-                if (step_idx & 63) == 0:
-                    g_w = math.gcd(w_num, w_den)
-                    if g_w > 1:
-                        w_num //= g_w
-                        w_den //= g_w
-            if not stat_reachable and n_stat_steps > exact_cap:
-                g_w = math.gcd(w_num, w_den)
-                if g_w > 1:
-                    w_num //= g_w
-                    w_den //= g_w
-                dec_step_cap = min(n_stat_steps, 100_000)
-                rem_after_dec = n_stat_steps - dec_step_cap
-                f_peak_pq: Optional[Tuple[int, int]] = None
-                if rem_after_dec > 0:
-                    cand_idxs = [dec_step_cap + 1, n_stat_steps]
-                    for pk in peak_candidates:
-                        if dec_step_cap + 1 <= pk <= n_stat_steps:
-                            cand_idxs.append(pk)
-                    best_f: Optional[Fr] = None
-                    for idx_c in cand_idxs:
-                        p_c, q_c = _stat_step_pq(idx_c)
-                        fr_c = Fr(p_c, q_c)
-                        if best_f is None or fr_c > best_f:
-                            best_f = fr_c
-                            f_peak_pq = (fr_c.numerator, fr_c.denominator)
-                max_bits = max(
-                    w_num.bit_length(),
-                    w_den.bit_length(),
-                    th_num.bit_length(),
-                    th_den.bit_length(),
-                    (f_peak_pq[0].bit_length() if f_peak_pq else 0),
-                    (f_peak_pq[1].bit_length() if f_peak_pq else 0),
-                    e_den.bit_length() + self.n_tasks.bit_length() + 4,
-                )
-                prec_need = max(80, int(max_bits * 0.30103) + 24)
-                with decimal.localcontext() as ctx_dn:
-                    ctx_dn.prec = prec_need
-                    ctx_dn.rounding = decimal.ROUND_DOWN
-                    th_lower_dec = decimal.Decimal(th_num) / decimal.Decimal(th_den)
-                with decimal.localcontext() as ctx_up:
-                    ctx_up.prec = prec_need
-                    ctx_up.rounding = decimal.ROUND_UP
-                    ctx_up.traps[decimal.Overflow] = False
-                    w_dec = decimal.Decimal(w_num) / decimal.Decimal(w_den)
-                    for step_idx in range(exact_cap + 1, dec_step_cap + 1):
-                        p_st, q_st = _stat_step_pq(step_idx)
-                        w_dec *= decimal.Decimal(p_st) / decimal.Decimal(q_st)
-                        if w_dec >= th_lower_dec:
-                            stat_reachable = True
-                            break
-                    if not stat_reachable and rem_after_dec > 0 and f_peak_pq is not None:
-                        f_dec = decimal.Decimal(f_peak_pq[0]) / decimal.Decimal(f_peak_pq[1])
-                        pow_dec = decimal.Decimal(1)
-                        base_dec = f_dec
-                        exp_rem = rem_after_dec
-                        while exp_rem > 0:
-                            if exp_rem & 1:
-                                pow_dec *= base_dec
-                            exp_rem >>= 1
-                            if exp_rem > 0:
-                                base_dec *= base_dec
-                        if w_dec * pow_dec >= th_lower_dec:
-                            stat_reachable = True
-            if not stat_reachable:
+                n_stat_steps = min(self.paid_cells, min(2 * self.n_tasks, self.p1_wave1_positive_units))
+            stat_min_step, stat_thresh = _min_stat_elim_steps(n_stat_steps)
+            if stat_min_step is None:
                 raise ValueError(
                     f"Impossible SealedCohortRecord statistical elimination for final_action={self.final_action!r}: "
                     f"N={self.n_tasks}, M={self.n_candidates}, delta={self.delta_rational}, eta={self.eta_rational}, "

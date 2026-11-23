@@ -1425,3 +1425,52 @@ def test_s1_r9_mixture_binding_cross_arm_intervention_pairing_and_sub_ulp_ni():
     )
     assert _xx41_ext.crossover_verified is False
     assert _m40a.isfinite(_xx41_ext.row_side_rel_saving) and _m40a.isfinite(_xx41_ext.atom_side_rel_saving)
+
+    # 35. S1-R42 M8 closure regressions:
+    #     a) BestFixedComparisonResult rejects disjoint shared-numerator binary64 pre-images across arms!
+    import collections as _col42
+    _bf42_base = evaluate_policy_vs_best_fixed(
+        ("a", "b"), {"a": 1, "b": 1}, {"low": {"a": 1, "b": 1}, "high": {"a": 1, "b": 1}},
+        {"a": Fr(1, 2), "b": Fr(1, 2)}, n_bootstrap=100,
+    )
+    _high42_ex = Fr(1) + Fr(5, 2**55)
+    _high42_f = float(_high42_ex)
+    _low42_f = _m40a.nextafter(1.0, 0.0)
+    with pytest.raises(ValueError, match="no shared exact prospective cost"):
+        dataclasses.replace(
+            _bf42_base,
+            best_fixed_arm="high",
+            point_ratio=_high42_f,
+            point_ratio_exact=_high42_ex,
+            ci_low=_high42_f,
+            ci_high=_high42_f,
+            ci_low_exact=_high42_ex,
+            ci_high_exact=_high42_ex,
+            per_arm_point_ratio={"low": _low42_f, "high": _high42_f},
+            per_arm_simultaneous_ci={"low": (_low42_f, _low42_f), "high": (_high42_f, _high42_f)},
+            prospective_mixture_cost_exact=None,
+            best_fixed_mixture_cost_exact=None,
+            fixed_arm_mixture_costs_exact=None,
+            per_arm_point_ratio_exact=None,
+            per_arm_simultaneous_ci_exact=None,
+        )
+    #     b) Malformed Mapping subclasses (ChainMap(None), UserDict(data=None)) injected post-init into
+    #        cohort_family_digests or fixed_arm_mixture_costs MUST return clean Row-1 HOLD (zero TypeError/AttributeError)!
+    _ud42 = _col42.UserDict()
+    _ud42.data = None
+    for _bad_map42 in (_col42.ChainMap(None), _ud42):
+        for _comp42, _fld42 in (
+            ("regime_b_best_fixed", "cohort_family_digests"),
+            ("hypothesis_X", "cohort_family_digests"),
+            ("regime_b_best_fixed", "fixed_arm_mixture_costs"),
+        ):
+            _kw42 = dict(
+                integrity_invariance_passed=True, dev_separation_and_proxy_passed=True,
+                regime_b_best_fixed=_cp30a.copy(bf), regime_b_utility=_cp30a.copy(ut_ok),
+                hypothesis_H=_cp30a.copy(hh_ok), hypothesis_X=_cp30a.copy(xx),
+                dev_screen_manifest_sha256="a" * 64, committed_regime_b_margin=Fr(1, 100),
+                required_fixed_menu=frozenset({"fixed_lazy_row", "fixed_atomic_cell", "fixed_full_no_proxy"}),
+            )
+            object.__setattr__(_kw42[_comp42], _fld42, _bad_map42)
+            _dec42 = evaluate_confirmatory_preregistered_decision(ConfirmatoryStudyBundle(**_kw42))
+            assert _dec42.precedence_row == 1 and _dec42.authorize_gpu_expansion is False

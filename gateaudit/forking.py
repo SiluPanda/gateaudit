@@ -1486,54 +1486,76 @@ def verify_fork_equivalence(
     if type(require_full_state_digest) is not bool:
         raise ValueError(
             f"require_full_state_digest must be strict bool (pass False explicitly to opt into weaker digest scope), "
-            f"got {require_full_state_digest!r}."
+            f"got {_safe_val_repr(require_full_state_digest)}."
         )
-    if indep.task_id != forked.task_id or not indep.task_id:
-        raise ValueError(f"Mismatched or empty task_id: {indep.task_id!r} vs {forked.task_id!r}.")
-    if indep.mode != "independent" or forked.mode != "forked":
-        raise ValueError(f"Expected (independent, forked) modes, got ({indep.mode!r}, {forked.mode!r}).")
-    if len(indep.roster_names) < 2 or len(set(indep.roster_names)) != len(indep.roster_names):
+    _MISSING_HDR = object()
+    ind_tid = getattr(indep, "task_id", _MISSING_HDR)
+    frk_tid = getattr(forked, "task_id", _MISSING_HDR)
+    if type(ind_tid) is not str or type(frk_tid) is not str or ind_tid != frk_tid or not ind_tid:
+        raise ValueError(
+            f"Mismatched or empty task_id: {_safe_val_repr(ind_tid)} vs {_safe_val_repr(frk_tid)}."
+        )
+    ind_mode = getattr(indep, "mode", _MISSING_HDR)
+    frk_mode = getattr(forked, "mode", _MISSING_HDR)
+    if ind_mode != "independent" or frk_mode != "forked":
+        raise ValueError(
+            f"Expected (independent, forked) modes, got ({_safe_val_repr(ind_mode)}, {_safe_val_repr(frk_mode)})."
+        )
+    ind_rnames = getattr(indep, "roster_names", _MISSING_HDR)
+    frk_rnames = getattr(forked, "roster_names", _MISSING_HDR)
+    if (
+        type(ind_rnames) is not tuple
+        or type(frk_rnames) is not tuple
+        or len(ind_rnames) < 2
+        or any(type(rn) is not str or not rn for rn in ind_rnames)
+        or len(set(ind_rnames)) != len(ind_rnames)
+    ):
         raise ValueError("verify_fork_equivalence requires a committed roster of >= 2 distinct harnesses.")
     _sha256_pat = re.compile(r"\A[0-9a-f]{64}\Z")
+    ind_rsha = getattr(indep, "roster_sha256", _MISSING_HDR)
+    frk_rsha = getattr(forked, "roster_sha256", _MISSING_HDR)
     if (
-        type(indep.roster_sha256) is not str
-        or not _sha256_pat.match(indep.roster_sha256)
-        or indep.roster_sha256 != forked.roster_sha256
-        or indep.roster_names != forked.roster_names
+        type(ind_rsha) is not str
+        or type(frk_rsha) is not str
+        or not _sha256_pat.match(ind_rsha)
+        or ind_rsha != frk_rsha
+        or ind_rnames != frk_rnames
     ):
         raise ValueError("Committed 64-hex harness rosters differ or are malformed between independent and forked summaries.")
 
     # Verify cryptographic roster commitment: roster_configs MUST be present, match across both runs,
     # match roster_names, and hash EXACTLY to roster_sha256 (preventing relabeling to another roster's SHA!).
+    ind_rcfgs = getattr(indep, "roster_configs", _MISSING_HDR)
+    frk_rcfgs = getattr(forked, "roster_configs", _MISSING_HDR)
     if (
-        not isinstance(indep.roster_configs, tuple)
-        or not isinstance(forked.roster_configs, tuple)
-        or len(indep.roster_configs) != len(indep.roster_names)
-        or len(forked.roster_configs) != len(forked.roster_names)
-        or indep.roster_configs != forked.roster_configs
-        or any(not isinstance(h, HarnessConfig) for h in indep.roster_configs)
-        or any(not isinstance(h, HarnessConfig) for h in forked.roster_configs)
-        or tuple(h.name for h in indep.roster_configs) != indep.roster_names
-        or tuple(h.name for h in forked.roster_configs) != forked.roster_names
+        not isinstance(ind_rcfgs, tuple)
+        or not isinstance(frk_rcfgs, tuple)
+        or len(ind_rcfgs) != len(ind_rnames)
+        or len(frk_rcfgs) != len(frk_rnames)
+        or ind_rcfgs != frk_rcfgs
+        or any(not isinstance(h, HarnessConfig) for h in ind_rcfgs)
+        or any(not isinstance(h, HarnessConfig) for h in frk_rcfgs)
+        or tuple(h.name for h in ind_rcfgs) != ind_rnames
+        or tuple(h.name for h in frk_rcfgs) != frk_rnames
     ):
         raise ValueError("TaskExecutionSummary.roster_configs missing, malformed, or mismatched across summaries.")
-    for h_cfg in (*indep.roster_configs, *forked.roster_configs):
+    for h_cfg in (*ind_rcfgs, *frk_rcfgs):
         h_cfg.__post_init__()
-    computed_indep_sha = _roster_fingerprint(indep.roster_configs)
-    computed_forked_sha = _roster_fingerprint(forked.roster_configs)
-    if computed_indep_sha != indep.roster_sha256 or computed_forked_sha != forked.roster_sha256:
+    computed_indep_sha = _roster_fingerprint(ind_rcfgs)
+    computed_forked_sha = _roster_fingerprint(frk_rcfgs)
+    if computed_indep_sha != ind_rsha or computed_forked_sha != frk_rsha:
         raise ValueError(
-            f"roster_sha256 ({indep.roster_sha256}) does not match committed roster_configs "
+            f"roster_sha256 ({ind_rsha}) does not match committed roster_configs "
             f"(indep={computed_indep_sha}, forked={computed_forked_sha})."
         )
     if expected_roster is not None:
         exp_snap = _snapshot_and_validate_harnesses(expected_roster)
         exp_sha = _roster_fingerprint(exp_snap)
-        if indep.roster_configs != exp_snap or indep.roster_sha256 != exp_sha:
+        if ind_rcfgs != exp_snap or ind_rsha != exp_sha:
             raise ValueError(
-                f"Summary roster ({indep.roster_sha256}) does not match externally frozen expected_roster ({exp_sha})."
+                f"Summary roster ({ind_rsha}) does not match externally frozen expected_roster ({exp_sha})."
             )
-    roster_by_name: Dict[str, HarnessConfig] = {h.name: h for h in indep.roster_configs}
+    roster_by_name: Dict[str, HarnessConfig] = {h.name: h for h in ind_rcfgs}
 
     mismatches: List[str] = []
     inconclusive: List[str] = []
@@ -1681,11 +1703,21 @@ def verify_fork_equivalence(
                 or tf.eval_result.error is not None
                 or ti.eval_result.callback_still_running is not False
                 or tf.eval_result.callback_still_running is not False
+                or ti.shared_failure_from is not None
+                or tf.shared_failure_from is not None
+                or type(ti.eval_result.experiment_name) is not str
+                or not ti.eval_result.experiment_name
+                or type(tf.eval_result.experiment_name) is not str
+                or not tf.eval_result.experiment_name
+                or type(ti.eval_result.worker_pid) is not int
+                or ti.eval_result.worker_pid < 1
+                or type(tf.eval_result.worker_pid) is not int
+                or tf.eval_result.worker_pid < 1
             ):
                 inconclusive.append(
-                    f"{name}: contradictory ok status with timed_out/error/callback_still_running "
-                    f"(indep=({_safe_val_repr(ti.eval_result.timed_out)}, {_safe_val_repr(ti.eval_result.error)}, {_safe_val_repr(ti.eval_result.callback_still_running)}), "
-                    f"forked=({_safe_val_repr(tf.eval_result.timed_out)}, {_safe_val_repr(tf.eval_result.error)}, {_safe_val_repr(tf.eval_result.callback_still_running)}))"
+                    f"{name}: contradictory ok status or malformed eval/shared-failure metadata "
+                    f"(indep=({_safe_val_repr(ti.eval_result.timed_out)}, {_safe_val_repr(ti.eval_result.error)}, {_safe_val_repr(ti.eval_result.callback_still_running)}, {_safe_val_repr(ti.shared_failure_from)}, {_safe_val_repr(ti.eval_result.worker_pid)}), "
+                    f"forked=({_safe_val_repr(tf.eval_result.timed_out)}, {_safe_val_repr(tf.eval_result.error)}, {_safe_val_repr(tf.eval_result.callback_still_running)}, {_safe_val_repr(tf.shared_failure_from)}, {_safe_val_repr(tf.eval_result.worker_pid)}))"
                 )
                 continue
 
@@ -1808,8 +1840,10 @@ def verify_fork_equivalence(
                                 f"diverged from or did not share root worker {root_name!r}"
                             )
                 else:
-                    if type(tf.fork_step) is not int or tf.fork_step < 1:
-                        mismatches.append(f"{name}: invalid fork_step={tf.fork_step!r}")
+                    if type(tf.fork_step) is not int:
+                        inconclusive.append(f"{name}: malformed non-int fork_step={_safe_val_repr(tf.fork_step)}")
+                    elif tf.fork_step < 1:
+                        mismatches.append(f"{name}: invalid fork_step={_safe_val_repr(tf.fork_step)}")
                     else:
                         req_prefix = tf.fork_step - 1
                         tf_acts_f = getattr(tf, "actions", _MISSING_EV)
@@ -1823,57 +1857,62 @@ def verify_fork_equivalence(
                             or (f_exp_act_chk is not None and (len(tf_acts_f) != f_exp_act_chk or len(tf_sstat_f) != f_exp_act_chk))
                         ):
                             inconclusive.append(
-                                f"{name}: missing, malformed, or incomplete forked actions/step_statuses for fork_step={tf.fork_step}"
+                                f"{name}: missing, malformed, or incomplete forked actions/step_statuses for fork_step={_safe_val_repr(tf.fork_step)}"
                             )
                         elif req_prefix > len(tf_acts_f) or req_prefix > len(tf_sstat_f):
                             mismatches.append(
-                                f"{name}: fork_step={tf.fork_step} exceeds recorded trajectory length "
+                                f"{name}: fork_step={_safe_val_repr(tf.fork_step)} exceeds recorded trajectory length "
                                 f"(actions={len(tf_acts_f)}, statuses={len(tf_sstat_f)})"
                             )
                         elif tf.shared_worker_leader is not None:
                             ldr_name = tf.shared_worker_leader
-                            ldr = forked.traces.get(ldr_name)
-                            ldr_acts_f = getattr(ldr, "actions", _MISSING_EV) if ldr is not None else _MISSING_EV
-                            if ldr is not None and (type(ldr_acts_f) is not tuple or any(type(x) is not str for x in ldr_acts_f)):
+                            if type(ldr_name) is not str:
                                 inconclusive.append(
-                                    f"{name}: missing or malformed actions on shared_worker_leader={ldr_name!r}"
-                                )
-                            elif (
-                                ldr is None
-                                or ldr_name == name
-                                or ldr.shared_worker_leader is not None
-                                or ldr.fork_step != tf.fork_step
-                                or ldr_acts_f != tf_acts_f
-                                or (ri, rc, rv) != (0, 0, 0)
-                            ):
-                                mismatches.append(
-                                    f"{name}: invalid shared_worker_leader={ldr_name!r} replay delegation"
+                                    f"{name}: malformed non-str shared_worker_leader={_safe_val_repr(ldr_name)}"
                                 )
                             else:
-                                ldr_ph = getattr(ldr, "prompt_token_hashes", None)
-                                tf_ph_l = getattr(tf, "prompt_token_hashes", None)
-                                if not isinstance(ldr_ph, tuple) or not isinstance(tf_ph_l, tuple):
+                                ldr = forked.traces.get(ldr_name)
+                                ldr_acts_f = getattr(ldr, "actions", _MISSING_EV) if ldr is not None else _MISSING_EV
+                                if ldr is not None and (type(ldr_acts_f) is not tuple or any(type(x) is not str for x in ldr_acts_f)):
                                     inconclusive.append(
-                                        f"{name}: missing/malformed prompt_token_hashes on shared_worker_leader delegation"
+                                        f"{name}: missing or malformed actions on shared_worker_leader={_safe_val_repr(ldr_name)}"
                                     )
-                                elif any(
-                                    type(a) is str and _sha256_pat.match(a) and type(b) is str and _sha256_pat.match(b) and a != b
-                                    for a, b in zip(ldr_ph, tf_ph_l)
+                                elif (
+                                    ldr is None
+                                    or ldr_name == name
+                                    or ldr.shared_worker_leader is not None
+                                    or ldr.fork_step != tf.fork_step
+                                    or ldr_acts_f != tf_acts_f
+                                    or (ri, rc, rv) != (0, 0, 0)
                                 ):
                                     mismatches.append(
-                                        f"{name}: invalid shared_worker_leader={ldr_name!r} replay delegation"
+                                        f"{name}: invalid shared_worker_leader={_safe_val_repr(ldr_name)} replay delegation"
                                     )
-                                elif ldr_ph != tf_ph_l:
-                                    inconclusive.append(
-                                        f"{name}: incomplete/malformed prompt_token_hashes on shared_worker_leader delegation"
-                                    )
+                                else:
+                                    ldr_ph = getattr(ldr, "prompt_token_hashes", None)
+                                    tf_ph_l = getattr(tf, "prompt_token_hashes", None)
+                                    if not isinstance(ldr_ph, tuple) or not isinstance(tf_ph_l, tuple):
+                                        inconclusive.append(
+                                            f"{name}: missing/malformed prompt_token_hashes on shared_worker_leader delegation"
+                                        )
+                                    elif any(
+                                        type(a) is str and _sha256_pat.match(a) and type(b) is str and _sha256_pat.match(b) and a != b
+                                        for a, b in zip(ldr_ph, tf_ph_l)
+                                    ):
+                                        mismatches.append(
+                                            f"{name}: invalid shared_worker_leader={_safe_val_repr(ldr_name)} replay delegation"
+                                        )
+                                    elif ldr_ph != tf_ph_l:
+                                        inconclusive.append(
+                                            f"{name}: incomplete/malformed prompt_token_hashes on shared_worker_leader delegation"
+                                        )
                         else:
                             exp_comp = sum(1 for ok in tf_sstat_f[:req_prefix] if ok)
                             if ri != req_prefix or rv != req_prefix or rc != exp_comp:
                                 inconclusive.append(
-                                    f"{name}: incomplete/unverified fork replay for fork_step={tf.fork_step} "
-                                    f"(got issued={ri}, completed={rc}, verified={rv}; "
-                                    f"expected issued={req_prefix}, completed={exp_comp}, verified={req_prefix})"
+                                    f"{name}: incomplete/unverified fork replay for fork_step={_safe_val_repr(tf.fork_step)} "
+                                    f"(got issued={_safe_val_repr(ri)}, completed={_safe_val_repr(rc)}, verified={_safe_val_repr(rv)}; "
+                                    f"expected issued={_safe_val_repr(req_prefix)}, completed={exp_comp}, verified={_safe_val_repr(req_prefix)})"
                                 )
 
             i_tgc = getattr(ti.eval_result, "tgc_pass", _MISSING_EV)
@@ -2244,6 +2283,15 @@ def verify_fork_equivalence(
                 )
                 if any(type(x) is not int or x < 0 for x in lc_vals):
                     inconclusive.append(f"{name} ({side_lbl}): invalid negative/non-int LLM call counters {_safe_val_repr(lc_vals)}")
+                elif (
+                    side_lbl == "forked"
+                    and tr_s.shared_worker_leader is None
+                    and tr_s.fork_step is not None
+                    and (type(tr_s.fork_step) is not int or tr_s.fork_step < 1)
+                ):
+                    inconclusive.append(
+                        f"{name} ({side_lbl}): invalid/malformed fork_step={_safe_val_repr(tr_s.fork_step)} prevents reconciling live LLM counters"
+                    )
                 else:
                     if side_lbl == "indep":
                         prefix_gens = 0
@@ -2265,7 +2313,7 @@ def verify_fork_equivalence(
                             f"{name} ({side_lbl}): inconsistent per-branch physical LLM counters "
                             f"(attr={_safe_val_repr(tr_s.llm_calls_attributed)}, issued={_safe_val_repr(tr_s.llm_calls_issued)}, "
                             f"completed={_safe_val_repr(tr_s.llm_calls_completed)}, failed={_safe_val_repr(tr_s.llm_calls_failed)}, "
-                            f"outstanding={_safe_val_repr(tr_s.llm_calls_outstanding)}; expected live={exp_live_llm})"
+                            f"outstanding={_safe_val_repr(tr_s.llm_calls_outstanding)}; expected live={_safe_val_repr(exp_live_llm)})"
                         )
                     elif s_pcnt_valid and s_ccnt_valid:
                         min_live_p = sum(s_pcnt[prefix_gens:]) if exp_live_llm > 0 else 0
@@ -2452,6 +2500,7 @@ def verify_fork_equivalence(
                         or ev.prompt_tokens > cfg_h.max_summarizer_input_tokens
                         or type(ev.completion_tokens) is not int
                         or ev.completion_tokens < 1
+                        or type(ev.is_mock) is not bool
                         for ev in tr_s.compaction_events
                     ):
                         inconclusive.append(
@@ -2472,8 +2521,8 @@ def verify_fork_equivalence(
                         ):
                             inconclusive.append(
                                 f"{name} ({side_lbl}): contradictory summarizer token billing "
-                                f"(prompt={_safe_val_repr(tr_s.summarizer_prompt_tokens)} vs events={exp_sp} / min_sent={_safe_val_repr(tr_s.summarizer_min_sent_prompt_tokens)}, "
-                                f"comp={_safe_val_repr(tr_s.summarizer_completion_tokens)} vs events={exp_sc_toks})"
+                                f"(prompt={_safe_val_repr(tr_s.summarizer_prompt_tokens)} vs events={_safe_val_repr(exp_sp)} / min_sent={_safe_val_repr(tr_s.summarizer_min_sent_prompt_tokens)}, "
+                                f"comp={_safe_val_repr(tr_s.summarizer_completion_tokens)} vs events={_safe_val_repr(exp_sc_toks)})"
                             )
                     if any(
                         not _is_valid_nonneg_ms(ev.wall_ms)

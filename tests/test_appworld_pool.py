@@ -1772,3 +1772,43 @@ def test_m3_3_m3_4_m3_7_parallel_isolation_timeout_error_accounting_and_transcri
             assert len(p41_c._leased_slots) == 0 and len(p41_c._active_keys) == 0
         finally:
             rel41.set(); th41.join(5.0); p41_c.close()
+
+    # S1-R42 M3 regressions:
+    #   a) Architectural fail-closed C-callable allowlist catches unenumerated C-extension global mutators
+    #      (csv.field_size_limit, signal.set_wakeup_fd) with DB-only downgrade + forced worker respawn,
+    #      while keeping clean episodes at local_sqlite_state_v2 with worker PID reuse!
+    #   b) Non-mutating hooked SQLite connection digest invokes ZERO trace callbacks across repeated calls!
+    with IsolatedAppWorldPool(num_workers=1, backend="local_sqlite") as p42:
+        pid42_0 = p42.worker_pids[0]
+        r42_clean, _ = p42.run_episodes_parallel([("dev_fam_000_1", "r42_clean", ["api_set('status', 'done:' + TASK_ID)"])])
+        assert r42_clean[0].status == "ok" and r42_clean[0].digest_kind == LOCAL_STATE_DIGEST_VERSION
+        assert p42.worker_pids[0] == pid42_0
+        r42_csv, _ = p42.run_episodes_parallel([
+            ("dev_fam_000_1", "r42_csv", [
+                "api_set.__func__.__globals__['builtins'].__import__('csv').field_size_limit(10)"
+            ]),
+        ])
+        assert r42_csv[0].status == "ok" and r42_csv[0].digest_kind == LOCAL_DB_ONLY_DIGEST_VERSION
+        assert p42.worker_pids[0] != pid42_0
+        r42_after, _ = p42.run_episodes_parallel([
+            ("dev_fam_000_1", "r42_after", [
+                "assert list(api_set.__func__.__globals__['builtins'].__import__('csv').reader(['a' * 50])) == [['a' * 50]]; api_set('status', 'done:' + TASK_ID)"
+            ]),
+        ])
+        assert r42_after[0].status == "ok" and r42_after[0].tgc_pass == 1
+        pid42_2 = p42.worker_pids[0]
+        r42_clean2, _ = p42.run_episodes_parallel([("dev_fam_000_1", "r42_clean2", ["api_set('status', 'done:' + TASK_ID)"])])
+        assert r42_clean2[0].status == "ok" and r42_clean2[0].digest_kind == LOCAL_STATE_DIGEST_VERSION
+        assert p42.worker_pids[0] == pid42_2
+    with tempfile.TemporaryDirectory(dir="/tmp") as td42:
+        tp42 = pathlib.Path(td42)
+        w42 = LocalSQLiteWorld("dev_fam_000_1", "r42_obs", tp42 / "f", tp42 / "w")
+        try:
+            trace_hits42 = [0]
+            w42.conn.set_trace_callback(lambda sql: trace_hits42.__setitem__(0, trace_hits42[0] + 1))
+            d42_1, k42_1 = w42.state_digest_with_kind()
+            d42_2, k42_2 = w42.state_digest_with_kind()
+            assert k42_1 == k42_2 == LOCAL_DB_ONLY_DIGEST_VERSION and d42_1 == d42_2
+            assert trace_hits42[0] == 0
+        finally:
+            w42.close()

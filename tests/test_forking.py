@@ -1773,3 +1773,45 @@ def test_s1_r9_roster_hash_step_status_replay_completion_tokens_and_late_branch_
         object.__delattr__(_b41_del, "has_unknown_llm_usage")
         _rep41_db = verify_fork_equivalence(ind38, dataclasses.replace(frk38, traces={**frk38.traces, "B38": _b41_del}), expected_roster=ro_2step38)
         assert _rep41_db.verdict == "inconclusive" and _rep41_db.mismatches == ()
+
+        # S1-R42 M5 closure regressions:
+        #   a) Malformed fork_step (`[]`, `10**5000`), unhashable shared_worker_leader (`[]`), huge compaction
+        #      completion_tokens (`10**5000`), and corrupted shared_failure_from / is_mock / worker_pid MUST
+        #      return clean 'inconclusive' with empty mismatches (zero TypeError / int_max_str_digits)!
+        for _kw42 in (
+            dict(fork_step=[]),
+            dict(shared_worker_leader=[]),
+            dict(shared_failure_from=[]),
+        ):
+            _f42_b = dataclasses.replace(frk38, traces={**frk38.traces, "B38": dataclasses.replace(_b38, **_kw42)})
+            _rep42_b = verify_fork_equivalence(ind38, _f42_b, expected_roster=ro_2step38)
+            assert _rep42_b.verdict == "inconclusive" and _rep42_b.mismatches == ()
+        _f42_huge_fs = dataclasses.replace(frk38, traces={**frk38.traces, "B38": dataclasses.replace(_b38, fork_step=10**5000)})
+        _rep42_fs = verify_fork_equivalence(ind38, _f42_huge_fs, expected_roster=ro_2step38)
+        assert _rep42_fs.verdict == "mismatch" and not _rep42_fs.equivalent
+        _ev42_0 = frk32.traces["C3"].compaction_events[0]
+        _f42_huge_ct = dataclasses.replace(
+            frk32,
+            traces={
+                **frk32.traces,
+                "C3": dataclasses.replace(
+                    frk32.traces["C3"],
+                    compaction_events=(dataclasses.replace(_ev42_0, completion_tokens=10**5000),)
+                    + frk32.traces["C3"].compaction_events[1:],
+                ),
+            },
+        )
+        _rep42_ct = verify_fork_equivalence(ind32, _f42_huge_ct, expected_roster=ro_r32)
+        assert _rep42_ct.verdict == "mismatch" and not _rep42_ct.equivalent
+        #   b) Deleted or non-tuple top-level summary headers (`task_id`, `mode`, `roster_names`, `roster_sha256`)
+        #      and huge-int `task_id` / `mode` MUST raise clean semantic ValueError (never AttributeError / TypeError / 4300-digit)!
+        for _hdr42 in ("task_id", "mode", "roster_names", "roster_sha256"):
+            _f42_del = dataclasses.replace(frk38)
+            object.__delattr__(_f42_del, _hdr42)
+            with pytest.raises(ValueError):
+                verify_fork_equivalence(ind38, _f42_del)
+        for _bad_rn42 in (None, True, -1, 10**5000):
+            with pytest.raises(ValueError, match="committed roster"):
+                verify_fork_equivalence(dataclasses.replace(ind38, roster_names=_bad_rn42), frk38)
+        with pytest.raises(ValueError, match="Mismatched or empty task_id"):
+            verify_fork_equivalence(dataclasses.replace(ind38, task_id=10**5000), frk38)

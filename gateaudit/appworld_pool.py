@@ -338,6 +338,11 @@ _ALL_READABLE_SQLITE_PRAGMAS: Tuple[str, ...] = (
 )
 
 
+_CLEAN_SQLITE_CONN_REFERENT_COUNT: int = (
+    lambda _c: (len(gc.get_referents(_c)), _c.close())[0]
+)(sqlite3.connect(":memory:"))
+
+
 def _deep_process_globals_digest(
     *,
     include_main: bool,
@@ -554,60 +559,78 @@ def _deep_process_globals_digest(
                     stack.append(_c_saved_rf)
                     stack.append(_c_saved_tf)
                     stack.append(getattr(obj, "autocommit", None))
-                    obj.row_factory = None
-                    obj.text_factory = str
-                    _c_restored_factories = True
-                    _df_row = obj.execute("PRAGMA defer_foreign_keys").fetchone()
-                    if _df_row is None:
+                    _c_exp_refs = _CLEAN_SQLITE_CONN_REFERENT_COUNT + (1 if hasattr(obj, "__dict__") else 0)
+                    _c_has_hooks = (
+                        getattr(obj, "_ga_hooks_touched", False)
+                        or _c_saved_rf is not None
+                        or _c_saved_tf is not str
+                        or len(gc.get_referents(obj)) != _c_exp_refs
+                    )
+                    if _c_has_hooks:
+                        # Non-mutating pure-C inspection when any SQLite hook/callback/factory is attached:
+                        # NEVER execute SQL or `serialize()` on `obj` (even `serialize()` fires trace callbacks!).
                         if out_opaque is not None:
-                            out_opaque.append("sqlite3.Connection_pragma_ignored")
+                            out_opaque.append("sqlite3.Connection_has_callbacks")
                     else:
-                        _c_defer_fk = int(_df_row[0])
-                        h.update(_c_defer_fk.to_bytes(4, "little", signed=True))
-                    for _sch_c in ("main", "temp"):
-                        for _pr_c in _ALL_READABLE_SQLITE_PRAGMAS:
-                            rows_c = obj.execute(f"PRAGMA {_sch_c}.{_pr_c}").fetchall()
-                            stack.append(tuple(rows_c))
-                    _like_row = obj.execute("SELECT ('a' LIKE 'A')").fetchone()
-                    stack.append(_like_row)
-                    stack.append(
-                        tuple(
-                            obj.execute(
-                                "SELECT rowid, rootpage, type, name, tbl_name, sql FROM sqlite_master ORDER BY rowid"
-                            ).fetchall()
+                        obj.row_factory = None
+                        obj.text_factory = str
+                        _c_restored_factories = True
+                        _df_row = obj.execute("PRAGMA defer_foreign_keys").fetchone()
+                        if _df_row is None:
+                            if out_opaque is not None:
+                                out_opaque.append("sqlite3.Connection_pragma_ignored")
+                        else:
+                            _c_defer_fk = int(_df_row[0])
+                            h.update(_c_defer_fk.to_bytes(4, "little", signed=True))
+                        for _sch_c in ("main", "temp"):
+                            for _pr_c in _ALL_READABLE_SQLITE_PRAGMAS:
+                                rows_c = obj.execute(f"PRAGMA {_sch_c}.{_pr_c}").fetchall()
+                                stack.append(tuple(rows_c))
+                        _like_row = obj.execute("SELECT ('a' LIKE 'A')").fetchone()
+                        stack.append(_like_row)
+                        stack.append(
+                            tuple(
+                                obj.execute(
+                                    "SELECT rowid, rootpage, type, name, tbl_name, sql FROM sqlite_master ORDER BY rowid"
+                                ).fetchall()
+                            )
                         )
-                    )
-                    stack.append(
-                        tuple(
-                            obj.execute(
-                                "SELECT rowid, rootpage, type, name, tbl_name, sql FROM sqlite_temp_master ORDER BY rowid"
-                            ).fetchall()
+                        stack.append(
+                            tuple(
+                                obj.execute(
+                                    "SELECT rowid, rootpage, type, name, tbl_name, sql FROM sqlite_temp_master ORDER BY rowid"
+                                ).fetchall()
+                            )
                         )
-                    )
-                    # Hash full database bytes (serialize) + fallback table rows so deserialize() or
-                    # same-counter row replacements on a preloaded global Connection are always detected!
-                    _ser_ok = False
-                    if hasattr(obj, "serialize"):
-                        try:
-                            for _ser_db in ("main", "temp"):
-                                try:
-                                    _sb = obj.serialize(_ser_db)
-                                    if _sb:
-                                        h.update(b"SB")
-                                        h.update(hashlib.sha256(_sb).digest())
-                                except sqlite3.Error:
-                                    pass
-                            _ser_ok = True
-                        except Exception:
-                            _ser_ok = False
-                    if not _ser_ok:
-                        for _tbl_sch, _tbl_src in (("main", "sqlite_master"), ("temp", "sqlite_temp_master")):
-                            for (_t_nm,) in obj.execute(
-                                f"SELECT name FROM {_tbl_src} WHERE type='table' AND name NOT LIKE 'sqlite_%' ORDER BY name"
-                            ).fetchall():
-                                _q_t = '"' + str(_t_nm).replace('"', '""') + '"'
-                                _rows_t = obj.execute(f"SELECT * FROM {_tbl_sch}.{_q_t}").fetchall()
-                                stack.append((_tbl_sch, _t_nm, tuple(_rows_t)))
+                        # Hash full database bytes (serialize) + fallback table rows so deserialize() or
+                        # same-counter row replacements on a preloaded global Connection are always detected!
+                        # Skip `serialize(name=...)` when `page_count == 0`: on empty `:memory:` DBs,
+                        # SQLite's `sqlite3_serialize()` allocates page 1 (mutating page_count 0 -> 1!).
+                        _ser_ok = False
+                        if hasattr(obj, "serialize"):
+                            try:
+                                for _ser_db in ("main", "temp"):
+                                    try:
+                                        _pc_row = obj.execute(f"PRAGMA {_ser_db}.page_count").fetchone()
+                                        if not _pc_row or int(_pc_row[0]) <= 0:
+                                            continue
+                                        _sb = obj.serialize(name=_ser_db)
+                                        if _sb:
+                                            h.update(b"SB")
+                                            h.update(hashlib.sha256(_sb).digest())
+                                    except sqlite3.Error:
+                                        pass
+                                _ser_ok = True
+                            except Exception:
+                                _ser_ok = False
+                        if not _ser_ok:
+                            for _tbl_sch, _tbl_src in (("main", "sqlite_master"), ("temp", "sqlite_temp_master")):
+                                for (_t_nm,) in obj.execute(
+                                    f"SELECT name FROM {_tbl_src} WHERE type='table' AND name NOT LIKE 'sqlite_%' ORDER BY name"
+                                ).fetchall():
+                                    _q_t = '"' + str(_t_nm).replace('"', '""') + '"'
+                                    _rows_t = obj.execute(f"SELECT * FROM {_tbl_sch}.{_q_t}").fetchall()
+                                    stack.append((_tbl_sch, _t_nm, tuple(_rows_t)))
                 except Exception:
                     h.update(b"ERR")
                     if out_opaque is not None:
@@ -1210,6 +1233,13 @@ def _snapshot_stdio_and_sqlite_process_state() -> Tuple[Any, ...]:
             np_snap = (_np_rng_s, _np_err_s)
         except Exception:
             np_snap = "__numpy_err__"
+    csv_mod = sys.modules.get("csv")
+    csv_fsl_snap: Any = None
+    if csv_mod is not None and callable(getattr(csv_mod, "field_size_limit", None)):
+        try:
+            csv_fsl_snap = int(csv_mod.field_size_limit())
+        except Exception:
+            csv_fsl_snap = "__csv_err__"
     hooks_snap = (
         id(sys.gettrace()),
         id(sys.getprofile()),
@@ -1248,6 +1278,7 @@ def _snapshot_stdio_and_sqlite_process_state() -> Tuple[Any, ...]:
         fh_snap,
         tm_snap,
         np_snap,
+        csv_fsl_snap,
     )
     return stdio_snap, soft_hl, hard_hl, hooks_snap
 
@@ -2373,38 +2404,115 @@ class LocalSQLiteWorld:
         prev_prof = sys.getprofile()
         set_ids = self._baseline_set_ids
 
+        _SAFE_BUILTIN_C_FUNCS: frozenset[Any] = frozenset({
+            abs, all, any, ascii, bin, callable, chr, compile, delattr, dir, divmod, eval,
+            exec, format, getattr, globals, hasattr, hash, hex, id, isinstance, issubclass,
+            iter, len, locals, max, min, next, oct, ord, pow, print, repr, round, setattr,
+            sorted, sum, vars,
+        })
+        _SAFE_PURE_C_MODULES: frozenset[str] = frozenset({
+            "math", "cmath", "operator", "itertools", "_json", "binascii", "_struct",
+            "_sre", "unicodedata", "_functools", "_collections", "_heapq", "_bisect",
+            "_hashlib", "_sha1", "_sha2", "_sha3", "_sha256", "_sha512", "_md5", "_blake2",
+            "_datetime", "_string", "_weakref",
+        })
+        _SAFE_MOD_C_FUNCS: Dict[str, frozenset[str]] = {
+            "time": frozenset({"sleep", "perf_counter", "monotonic", "time", "process_time", "thread_time"}),
+            "sys": frozenset({
+                "audit", "getrecursionlimit", "getswitchinterval", "get_int_max_str_digits",
+                "getdlopenflags", "gettrace", "getprofile", "getrefcount", "getsizeof", "intern",
+            }),
+            "sys.monitoring": frozenset({"get_tool", "get_events", "get_local_events"}),
+            "os": frozenset({"getpid", "getppid", "getcwd", "getuid", "geteuid", "getgid", "getegid", "fspath", "strerror"}),
+            "posix": frozenset({"getpid", "getppid", "getcwd", "getuid", "geteuid", "getgid", "getegid", "fspath", "strerror"}),
+            "_socket": frozenset({"getdefaulttimeout"}),
+            "socket": frozenset({"getdefaulttimeout"}),
+            "_ctypes": frozenset({"get_errno", "get_last_error"}),
+            "ctypes": frozenset({"get_errno", "get_last_error"}),
+            "_csv": frozenset({"reader"}),
+            "csv": frozenset({"reader"}),
+            "_signal": frozenset({"getsignal", "valid_signals"}),
+            "signal": frozenset({"getsignal", "valid_signals"}),
+            "_decimal": frozenset({"getcontext"}),
+            "decimal": frozenset({"getcontext"}),
+            "gc": frozenset({"isenabled", "get_threshold", "get_debug", "get_count"}),
+            "_thread": frozenset({"get_ident"}),
+        }
+        _SAFE_C_OWNER_MODULES: frozenset[str] = frozenset({
+            "builtins", "_collections", "collections", "array", "_io", "io",
+            "_decimal", "decimal", "_hashlib", "_sha1", "_sha2", "_sha3", "_sha256",
+            "_sha512", "_md5", "_blake2", "_sre", "re", "_random", "random", "_datetime",
+            "datetime", "itertools", "operator", "_functools", "_struct", "_csv",
+            "_thread", "sqlite3", "_sqlite3", "_contextvars",
+        })
+
         def _is_native_ffi_or_setter(c_obj: Any) -> bool:
-            if c_obj is ctypes.get_errno or (
-                hasattr(ctypes, "get_last_error") and c_obj is ctypes.get_last_error
-            ):
+            """
+            Fail-closed C-callable allowlist: returns True for ANY unverified C-extension / native
+            runtime function so unknown native registries (e.g. csv.field_size_limit,
+            signal.set_wakeup_fd, socket.setdefaulttimeout, ctypes.CDLL/set_errno, os.umask/putenv,
+            fcntl, termios, resource, etc.) NEVER earn a full-state digest or survive into another episode.
+            """
+            # Pure Python functions & bound Python methods execute monitored bytecode; allow outer call.
+            if isinstance(c_obj, (types.FunctionType, types.MethodType)):
                 return False
-            if (
-                c_obj is socket.setdefaulttimeout
-                or c_obj is ctypes.set_errno
-                or c_obj is sys.addaudithook
-                or c_obj is sqlite3.enable_callback_tracebacks
-            ):
-                return True
-            if hasattr(ctypes, "set_last_error") and c_obj is ctypes.set_last_error:
-                return True
-            if hasattr(os, "putenv") and c_obj is os.putenv:
-                return True
-            if hasattr(os, "unsetenv") and c_obj is os.unsetenv:
-                return True
-            if hasattr(time, "tzset") and c_obj is time.tzset:
-                return True
-            c_mod = getattr(c_obj, "__module__", None)
-            t_mod = getattr(type(c_obj), "__module__", None)
-            if t_mod == "_ctypes" or c_mod == "_ctypes":
-                return True
+            # Explicit ctypes / FFI library loader instances are always unverified native state.
             if isinstance(c_obj, (ctypes.CDLL, ctypes.PyDLL, ctypes.LibraryLoader)):
                 return True
             if c_obj in (ctypes.CDLL, ctypes.PyDLL, ctypes.CFUNCTYPE):
                 return True
+            # Builtin C functions & bound C methods:
+            if isinstance(c_obj, types.BuiltinFunctionType):
+                slf_b = getattr(c_obj, "__self__", None)
+                if slf_b is None or isinstance(slf_b, types.ModuleType):
+                    if c_obj in _SAFE_BUILTIN_C_FUNCS:
+                        return False
+                    c_mod = getattr(c_obj, "__module__", None) or (slf_b.__name__ if isinstance(slf_b, types.ModuleType) else None)
+                    c_nm = getattr(c_obj, "__name__", "")
+                    if c_mod in _SAFE_PURE_C_MODULES:
+                        return False
+                    allowed_nms = _SAFE_MOD_C_FUNCS.get(c_mod or "")
+                    if allowed_nms is not None and c_nm in allowed_nms:
+                        return False
+                    # Fail closed on ANY other module-level C function!
+                    return True
+                # Bound C method on an object instance (`slf_b` is NOT a module):
+                owner_mod = getattr(type(slf_b), "__module__", None)
+                if owner_mod == "_ctypes":
+                    return True
+                if isinstance(slf_b, (sqlite3.Connection, sqlite3.Cursor)):
+                    return False
+                if owner_mod in _SAFE_C_OWNER_MODULES:
+                    return False
+                return True
+            # Unbound C method / wrapper / classmethod descriptors:
+            if isinstance(c_obj, (types.MethodDescriptorType, types.WrapperDescriptorType, types.ClassMethodDescriptorType)):
+                objcls = getattr(c_obj, "__objclass__", None)
+                owner_mod = getattr(objcls, "__module__", None) if objcls is not None else None
+                if owner_mod == "_ctypes":
+                    return True
+                if isinstance(objcls, type) and issubclass(objcls, (sqlite3.Connection, sqlite3.Cursor)):
+                    return False
+                if owner_mod in _SAFE_C_OWNER_MODULES:
+                    return False
+                return True
+            # Builtin C types / constructors (allow pure data/container/exception types, trap _ctypes/unknown C types):
+            if isinstance(c_obj, type):
+                t_mod = getattr(c_obj, "__module__", None)
+                if t_mod == "_ctypes":
+                    return True
+                return False
+            # Callable C instances (e.g. ctypes._FuncPtr, unknown C callables):
+            t_mod_i = getattr(type(c_obj), "__module__", None)
+            if t_mod_i == "_ctypes":
+                return True
             return False
 
+        code_obj = compile(code, f"<step_{self.step_count + 1}>", "exec")
+        guard_active = False
+
         def _set_mutation_profiler(frame: Any, event: str, arg: Any) -> None:
-            if event == "c_call":
+            if guard_active and event == "c_call":
                 aid = id(arg)
                 if aid in _UNBOUND_SET_MUTATOR_IDS or aid in _UNBOUND_CURSOR_OP_IDS or _is_native_ffi_or_setter(arg):
                     self._process_set_mutated = True
@@ -2498,6 +2606,8 @@ class LocalSQLiteWorld:
                                 _inspect_callable(p_arg, None, depth + 1)
 
                 def _mon_call(_code: Any, _off: int, func: Any, arg0: Any) -> None:
+                    if not guard_active:
+                        return
                     _inspect_callable(func, arg0, 0)
                     _inspect_callable(arg0, None, 0)
                     if (func is operator.methodcaller or func is operator.attrgetter) and type(arg0) is str:
@@ -2510,8 +2620,10 @@ class LocalSQLiteWorld:
                 mon_api.set_events(mon_tool_id, mon_api.events.CALL)
         try:
             # Unified globals/locals namespace so `a=2; def f(): return 2*a; print(f())` works natively!
-            exec(compile(code, f"<step_{self.step_count + 1}>", "exec"), self.namespace, self.namespace)
+            guard_active = True
+            exec(code_obj, self.namespace, self.namespace)
         finally:
+            guard_active = False
             if mon_api is not None and mon_tool_id is not None:
                 try:
                     if mon_api.get_events(mon_tool_id) != mon_api.events.CALL:
@@ -2621,8 +2733,67 @@ class LocalSQLiteWorld:
         conn_dbconfig_vals = [val for _, val in orig_dbconfigs]
         saved_rf = self.conn.row_factory
         saved_tf = self.conn.text_factory
-        if saved_rf is not None or saved_tf is not str:
-            sql_complete = False
+        if (
+            self._sqlite_hook_registered
+            or getattr(self.conn, "_ga_hooks_touched", False)
+            or len(gc.get_referents(self.conn)) != self._init_conn_referent_count
+            or saved_rf is not None
+            or saved_tf is not str
+        ):
+            # Non-mutating DB-only fast path: NEVER execute SQL or `serialize()` on `self.conn`
+            # when a user trace callback / authorizer / progress handler / custom factory is attached
+            # (even `serialize()` invokes SQLite trace callbacks!). Read ONLY pure C getters on
+            # `self.conn` + on-disk DB bytes / separate read-only connection (0 callbacks on `self.conn`!).
+            disk_sha: Optional[str] = None
+            try:
+                disk_sha = hashlib.sha256(self.db_path.read_bytes()).hexdigest()
+            except OSError:
+                disk_sha = None
+            ro_tables_hook: List[Any] = []
+            ro_conn_h: Optional[sqlite3.Connection] = None
+            try:
+                ro_conn_h = sqlite3.connect(f"file:{self.db_path}?mode=ro", uri=True, timeout=0.05)
+                ro_schema_h = ro_conn_h.execute(
+                    "SELECT rowid, rootpage, type, name, tbl_name, sql FROM sqlite_master ORDER BY rowid"
+                ).fetchall()
+                for _rid_h, _rp_h, obj_type_h, obj_name_h, _tbl_h, _sql_h in ro_schema_h:
+                    if (
+                        obj_type_h == "table"
+                        and isinstance(obj_name_h, str)
+                        and (
+                            not obj_name_h.startswith("sqlite_")
+                            or obj_name_h == "sqlite_sequence"
+                            or obj_name_h.startswith("sqlite_stat")
+                        )
+                    ):
+                        r_rows_h, _ = self._dump_sqlite_table_rows(ro_conn_h, "main", obj_name_h)
+                        ro_tables_hook.append([[ord(ch) for ch in obj_name_h], r_rows_h])
+            except sqlite3.Error:
+                ro_tables_hook = []
+            finally:
+                if ro_conn_h is not None:
+                    try:
+                        ro_conn_h.close()
+                    except Exception:
+                        pass
+            payload_hook = {
+                "digest_version": LOCAL_DB_ONLY_DIGEST_VERSION,
+                "task_id": self.task_id,
+                "step_count": self.step_count,
+                "frozen_clock": self.frozen_clock,
+                "in_transaction": in_tx,
+                "conn_total_changes": conn_total_changes,
+                "conn_limits": conn_limits,
+                "conn_dbconfigs": conn_dbconfig_vals,
+                "hook_disk_db_sha256": disk_sha,
+                "hook_ro_tables": ro_tables_hook,
+            }
+            return (
+                hashlib.sha256(
+                    json.dumps(payload_hook, sort_keys=True, separators=(",", ":")).encode("utf-8")
+                ).hexdigest(),
+                LOCAL_DB_ONLY_DIGEST_VERSION,
+            )
         defer_fk_val: Optional[int] = None
         last_rowid: Any = None
         last_changes: Any = None

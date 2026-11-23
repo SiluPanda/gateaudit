@@ -1304,7 +1304,7 @@ def test_s1_r9_runner_entropy_protected_challenge_phase2_auth_hex_and_full_censu
             harness_roster_sha256=ROSTER_SHA, b_cells=4, audit_seed_provider=lambda _: 1,
         )
         assert rec34.used_completion is False
-        with pytest.raises(ValueError, match="2-wave partition"):
+        with pytest.raises(ValueError, match="2-wave partition|locked-prefix wave floor"):
             replace(rec34, paid_cells=5, paid_tasks=2, paid_waves=2, max_executed_batch=4)
 
     # S1-R35 M7 closure regressions:
@@ -1316,7 +1316,7 @@ def test_s1_r9_runner_entropy_protected_challenge_phase2_auth_hex_and_full_censu
             harness_roster_sha256=ROSTER_SHA, b_cells=8, audit_seed_provider=lambda _: 271,
         )
         assert (rec35.paid_cells, rec35.paid_tasks, rec35.paid_waves, rec35.max_executed_batch) == (16, 4, 2, 8)
-        with pytest.raises(ValueError, match="2-wave partition"):
+        with pytest.raises(ValueError, match="2-wave partition|locked-prefix wave floor"):
             replace(rec35, paid_tasks=5)
         with pytest.raises(ValueError, match="wave/task/survivor partition"):
             replace(rec35, paid_waves=3, paid_cells=24, paid_tasks=7, max_executed_batch=8)
@@ -1431,8 +1431,8 @@ def test_s1_r9_runner_entropy_protected_challenge_phase2_auth_hex_and_full_censu
     for _bad_c38 in (227, 203):
         with pytest.raises(ValueError, match="wave/task/survivor partition"):
             replace(rec38_rp, **_lr38_kw, paid_cells=_bad_c38)
-    assert replace(rec38_rp, **_base38, policy_arm="fixed_row_poll", final_action="row_poll", paid_cells=231).paid_cells == 231
-    for _bad_rp38 in (228, 203):
+    assert replace(rec38_rp, **_base38, policy_arm="fixed_row_poll", final_action="row_poll", paid_cells=252).paid_cells == 252
+    for _bad_rp38 in (251, 231, 228, 203):
         with pytest.raises(ValueError, match="wave/task/survivor partition"):
             replace(rec38_rp, **_base38, policy_arm="fixed_row_poll", final_action="row_poll", paid_cells=_bad_rp38)
 
@@ -1446,7 +1446,7 @@ def test_s1_r9_runner_entropy_protected_challenge_phase2_auth_hex_and_full_censu
             SimulatedServingBackend([(1, 0)] * 3, [(1, 0)] * 3, cm),
             harness_roster_sha256=ROSTER_SHA, b_cells=b39, audit_seed_provider=lambda _: 17,
         )
-        with pytest.raises(ValueError, match="statistical elimination"):
+        with pytest.raises(ValueError, match="statistical elimination|locked-prefix wave floor"):
             replace(
                 rec39_base,
                 paid_cells=b39, paid_tasks=1, paid_waves=1, max_executed_batch=b39,
@@ -1543,3 +1543,36 @@ def test_s1_r9_runner_entropy_protected_challenge_phase2_auth_hex_and_full_censu
             early_certificate=False, used_completion=False, globally_determined=True,
             determined_among_survivors=True, used_statistical_elimination=False,
         )
+
+    # S1-R42 M7 closure regressions:
+    #   a) Exact first-elimination locked prefix (W_lock=2 for N=57, M=4, b=16, delta=1/20, eta=17/20)
+    #      rejects impossible 7-wave / 52-task / 112-cell row_poll receipt (max tasks = 4 + 4 + 5*8 = 48 < 52)!
+    dev_57 = make_synthetic_appworld_split("dev")
+    rec42_rp57 = run_sealed_cohort_policy(
+        "dev_r42_rp57", dev_57, 4, [0, 1, 2, 3], "A_same_oracle_deterministic", "fixed_row_poll",
+        SimulatedServingBackend([(1, 0, 0, 0)] * 57, [(1, 0, 0, 0)] * 57, cm),
+        harness_roster_sha256=ROSTER_SHA, b_cells=16, audit_seed_provider=lambda _: 77,
+    )
+    with pytest.raises(ValueError, match="wave/task/survivor partition"):
+        replace(
+            rec42_rp57,
+            paid_waves=7, paid_cells=112, paid_tasks=52, max_executed_batch=16,
+            globally_determined=True, determined_among_survivors=True,
+            used_statistical_elimination=False, used_completion=False, early_certificate=False, winner=0,
+        )
+    #   b) Impossible used_completion=True when no main-loop statistical elimination is attainable
+    #      (N=3, M=2, b=2, delta=10^-10) MUST be rejected for BOTH row_poll and cell_poll!
+    rec42_rp3 = run_sealed_cohort_policy(
+        "dev_r42_rp3", dev_3, 2, [0, 1], "A_same_oracle_deterministic", "fixed_row_poll",
+        SimulatedServingBackend([(1, 0)] * 3, [(1, 0)] * 3, cm),
+        harness_roster_sha256=ROSTER_SHA, b_cells=2, delta=Fr(1, 10**10), audit_seed_provider=lambda _: 12,
+    )
+    with pytest.raises(ValueError, match="completion"):
+        replace(rec42_rp3, used_completion=True)
+    rec42_cp3 = run_sealed_cohort_policy(
+        "dev_r42_cp3", dev_3, 2, [0, 1], "A_same_oracle_deterministic", "fixed_cell_poll",
+        SimulatedServingBackend([(1, 0)] * 3, [(1, 0)] * 3, cm),
+        harness_roster_sha256=ROSTER_SHA, b_cells=2, delta=Fr(1, 10**10), audit_seed_provider=lambda _: 12,
+    )
+    with pytest.raises(ValueError, match="completion"):
+        replace(rec42_cp3, used_completion=True)

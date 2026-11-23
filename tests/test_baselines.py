@@ -997,6 +997,28 @@ def test_m2_4_evaluate_fixed_budget_curve_immutable_and_validates():
     )
     assert _t41.perf_counter() - _t0_41 < 1.0 and _res41_64.paid_cells == 129 and _res41_64.paid_waves == 2
 
+    # S1-R42 M2 closure regressions:
+    #   a) Exact zero-spillover divisibility & M=2 saturation solver rejects impossible saturated UCB-E
+    #      receipts (M=2, B=2, C=N+3, scores=(0.5, 0.5)) across N=5001, 2^26+1, and 2^53+1 while accepting
+    #      genuine saturated runs (0.0, 0.0) / (1.0, 1.0); BFS cap raised to M<=512 rejects M=65, N=3, B=65, C=130!
+    for _n42 in (57, 5001, (1 << 26) + 1, (1 << 53) + 1):
+        _c42 = _n42 + 3
+        with pytest.raises(ValueError, match="not jointly realizable"):
+            FixedBudgetResult("UCB-E", 0, _c42, _n42, (_c42 + 1) // 2, 2, _c42, _c42, (0.5, 0.5), False, 0, 0, _n42)
+    for _y42 in (0, 1):
+        _r42_ok = run_ucbe_fixed_budget(5001, 2, lambda req, _y=_y42: {ij: _y for ij in req}, (0, 1), 5004, b_cells=2, ucb_a=0, seed=0)
+        assert _r42_ok.paid_cells == 5004 and _r42_ok.estimated_scores == (float(_y42), float(_y42))
+    with pytest.raises(ValueError, match="not jointly realizable"):
+        FixedBudgetResult("UCB-E", 0, 130, 3, 2, 65, 130, 130, (0.5, 0.5) + (0.0,) * 63, False, 0, 0, 3)
+    #   b) Same-seed UCB-E curve prefix consistency rejects C=2 -> (1, 1) paired with C=3 -> (0, 0) on same seed!
+    with pytest.raises(ValueError, match="same-seed UCB-E curve prefix"):
+        evaluate_fixed_budget_curve(
+            [2, 3], [0], 0,
+            lambda b, s: FixedBudgetResult(
+                "UCB-E", 0, b, 2, b, 1, b, b, (1.0, 1.0) if b == 2 else (0.0, 0.0), False, 0, s, 3
+            ),
+        )
+
 
 def test_tie_broken_argmax_max_first_and_production_pulse_prefix_unbiasedness():
     # S1-R2 polish: [1.5e-12, 0.75e-12, 0.0] with ranks (2, 1, 0) must NOT pick candidate 2 (> eps below max!)
