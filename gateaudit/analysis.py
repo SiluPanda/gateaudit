@@ -24,7 +24,7 @@ Statistical & engineering guarantees:
 """
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, fields
 from decimal import Decimal, localcontext
 from fractions import Fraction as Fr
 import hashlib
@@ -1462,8 +1462,23 @@ class UtilityNoninferiorityResult:
             raise ValueError("Contradictory UtilityNoninferiorityResult mean utilities.")
         u_p_f = float(self.prospective_mean_utility)
         u_r_f = float(self.reference_mean_utility)
-        u_scale = max(abs(u_p_f), abs(u_r_f))
-        if abs((u_p_f - u_r_f) - float(self.point_delta_exact)) > max(1e-7 * u_scale, 4.0 * (math.ulp(u_p_f) + math.ulp(u_r_f)), 1e-12 if u_scale > 0.0 else 0.0):
+        # Exact binary64 pre-image difference interval: any p in [0, 1] rounding to u_p_f and
+        # any r in [0, 1] rounding to u_r_f MUST satisfy (p - r) in [lo_p - hi_r, hi_p - lo_r]!
+        lo_p, c_lo_p, hi_p, c_hi_p = _float_preimage_interval(u_p_f)
+        lo_r, c_lo_r, hi_r, c_hi_r = _float_preimage_interval(u_r_f)
+        cl_lo_p = Fr(0) if lo_p < 0 else lo_p
+        cl_hi_p = Fr(1) if hi_p > 1 else hi_p
+        cl_lo_r = Fr(0) if lo_r < 0 else lo_r
+        cl_hi_r = Fr(1) if hi_r > 1 else hi_r
+        c_cl_lo_p = True if lo_p < 0 else c_lo_p
+        c_cl_hi_p = True if hi_p > 1 else c_hi_p
+        c_cl_lo_r = True if lo_r < 0 else c_lo_r
+        c_cl_hi_r = True if hi_r > 1 else c_hi_r
+        diff_lo = cl_lo_p - cl_hi_r
+        diff_hi = cl_hi_p - cl_lo_r
+        ok_diff_lo = (self.point_delta_exact >= diff_lo) if (c_cl_lo_p and c_cl_hi_r) else (self.point_delta_exact > diff_lo)
+        ok_diff_hi = (self.point_delta_exact <= diff_hi) if (c_cl_hi_p and c_cl_lo_r) else (self.point_delta_exact < diff_hi)
+        if not (ok_diff_lo and ok_diff_hi):
             raise ValueError("Contradictory UtilityNoninferiorityResult mean utilities vs point_delta.")
         if (self.prospective_mean_utility_exact is not None) or (self.reference_mean_utility_exact is not None):
             if not (_is_intact_fr(self.prospective_mean_utility_exact) and _is_intact_fr(self.reference_mean_utility_exact)):
@@ -3345,6 +3360,9 @@ def evaluate_confirmatory_preregistered_decision(bundle: ConfirmatoryStudyBundle
     #    hold reasons are surfaced without ever raising AttributeError!
     for lbl, obj in (("best_fixed", bf), ("utility", ut), ("H", hh), ("X", xx)):
         try:
+            obj_d = object.__getattribute__(obj, "__dict__")
+            if type(obj_d) is not dict or any(not dict.__contains__(obj_d, f.name) for f in fields(type(obj))):
+                raise ValueError("missing or corrupt dataclass field store")
             obj.__post_init__()
         except Exception:
             reasons.append(f"internally_contradictory_{lbl}_result")
@@ -3459,7 +3477,8 @@ def evaluate_confirmatory_preregistered_decision(bundle: ConfirmatoryStudyBundle
     elif bf_lmsha != hh_lmsha:
         reasons.append("mismatched_locked_menu_between_best_fixed_and_H")
     def _safe_snapshot_plain_mapping(m: Any) -> Optional[Dict[str, Any]]:
-        if type(m) not in (dict, MappingProxyType):
+        tm = type(m)
+        if tm is not dict and tm is not MappingProxyType:
             return None
         try:
             items_m = list(m.items())

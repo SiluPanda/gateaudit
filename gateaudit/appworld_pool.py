@@ -182,20 +182,20 @@ def _snapshot_monitored_modules_and_classes(
                 cid = id(v)
                 if cid not in seen_cls_ids:
                     seen_cls_ids.add(cid)
-                    citems = tuple(v.__dict__.items())
-                    cls_snaps.append((v, citems, v.__bases__))
+                    citems = tuple(type.__getattribute__(v, "__dict__").items())
+                    cls_snaps.append((v, citems, type.__getattribute__(v, "__bases__")))
                     for _ak, av in citems:
                         _record_fn(av)
             else:
                 _record_fn(v)
     lsw = globals().get("LocalSQLiteWorld")
     if issubclass(type(lsw), type):
-        for cls_mro in lsw.__mro__:
+        for cls_mro in type.__getattribute__(lsw, "__mro__"):
             cid = id(cls_mro)
             if cid not in seen_cls_ids:
                 seen_cls_ids.add(cid)
-                citems = tuple(cls_mro.__dict__.items())
-                cls_snaps.append((cls_mro, citems, cls_mro.__bases__))
+                citems = tuple(type.__getattribute__(cls_mro, "__dict__").items())
+                cls_snaps.append((cls_mro, citems, type.__getattribute__(cls_mro, "__bases__")))
                 for _ak, av in citems:
                     _record_fn(av)
     return tuple(mod_snaps), tuple(cls_snaps), tuple(fn_snaps)
@@ -647,18 +647,19 @@ def _deep_process_globals_digest(
     nodes_visited = 0
     max_nodes = 1_000_000
     def _push_instance_state(obj_in: Any, t_in: type, stack_in: List[Any]) -> None:
-        if t_in.__module__ != "builtins":
+        if type.__getattribute__(t_in, "__module__") != "builtins":
             stack_in.append(t_in)
+        t_mro = type.__getattribute__(t_in, "__mro__")
         obj_d: Any = None
-        for cls_d in t_in.__mro__:
-            d_desc = cls_d.__dict__.get("__dict__")
+        for cls_d in t_mro:
+            d_desc = type.__getattribute__(cls_d, "__dict__").get("__dict__")
             if type(d_desc) is types.GetSetDescriptorType:
                 try:
                     obj_d = d_desc.__get__(obj_in, cls_d)
                 except Exception:
                     obj_d = None
                 break
-        if obj_d is None and not any("__dict__" in cls_d.__dict__ for cls_d in t_in.__mro__):
+        if obj_d is None and not any("__dict__" in type.__getattribute__(cls_d, "__dict__") for cls_d in t_mro):
             try:
                 obj_d = object.__getattribute__(obj_in, "__dict__")
             except AttributeError:
@@ -666,8 +667,9 @@ def _deep_process_globals_digest(
         if issubclass(type(obj_d), dict):
             instance_dict_ids.add(id(obj_d))
             stack_in.append(obj_d)
-        for cls_m in t_in.__mro__:
-            sl = cls_m.__dict__.get("__slots__")
+        for cls_m in t_mro:
+            cls_m_dict = type.__getattribute__(cls_m, "__dict__")
+            sl = cls_m_dict.get("__slots__")
             if not sl:
                 continue
             sl_names = (sl,) if type(sl) is str else sl
@@ -677,10 +679,10 @@ def _deep_process_globals_digest(
                 # Apply Python's private-attribute name mangling for double-underscore slots (e.g. `__value` -> `_Cls__value`)!
                 sname = raw_sname
                 if sname.startswith("__") and not sname.endswith("__"):
-                    cname = cls_m.__name__.lstrip("_")
+                    cname = str(type.__getattribute__(cls_m, "__name__")).lstrip("_")
                     if cname:
                         sname = f"_{cname}{sname}"
-                slot_desc = cls_m.__dict__.get(sname)
+                slot_desc = cls_m_dict.get(sname)
                 if type(slot_desc) is not types.MemberDescriptorType:
                     continue
                 try:
@@ -1356,11 +1358,15 @@ def _deep_process_globals_digest(
                 if t is not decimal.Context:
                     _push_instance_state(obj, t, stack)
             elif (
-                getattr(t, "__module__", "")
+                type(t) is type
+                and type.__getattribute__(t, "__module__")
                 in ("_hashlib", "_sha1", "_sha2", "_sha3", "_sha256", "_sha512", "_md5", "_blake2", "hmac")
                 and (
-                    isinstance(getattr(t, "digest", None), types.MethodDescriptorType)
-                    or (t.__module__ == "hmac" and t.__qualname__ == "HMAC")
+                    type(type.__getattribute__(t, "__dict__").get("digest")) is types.MethodDescriptorType
+                    or (
+                        type.__getattribute__(t, "__module__") == "hmac"
+                        and type.__getattribute__(t, "__qualname__") == "HMAC"
+                    )
                 )
             ):
                 h.update(b"HSH")
@@ -1369,7 +1375,7 @@ def _deep_process_globals_digest(
                     _h_nm_raw = (
                         _h_nm_desc.__get__(obj)
                         if isinstance(_h_nm_desc, (types.GetSetDescriptorType, types.MemberDescriptorType))
-                        else (getattr(obj, "name", "") if t.__module__ == "hmac" else "")
+                        else (getattr(obj, "name", "") if type.__getattribute__(t, "__module__") == "hmac" else "")
                     )
                     _h_nm = str(_h_nm_raw).encode("utf-8", "surrogatepass")
                     h.update(len(_h_nm).to_bytes(4, "little"))
@@ -1386,11 +1392,12 @@ def _deep_process_globals_digest(
                         out_opaque.append("hashlib_unreadable")
                 _push_instance_state(obj, t, stack)
             elif (
-                hasattr(collections.abc, "Buffer")
+                type(t) is type
+                and hasattr(collections.abc, "Buffer")
                 and issubclass(t, collections.abc.Buffer)
                 and (
-                    isinstance(getattr(t, "__buffer__", None), types.WrapperDescriptorType)
-                    or t.__module__ in ("mmap", "ctypes", "_ctypes", "builtins")
+                    type(getattr(t, "__buffer__", None)) is types.WrapperDescriptorType
+                    or type.__getattribute__(t, "__module__") in ("mmap", "ctypes", "_ctypes", "builtins")
                 )
             ):
                 h.update(b"BUF")
@@ -1400,11 +1407,11 @@ def _deep_process_globals_digest(
                         h.update(len(_raw_b).to_bytes(8, "little"))
                         h.update(hashlib.sha256(_raw_b).digest())
                     _buf_tell = getattr(t, "tell", None)
-                    if isinstance(_buf_tell, types.MethodDescriptorType):
+                    if type(_buf_tell) is types.MethodDescriptorType:
                         h.update(int(_buf_tell(obj)).to_bytes(8, "little", signed=True))
                 except Exception:
                     if out_opaque is not None:
-                        out_opaque.append(f"buffer_unreadable:{t.__qualname__}")
+                        out_opaque.append(f"buffer_unreadable:{type.__getattribute__(t, '__qualname__')}")
                 _push_instance_state(obj, t, stack)
             elif t is types.GeneratorType:
                 h.update(b"GN")
@@ -1547,9 +1554,10 @@ def _snapshot_stdio_and_sqlite_process_state() -> Tuple[Any, ...]:
     )
     cv_items: List[Tuple[Any, ...]] = []
     for cv_var, cv_val in contextvars.copy_context().items():
-        if type(cv_val) in (int, float, str, bytes, bool, type(None)):
-            cv_val_rep: Any = (type(cv_val), cv_val)
-        elif type(cv_val) is decimal.Context:
+        t_cv = type(cv_val)
+        if t_cv is int or t_cv is float or t_cv is str or t_cv is bytes or t_cv is bool or t_cv is type(None):
+            cv_val_rep: Any = (t_cv, cv_val)
+        elif t_cv is decimal.Context:
             cv_val_rep = (
                 "decimal.Context",
                 cv_val.prec, cv_val.rounding, cv_val.Emin, cv_val.Emax, cv_val.capitals, cv_val.clamp,
@@ -1914,11 +1922,13 @@ def _process_globals_drifted(
         )
         if _dict_items_drifted(cur_mod.__dict__, orig_items, ignore_keys=ign):
             return True
-    # Check EVERY monitored class's __dict__ and __bases__ for class-level mutations!
+    # Check EVERY monitored class's __dict__ and __bases__ for class-level mutations via C-level
+    # `type.__getattribute__` (ZERO metaclass `__getattribute__` or `__eq__` dispatch)!
     for cls_obj, orig_cls_items, orig_bases in cls_snaps:
-        if cls_obj.__bases__ != orig_bases or any(cb is not ob for cb, ob in zip(cls_obj.__bases__, orig_bases)):
+        cur_bases = type.__getattribute__(cls_obj, "__bases__")
+        if len(cur_bases) != len(orig_bases) or any(cb is not ob for cb, ob in zip(cur_bases, orig_bases)):
             return True
-        if _dict_items_drifted(cls_obj.__dict__, orig_cls_items):
+        if _dict_items_drifted(type.__getattribute__(cls_obj, "__dict__"), orig_cls_items):
             return True
     # Check EVERY monitored module/class function & method for metadata/dict/doc/defaults/code/module/type_params mutations!
     for (
@@ -2250,11 +2260,12 @@ def _encode_str_exact(s: str) -> str:
 
 def _has_deterministic_hash(val: Any) -> bool:
     """Return True iff CPython hash(val) is strictly independent of memory address and PYTHONHASHSEED."""
-    if val is None or type(val) in (bool, int):
+    t_val = type(val)
+    if val is None or t_val is bool or t_val is int:
         return True
-    if type(val) is float:
+    if t_val is float:
         return not math.isnan(val)
-    if type(val) in (tuple, frozenset):
+    if t_val is tuple or t_val is frozenset:
         return all(_has_deterministic_hash(x) for x in val)
     return False
 
@@ -5061,6 +5072,7 @@ class IsolatedAppWorldPool:
         slot = self._slots[slot_index]
         session_gate_closer: Any = None
         session_open = False
+        reply_pending = False
         try:
             session_gate_closer = (
                 getattr(on_callback_timeout, "close_gate", None)
@@ -5090,13 +5102,19 @@ class IsolatedAppWorldPool:
 
             gen = slot.generation
             rid_open = self._alloc_req_id()
-            self._send_if_no_outstanding_callbacks(slot, {
-                "cmd": "open_session", "req_id": rid_open,
-                "task_id": task_id, "experiment_name": experiment_name,
-            })
+            try:
+                reply_pending = True
+                self._send_if_no_outstanding_callbacks(slot, {
+                    "cmd": "open_session", "req_id": rid_open,
+                    "task_id": task_id, "experiment_name": experiment_name,
+                })
+            except PoolUnavailableError:
+                reply_pending = False
+                raise
             st_open, open_msg = self._recv_before_deadline(slot, _cap_deadline(self._clock() + timeout_s))
             if st_open != "ok":
                 bad_pid = slot.pid
+                reply_pending = False
                 self._safe_respawn_slot(slot)
                 return WorldEvalResult(
                     task_id, experiment_name, st_open, None, None, "", "none",
@@ -5106,6 +5124,7 @@ class IsolatedAppWorldPool:
                     bad_pid,
                 )
             _verify_reply_envelope(open_msg, "session_opened", "open_session", rid_open, gen, experiment_name, task_id)
+            reply_pending = False
             if open_msg["error"] is not None:
                 bad_pid = int(open_msg["pid"])
                 self._safe_respawn_slot(slot)
@@ -5288,6 +5307,7 @@ class IsolatedAppWorldPool:
                 rid_step = self._alloc_req_id()
                 if self._closed or slot.req_q is None:
                     raise PoolClosedError("IsolatedAppWorldPool was closed during interactive session.")
+                reply_pending = True
                 slot.req_q.put({
                     "cmd": "step_session", "req_id": rid_step,
                     "task_id": task_id, "experiment_name": experiment_name, "code": code,
@@ -5296,6 +5316,7 @@ class IsolatedAppWorldPool:
                 if st_step != "ok":
                     bad_pid = slot.pid
                     session_open = False
+                    reply_pending = False
                     self._safe_respawn_slot(slot)
                     return WorldEvalResult(
                         task_id, experiment_name, st_step, None, None, "", "none",
@@ -5305,6 +5326,7 @@ class IsolatedAppWorldPool:
                         bad_pid,
                     )
                 _verify_reply_envelope(s_msg, "step_result", "step_session", rid_step, gen, experiment_name, task_id)
+                reply_pending = False
                 tool_ms += float(s_msg["tool_exec_ms"])
                 if s_msg.get("backend_timeout"):
                     # Backend timeout MUST abort session, quarantine/respawn the worker, and emit NO binary score!
@@ -5340,6 +5362,7 @@ class IsolatedAppWorldPool:
             rid_eval = self._alloc_req_id()
             if self._closed or slot.req_q is None:
                 raise PoolClosedError("IsolatedAppWorldPool was closed during interactive session.")
+            reply_pending = True
             slot.req_q.put({
                 "cmd": "eval_and_close_session", "req_id": rid_eval,
                 "task_id": task_id, "experiment_name": experiment_name,
@@ -5348,6 +5371,7 @@ class IsolatedAppWorldPool:
             session_open = False
             if st_eval != "ok":
                 bad_pid = slot.pid
+                reply_pending = False
                 self._safe_respawn_slot(slot)
                 return WorldEvalResult(
                     task_id, experiment_name, st_eval, None, None, "", "none",
@@ -5357,6 +5381,7 @@ class IsolatedAppWorldPool:
                     bad_pid,
                 )
             _verify_reply_envelope(e_msg, "eval_result", "eval_and_close_session", rid_eval, gen, experiment_name, task_id)
+            reply_pending = False
             if e_msg.get("worker_dirty"):
                 self._safe_respawn_slot(slot)
             wall_ms = (self._clock() - t_wall_start) * 1000.0
@@ -5388,7 +5413,13 @@ class IsolatedAppWorldPool:
             )
         finally:
             try:
-                if session_open:
+                if reply_pending:
+                    # A request was enqueued on the worker pipe whose reply was never consumed
+                    # (e.g. clock exception or transport/envelope fault); unconditionally respawn
+                    # so no stale reply can contaminate subsequent calls!
+                    if not self._closed:
+                        self._safe_respawn_slot(slot)
+                elif session_open:
                     aborted_ok = False
                     try:
                         rid_abort = self._alloc_req_id()

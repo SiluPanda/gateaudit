@@ -497,34 +497,34 @@ def test_m2_4_evaluate_fixed_budget_curve_immutable_and_validates():
     )
     assert ok_stock_large.paid_cells == 56000
     # S1-R26 M2 regressions: tail-included O(1) wave-block fallback bound (>32 post-waves!)
-    # N=57, M=4, C=138, T=46, waves=35, B=4 -> 33 full waves + 2-pull tail; 3 arms pack to 45 (<47), forcing 4th arm (fb>=8)!
+    # N=47, M=4, C=138, T=46, waves=35, B=4 -> 33 full waves + 2-pull tail; 3 arms pack to 45 (<47), forcing 4th arm (fb>=8)!
     with pytest.raises(ValueError, match="minimum unavoidable n<2 fallbacks 8"):
         FixedBudgetResult(
             method="PULSE-ext", winner=0, requested_budget_cells=138, effective_budget_cells=138,
             paid_cells=138, paid_tasks=46, paid_waves=35, max_executed_batch=4,
             estimated_scores=(0.0, 0.0, 0.0, 0.0), zero_denom_fallbacks=7,
-            is_external_adaptation=True, seed=0, n_tasks=57,
+            is_external_adaptation=True, seed=0, n_tasks=47,
         )
     ok_dev_tail = FixedBudgetResult(
         method="PULSE-ext", winner=0, requested_budget_cells=138, effective_budget_cells=138,
         paid_cells=138, paid_tasks=46, paid_waves=35, max_executed_batch=4,
         estimated_scores=(0.0, 0.0, 0.0, 0.0), zero_denom_fallbacks=8,
-        is_external_adaptation=True, seed=0, n_tasks=57,
+        is_external_adaptation=True, seed=0, n_tasks=47,
     )
     assert ok_dev_tail.zero_denom_fallbacks == 8
-    # Symmetric Native-PULSE-adapted tail-spillover case (>32 post-waves: M=3, C=136, T=46, pw=35, B=4, N=56 -> fb>=6)!
+    # Symmetric Native-PULSE-adapted tail-spillover case (>32 post-waves: M=3, C=136, T=46, pw=35, B=4, N=47, seed=33 -> fb>=6)!
     with pytest.raises(ValueError, match="mathematically infeasible"):
         FixedBudgetResult(
             method="Native-PULSE-adapted", winner=0, requested_budget_cells=136, effective_budget_cells=136,
             paid_cells=136, paid_tasks=46, paid_waves=35, max_executed_batch=4,
             estimated_scores=(0.0, 0.0, 0.0), zero_denom_fallbacks=5,
-            is_external_adaptation=False, seed=0, n_tasks=56,
+            is_external_adaptation=False, seed=33, n_tasks=47,
         )
     ok_nat_tail = FixedBudgetResult(
         method="Native-PULSE-adapted", winner=0, requested_budget_cells=136, effective_budget_cells=136,
         paid_cells=136, paid_tasks=46, paid_waves=35, max_executed_batch=4,
         estimated_scores=(0.0, 0.0, 0.0), zero_denom_fallbacks=6,
-        is_external_adaptation=False, seed=0, n_tasks=56,
+        is_external_adaptation=False, seed=33, n_tasks=47,
     )
     assert ok_nat_tail.zero_denom_fallbacks == 6
     # Non-binary full-census UCB-E means rejected (e.g. (0.875, 0.125) on n_tasks=1):
@@ -716,7 +716,7 @@ def test_m2_4_evaluate_fixed_budget_curve_immutable_and_validates():
         evaluate_fixed_budget_curve(
             [16, 228], [17], true_winner=0,
             runner_factory=lambda b_c, s_c: (
-                FixedBudgetResult("UCB-E", 0, 16, 9, 4, 4, 16, 16, (0.8, 0.0, 0.0, 0.0), False, 0, s_c, 57)
+                FixedBudgetResult("UCB-E", 0, 16, 14, 4, 4, 16, 16, (0.8, 0.0, 0.0, 0.0), False, 0, s_c, 57)
                 if b_c == 16
                 else FixedBudgetResult("UCB-E", 0, 228, 57, 57, 4, 228, 228, (3 / 57, 0.0, 0.0, 0.0), False, 0, s_c, 57)
             ),
@@ -1238,6 +1238,23 @@ def test_m2_4_evaluate_fixed_budget_curve_immutable_and_validates():
         FixedBudgetResult("UCB-E", 0, 1542, 4, 3, 514, 1542, 1542, _sc51_bad, False, 0, 7, 4)
     _sc51_ok = (1.0,) * 169 + (0.5,) + (1 / 3,) + (0.25,) * 342
     assert FixedBudgetResult("UCB-E", 0, 1542, 4, 3, 514, 1542, 1542, _sc51_ok, False, 0, 7, 4).paid_cells == 1542
+
+    # S1-R52 M2 closure regressions:
+    #   a) Exact seed-bound occupancy sweep (M==2 and M<=6, N<=64) rejects impossible `paid_tasks`
+    #      even when `paid_cells > M` (N=3, M=2, seed=0, C=4 -> paid_tasks=2 impossible, 3 valid;
+    #      N=3, M=3, seed=4, C=6, scores=(.5,.5,0) -> paid_tasks=3 impossible, 2 valid);
+    #   b) Same-seed PULSE-ext pre-round-1 (`paid_cells < M`) prefix consistency rejects changing 2 arms
+    #      between budget=1 and budget=2 (`(1.0, 0.5) -> (0.0, 1.0)`) with only 1 extra cell!
+    with pytest.raises(ValueError, match="shuffle occupancy"):
+        FixedBudgetResult("UCB-E", 0, 4, 2, 4, 1, 4, 4, (0.0, 0.0), False, 0, 0, 3)
+    assert FixedBudgetResult("UCB-E", 0, 4, 3, 4, 1, 4, 4, (0.0, 0.0), False, 0, 0, 3).paid_tasks == 3
+    with pytest.raises(ValueError, match="shuffle occupancy"):
+        FixedBudgetResult("UCB-E", 0, 6, 3, 6, 1, 6, 6, (0.5, 0.5, 0.0), False, 0, 4, 3)
+    assert FixedBudgetResult("UCB-E", 0, 6, 2, 6, 1, 6, 6, (0.5, 0.5, 0.0), False, 0, 4, 3).paid_tasks == 2
+    _p52_1 = FixedBudgetResult("PULSE-ext", 0, 1, 1, 1, 1, 1, 1, (1.0, 0.5), True, 1, 0, 2)
+    _p52_2 = FixedBudgetResult("PULSE-ext", 1, 2, 1, 2, 1, 2, 2, (0.0, 1.0), True, 2, 0, 2)
+    with pytest.raises(ValueError, match="pre-round-1"):
+        evaluate_fixed_budget_curve([1, 2], [0], 1, lambda C, s: _p52_1 if C == 1 else _p52_2)
 
 
 def test_tie_broken_argmax_max_first_and_production_pulse_prefix_unbiasedness():

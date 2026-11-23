@@ -2450,6 +2450,7 @@ def _seed_task_occupancy_feasible(
         r1 = (wave1_sz % M) if (wave1_sz >= M and q_base < N) else 0
 
     lb_arms = [q_base] * M
+    d_arms = [1] * M
     if method == "UCB-E" and scores_f is not None:
         # Since N * M <= 250_000 (N <= 125_000 << 2^26), Farey uniqueness holds strictly:
         # every valid denominator `n_c <= N` realizing `scores_f[c]` is an exact multiple of `d_c`!
@@ -2461,6 +2462,7 @@ def _seed_task_occupancy_feasible(
                 d_c = Fr(sc).limit_denominator(N).denominator
                 if d_c < 1 or d_c > N or not _is_exact_binary_mean(sc, d_c):
                     return False
+            d_arms[c] = d_c
             lb_c = ((q_base + d_c - 1) // d_c) * d_c
             if lb_c > N:
                 return False
@@ -2481,9 +2483,122 @@ def _seed_task_occupancy_feasible(
         possible_1 = {
             base_sz + (0 if cols[c][N - lb_arms[c] - 1] in base_union else 1)
             for c in range(M)
-            if lb_arms[c] < N
+            if lb_arms[c] < N and (method != "UCB-E" or d_arms[c] == 1)
         }
         return paid_tasks in possible_1
+
+    # Exact joint `(arm_count_vector, seed_occupancy, score_constraints)` verification:
+    # - For M == 2: exact O(N) sweep over all feasible `(n_0, paid_cells - n_0)` pairs!
+    # - For M <= 6, N <= 64: exact O(1)-bitmask pruned DFS over all score-compatible arm count vectors!
+    ub_arm = min(N, paid_tasks)
+    if M == 2:
+        n0_lo = max(lb_arms[0], paid_cells - ub_arm)
+        n0_hi = min(ub_arm, paid_cells - lb_arms[1])
+        if n0_lo > n0_hi:
+            return False
+        if N <= 256:
+            pm0 = [0] * (N + 1)
+            pm1 = [0] * (N + 1)
+            for k in range(1, N + 1):
+                pm0[k] = pm0[k - 1] | (1 << cols[0][N - k])
+                pm1[k] = pm1[k - 1] | (1 << cols[1][N - k])
+            for n0 in range(n0_lo, n0_hi + 1):
+                n1 = paid_cells - n0
+                if method == "UCB-E" and (n0 % d_arms[0] != 0 or n1 % d_arms[1] != 0):
+                    continue
+                if (pm0[n0] | pm1[n1]).bit_count() == paid_tasks:
+                    return True
+            return False
+        # Incremental O(N) exact sweep for large M=2:
+        cnt_t: Dict[int, int] = {}
+        uniq_t = 0
+        for i_k in range(n0_lo):
+            v = cols[0][N - 1 - i_k]
+            prev = cnt_t.get(v, 0)
+            cnt_t[v] = prev + 1
+            if prev == 0:
+                uniq_t += 1
+        n1_cur = paid_cells - n0_lo
+        for i_k in range(n1_cur):
+            v = cols[1][N - 1 - i_k]
+            prev = cnt_t.get(v, 0)
+            cnt_t[v] = prev + 1
+            if prev == 0:
+                uniq_t += 1
+        for n0 in range(n0_lo, n0_hi + 1):
+            n1 = paid_cells - n0
+            if (method != "UCB-E" or (n0 % d_arms[0] == 0 and n1 % d_arms[1] == 0)) and uniq_t == paid_tasks:
+                return True
+            if n0 < n0_hi:
+                # Advance n0 -> n0 + 1, n1 -> n1 - 1
+                v_add = cols[0][N - 1 - n0]
+                p_add = cnt_t.get(v_add, 0)
+                cnt_t[v_add] = p_add + 1
+                if p_add == 0:
+                    uniq_t += 1
+                v_rem = cols[1][N - n1]
+                p_rem = cnt_t[v_rem] - 1
+                if p_rem == 0:
+                    del cnt_t[v_rem]
+                    uniq_t -= 1
+                else:
+                    cnt_t[v_rem] = p_rem
+        return False
+
+    if M <= 6 and N <= 64:
+        cands_per_arm: List[List[int]] = []
+        for c in range(M):
+            step_c = d_arms[c] if method == "UCB-E" else 1
+            c_list = list(range(lb_arms[c], ub_arm + 1, step_c))
+            if not c_list:
+                return False
+            cands_per_arm.append(c_list)
+        pmasks = []
+        for c in range(M):
+            pm = [0] * (N + 1)
+            col_c = cols[c]
+            for k in range(1, N + 1):
+                pm[k] = pm[k - 1] | (1 << col_c[N - k])
+            pmasks.append(pm)
+        suf_min = [0] * (M + 1)
+        suf_max = [0] * (M + 1)
+        for c in range(M - 1, -1, -1):
+            suf_min[c] = suf_min[c + 1] + cands_per_arm[c][0]
+            suf_max[c] = suf_max[c + 1] + cands_per_arm[c][-1]
+        dfs_nodes = [0]
+        dfs_aborted = [False]
+
+        def _dfs_occ(c_idx: int, rem_c: int, cur_mask: int) -> bool:
+            if cur_mask.bit_count() > paid_tasks:
+                return False
+            if c_idx == M - 1:
+                if rem_c < lb_arms[c_idx] or rem_c > ub_arm:
+                    return False
+                if method == "UCB-E" and (rem_c % d_arms[c_idx] != 0):
+                    return False
+                return (cur_mask | pmasks[c_idx][rem_c]).bit_count() == paid_tasks
+            dfs_nodes[0] += 1
+            if dfs_nodes[0] > 32_768:
+                dfs_aborted[0] = True
+                return True
+            lo_need = max(cands_per_arm[c_idx][0], rem_c - suf_max[c_idx + 1])
+            hi_need = min(cands_per_arm[c_idx][-1], rem_c - suf_min[c_idx + 1])
+            if lo_need > hi_need:
+                return False
+            pm_c = pmasks[c_idx]
+            for nc in cands_per_arm[c_idx]:
+                if nc < lo_need:
+                    continue
+                if nc > hi_need:
+                    break
+                if _dfs_occ(c_idx + 1, rem_c - nc, cur_mask | pm_c[nc]):
+                    return True
+            return False
+
+        found_occ = _dfs_occ(0, paid_cells, 0)
+        if not dfs_aborted[0]:
+            return found_occ
+
     if r1 > 0 and q_base < N and all(lb == q_base for lb in lb_arms):
         next_elems = [col[N - q_base - 1] for col in cols]
         n_already_in = sum(1 for x in next_elems if x in base_union)
@@ -4360,10 +4475,47 @@ def evaluate_fixed_budget_curve(
                                 f"budget={req_a} (paid_cells={r_a.paid_cells}, paid_tasks={r_a.paid_tasks}) "
                                 f"is a cell subset of budget={req_b} (paid_cells={r_b.paid_cells}, paid_tasks={r_b.paid_tasks})."
                             )
-                        # Same-seed PULSE-ext score-prefix consistency from first full round (paid_cells == M):
-                        # `k_extra = paid_cells_b - M` extra draws can touch at most `k_extra` arms, so at most
-                        # `k_extra` arms can change score; and when `k_extra == 1`, draw 2 still has `beta == 0`,
-                        # pinning the single changed arm's score to exact `((N-1)/N)/2` (from 0) or `(1 + 1/N)/2` (from 1)!
+                        # Same-seed PULSE-ext score-prefix consistency across BOTH partial first round
+                        # (paid_cells_a < M) AND post-first-round draws (paid_cells_a == M):
+                        #   - Every arm whose score changed from `r_a` to `r_b` required >= 1 new draw,
+                        #     so `len(changed_p) <= paid_cells_b - paid_cells_a`.
+                        #   - While `paid_cells_a < paid_cells_b <= M`, the `paid_cells_a` arms already pulled
+                        #     once in `r_a` (chosen from arms with binary scores in {0.0, 1.0}) receive NO
+                        #     second draw in `r_b`, so at least `paid_cells_a` binary-scored arms MUST retain
+                        #     their exact score from `r_a` to `r_b`!
+                        if expected_method == "PULSE-ext" and r_a.paid_cells < r_b.paid_cells:
+                            k_delta_p = r_b.paid_cells - r_a.paid_cells
+                            if r_a.paid_cells < expected_M:
+                                changed_pre = [
+                                    c_p
+                                    for c_p in range(expected_M)
+                                    if r_b.estimated_scores[c_p] != r_a.estimated_scores[c_p]
+                                ]
+                                if len(changed_pre) > k_delta_p:
+                                    raise ValueError(
+                                        f"Inconsistent same-seed PULSE-ext pre-round-1 curve scores on seed={seed_val}: "
+                                        f"budget={req_a} (paid_cells={r_a.paid_cells}, scores={r_a.estimated_scores!r}) -> "
+                                        f"budget={req_b} (paid_cells={r_b.paid_cells}, scores={r_b.estimated_scores!r}) "
+                                        f"changed {len(changed_pre)} arms with only {k_delta_p} extra cell(s)."
+                                    )
+                                if r_b.paid_cells <= expected_M:
+                                    elig_a = [
+                                        c_p
+                                        for c_p in range(expected_M)
+                                        if r_a.estimated_scores[c_p] in (0.0, 1.0)
+                                    ]
+                                    kept_a = sum(
+                                        1
+                                        for c_p in elig_a
+                                        if r_b.estimated_scores[c_p] == r_a.estimated_scores[c_p]
+                                    )
+                                    if kept_a < r_a.paid_cells:
+                                        raise ValueError(
+                                            f"Inconsistent same-seed PULSE-ext first-round curve scores on seed={seed_val}: "
+                                            f"budget={req_a} (paid_cells={r_a.paid_cells}, scores={r_a.estimated_scores!r}) -> "
+                                            f"budget={req_b} (paid_cells={r_b.paid_cells}, scores={r_b.estimated_scores!r}) "
+                                            f"retained only {kept_a} observed first-draw bit(s) (< {r_a.paid_cells})."
+                                        )
                         if expected_method == "PULSE-ext" and r_a.paid_cells == expected_M and r_b.paid_cells > expected_M:
                             k_extra_p = r_b.paid_cells - expected_M
                             if k_extra_p < expected_M:

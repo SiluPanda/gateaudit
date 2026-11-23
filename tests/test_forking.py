@@ -2057,3 +2057,37 @@ def test_s1_r9_roster_hash_step_status_replay_completion_tokens_and_late_branch_
                 return super().__getattribute__(name)
         for _cls51 in (_UnrSched51, _UnrTraces51):
             assert verify_fork_equivalence(ind38, _cls51(**frk38.__dict__), expected_roster=ro_2step38).verdict == "inconclusive"
+
+        # S1-R52 M5 closure regressions:
+        #   a) Cross-branch partial receipt aggregation clamps float64 overflow (`1e308 + 1e308` from two
+        #      completed branches before a third branch fails) to finite `sys.float_info.max` with
+        #      `has_unknown_usage=True` (NEVER `inf`!);
+        #   b) Unreadable header `TaskExecutionSummary` subclasses (`task_id`, `mode`, `roster_names`,
+        #      `roster_sha256`, `roster_configs`) return `verdict == "inconclusive"` with 0 exceptions!
+        import math as _m52f
+        _ro52_3 = (
+            HarnessConfig(name="H52_a", strategy="full_history", max_context_tokens=1000, max_generation_tokens=16, max_steps=1, system_prompt="A"),
+            HarnessConfig(name="H52_b", strategy="full_history", max_context_tokens=1000, max_generation_tokens=16, max_steps=1, system_prompt="B"),
+            HarnessConfig(name="H52_c", strategy="full_history", max_context_tokens=1000, max_generation_tokens=16, max_steps=1, system_prompt="C"),
+        )
+        class _TwoHugeThenFailLLM52:
+            def __init__(self):
+                self.n = 0
+            def generate_from_token_ids(self, **kw):
+                self.n += 1
+                if self.n <= 2:
+                    return _LLMR51("done", None, len(kw["token_ids"]), 1, 0, 1e308, (1,))
+                raise RuntimeError("third branch abort")
+        with IsolatedAppWorldPool(num_workers=2, backend="local_sqlite") as _p52f:
+            with pytest.raises(_FEE51) as _ei52:
+                run_forked_full_task(_p52f, task, _ro52_3, tok, _TwoHugeThenFailLLM52(), experiment_prefix="r52_ov")
+            _pr52 = _ei52.value.partial_receipt
+            assert _m52f.isfinite(_pr52.total_llm_ms_incurred) and _pr52.has_unknown_usage is True
+            assert len(_pr52.completed_branch_traces) == 2
+        for _hdr52 in ("task_id", "mode", "roster_names", "roster_sha256", "roster_configs"):
+            class _UnrHdr52(_TES51):
+                def __getattribute__(self, name, _h=_hdr52):
+                    if name == _h:
+                        raise RuntimeError(f"unreadable {_h}")
+                    return super().__getattribute__(name)
+            assert verify_fork_equivalence(ind38, _UnrHdr52(**frk38.__dict__), expected_roster=ro_2step38).verdict == "inconclusive"

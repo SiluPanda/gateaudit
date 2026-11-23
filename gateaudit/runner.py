@@ -109,7 +109,8 @@ def _validate_finite_nonneg(val: Any, name: str, *, allow_fraction: bool = True)
                 raise ValueError(f"{name} must be finite nonnegative number, got {val!r}.")
             return f
     else:
-        if type(val) not in (int, float):
+        t_val = type(val)
+        if t_val is not int and t_val is not float:
             raise ValueError(f"{name} must be strict finite nonnegative int/float, got {val!r}.")
     try:
         f = float(val)
@@ -1038,6 +1039,12 @@ class SealedCohortRecord:
                     f"Impossible SealedCohortRecord p1_cpps_max_rival_pos_units={self.p1_cpps_max_rival_pos_units!r} "
                     f"for final_action='lazy_row': must be strict int in [{min_pos_rows}, {self.p1_wave1_positive_units}]."
                 )
+            if self.n_candidates == 2 and self.p1_cpps_max_rival_pos_units != self.p1_wave1_positive_units:
+                raise ValueError(
+                    f"Contradictory SealedCohortRecord for M=2 final_action='lazy_row': sole-rival support "
+                    f"p1_cpps_max_rival_pos_units={self.p1_cpps_max_rival_pos_units} must equal union support "
+                    f"p1_wave1_positive_units={self.p1_wave1_positive_units}."
+                )
             max_w2_exc = max(0, self.p1_cpps_max_rival_pos_units - 1)
             if not _is_strict_int(self.p1_lazy_row_w2_excess) or not (0 <= self.p1_lazy_row_w2_excess <= max_w2_exc):
                 raise ValueError(
@@ -1045,10 +1052,26 @@ class SealedCohortRecord:
                     f"for final_action='lazy_row': must be strict int in [0, {max_w2_exc}]."
                 )
             if self.early_certificate and self.winner != self.p1_cheap_winner:
-                raise ValueError(
-                    f"Contradictory SealedCohortRecord: early_certificate=True on final_action='lazy_row' "
-                    f"must certify p1_cheap_winner={self.p1_cheap_winner}, got winner={self.winner}."
+                # For M=2, eliminating w_hat deterministically makes the sole rival globally_determined=True
+                # (never early_certificate=True). For M>=3, a non-P1 singleton can survive with
+                # early_certificate=True ONLY after w_hat becomes globally impossible (>= ceil(N/2) rows,
+                # or floor(N/2)+1 when w_hat holds the best tie rank)!
+                if self.n_candidates == 2:
+                    raise ValueError(
+                        f"Contradictory SealedCohortRecord: early_certificate=True on M=2 final_action='lazy_row' "
+                        f"must certify p1_cheap_winner={self.p1_cheap_winner}, got winner={self.winner}."
+                    )
+                min_rows_beat_what = (
+                    (self.n_tasks // 2) + 1
+                    if self.tie_ranks[self.p1_cheap_winner] == min(self.tie_ranks)
+                    else (self.n_tasks + 1) // 2
                 )
+                if self.paid_tasks < min_rows_beat_what:
+                    raise ValueError(
+                        f"Contradictory SealedCohortRecord: early_certificate=True certifying non-P1 winner={self.winner} "
+                        f"(p1_cheap_winner={self.p1_cheap_winner}) on final_action='lazy_row' requires ruling out "
+                        f"p1_cheap_winner deterministically (paid_tasks >= {min_rows_beat_what}), got paid_tasks={self.paid_tasks}."
+                    )
         elif self.final_action == "atomic_cell":
             if self.p1_wave1_positive_units is None:
                 raise ValueError(
@@ -1078,16 +1101,34 @@ class SealedCohortRecord:
                     f"Impossible SealedCohortRecord p1_cpps_max_rival_pos_units={self.p1_cpps_max_rival_pos_units!r} "
                     f"for final_action='atomic_cell': must be strict int in [{self.n_tasks}, {max_ac_rival_pos}]."
                 )
+            if self.n_candidates == 2 and self.p1_cpps_max_rival_pos_units != self.p1_wave1_positive_units:
+                raise ValueError(
+                    f"Contradictory SealedCohortRecord for M=2 final_action='atomic_cell': sole-rival support "
+                    f"p1_cpps_max_rival_pos_units={self.p1_cpps_max_rival_pos_units} must equal union support "
+                    f"p1_wave1_positive_units={self.p1_wave1_positive_units}."
+                )
             if self.p1_lazy_row_w2_excess is not None:
                 raise ValueError(
                     f"Contradictory SealedCohortRecord: final_action='atomic_cell' must have "
                     f"p1_lazy_row_w2_excess=None, got {self.p1_lazy_row_w2_excess!r}."
                 )
             if self.early_certificate and self.winner != self.p1_cheap_winner:
-                raise ValueError(
-                    f"Contradictory SealedCohortRecord: early_certificate=True on final_action='atomic_cell' "
-                    f"must certify p1_cheap_winner={self.p1_cheap_winner}, got winner={self.winner}."
+                if self.n_candidates == 2:
+                    raise ValueError(
+                        f"Contradictory SealedCohortRecord: early_certificate=True on M=2 final_action='atomic_cell' "
+                        f"must certify p1_cheap_winner={self.p1_cheap_winner}, got winner={self.winner}."
+                    )
+                min_cells_beat_what = (
+                    self.n_tasks + 1
+                    if self.tie_ranks[self.p1_cheap_winner] == min(self.tie_ranks)
+                    else self.n_tasks
                 )
+                if self.paid_cells < min_cells_beat_what:
+                    raise ValueError(
+                        f"Contradictory SealedCohortRecord: early_certificate=True certifying non-P1 winner={self.winner} "
+                        f"(p1_cheap_winner={self.p1_cheap_winner}) on final_action='atomic_cell' requires ruling out "
+                        f"p1_cheap_winner deterministically (paid_cells >= {min_cells_beat_what}), got paid_cells={self.paid_cells}."
+                    )
 
         def _min_stat_elim_steps(max_steps: int) -> Tuple[Optional[int], Fr]:
             """
@@ -3189,7 +3230,8 @@ def _build_committed_route(
 
 
 def _strict_json_unit_float(val: Any) -> Optional[float]:
-    if type(val) not in (int, float):
+    t_val = type(val)
+    if t_val is not int and t_val is not float:
         return None
     try:
         f = float(val)
@@ -4261,7 +4303,8 @@ class ResidencyInterventionResult:
                     "Contradictory ResidencyInterventionResult: invariance_verified=True cannot coexist "
                     "with observed_path_invariance_verified=False, non-empty invariance_failures, or missing delta/trace."
                 )
-            if type(self.warm_to_cold_delta_ms) not in (int, float):
+            t_wcd = type(self.warm_to_cold_delta_ms)
+            if t_wcd is not int and t_wcd is not float:
                 raise ValueError(f"warm_to_cold_delta_ms must be strict finite int/float, got {self.warm_to_cold_delta_ms!r}.")
             try:
                 delta_f = float(self.warm_to_cold_delta_ms)

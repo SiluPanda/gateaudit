@@ -1765,3 +1765,41 @@ def test_s1_r9_mixture_binding_cross_arm_intervention_pairing_and_sub_ulp_ni():
         required_fixed_menu=frozenset({"fixed_lazy_row", "fixed_atomic_cell", "fixed_full_no_proxy"}),
     ))
     assert _dec51_nr.precedence_row == 1 and _dec51_nr.authorize_gpu_expansion is False
+
+    # 45. S1-R52 M8 closure regressions:
+    #     a) Metaclass `__eq__` bomb on `cohort_family_digests` returns Row-1 HOLD with 0 exceptions;
+    #     b) Detached `UtilityNoninferiorityResult` with equal floats `.6, .6` and `point_delta_exact=1e-9`
+    #        raises `ValueError` via exact binary64 preimage difference interval (never 1e-7 slack!);
+    #     c) Deleting defaulted dataclass field `hypothesis_X.intervention_receipts_digest_sha256` returns Row-1 HOLD!
+    class _EqBombMeta52(type):
+        def __eq__(cls, other):
+            raise RuntimeError("metaclass eq bomb")
+    class _EqBombMap52(metaclass=_EqBombMeta52):
+        pass
+    _bf52_bomb = _cp30a.copy(bf)
+    object.__setattr__(_bf52_bomb, "cohort_family_digests", _EqBombMap52())
+    _dec52_bomb = evaluate_confirmatory_preregistered_decision(ConfirmatoryStudyBundle(
+        integrity_invariance_passed=True, dev_separation_and_proxy_passed=True,
+        regime_b_best_fixed=_bf52_bomb, regime_b_utility=_cp30a.copy(ut_ok),
+        hypothesis_H=_cp30a.copy(hh_ok), hypothesis_X=_cp30a.copy(xx),
+        dev_screen_manifest_sha256="a" * 64, committed_regime_b_margin=Fr(1, 100),
+        required_fixed_menu=frozenset({"fixed_lazy_row", "fixed_atomic_cell", "fixed_full_no_proxy"}),
+    ))
+    assert _dec52_bomb.precedence_row == 1 and _dec52_bomb.authorize_gpu_expansion is False
+    with pytest.raises(ValueError, match="mean utilities vs point_delta"):
+        _dc50.replace(
+            ut_ok, prospective_mean_utility=0.6, reference_mean_utility=0.6,
+            point_delta=1e-9, point_delta_exact=Fr(1, 10**9),
+            ci_low=1e-9, ci_high=1e-9, ci_low_exact=Fr(1, 10**9), ci_high_exact=Fr(1, 10**9),
+            prospective_mean_utility_exact=None, reference_mean_utility_exact=None,
+        )
+    _xx52_del = _cp30a.copy(xx)
+    object.__delattr__(_xx52_del, "intervention_receipts_digest_sha256")
+    _dec52_del = evaluate_confirmatory_preregistered_decision(ConfirmatoryStudyBundle(
+        integrity_invariance_passed=True, dev_separation_and_proxy_passed=True,
+        regime_b_best_fixed=_cp30a.copy(bf), regime_b_utility=_cp30a.copy(ut_ok),
+        hypothesis_H=_cp30a.copy(hh_ok), hypothesis_X=_xx52_del,
+        dev_screen_manifest_sha256="a" * 64, committed_regime_b_margin=Fr(1, 100),
+        required_fixed_menu=frozenset({"fixed_lazy_row", "fixed_atomic_cell", "fixed_full_no_proxy"}),
+    ))
+    assert _dec52_del.precedence_row == 1 and _dec52_del.authorize_gpu_expansion is False

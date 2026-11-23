@@ -600,3 +600,19 @@ def test_m4_7_divergence_step_alignment_and_censoring_distinction():
         b_r51_m.build_next_prompt()
     assert b_r51_m.summarizer_usage_snapshot()["completed"] == 0 and b_r51_m.summarizer_usage_snapshot()["failed"] == 1
     assert SummarizerOutput("ok sum", 2000, 1, 1.0, True, [65]).completion_token_ids == (65,)
+
+    # S1-R52 M4 closure regression: metaclass `__eq__` spoofing (`Alias == int/float/list/tuple`) MUST be
+    # defeated by pointer-identity `is` checks on both `wall_ms` and `completion_token_ids`!
+    class _AliasMeta52(type):
+        def __eq__(cls, other):
+            return other in (int, float, list, tuple)
+    class _FakeWall52(metaclass=_AliasMeta52):
+        def __float__(self):
+            return 1.5
+    class _FakeToks52(metaclass=_AliasMeta52):
+        def __iter__(self):
+            return iter((65,))
+    with pytest.raises(ValueError, match="wall_ms"):
+        SummarizerOutput("ok sum", 2000, 1, _FakeWall52(), True, (65,))
+    with pytest.raises(ValueError, match="exact tuple, list, or None"):
+        SummarizerOutput("ok sum", 2000, 1, 1.0, True, _FakeToks52())

@@ -256,9 +256,10 @@ class SummarizerOutput:
         # (never arbitrary custom iterables whose `__iter__` could mutate fields mid-validation!).
         raw_cids = self.completion_token_ids
         if raw_cids is not None:
-            if type(raw_cids) not in (tuple, list):
+            t_raw = type(raw_cids)
+            if t_raw is not tuple and t_raw is not list:
                 raise ValueError(
-                    f"completion_token_ids must be exact tuple, list, or None, got {type(raw_cids).__name__}."
+                    f"completion_token_ids must be exact tuple, list, or None, got {type.__getattribute__(t_raw, '__name__')}."
                 )
             c_ids = _validate_token_ids(raw_cids, "completion_token_ids")
             object.__setattr__(self, "completion_token_ids", c_ids)
@@ -270,8 +271,9 @@ class SummarizerOutput:
             raise ValueError(f"prompt_tokens must be nonnegative strict int, got {self.prompt_tokens!r}.")
         if type(self.completion_tokens) is not int or self.completion_tokens < 0:
             raise ValueError(f"completion_tokens must be nonnegative strict int, got {self.completion_tokens!r}.")
+        t_wms = type(self.wall_ms)
         if (
-            type(self.wall_ms) not in (int, float)
+            (t_wms is not int and t_wms is not float)
             or not math.isfinite(float(self.wall_ms))
             or float(self.wall_ms) < 0.0
         ):

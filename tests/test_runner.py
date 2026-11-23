@@ -1775,3 +1775,29 @@ def test_s1_r9_runner_entropy_protected_challenge_phase2_auth_hex_and_full_censu
             early_certificate=True, used_completion=False, globally_determined=False,
             determined_among_survivors=False, used_statistical_elimination=True,
         )
+
+    # S1-R52 M7 closure regressions:
+    #   a) Genuine M>=3 non-P1 singleton `early_certificate=True` (winner != p1_cheap_winner when P1
+    #      winner was deterministically eliminated while other rivals were statistically eliminated)
+    #      MUST seal cleanly rather than falsely raising!
+    #   b) M==2 sole-rival invariant rejects forged `p1_cpps_max_rival_pos_units != p1_wave1_positive_units`
+    #      for both `fixed_lazy_row` and `fixed_atomic_cell`!
+    _mask52 = [11, 12, 12, 12, 8, 5, 5, 11, 12]
+    _ch52_9 = [[1, 0, 0, 0]] * 9
+    _full52_9 = [[(s >> c) & 1 for c in (0, 1, 2, 3)] for s in _mask52]
+    _dev52_9 = make_synthetic_appworld_split("dev")[:9]
+    _rec52_ok = run_sealed_cohort_policy(
+        "dev_r52_nonp1", _dev52_9, 4, (0, 1, 2, 3), "A_same_oracle_deterministic", "fixed_lazy_row",
+        SimulatedServingBackend(_ch52_9, _full52_9, cm),
+        harness_roster_sha256=ROSTER_SHA, audit_seed_provider=lambda _: 52,
+    )
+    assert _rec52_ok.winner == 3 and _rec52_ok.p1_cheap_winner == 0 and _rec52_ok.early_certificate is True
+    for _m52_pol in ("fixed_lazy_row", "fixed_atomic_cell"):
+        _rec52_m2 = run_sealed_cohort_policy(
+            f"dev_r52_m2_{_m52_pol}", dev_3, 2, (0, 1), "A_same_oracle_deterministic", _m52_pol,
+            SimulatedServingBackend([(1, 0), (1, 0), (1, 0)], [(1, 0), (1, 0), (1, 0)], cm),
+            harness_roster_sha256=ROSTER_SHA, b_cells=2, audit_seed_provider=lambda _: 42,
+        )
+        assert _rec52_m2.p1_cpps_max_rival_pos_units == _rec52_m2.p1_wave1_positive_units
+        with pytest.raises(ValueError, match="p1_cpps_max_rival_pos_units"):
+            replace(_rec52_m2, p1_cpps_max_rival_pos_units=_rec52_m2.p1_wave1_positive_units + 1)

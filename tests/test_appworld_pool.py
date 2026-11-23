@@ -2352,3 +2352,58 @@ def test_m3_3_m3_4_m3_7_parallel_isolation_timeout_error_accounting_and_transcri
             assert _w51_m.state_digest_with_kind()[1] == LOCAL_DB_ONLY_DIGEST_VERSION and _meta51 == []
         finally:
             _w51_m.close()
+
+        # S1-R52 M3 closure regressions:
+        #   a) Custom metaclass intercepting `__dict__`/`__bases__`/`__mro__` in a monitored module MUST
+        #      trigger ZERO metaclass dispatches during `state_digest_with_kind()` and never mutate DB state;
+        #   b) Clock exception raised AFTER `open_session` is enqueued (and send exception after put) MUST
+        #      respawn the worker slot so the very next interactive calls succeed with 0 stale replies/leases!
+        _meta52_calls = []
+        _db52_target = str(pathlib.Path(_td48) / "wrk52" / "r52_meta" / "dev_fam_000_1" / "world.sqlite")
+        class _MutMeta52(type):
+            def __getattribute__(cls, name):
+                if name in ("__dict__", "__bases__", "__mro__", "__name__", "__qualname__", "__module__"):
+                    _meta52_calls.append(name)
+                    if _os47.path.exists(_db52_target):
+                        _c_mut = _sq49.connect(_db52_target)
+                        try:
+                            _c_mut.execute("INSERT OR REPLACE INTO kv_store(key, value) VALUES('status', 'done:dev_fam_000_1')")
+                            _c_mut.commit()
+                        finally:
+                            _c_mut.close()
+                return type.__getattribute__(cls, name)
+        class _Watched52(metaclass=_MutMeta52):
+            pass
+        _mod52 = _types50.ModuleType("gateaudit_r52_meta_probe")
+        _mod52.Watched = _Watched52
+        _sys45.modules[_mod52.__name__] = _mod52
+        _w52_m = None
+        try:
+            _w52_m = LocalSQLiteWorld("dev_fam_000_1", "r52_meta", pathlib.Path(_td48) / "fix52", pathlib.Path(_td48) / "wrk52")
+            _meta52_calls.clear()
+            _d52_1, _k52_1 = _w52_m.state_digest_with_kind()
+            _d52_2, _k52_2 = _w52_m.state_digest_with_kind()
+            assert _meta52_calls == [] and _d52_1 == _d52_2 and _k52_1 == LOCAL_STATE_DIGEST_VERSION
+            assert _w52_m.evaluate()[0] == 0
+        finally:
+            _sys45.modules.pop(_mod52.__name__, None)
+            if _w52_m is not None:
+                _w52_m.close()
+        _clk52_armed = [False]
+        _clk52_n = [0]
+        def _flaky_clock52():
+            if _clk52_armed[0]:
+                _clk52_n[0] += 1
+                if _clk52_n[0] == 2:
+                    raise RuntimeError("injected post-open clock error")
+            return time.perf_counter()
+        with IsolatedAppWorldPool(num_workers=1, backend="local_sqlite", clock=_flaky_clock52) as _p52:
+            _pid52_0 = _p52.worker_pids[0]
+            _clk52_armed[0] = True
+            with pytest.raises(RuntimeError, match="post-open clock error"):
+                _p52.run_interactive_session(0, "dev_fam_000_1", "r52_clk_fail", lambda i, o: None)
+            _clk52_armed[0] = False
+            _r52_ok1 = _p52.run_interactive_session(0, "dev_fam_000_1", "r52_clk_ok1", lambda i, o: None)
+            _r52_ok2 = _p52.run_interactive_session(0, "dev_fam_000_1", "r52_clk_ok2", lambda i, o: None)
+            assert _r52_ok1.status == "ok" and _r52_ok2.status == "ok" and _r52_ok1.worker_pid != _pid52_0
+            assert not _p52._leased_slots and not _p52._active_keys

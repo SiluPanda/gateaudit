@@ -33,7 +33,7 @@ import operator
 import re
 import threading
 import time
-from typing import Any, Callable, Dict, List, Mapping, Optional, Protocol, Sequence, Tuple
+from typing import Any, Callable, Dict, Iterable, List, Mapping, Optional, Protocol, Sequence, Tuple
 
 from gateaudit.appworld_pool import (
     APPWORLD_TRANSCRIPT_DIGEST_VERSION,
@@ -89,8 +89,9 @@ class LLMResponse:
                 raise ValueError(
                     f"len(completion_token_ids)={len(self.completion_token_ids)} != completion_tokens={self.completion_tokens}."
                 )
+        t_swms = type(self.simulated_or_wall_ms)
         if (
-            type(self.simulated_or_wall_ms) not in (int, float)
+            (t_swms is not int and t_swms is not float)
             or not math.isfinite(float(self.simulated_or_wall_ms))
             or float(self.simulated_or_wall_ms) < 0.0
         ):
@@ -847,14 +848,31 @@ def _run_subgroup_tree(
         b_part_sum = b_part.summarizer_usage_snapshot()
         all_sum_snaps = [b.summarizer_usage_snapshot() for b in run_builders.values()]
         completed_traces = tuple(traces_out.values())
+        def _safe_finite_ms_sum(vals: Iterable[float]) -> Tuple[float, bool]:
+            acc = 0.0
+            overflowed = False
+            for v in vals:
+                fv = float(v)
+                if not math.isfinite(fv):
+                    return sys.float_info.max, True
+                nxt = acc + fv
+                if not math.isfinite(nxt):
+                    return sys.float_info.max, True
+                acc = nxt
+            return acc, overflowed
+
         tot_summ_calls = sum(s["calls"] for s in all_sum_snaps)
-        tot_summ_ms = sum(s["wall_ms"] for s in all_sum_snaps)
+        tot_summ_ms, ov_summ_ms = _safe_finite_ms_sum(s["wall_ms"] for s in all_sum_snaps)
         tot_summ_comp_p = sum(s["completed_prompt_tokens"] for s in all_sum_snaps)
         tot_summ_comp_c = sum(s["completed_completion_tokens"] for s in all_sum_snaps)
         tot_summ_min_sent = sum(s["min_sent_prompt_tokens"] for s in all_sum_snaps)
         tot_llm_calls = issued_snap + sum(t.llm_calls_attributed for t in completed_traces)
-        tot_llm_ms = llm_ms_snap + sum(t.llm_simulated_or_wall_ms for t in completed_traces)
-        tot_rep_ms = replay_ms + sum(t.fork_replay_ms for t in completed_traces)
+        tot_llm_ms, ov_llm_ms = _safe_finite_ms_sum(
+            [llm_ms_snap, *(t.llm_simulated_or_wall_ms for t in completed_traces)]
+        )
+        tot_rep_ms, ov_rep_ms = _safe_finite_ms_sum(
+            [replay_ms, *(t.fork_replay_ms for t in completed_traces)]
+        )
         # Retain known completed-call tokens even on prior branches whose later call timed out/failed!
         known_tot_p = known_branch_prompt_toks + sum(
             (t.prompt_tokens_total if t.prompt_tokens_total is not None else t.completed_prompt_tokens_total)
@@ -870,6 +888,9 @@ def _run_subgroup_tree(
         )
         any_unknown = (
             unknown_llm
+            or ov_summ_ms
+            or ov_llm_ms
+            or ov_rep_ms
             or any(s["has_unknown_usage"] for s in all_sum_snaps)
             or any(t.has_unknown_llm_usage or t.has_unknown_summarizer_usage for t in completed_traces)
         )
@@ -1372,7 +1393,8 @@ def _reconstruct_expected_fork_tree(
             ref_sstat = getattr(ref, "step_statuses", None)
             ref_ccnts = getattr(ref, "completion_token_counts", None)
             def _exact_prim_eq(a: Any, b: Any, allowed: Tuple[type, ...]) -> bool:
-                if type(a) not in allowed or type(b) not in allowed or type(a) is not type(b):
+                ta = type(a)
+                if ta is not type(b) or not any(ta is t for t in allowed):
                     return False
                 return bool(a == b)
 
@@ -1442,7 +1464,8 @@ def _reconstruct_expected_fork_tree(
         _M_END = object()
 
         def _exact_end_eq(a: Any, b: Any, allowed: Tuple[type, ...]) -> bool:
-            if type(a) not in allowed or type(b) not in allowed or type(a) is not type(b):
+            ta = type(a)
+            if ta is not type(b) or not any(ta is t for t in allowed):
                 return False
             return bool(a == b)
 
@@ -1472,7 +1495,8 @@ def _reconstruct_expected_fork_tree(
 
 
 def _is_valid_nonneg_ms(val: Any) -> bool:
-    if type(val) not in (int, float):
+    t_val = type(val)
+    if t_val is not int and t_val is not float:
         return False
     try:
         fv = float(val)
@@ -1536,20 +1560,85 @@ def verify_fork_equivalence(
             f"got {_safe_val_repr(require_full_state_digest)}."
         )
     _MISSING_HDR = object()
-    ind_tid = getattr(indep, "task_id", _MISSING_HDR)
-    frk_tid = getattr(forked, "task_id", _MISSING_HDR)
+
+    def _safe_hdr_get(obj: Any, attr: str) -> Any:
+        try:
+            d = object.__getattribute__(obj, "__dict__")
+            if issubclass(type(d), dict) and dict.__contains__(d, attr):
+                return dict.__getitem__(d, attr)
+        except Exception:
+            pass
+        return _MISSING_HDR
+
+    def _safe_nonneg_int(obj: Any, attr: str) -> int:
+        v = _safe_hdr_get(obj, attr)
+        return v if (type(v) is int and v >= 0) else 0
+
+    def _safe_nonneg_ms_out(obj: Any, attr: str) -> float:
+        v = _safe_hdr_get(obj, attr)
+        return float(v) if _is_valid_nonneg_ms(v) else 0.0
+
+    def _has_exact_dict(obj: Any) -> bool:
+        try:
+            return type(object.__getattribute__(obj, "__dict__")) is dict
+        except Exception:
+            return False
+
+    ind_tid = _safe_hdr_get(indep, "task_id")
+    frk_tid = _safe_hdr_get(forked, "task_id")
+    if (
+        type(indep) is not TaskExecutionSummary
+        or type(forked) is not TaskExecutionSummary
+        or not _has_exact_dict(indep)
+        or not _has_exact_dict(forked)
+    ):
+        # Fail closed to `inconclusive` for non-exact `TaskExecutionSummary` subclasses or corrupted
+        # non-exact `__dict__` stores without dispatching subclass `__getattribute__` or dict methods!
+        sub_reasons: List[str] = []
+        if type(indep) is not TaskExecutionSummary:
+            sub_reasons.append(
+                f"independent summary must be exact TaskExecutionSummary, got {type.__getattribute__(type(indep), '__name__')}"
+            )
+        elif not _has_exact_dict(indep):
+            sub_reasons.append("independent summary has corrupted non-exact __dict__ store")
+        if type(forked) is not TaskExecutionSummary:
+            sub_reasons.append(
+                f"forked summary must be exact TaskExecutionSummary, got {type.__getattribute__(type(forked), '__name__')}"
+            )
+        elif not _has_exact_dict(forked):
+            sub_reasons.append("forked summary has corrupted non-exact __dict__ store")
+        safe_tid = (
+            ind_tid
+            if (type(ind_tid) is str and ind_tid)
+            else (frk_tid if (type(frk_tid) is str and frk_tid) else "<unreadable>")
+        )
+        ind_l = _safe_nonneg_int(indep, "total_llm_calls")
+        frk_l = _safe_nonneg_int(forked, "total_llm_calls")
+        return ForkEquivalenceReport(
+            task_id=safe_tid,
+            verdict="inconclusive",
+            mismatches=(),
+            inconclusive_reasons=tuple(sub_reasons),
+            independent_llm_calls=ind_l,
+            forked_llm_calls=frk_l,
+            llm_calls_saved=ind_l - frk_l,
+            shared_llm_generations=_safe_nonneg_int(forked, "shared_llm_generations"),
+            shared_tool_turns=_safe_nonneg_int(forked, "shared_tool_turns"),
+            total_fork_replay_ms=_safe_nonneg_ms_out(forked, "total_fork_replay_ms"),
+            equivalence_scope="unverified",
+        )
     if type(ind_tid) is not str or type(frk_tid) is not str or ind_tid != frk_tid or not ind_tid:
         raise ValueError(
             f"Mismatched or empty task_id: {_safe_val_repr(ind_tid)} vs {_safe_val_repr(frk_tid)}."
         )
-    ind_mode = getattr(indep, "mode", _MISSING_HDR)
-    frk_mode = getattr(forked, "mode", _MISSING_HDR)
+    ind_mode = _safe_hdr_get(indep, "mode")
+    frk_mode = _safe_hdr_get(forked, "mode")
     if type(ind_mode) is not str or type(frk_mode) is not str or ind_mode != "independent" or frk_mode != "forked":
         raise ValueError(
             f"Expected (independent, forked) modes, got ({_safe_val_repr(ind_mode)}, {_safe_val_repr(frk_mode)})."
         )
-    ind_rnames = getattr(indep, "roster_names", _MISSING_HDR)
-    frk_rnames = getattr(forked, "roster_names", _MISSING_HDR)
+    ind_rnames = _safe_hdr_get(indep, "roster_names")
+    frk_rnames = _safe_hdr_get(forked, "roster_names")
     if (
         type(ind_rnames) is not tuple
         or type(frk_rnames) is not tuple
@@ -1559,8 +1648,8 @@ def verify_fork_equivalence(
     ):
         raise ValueError("verify_fork_equivalence requires a committed roster of >= 2 distinct harnesses.")
     _sha256_pat = re.compile(r"\A[0-9a-f]{64}\Z")
-    ind_rsha = getattr(indep, "roster_sha256", _MISSING_HDR)
-    frk_rsha = getattr(forked, "roster_sha256", _MISSING_HDR)
+    ind_rsha = _safe_hdr_get(indep, "roster_sha256")
+    frk_rsha = _safe_hdr_get(forked, "roster_sha256")
     if (
         type(ind_rsha) is not str
         or type(frk_rsha) is not str
@@ -1572,8 +1661,8 @@ def verify_fork_equivalence(
 
     # Verify cryptographic roster commitment: roster_configs MUST be present, intact (no deleted fields!),
     # match across both runs, match roster_names, and hash EXACTLY to roster_sha256!
-    ind_rcfgs = getattr(indep, "roster_configs", _MISSING_HDR)
-    frk_rcfgs = getattr(forked, "roster_configs", _MISSING_HDR)
+    ind_rcfgs = _safe_hdr_get(indep, "roster_configs")
+    frk_rcfgs = _safe_hdr_get(forked, "roster_configs")
     if (
         type(ind_rcfgs) is not tuple
         or type(frk_rcfgs) is not tuple
@@ -1624,49 +1713,6 @@ def verify_fork_equivalence(
         LOCAL_DB_ONLY_DIGEST_VERSION,
         APPWORLD_TRANSCRIPT_DIGEST_VERSION,
     )
-    if type(indep) is not TaskExecutionSummary:
-        inconclusive.append(f"independent summary must be exact TaskExecutionSummary, got {type(indep).__name__}")
-    if type(forked) is not TaskExecutionSummary:
-        inconclusive.append(f"forked summary must be exact TaskExecutionSummary, got {type(forked).__name__}")
-
-    def _safe_nonneg_int(obj: Any, attr: str) -> int:
-        try:
-            d = object.__getattribute__(obj, "__dict__")
-        except Exception:
-            return 0
-        if type(d) is not dict or not dict.__contains__(d, attr):
-            return 0
-        v = dict.__getitem__(d, attr)
-        return v if (type(v) is int and v >= 0) else 0
-
-    def _safe_nonneg_ms_out(obj: Any, attr: str) -> float:
-        try:
-            d = object.__getattribute__(obj, "__dict__")
-        except Exception:
-            return 0.0
-        if type(d) is not dict or not dict.__contains__(d, attr):
-            return 0.0
-        v = dict.__getitem__(d, attr)
-        return float(v) if _is_valid_nonneg_ms(v) else 0.0
-
-    if type(indep) is not TaskExecutionSummary or type(forked) is not TaskExecutionSummary:
-        # Never call `getattr(...)` on non-exact subclasses for non-header fields (e.g. unreadable
-        # `schedule_mode` / `traces` `__getattribute__` overrides); fail closed to `inconclusive`!
-        indep_llm_out = _safe_nonneg_int(indep, "total_llm_calls")
-        forked_llm_out = _safe_nonneg_int(forked, "total_llm_calls")
-        return ForkEquivalenceReport(
-            task_id=ind_tid,
-            verdict="inconclusive",
-            mismatches=(),
-            inconclusive_reasons=tuple(inconclusive),
-            independent_llm_calls=indep_llm_out,
-            forked_llm_calls=forked_llm_out,
-            llm_calls_saved=indep_llm_out - forked_llm_out,
-            shared_llm_generations=_safe_nonneg_int(forked, "shared_llm_generations"),
-            shared_tool_turns=_safe_nonneg_int(forked, "shared_tool_turns"),
-            total_fork_replay_ms=_safe_nonneg_ms_out(forked, "total_fork_replay_ms"),
-            equivalence_scope="unverified",
-        )
     indep_missing_fields = _missing_dataclass_fields(indep)
     forked_missing_fields = _missing_dataclass_fields(forked)
     if indep_missing_fields:
@@ -1846,7 +1892,10 @@ def verify_fork_equivalence(
             ):
                 v1 = getattr(e1, attr_e, _MISSING_TOP)
                 v2 = getattr(e2, attr_e, _MISSING_TOP)
-                if type(v1) is not type(v2) or type(v1) not in (int, float, str, bool, type(None)):
+                tv1_e = type(v1)
+                if tv1_e is not type(v2) or (
+                    tv1_e is not int and tv1_e is not float and tv1_e is not str and tv1_e is not bool and tv1_e is not type(None)
+                ):
                     return False
                 if v1 != v2:
                     return False
@@ -1870,7 +1919,10 @@ def verify_fork_equivalence(
                 for tf_f in dataclass_fields(WorldTimingBreakdown):
                     tv1 = getattr(t1, tf_f.name, _MISSING_TOP)
                     tv2 = getattr(t2, tf_f.name, _MISSING_TOP)
-                    if type(tv1) is not type(tv2) or type(tv1) not in (int, float, str, bool, type(None)):
+                    ttv1 = type(tv1)
+                    if ttv1 is not type(tv2) or (
+                        ttv1 is not int and ttv1 is not float and ttv1 is not str and ttv1 is not bool and ttv1 is not type(None)
+                    ):
                         return False
                     if tv1 != tv2:
                         return False
