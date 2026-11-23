@@ -1064,7 +1064,7 @@ def _simulate_stage1_draws(
         atm_t += at
         atm_w += len(a_waves)
 
-    full_waves = math.ceil((N * M) / b_cells)
+    full_waves = (N * M + b_cells - 1) // b_cells
     total_cells = {"lazy_row": row_c, "atomic_cell": atm_c, "complete_full": N * M * n_mc}
     total_tasks = {"lazy_row": row_t, "atomic_cell": atm_t, "complete_full": N * n_mc}
     total_waves = {"lazy_row": row_w, "atomic_cell": atm_w, "complete_full": full_waves * n_mc}

@@ -1500,3 +1500,46 @@ def test_s1_r9_runner_entropy_protected_challenge_phase2_auth_hex_and_full_censu
             early_certificate=True, used_completion=False, globally_determined=False,
             determined_among_survivors=False, used_statistical_elimination=True,
         )
+
+    # S1-R41 M7 closure regressions:
+    #   a) Dev-sized 9x4 atomic_cell short final wave (P_1=36, b=16, [16, 1] -> paid_cells=17 < 18) MUST be rejected
+    #      by both SealedCohortRecord and verify_serialized_record_route_commit, while P_1=35 allows 17!
+    rec41_ac = run_sealed_cohort_policy(
+        "dev_r41_ac9", dev_9, 4, [0, 1, 2, 3], "A_same_oracle_deterministic", "fixed_atomic_cell",
+        SimulatedServingBackend([(1, 0, 0, 0)] * 9, [(1, 0, 0, 0)] * 9, cm),
+        harness_roster_sha256=ROSTER_SHA, b_cells=16, audit_seed_provider=lambda _: 41,
+    )
+    assert rec41_ac.p1_wave1_positive_units == 36
+    with pytest.raises(ValueError, match="short final wave"):
+        replace(
+            rec41_ac,
+            paid_waves=2, paid_tasks=9, paid_cells=17, max_executed_batch=16,
+            early_certificate=False, used_completion=False, globally_determined=True,
+            determined_among_survivors=True, used_statistical_elimination=False,
+        )
+    assert replace(
+        rec41_ac,
+        p1_wave1_positive_units=35, paid_waves=2, paid_tasks=9, paid_cells=17, max_executed_batch=16,
+        early_certificate=False, used_completion=False, globally_determined=True,
+        determined_among_survivors=True, used_statistical_elimination=False,
+    ).paid_cells == 17
+    #   b) Huge-wave M=4 non-completion row_poll uses exact O(1) 3-point solver (zero fail-open state cap!):
+    rec41_rp4 = run_sealed_cohort_policy(
+        "dev_r41_rp4", dev_9, 4, [0, 1, 2, 3], "A_same_oracle_deterministic", "fixed_row_poll",
+        SimulatedServingBackend([(1, 0, 0, 0)] * 9, [(1, 0, 0, 0)] * 9, cm),
+        harness_roster_sha256=ROSTER_SHA, b_cells=16, audit_seed_provider=lambda _: 1,
+    )
+    # 10,000 waves: 1 wave1(4r,16c) + 5000 k=4(20000r,80000c) + 4998 k=3(24990r,74970c) + 1 k=2(8r,16c) = 45002r, 155002c
+    assert replace(
+        rec41_rp4,
+        n_tasks=45003, n_families=15001, paid_waves=10_000, paid_tasks=45_002, paid_cells=155_002, max_executed_batch=16,
+        early_certificate=False, used_completion=False, globally_determined=True,
+        determined_among_survivors=True, used_statistical_elimination=False,
+    ).paid_cells == 155_002
+    with pytest.raises(ValueError, match="wave/task/survivor partition"):
+        replace(
+            rec41_rp4,
+            n_tasks=45003, n_families=15001, paid_waves=10_000, paid_tasks=45_002, paid_cells=155_003, max_executed_batch=16,
+            early_certificate=False, used_completion=False, globally_determined=True,
+            determined_among_survivors=True, used_statistical_elimination=False,
+        )

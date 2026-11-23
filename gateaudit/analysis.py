@@ -2074,9 +2074,19 @@ class HypothesisXResult:
                 "Contradictory HypothesisXResult: relative cost savings must be strictly < 1 (100%) "
                 "and alpha in (0, 0.5)."
             )
+        def _x_float_matches_exact(disp_v: Any, exact_v: Fr) -> bool:
+            if abs(exact_v) > Fr(sys.float_info.max):
+                exp_clamped = -sys.float_info.max if exact_v < 0 else sys.float_info.max
+                return (
+                    type(disp_v) is not bool
+                    and isinstance(disp_v, (int, float))
+                    and float(disp_v) == exp_clamped
+                )
+            return _float_matches_exact(disp_v, exact_v)
+
         if not (
-            _float_matches_exact(self.row_side_rel_saving, self.row_side_rel_saving_exact)
-            and _float_matches_exact(self.atom_side_rel_saving, self.atom_side_rel_saving_exact)
+            _x_float_matches_exact(self.row_side_rel_saving, self.row_side_rel_saving_exact)
+            and _x_float_matches_exact(self.atom_side_rel_saving, self.atom_side_rel_saving_exact)
             and _float_matches_exact(self.min_relative_effect, self.min_relative_effect_exact)
             and _float_matches_exact(self.alpha, self.alpha_exact)
         ):
@@ -2121,10 +2131,10 @@ class HypothesisXResult:
                 or self.atom_side_ci_low_exact > self.atom_side_ci_high_exact
                 or self.row_side_ci_high_exact >= Fr(1)
                 or self.atom_side_ci_high_exact >= Fr(1)
-                or not _float_matches_exact(self.row_side_ci_low, self.row_side_ci_low_exact)
-                or not _float_matches_exact(self.row_side_ci_high, self.row_side_ci_high_exact)
-                or not _float_matches_exact(self.atom_side_ci_low, self.atom_side_ci_low_exact)
-                or not _float_matches_exact(self.atom_side_ci_high, self.atom_side_ci_high_exact)
+                or not _x_float_matches_exact(self.row_side_ci_low, self.row_side_ci_low_exact)
+                or not _x_float_matches_exact(self.row_side_ci_high, self.row_side_ci_high_exact)
+                or not _x_float_matches_exact(self.atom_side_ci_low, self.atom_side_ci_low_exact)
+                or not _x_float_matches_exact(self.atom_side_ci_high, self.atom_side_ci_high_exact)
             ):
                 raise ValueError("Contradictory HypothesisXResult exact vs float CI bounds.")
             if (
@@ -2380,6 +2390,11 @@ def _evaluate_hypothesis_X_impl(
                 raise ValueError(f"Conflicting family_ids for cohort {c!r} across row-wins and atom-wins sides.")
             x_fam_digests[c] = d_c
 
+    def _x_disp_float(q: Fr) -> float:
+        if abs(q) > Fr(sys.float_info.max):
+            return -sys.float_info.max if q < 0 else sys.float_info.max
+        return float(q)
+
     return HypothesisXResult(
         evidence_kind=evidence_kind,
         timing_provenance=timing_provenance,
@@ -2393,14 +2408,14 @@ def _evaluate_hypothesis_X_impl(
         cohort_family_digests=MappingProxyType(x_fam_digests),
         n_row_wins_cohorts=n_r,
         n_atom_wins_cohorts=n_a,
-        row_side_rel_saving=float(r_rel_fr),
+        row_side_rel_saving=_x_disp_float(r_rel_fr),
         row_side_rel_saving_exact=r_rel_fr,
-        row_side_ci_low=float(r_lo_fr),
-        row_side_ci_high=float(r_hi_fr),
-        atom_side_rel_saving=float(a_rel_fr),
+        row_side_ci_low=_x_disp_float(r_lo_fr),
+        row_side_ci_high=_x_disp_float(r_hi_fr),
+        atom_side_rel_saving=_x_disp_float(a_rel_fr),
         atom_side_rel_saving_exact=a_rel_fr,
-        atom_side_ci_low=float(a_lo_fr),
-        atom_side_ci_high=float(a_hi_fr),
+        atom_side_ci_low=_x_disp_float(a_lo_fr),
+        atom_side_ci_high=_x_disp_float(a_hi_fr),
         min_relative_effect=float(min_eff_fr),
         min_relative_effect_exact=min_eff_fr,
         crossover_verified=crossover_ok,
@@ -3146,15 +3161,15 @@ def evaluate_confirmatory_preregistered_decision(bundle: ConfirmatoryStudyBundle
         ("H", _ga(hh, "timing_provenance")),
         ("X", _ga(xx, "timing_provenance")),
     ):
-        if prov != "measured_wall":
+        if type(prov) is not str or prov != "measured_wall":
             reasons.append(f"non_measured_timing_provenance({lbl}={_fmt_exact_safe(prov)})")
 
     # 2. Regime B mandatory for deployment ratio & utility noninferiority
     bf_regime = _ga(bf, "regime")
     ut_regime = _ga(ut, "regime")
-    if bf_regime != "B_deployment_normal":
+    if type(bf_regime) is not str or bf_regime != "B_deployment_normal":
         reasons.append(f"best_fixed_wrong_regime({_fmt_exact_safe(bf_regime)})")
-    if ut_regime != "B_deployment_normal":
+    if type(ut_regime) is not str or ut_regime != "B_deployment_normal":
         reasons.append(f"utility_wrong_regime({_fmt_exact_safe(ut_regime)})")
 
     # 3. Exact cross-component identity AND valid 64-hex SHA-256 format for ALL commitments!
@@ -3229,7 +3244,7 @@ def evaluate_confirmatory_preregistered_decision(bundle: ConfirmatoryStudyBundle
     xx_atom_cids = _ga(xx, "atom_wins_cohort_ids")
     bf_fdigs = _ga(bf, "cohort_family_digests")
     xx_fdigs = _ga(xx, "cohort_family_digests")
-    if xx_ev == "native_regime_a":
+    if type(xx_ev) is str and xx_ev == "native_regime_a":
         if _ga(xx, "family_disjointness_verified") is not True:
             reasons.append("unverified_family_disjointness_on_native_X")
         if (
@@ -3247,7 +3262,9 @@ def evaluate_confirmatory_preregistered_decision(bundle: ConfirmatoryStudyBundle
                 reasons.append(f"native_X_cohorts_outside_locked_study(extra={sorted(x_cids - study_cids)})")
             else:
                 for xc in sorted(x_cids):
-                    if xc not in bf_fdigs or xx_fdigs.get(xc, _MISSING) != bf_fdigs[xc]:
+                    bf_fd_v = bf_fdigs.get(xc, _MISSING)
+                    xx_fd_v = xx_fdigs.get(xc, _MISSING)
+                    if type(bf_fd_v) is not str or type(xx_fd_v) is not str or xx_fd_v != bf_fd_v:
                         reasons.append(f"native_X_family_partition_mismatch_on_cohort({xc})")
                         break
 
@@ -3354,7 +3371,7 @@ def evaluate_confirmatory_preregistered_decision(bundle: ConfirmatoryStudyBundle
     ):
         reasons.append("H_oracle_costs_mismatch_locked_menu_minima")
     xx_pmsha = _ga(xx, "prespecified_manifest_sha256")
-    if _ga(xx, "prespecified_signs_committed") is not True or xx_pmsha is None or xx_pmsha is _MISSING:
+    if _ga(xx, "prespecified_signs_committed") is not True or type(xx_pmsha) is not str:
         reasons.append("X_signs_not_precommitted")
     else:
         try:
@@ -3364,7 +3381,7 @@ def evaluate_confirmatory_preregistered_decision(bundle: ConfirmatoryStudyBundle
         except Exception:
             reasons.append("X_sign_plan_invalid")
     xx_ird = _ga(xx, "intervention_receipts_digest_sha256")
-    if xx_ev == "same_matrix_intervention" and (
+    if type(xx_ev) is str and xx_ev == "same_matrix_intervention" and (
         _ga(xx, "intervention_receipts_verified") is not True
         or type(xx_ird) is not str
         or not _SHA256_RE.match(xx_ird)

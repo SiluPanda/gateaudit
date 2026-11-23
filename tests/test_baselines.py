@@ -967,6 +967,36 @@ def test_m2_4_evaluate_fixed_budget_curve_immutable_and_validates():
         "UCB-E", 0, _c40_h + 1, _t40_h, _c40_h + 1, 1, _c40_h + 1, _c40_h + 1, (_s38_bad, _s38_bad), False, 0, 0, _t40_h + 1
     ).paid_cells == _c40_h + 1
 
+    # S1-R41 M2 closure regressions:
+    #   a) O(log d)-jumping 3-term Diophantine solver + fail-closed sparse fallback rejects impossible billion-scale
+    #      receipt (D=[1000000037,1700000051,2300000033], C=1370000080000000) while accepting feasible Cgood!
+    _d41 = (1_000_000_037, 1_700_000_051, 2_300_000_033)
+    _sc41 = tuple(1 / d for d in _d41)
+    _p41, _c41_bad = 10**15, 1_370_000_080_000_000
+    assert _msf36([(d, (_p41 // d) * d, d) for d in _d41], 0, 0, 0, _c41_bad) is False
+    with pytest.raises(ValueError, match="not jointly realizable"):
+        FixedBudgetResult("UCB-E", 0, _c41_bad, _p41, _c41_bad, 1, _c41_bad, _c41_bad, _sc41, False, 0, 0, 2 * _c41_bad)
+    _c41_good = sum(d * x for d, x in zip(_d41, (170_000, 300_000, 300_000)))
+    assert FixedBudgetResult(
+        "UCB-E", 0, _c41_good, _p41, _c41_good, 1, _c41_good, _c41_good, _sc41, False, 0, 0, 2 * _c41_bad
+    ).paid_cells == _c41_good
+    #   b) Continued-fraction/gap AP lifting detects mod-7 gapped denominators for nextafter(1/7, 1.0)!
+    _s41_7 = _m38.nextafter(1 / 7, 1.0)
+    _c41_7, _p41_7 = 8_477_364_004_612_119, 4_238_682_002_331_060
+    with pytest.raises(ValueError, match="not jointly realizable"):
+        FixedBudgetResult("UCB-E", 0, _c41_7, _p41_7, _c41_7, 1, _c41_7, _c41_7, (_s41_7, _s41_7), False, 0, 0, _p41_7 + 8)
+    assert FixedBudgetResult(
+        "UCB-E", 0, _c41_7 + 4, _p41_7, _c41_7 + 4, 1, _c41_7 + 4, _c41_7 + 4, (_s41_7, _s41_7), False, 0, 0, _p41_7 + 8
+    ).paid_cells == _c41_7 + 4
+    #   c) Memoized _ucbe_reachable_states_bounded runs genuine 3x64 (C=129, B=80) UCB-E instantaneously!
+    import time as _t41
+    _full41_64 = [[int((i + 3 * a) % 5 == 0) for a in range(64)] for i in range(3)]
+    _t0_41 = _t41.perf_counter()
+    _res41_64 = run_ucbe_fixed_budget(
+        3, 64, make_matrix_oracle(_full41_64, 3, 64), list(reversed(range(64))), 129, b_cells=80, seed=12
+    )
+    assert _t41.perf_counter() - _t0_41 < 1.0 and _res41_64.paid_cells == 129 and _res41_64.paid_waves == 2
+
 
 def test_tie_broken_argmax_max_first_and_production_pulse_prefix_unbiasedness():
     # S1-R2 polish: [1.5e-12, 0.75e-12, 0.0] with ranks (2, 1, 0) must NOT pick candidate 2 (> eps below max!)

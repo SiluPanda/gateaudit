@@ -457,3 +457,12 @@ def test_s1_r9_exact_fraction_validation_and_pricing():
     )
     d40_ext = select_stage0_pre_proxy(1, 2, (0, 1), m40_ext, 0.0, b_cells=2, n_outer_mc=1, n_inner_select=1, n_inner_eval=1)
     assert d40_ext.action == "full_forked_no_proxy" and math.isfinite(d40_ext.predicted_relative_saving)
+    # 15. S1-R41 M6 nit regression: huge b_cells=10**400 reports exact mean_waves['complete_full'] == 1.0 (no float underflow)!
+    m41_huge_b = ProspectiveSelectorModel(
+        fit_transition_model_from_dev([(1, 0)], [(1, 0)]),
+        ServingCostModel(1.0, 1.0, 1.0, 1.0, 1.0, expected_post_p1_residency=0.0),
+    )
+    d41_huge_b = select_stage1_post_proxy(
+        [(1, 0)], (0, 1), m41_huge_b, 0.0, 0.0, b_cells=10**400, n_mc=1, selector_seed=0
+    )
+    assert d41_huge_b.predicted_mean_waves["complete_full"] == 1.0

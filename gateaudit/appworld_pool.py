@@ -53,6 +53,7 @@ except ImportError:
     _resource_mod = None  # type: ignore[assignment]
 import shutil
 import signal
+import socket
 import sqlite3
 import struct
 import sys
@@ -583,6 +584,30 @@ def _deep_process_globals_digest(
                             ).fetchall()
                         )
                     )
+                    # Hash full database bytes (serialize) + fallback table rows so deserialize() or
+                    # same-counter row replacements on a preloaded global Connection are always detected!
+                    _ser_ok = False
+                    if hasattr(obj, "serialize"):
+                        try:
+                            for _ser_db in ("main", "temp"):
+                                try:
+                                    _sb = obj.serialize(_ser_db)
+                                    if _sb:
+                                        h.update(b"SB")
+                                        h.update(hashlib.sha256(_sb).digest())
+                                except sqlite3.Error:
+                                    pass
+                            _ser_ok = True
+                        except Exception:
+                            _ser_ok = False
+                    if not _ser_ok:
+                        for _tbl_sch, _tbl_src in (("main", "sqlite_master"), ("temp", "sqlite_temp_master")):
+                            for (_t_nm,) in obj.execute(
+                                f"SELECT name FROM {_tbl_src} WHERE type='table' AND name NOT LIKE 'sqlite_%' ORDER BY name"
+                            ).fetchall():
+                                _q_t = '"' + str(_t_nm).replace('"', '""') + '"'
+                                _rows_t = obj.execute(f"SELECT * FROM {_tbl_sch}.{_q_t}").fetchall()
+                                stack.append((_tbl_sch, _t_nm, tuple(_rows_t)))
                 except Exception:
                     h.update(b"ERR")
                     if out_opaque is not None:
@@ -896,6 +921,39 @@ def _deep_process_globals_digest(
                     tuple(sorted((k.__name__, bool(v)) for k, v in obj.traps.items())),
                     tuple(sorted((k.__name__, bool(v)) for k, v in obj.flags.items())),
                 ))
+            elif (
+                getattr(t, "__module__", "")
+                in ("_hashlib", "_sha1", "_sha2", "_sha3", "_sha256", "_sha512", "_md5", "_blake2", "hmac")
+                and callable(getattr(obj, "digest", None))
+            ):
+                h.update(b"HSH")
+                try:
+                    _h_nm = str(getattr(obj, "name", "")).encode("utf-8", "surrogatepass")
+                    h.update(len(_h_nm).to_bytes(4, "little"))
+                    h.update(_h_nm)
+                    try:
+                        _h_dig = obj.digest()
+                    except TypeError:
+                        _h_dig = obj.digest(32)
+                    h.update(len(_h_dig).to_bytes(4, "little"))
+                    h.update(_h_dig)
+                except Exception:
+                    if out_opaque is not None:
+                        out_opaque.append("hashlib_unreadable")
+                _push_instance_state(obj, t, stack)
+            elif hasattr(collections.abc, "Buffer") and isinstance(obj, collections.abc.Buffer):
+                h.update(b"BUF")
+                try:
+                    with memoryview(obj) as _mv_b:
+                        _raw_b = _mv_b.tobytes()
+                        h.update(len(_raw_b).to_bytes(8, "little"))
+                        h.update(hashlib.sha256(_raw_b).digest())
+                    if callable(getattr(obj, "tell", None)):
+                        h.update(int(obj.tell()).to_bytes(8, "little", signed=True))
+                except Exception:
+                    if out_opaque is not None:
+                        out_opaque.append(f"buffer_unreadable:{t.__qualname__}")
+                _push_instance_state(obj, t, stack)
             elif isinstance(obj, types.GeneratorType):
                 h.update(b"GN")
                 h.update(b"1" if obj.gi_running else b"0")
@@ -1112,18 +1170,64 @@ def _snapshot_stdio_and_sqlite_process_state() -> Tuple[Any, ...]:
             prio_snap = int(os.getpriority(os.PRIO_PROCESS, 0))
         except OSError:
             prio_snap = None
+    sock_def_to = socket.getdefaulttimeout()
+    ctypes_errno = ctypes.get_errno()
+    ctypes_last_err = ctypes.get_last_error() if hasattr(ctypes, "get_last_error") else None
+    tz_snap = (
+        getattr(time, "tzname", None),
+        getattr(time, "timezone", None),
+        getattr(time, "altzone", None),
+        getattr(time, "daylight", None),
+    )
+    fh_mod = sys.modules.get("faulthandler")
+    fh_snap = bool(fh_mod.is_enabled()) if (fh_mod is not None and callable(getattr(fh_mod, "is_enabled", None))) else None
+    tm_mod = sys.modules.get("tracemalloc")
+    tm_snap = (
+        (bool(tm_mod.is_tracing()), int(tm_mod.get_traceback_limit()))
+        if (tm_mod is not None and callable(getattr(tm_mod, "is_tracing", None)))
+        else None
+    )
+    np_mod = sys.modules.get("numpy")
+    np_snap: Any = None
+    if np_mod is not None:
+        try:
+            _np_rnd = getattr(np_mod, "random", None)
+            _np_rng_s = None
+            if _np_rnd is not None and callable(getattr(_np_rnd, "get_state", None)):
+                _st_np = _np_rnd.get_state()
+                _np_rng_s = (
+                    _st_np[0],
+                    hashlib.sha256(_st_np[1].tobytes()).hexdigest(),
+                    int(_st_np[2]),
+                    int(_st_np[3]),
+                    float(_st_np[4]),
+                )
+            _np_err_s = (
+                tuple(sorted(np_mod.geterr().items()))
+                if callable(getattr(np_mod, "geterr", None))
+                else None
+            )
+            np_snap = (_np_rng_s, _np_err_s)
+        except Exception:
+            np_snap = "__numpy_err__"
     hooks_snap = (
         id(sys.gettrace()),
         id(sys.getprofile()),
         id(threading.gettrace()),
         id(threading.getprofile()),
         threading.stack_size(),
+        id(getattr(threading, "excepthook", None)),
+        sys.getrecursionlimit(),
+        sys.getswitchinterval(),
+        sys.get_int_max_str_digits() if hasattr(sys, "get_int_max_str_digits") else None,
+        sys.getdlopenflags() if hasattr(sys, "getdlopenflags") else None,
         gc.isenabled(),
         gc.get_threshold(),
         gc.get_debug(),
         id(sys.excepthook),
         id(sys.unraisablehook),
         id(sys.displayhook),
+        id(getattr(sys, "breakpointhook", None)),
         id(warnings.showwarning),
         id(warnings.formatwarning),
         atexit._ncallbacks(),
@@ -1137,6 +1241,13 @@ def _snapshot_stdio_and_sqlite_process_state() -> Tuple[Any, ...]:
         loc_snap,
         rlim_snap,
         prio_snap,
+        sock_def_to,
+        ctypes_errno,
+        ctypes_last_err,
+        tz_snap,
+        fh_snap,
+        tm_snap,
+        np_snap,
     )
     return stdio_snap, soft_hl, hard_hl, hooks_snap
 
@@ -2262,10 +2373,40 @@ class LocalSQLiteWorld:
         prev_prof = sys.getprofile()
         set_ids = self._baseline_set_ids
 
+        def _is_native_ffi_or_setter(c_obj: Any) -> bool:
+            if c_obj is ctypes.get_errno or (
+                hasattr(ctypes, "get_last_error") and c_obj is ctypes.get_last_error
+            ):
+                return False
+            if (
+                c_obj is socket.setdefaulttimeout
+                or c_obj is ctypes.set_errno
+                or c_obj is sys.addaudithook
+                or c_obj is sqlite3.enable_callback_tracebacks
+            ):
+                return True
+            if hasattr(ctypes, "set_last_error") and c_obj is ctypes.set_last_error:
+                return True
+            if hasattr(os, "putenv") and c_obj is os.putenv:
+                return True
+            if hasattr(os, "unsetenv") and c_obj is os.unsetenv:
+                return True
+            if hasattr(time, "tzset") and c_obj is time.tzset:
+                return True
+            c_mod = getattr(c_obj, "__module__", None)
+            t_mod = getattr(type(c_obj), "__module__", None)
+            if t_mod == "_ctypes" or c_mod == "_ctypes":
+                return True
+            if isinstance(c_obj, (ctypes.CDLL, ctypes.PyDLL, ctypes.LibraryLoader)):
+                return True
+            if c_obj in (ctypes.CDLL, ctypes.PyDLL, ctypes.CFUNCTYPE):
+                return True
+            return False
+
         def _set_mutation_profiler(frame: Any, event: str, arg: Any) -> None:
             if event == "c_call":
                 aid = id(arg)
-                if aid in _UNBOUND_SET_MUTATOR_IDS or aid in _UNBOUND_CURSOR_OP_IDS:
+                if aid in _UNBOUND_SET_MUTATOR_IDS or aid in _UNBOUND_CURSOR_OP_IDS or _is_native_ffi_or_setter(arg):
                     self._process_set_mutated = True
                 elif aid in _UNBOUND_SQLITE_HOOK_IDS:
                     self._sqlite_hook_registered = True
@@ -2278,6 +2419,8 @@ class LocalSQLiteWorld:
                         self._process_set_mutated = True
                     elif isinstance(slf, sqlite3.Connection) and aname in _SQLITE_HOOK_METHOD_NAMES:
                         self._sqlite_hook_registered = True
+                    elif isinstance(slf, sqlite3.Connection) and slf is not self.conn and aname == "deserialize":
+                        self._process_set_mutated = True
             if prev_prof is not None:
                 prev_prof(frame, event, arg)
 
@@ -2300,7 +2443,7 @@ class LocalSQLiteWorld:
                     if depth > 4:
                         return
                     cid = id(c_obj)
-                    if cid in _UNBOUND_SET_MUTATOR_IDS:
+                    if cid in _UNBOUND_SET_MUTATOR_IDS or _is_native_ffi_or_setter(c_obj):
                         self._process_set_mutated = True
                     elif cid in _UNBOUND_CURSOR_OP_IDS:
                         # In Python 3.12 PEP 669 CALL events, `cur.fetchone()` dispatches the unbound
@@ -2319,6 +2462,8 @@ class LocalSQLiteWorld:
                             self._process_set_mutated = True
                         elif isinstance(slf_c, sqlite3.Connection) and nm_c in _SQLITE_HOOK_METHOD_NAMES:
                             self._sqlite_hook_registered = True
+                        elif isinstance(slf_c, sqlite3.Connection) and slf_c is not self.conn and nm_c == "deserialize":
+                            self._process_set_mutated = True
                     elif isinstance(c_obj, (operator.methodcaller, operator.attrgetter)):
                         if target_arg is not None:
                             if id(target_arg) in set_ids:
@@ -3429,6 +3574,7 @@ class IsolatedAppWorldPool:
         self.fixture_root.mkdir(parents=True, exist_ok=True)
 
         self._lock = threading.Lock()
+        self._lifecycle_lock = threading.RLock()
         self._active_keys: Set[Tuple[str, str]] = set()
         self._leased_slots: Set[int] = set()
         self._outstanding_callbacks: List[Tuple[threading.Thread, str, str, float]] = []
@@ -3534,23 +3680,29 @@ class IsolatedAppWorldPool:
 
     def close(self) -> None:
         with self._lock:
-            if self._closed:
-                return
+            already_closed = self._closed
             self._closed = True
-            active_closers = list(self._active_gate_closers)
-            active_cbs = list(self._active_cb_threads.values())
+            active_closers = [] if already_closed else list(self._active_gate_closers)
+            active_cbs = [] if already_closed else list(self._active_cb_threads.values())
             # Atomically publish already-started active callback threads into BOTH local and
             # process-wide registries BEFORE releasing self._lock so no replacement pool can
             # ever observe 0 outstanding callbacks while an active callback is still running!
-            now_close = time.perf_counter()
-            with _PROCESS_CB_LOCK:
-                for cb_t, exp_nm, tid, _cb_hook in active_cbs:
-                    if cb_t.is_alive():
-                        cb_entry = (cb_t, exp_nm, tid, now_close)
-                        if not any(e[0] is cb_t for e in _PROCESS_OUTSTANDING_CALLBACKS):
-                            _PROCESS_OUTSTANDING_CALLBACKS.append(cb_entry)
-                        if not any(e[0] is cb_t for e in self._outstanding_callbacks):
-                            self._outstanding_callbacks.append(cb_entry)
+            if not already_closed:
+                now_close = time.perf_counter()
+                with _PROCESS_CB_LOCK:
+                    for cb_t, exp_nm, tid, _cb_hook in active_cbs:
+                        if cb_t.is_alive():
+                            cb_entry = (cb_t, exp_nm, tid, now_close)
+                            if not any(e[0] is cb_t for e in _PROCESS_OUTSTANDING_CALLBACKS):
+                                _PROCESS_OUTSTANDING_CALLBACKS.append(cb_entry)
+                            if not any(e[0] is cb_t for e in self._outstanding_callbacks):
+                                self._outstanding_callbacks.append(cb_entry)
+        if already_closed:
+            # Always synchronize with any concurrent slot teardown/respawn and ensure zero live children!
+            with self._lifecycle_lock:
+                for slot in self._slots:
+                    slot.shutdown()
+            return
         # Synchronously close every active interactive dispatch gate BEFORE tearing down workers
         # so paused callbacks cannot enter LLM or summarizer backends after pool.close()!
         for closer in active_closers:
@@ -3593,10 +3745,11 @@ class IsolatedAppWorldPool:
                 self._callback_drain_timeout_s
             )
         finally:
-            for slot in self._slots:
-                slot.shutdown()
-            if self._tmp_dir is not None:
-                self._tmp_dir.cleanup()
+            with self._lifecycle_lock:
+                for slot in self._slots:
+                    slot.shutdown()
+                if self._tmp_dir is not None:
+                    self._tmp_dir.cleanup()
 
     def _alloc_req_id(self) -> int:
         with self._lock:
@@ -3605,13 +3758,21 @@ class IsolatedAppWorldPool:
             return rid
 
     def _safe_respawn_slot(self, slot: _WorkerSlot) -> None:
-        """Respawn slot safely; if replacement startup fails, quarantine the slot rather than stranding leases."""
-        try:
-            self.total_respawn_ms += slot.respawn()
-            slot.quarantined = False
-        except Exception:
-            slot.kill()
-            slot.quarantined = True
+        """Respawn slot safely under lifecycle lock; never resurrects a child after close()."""
+        with self._lifecycle_lock:
+            if self._closed:
+                slot.shutdown()
+                slot.quarantined = True
+                return
+            try:
+                self.total_respawn_ms += slot.respawn()
+                slot.quarantined = False
+            except Exception:
+                slot.kill()
+                slot.quarantined = True
+            if self._closed:
+                slot.shutdown()
+                slot.quarantined = True
 
     def _reserve_slot_and_key(self, slot_idx: Optional[int], key: Tuple[str, str]) -> int:
         # Drain any timed-out callbacks first, then atomically re-check under lock so a queued

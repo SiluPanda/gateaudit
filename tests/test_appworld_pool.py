@@ -1683,3 +1683,92 @@ def test_m3_3_m3_4_m3_7_parallel_isolation_timeout_error_accounting_and_transcri
         _throw40[0] = False
         r40_rec, _ = p40_l.run_episodes_parallel([("dev_fam_000_1", "r40_ok", ["x = 1"])])
         assert r40_rec[0].status == "ok"
+
+    # S1-R41 M3 closure regressions:
+    #   a) socket.setdefaulttimeout, ctypes.set_errno, ctypes.CDLL(None).srand, hashlib.update, and global
+    #      sqlite3.Connection.deserialize MUST downgrade to DB-only & respawn (zero cross-episode leakage!);
+    #   b) Concurrent close() during batch_send / interactive_open_receive MUST NEVER resurrect an orphan child!
+    import hashlib as _hl41
+    _ap31._r41_hasher = _hl41.sha256(b"clean")
+    _ap31._r41_sql = _sq32.connect(":memory:")
+    _ap31._r41_sql.execute("CREATE TABLE r41_t(v TEXT)")
+    _ap31._r41_sql.execute("INSERT INTO r41_t VALUES ('clean')")
+    _ap31._r41_sql.commit()
+    try:
+        bl41 = _ap31._capture_process_globals_baseline(include_main=False)
+        assert not _ap31._process_globals_drifted(bl41)
+        _ap31._r41_hasher.update(b"dirty")
+        assert _ap31._process_globals_drifted(bl41)
+        _ap31._r41_hasher = _hl41.sha256(b"clean")
+        bl41_s = _ap31._capture_process_globals_baseline(include_main=False)
+        _src41 = _sq32.connect(":memory:")
+        _src41.execute("CREATE TABLE r41_t(v TEXT)")
+        _src41.execute("INSERT INTO r41_t VALUES ('dirty')")
+        _src41.commit()
+        _ap31._r41_sql.deserialize(_src41.serialize())
+        _src41.close()
+        assert _ap31._process_globals_drifted(bl41_s)
+    finally:
+        _ap31._r41_sql.close()
+        del _ap31._r41_hasher, _ap31._r41_sql
+    with IsolatedAppWorldPool(num_workers=1, backend="local_sqlite") as p41:
+        for tag41, mut41, chk41 in (
+            (
+                "sock",
+                "api_set.__func__.__globals__['sys'].modules['socket'].setdefaulttimeout(0.125)",
+                "assert api_set.__func__.__globals__['sys'].modules['socket'].getdefaulttimeout() is None",
+            ),
+            (
+                "errno",
+                "api_set.__func__.__globals__['ctypes'].set_errno(12345)",
+                "assert api_set.__func__.__globals__['ctypes'].get_errno() == 0",
+            ),
+            (
+                "srand",
+                "api_set.__func__.__globals__['ctypes'].CDLL(None).srand(42)",
+                "x = 1",
+            ),
+            (
+                "reclim",
+                "api_set.__func__.__globals__['sys'].setrecursionlimit(1500)",
+                "assert api_set.__func__.__globals__['sys'].getrecursionlimit() != 1500",
+            ),
+        ):
+            rm41, _ = p41.run_episodes_parallel([("dev_fam_000_1", f"r41_{tag41}_m", [mut41])])
+            assert rm41[0].status == "ok" and rm41[0].digest_kind == LOCAL_DB_ONLY_DIGEST_VERSION
+            rc41, _ = p41.run_episodes_parallel([("dev_fam_000_1", f"r41_{tag41}_c", [chk41])])
+            assert rc41[0].status == "ok" and rc41[0].worker_pid != rm41[0].worker_pid
+            assert rc41[0].digest_kind == LOCAL_STATE_DIGEST_VERSION
+    for mode41 in ("batch_send", "interactive_open_receive"):
+        p41_c = IsolatedAppWorldPool(num_workers=1, backend="local_sqlite", callback_drain_timeout_s=0.02)
+        ent41 = threading.Event()
+        rel41 = threading.Event()
+        if mode41 == "batch_send":
+            orig41 = p41_c._send_if_no_outstanding_callbacks
+            def _gate41_b(slot, req, _o=orig41, _e=ent41, _r=rel41):
+                _e.set(); _r.wait(5.0); return _o(slot, req)
+            p41_c._send_if_no_outstanding_callbacks = _gate41_b
+            def _inv41():
+                return p41_c.run_episodes_parallel([("dev_fam_000_1", "r41_cls", ["print(1)"])])
+        else:
+            orig41 = p41_c._recv_before_deadline
+            first41 = [True]
+            def _gate41_i(slot, deadline, _o=orig41, _e=ent41, _r=rel41, _f=first41):
+                if _f[0]:
+                    _f[0] = False; _e.set(); _r.wait(5.0)
+                return _o(slot, deadline)
+            p41_c._recv_before_deadline = _gate41_i
+            def _inv41():
+                return p41_c.run_interactive_session(0, "dev_fam_000_1", "r41_cls", lambda *_: None, max_steps=1)
+        th41 = threading.Thread(target=lambda: _inv41(), daemon=True)
+        th41.start()
+        try:
+            assert ent41.wait(5.0)
+            p41_c.close()
+            rel41.set()
+            th41.join(5.0)
+            assert not th41.is_alive()
+            assert not (p41_c._slots[0].proc and p41_c._slots[0].proc.is_alive())
+            assert len(p41_c._leased_slots) == 0 and len(p41_c._active_keys) == 0
+        finally:
+            rel41.set(); th41.join(5.0); p41_c.close()

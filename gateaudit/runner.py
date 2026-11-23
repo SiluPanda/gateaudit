@@ -1121,6 +1121,19 @@ class SealedCohortRecord:
                         return False
                 return True
 
+            def _egcd(p: int, q: int) -> Tuple[int, int, int]:
+                old_r, r = p, q
+                old_s, s = 1, 0
+                old_t, t = 0, 1
+                while r != 0:
+                    quo = old_r // r
+                    old_r, r = r, old_r - quo * r
+                    old_s, s = s, old_s - quo * s
+                    old_t, t = t, old_t - quo * t
+                if old_r < 0:
+                    return -old_r, -old_s, -old_t
+                return old_r, old_s, old_t
+
             # Exact O(M log b_cells) 2D Hermite Normal Form lattice membership check for middle waves:
             # Every combination of `scale` points from `pts` satisfies `(tx, ty) - scale*p0 ∈ Z{p_j - p0}`.
             def _point_in_scaled_lattice(pts: List[Tuple[int, int]], scale: int, tx: int, ty: int) -> bool:
@@ -1132,19 +1145,6 @@ class SealedCohortRecord:
                 dy_t = ty - scale * y0
                 # Maintain 2D HNF basis ((a, b), (0, d)) with a >= 0, d >= 0:
                 a_h, b_h, d_h = 0, 0, 0
-
-                def _egcd(p: int, q: int) -> Tuple[int, int, int]:
-                    old_r, r = p, q
-                    old_s, s = 1, 0
-                    old_t, t = 0, 1
-                    while r != 0:
-                        quo = old_r // r
-                        old_r, r = r, old_r - quo * r
-                        old_s, s = s, old_s - quo * s
-                        old_t, t = t, old_t - quo * t
-                    if old_r < 0:
-                        return -old_r, -old_s, -old_t
-                    return old_r, old_s, old_t
 
                 for px, py in uniq[1:]:
                     u = px - x0
@@ -1173,27 +1173,232 @@ class SealedCohortRecord:
                 rem_y = dy_t - (dx_t // a_h) * b_h
                 return (rem_y == 0) if d_h == 0 else (rem_y % d_h == 0)
 
+            def _exact_upto3_realizable(uniq: Sequence[Tuple[int, int]], scale: int, tx: int, ty: int) -> bool:
+                """Exact O(1) / O(log b_cells) integer feasibility for <= 3 distinct wave points (all M <= 4!)."""
+                if scale < 0 or tx < 0 or ty < 0:
+                    return False
+                if scale == 0:
+                    return tx == 0 and ty == 0
+                nu = len(uniq)
+                if nu == 0:
+                    return False
+                if nu == 1:
+                    r0, w0 = uniq[0]
+                    return scale * r0 == tx and scale * w0 == ty
+                if nu == 2:
+                    (r0, w0), (r1, w1) = uniq[0], uniq[1]
+                    dr, dw = r1 - r0, w1 - w0
+                    dt, dc = tx - scale * r0, ty - scale * w0
+                    if dr != 0:
+                        if dt % dr != 0:
+                            return False
+                        a1 = dt // dr
+                        return 0 <= a1 <= scale and a1 * dw == dc
+                    if dw == 0 or dc % dw != 0:
+                        return False
+                    a1 = dc // dw
+                    return 0 <= a1 <= scale and a1 * dr == dt
+                (r0, w0), (r1, w1), (r2, w2) = uniq[0], uniq[1], uniq[2]
+                dr1, dw1 = r1 - r0, w1 - w0
+                dr2, dw2 = r2 - r0, w2 - w0
+                dt, dc = tx - scale * r0, ty - scale * w0
+                det = dr1 * dw2 - dr2 * dw1
+                if det != 0:
+                    n1 = dt * dw2 - dc * dr2
+                    n2 = dr1 * dc - dw1 * dt
+                    if n1 % det != 0 or n2 % det != 0:
+                        return False
+                    a1 = n1 // det
+                    a2 = n2 // det
+                    return a1 >= 0 and a2 >= 0 and a1 + a2 <= scale
+                # 3 distinct collinear points (sorted lexicographically -> 0 < u1 < u2):
+                if dr1 != 0 or dr2 != 0:
+                    if dr1 * dc != dw1 * dt or dr2 * dc != dw2 * dt:
+                        return False
+                    u1, u2, rhs = dr1, dr2, dt
+                else:
+                    if dt != 0:
+                        return False
+                    u1, u2, rhs = dw1, dw2, dc
+                if u1 <= 0 or u2 <= u1 or rhs < 0:
+                    return False
+                g_c, s_x, t_x = _egcd(u1, u2)
+                if rhs % g_c != 0:
+                    return False
+                m_g = rhs // g_c
+                a1_0 = s_x * m_g
+                a2_0 = t_x * m_g
+                du1 = u1 // g_c
+                du2 = u2 // g_c
+                t_lo = (-a1_0 + du2 - 1) // du2
+                t_hi = min(a2_0 // du1, (scale - a1_0 - a2_0) // (du2 - du1))
+                return t_lo <= t_hi
+
+            def _small_residual_feasible(uniq: Sequence[Tuple[int, int]], rem_w: int, rem_t: int, rem_c: int) -> bool:
+                if rem_w < 0 or rem_t < 0 or rem_c < 0:
+                    return False
+                if rem_w == 0:
+                    return rem_t == 0 and rem_c == 0
+                cur_s: Set[Tuple[int, int]] = {(0, 0)}
+                for _ in range(rem_w):
+                    nxt_s: Set[Tuple[int, int]] = set()
+                    for sr, sc in cur_s:
+                        for pr, pc in uniq:
+                            nr, nc = sr + pr, sc + pc
+                            if nr <= rem_t and nc <= rem_c:
+                                nxt_s.add((nr, nc))
+                    cur_s = nxt_s
+                    if not cur_s or len(cur_s) > 4096:
+                        return False
+                return (rem_t, rem_c) in cur_s
+
+            def _can_realize_mid_fast(uniq: List[Tuple[int, int]], scale: int, tx: int, ty: int) -> Optional[bool]:
+                if len(uniq) <= 3:
+                    return _exact_upto3_realizable(uniq, scale, tx, ty)
+                nu = len(uniq)
+                if nu <= 20:
+                    for i0 in range(nu - 2):
+                        p0 = uniq[i0]
+                        for i1 in range(i0 + 1, nu - 1):
+                            p1 = uniq[i1]
+                            dr1, dw1 = p1[0] - p0[0], p1[1] - p0[1]
+                            for i2 in range(i1 + 1, nu):
+                                p2 = uniq[i2]
+                                if _exact_upto3_realizable((p0, p1, p2), scale, tx, ty):
+                                    return True
+                                dr2, dw2 = p2[0] - p0[0], p2[1] - p0[1]
+                                det = dr1 * dw2 - dr2 * dw1
+                                if det == 0:
+                                    continue
+                                dt, dc = tx - scale * p0[0], ty - scale * p0[1]
+                                n1 = dt * dw2 - dc * dr2
+                                n2 = dr1 * dc - dw1 * dt
+                                if det < 0:
+                                    det, n1, n2 = -det, -n1, -n2
+                                n0 = scale * det - n1 - n2
+                                if n0 >= 0 and n1 >= 0 and n2 >= 0:
+                                    b0 = max(0, (n0 // det) - 4)
+                                    b1 = max(0, (n1 // det) - 4)
+                                    b2 = max(0, (n2 // det) - 4)
+                                    rw_peel = scale - b0 - b1 - b2
+                                    rt_peel = tx - b0 * p0[0] - b1 * p1[0] - b2 * p2[0]
+                                    rc_peel = ty - b0 * p0[1] - b1 * p1[1] - b2 * p2[1]
+                                    if rw_peel <= 14 and _small_residual_feasible(uniq, rw_peel, rt_peel, rc_peel):
+                                        return True
+                return None
+
+            def _check_mid_with_hitmax(
+                uniq: List[Tuple[int, int]], scale: int, tx: int, ty: int, need_hm: bool
+            ) -> Optional[bool]:
+                if not need_hm:
+                    if not (_point_in_scaled_hull(uniq, scale, tx, ty) and _point_in_scaled_lattice(uniq, scale, tx, ty)):
+                        return False
+                    return _can_realize_mid_fast(uniq, scale, tx, ty)
+                hit_pts = [(r, w) for r, w in uniq if w == max_b]
+                if not hit_pts or scale < 1:
+                    return False
+                any_unknown = False
+                for rh, wh in hit_pts:
+                    t2, c2 = tx - rh, ty - wh
+                    if t2 < 0 or c2 < 0:
+                        continue
+                    if not (
+                        _point_in_scaled_hull(uniq, scale - 1, t2, c2)
+                        and _point_in_scaled_lattice(uniq, scale - 1, t2, c2)
+                    ):
+                        continue
+                    res_f = _can_realize_mid_fast(uniq, scale - 1, t2, c2)
+                    if res_f is True:
+                        return True
+                    if res_f is None:
+                        any_unknown = True
+                return None if any_unknown else False
+
             hull_feasible_k: Set[int] = set()
             for k_last in range(2, self.n_candidates + 1):
                 r_fl = self.b_cells // k_last
                 if r_fl < 1:
                     continue
-                mid_pts = [(r_j, w_j) for j, r_j, w_j in valid_levels if j >= k_last]
+                mid_pts = sorted(set((r_j, w_j) for j, r_j, w_j in valid_levels if j >= k_last))
                 if not mid_pts:
                     continue
-                r_candidates = (
-                    (r_fl,)
-                    if (
-                        (is_row_poll and t_cnt < self.n_tasks)
-                        or (
-                            is_lazy_row
-                            and k_last == self.n_candidates
-                            and self.p1_wave1_positive_units is not None
-                            and t_cnt < self.p1_wave1_positive_units
-                        )
-                    )
-                    else range(1, r_fl + 1)
+                min_rm = min(r for r, _ in mid_pts)
+                max_rm = max(r for r, _ in mid_pts)
+                min_cm = min(w for _, w in mid_pts)
+                max_cm = max(w for _, w in mid_pts)
+                r_lo_b = max(1, t_rem - w_mid * max_rm, (c_rem - w_mid * max_cm + k_last - 1) // k_last)
+                r_hi_b = min(r_fl, max_b // k_last, t_rem - w_mid * min_rm, (c_rem - w_mid * min_cm) // k_last)
+                if r_lo_b > r_hi_b:
+                    continue
+                must_full_last = (is_row_poll and t_cnt < self.n_tasks) or (
+                    is_lazy_row
+                    and k_last == self.n_candidates
+                    and self.p1_wave1_positive_units is not None
+                    and t_cnt < self.p1_wave1_positive_units
                 )
+                if must_full_last:
+                    if not (r_lo_b <= r_fl <= r_hi_b):
+                        continue
+                    r_candidates: Sequence[int] = (r_fl,)
+                else:
+                    # Clamp [r_lo_b, r_hi_b] against exact 2D convex hull edges before iterating
+                    if len(mid_pts) >= 2:
+                        def _cross_c(a: Tuple[int, int], b: Tuple[int, int], c: Tuple[int, int]) -> int:
+                            return (b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0])
+                        lo_h: List[Tuple[int, int]] = []
+                        for p in mid_pts:
+                            while len(lo_h) >= 2 and _cross_c(lo_h[-2], lo_h[-1], p) <= 0:
+                                lo_h.pop()
+                            lo_h.append(p)
+                        up_h: List[Tuple[int, int]] = []
+                        for p in reversed(mid_pts):
+                            while len(up_h) >= 2 and _cross_c(up_h[-2], up_h[-1], p) <= 0:
+                                up_h.pop()
+                            up_h.append(p)
+                        hull_e = lo_h[:-1] + up_h[:-1]
+                        if len(hull_e) >= 3:
+                            nh_e = len(hull_e)
+                            for idx_e in range(nh_e):
+                                a_e = hull_e[idx_e]
+                                b_e = hull_e[(idx_e + 1) % nh_e]
+                                c0_e = (b_e[0] - a_e[0]) * (c_rem - w_mid * a_e[1]) - (b_e[1] - a_e[1]) * (
+                                    t_rem - w_mid * a_e[0]
+                                )
+                                k1_e = -(b_e[0] - a_e[0]) * k_last + (b_e[1] - a_e[1])
+                                if k1_e == 0:
+                                    if c0_e < 0:
+                                        r_hi_b = r_lo_b - 1
+                                        break
+                                elif k1_e > 0:
+                                    r_lo_b = max(r_lo_b, (-c0_e + k1_e - 1) // k1_e)
+                                else:
+                                    r_hi_b = min(r_hi_b, c0_e // (-k1_e))
+                                if r_lo_b > r_hi_b:
+                                    break
+                        elif len(hull_e) == 2:
+                            a_e, b_e = hull_e[0], hull_e[1]
+                            # Collinear hull segment: (b_e - a_e) x ((t_rem - r, c_rem - k_last*r) - w_mid*a_e) == 0
+                            c0_e = (b_e[0] - a_e[0]) * (c_rem - w_mid * a_e[1]) - (b_e[1] - a_e[1]) * (
+                                t_rem - w_mid * a_e[0]
+                            )
+                            k1_e = -(b_e[0] - a_e[0]) * k_last + (b_e[1] - a_e[1])
+                            if k1_e == 0:
+                                if c0_e != 0:
+                                    r_hi_b = r_lo_b - 1
+                            else:
+                                if (-c0_e) % k1_e != 0:
+                                    r_hi_b = r_lo_b - 1
+                                else:
+                                    r_exact = (-c0_e) // k1_e
+                                    r_lo_b = max(r_lo_b, r_exact)
+                                    r_hi_b = min(r_hi_b, r_exact)
+                    if r_lo_b > r_hi_b:
+                        continue
+                    r_candidates = range(r_lo_b, r_hi_b + 1)
+                if len(r_candidates) > 100_000:
+                    # Extremely wide non-degenerate band (M >= 5, huge b_cells): probe boundary & pass to exact DP
+                    hull_feasible_k.add(k_last)
+                    continue
                 for r_last in r_candidates:
                     w_last = r_last * k_last
                     if w_last > max_b:
@@ -1202,9 +1407,11 @@ class SealedCohortRecord:
                     c_mid = c_rem - w_last
                     if t_mid < 0 or c_mid < 0:
                         continue
-                    if _point_in_scaled_hull(mid_pts, w_mid, t_mid, c_mid) and _point_in_scaled_lattice(
-                        mid_pts, w_mid, t_mid, c_mid
-                    ):
+                    need_hm = not (fw_c == max_b or w_last == max_b)
+                    res_k = _check_mid_with_hitmax(mid_pts, w_mid, t_mid, c_mid, need_hm)
+                    if res_k is True:
+                        return True
+                    if res_k is None:
                         hull_feasible_k.add(k_last)
                         break
             if not hull_feasible_k:
@@ -1301,7 +1508,7 @@ class SealedCohortRecord:
                                 if prev_m == 0:
                                     by_um.setdefault(nm, []).append((nr, nhm))
                                     if len(states) > 250_000:
-                                        return True
+                                        return False
 
                 if k in hull_feasible_k:
                     for (um, ur, hm), mask in states.items():
@@ -1592,15 +1799,30 @@ class SealedCohortRecord:
                         f"non-completion atomic_cell requires paid_waves == ceil(paid_cells/b_cells)={exp_waves_nc}, "
                         f"got paid_waves={self.paid_waves}, max_executed_batch={self.max_executed_batch}."
                     )
-                # Exact short-final-wave exhaustion rule (certifier.py:1055-1064):
-                # Every live rival has >= N positive-weight cells, so a short final wave (< b_cells)
-                # exhausting all live positive-weight cells requires paid_cells >= N!
-                if (self.paid_cells % self.b_cells != 0) and self.paid_cells < self.n_tasks:
+                # Exact short-final-wave exhaustion theorem (certifier.py:1014-1021, 1055-1064):
+                # P_1 = S_w + sum_{rv != w_hat} Z_rv with Z_rv <= N, S_w <= N, and S_w + Z_rv >= N.
+                # Therefore EVERY live rival rv_0 has initial positive support
+                # |U_init(rv_0)| = S_w + Z_{rv_0} >= max(N, P_1 - (M - 2) * N) spanning at least
+                # max(ceil(|U_init(rv_0)| / 2), P_1 - (M - 1) * N) distinct tasks.
+                # A short final wave (< b_cells) exhausts all remaining positive cells of every live rival!
+                min_short_cells = max(
+                    self.n_tasks,
+                    self.p1_wave1_positive_units - (self.n_candidates - 2) * self.n_tasks,
+                )
+                min_short_tasks = max(
+                    1,
+                    (min_short_cells + 1) // 2,
+                    self.p1_wave1_positive_units - (self.n_candidates - 1) * self.n_tasks,
+                )
+                if (self.paid_cells % self.b_cells != 0) and (
+                    self.paid_cells < min_short_cells or self.paid_tasks < min_short_tasks
+                ):
                     raise ValueError(
                         f"Impossible SealedCohortRecord short final wave for final_action='atomic_cell' "
-                        f"(N={self.n_tasks}, M={self.n_candidates}, b_cells={self.b_cells}, used_completion=False): "
-                        f"a partial final wave requires exhausting >= N={self.n_tasks} positive-weight cells, "
-                        f"got paid_cells={self.paid_cells}."
+                        f"(N={self.n_tasks}, M={self.n_candidates}, b_cells={self.b_cells}, "
+                        f"p1_pos_cells={self.p1_wave1_positive_units}, used_completion=False): "
+                        f"a partial final wave must exhaust >= {min_short_cells} positive cells across "
+                        f">= {min_short_tasks} tasks, got paid_cells={self.paid_cells}, paid_tasks={self.paid_tasks}."
                     )
         # Exact universal statistical-elimination maximum-wealth floor (Theorem 1 / certifier.py):
         # Under unit row weights (rw[i] == 1), every statistical elimination requires some active

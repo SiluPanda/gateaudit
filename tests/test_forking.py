@@ -1733,3 +1733,43 @@ def test_s1_r9_roster_hash_step_status_replay_completion_tokens_and_late_branch_
         _f40_tr = dataclasses.replace(frk38, traces={})
         _rep40_tr = verify_fork_equivalence(ind38, _f40_tr, expected_roster=ro_2step38)
         assert _rep40_tr.verdict == "inconclusive" and _rep40_tr.mismatches == ()
+
+        # S1-R41 M5 closure regressions:
+        #   a) Native socket.setdefaulttimeout drift during independent/forked execution MUST NOT earn
+        #      full_state_equivalent AND MUST yield identical next-episode TGC (zero cross-episode leakage)!
+        _s41_mod = "api_set.__func__.__globals__['sys'].modules['socket']"
+        _ro41_s = tuple(HarnessConfig(nm, "full_history", max_steps=1) for nm in ("a41", "b41"))
+        _pol41_s = lambda *_: ("set", f"{_s41_mod}.setdefaulttimeout(({_s41_mod}.getdefaulttimeout() or 0.0) + 0.125)")
+        _i41_s = run_independent_full_task(p_r32f, task, _ro41_s, tok, MockDeterministicLLM(_pol41_s), experiment_prefix="r41_si")
+        _after_i41, _ = p_r32f.run_episodes_parallel([(task.task_id, "r41_ai", [f"if {_s41_mod}.getdefaulttimeout() == 0.125: api_set('status', 'done:' + TASK_ID)"])])
+        _f41_s = run_forked_full_task(p_r32f, task, _ro41_s, tok, MockDeterministicLLM(_pol41_s), experiment_prefix="r41_sf")
+        _after_f41, _ = p_r32f.run_episodes_parallel([(task.task_id, "r41_af", [f"if {_s41_mod}.getdefaulttimeout() == 0.125: api_set('status', 'done:' + TASK_ID)"])])
+        _rep41_s = verify_fork_equivalence(_i41_s, _f41_s, expected_roster=_ro41_s)
+        assert _rep41_s.verdict == "inconclusive" and not _rep41_s.full_state_equivalent
+        assert _after_i41[0].tgc_pass == 0 and _after_f41[0].tgc_pass == 0
+        #   b) Missing/corrupted summary & branch evidence (total_llm_calls=None, fork_replay_completed=None/list,
+        #      completed_summarizer_prompt_tokens=None/list, llm_calls_attributed=10**5000, and deleted fields
+        #      including defaulted has_unknown_usage / has_unknown_llm_usage) MUST return clean 'inconclusive'
+        #      with empty mismatches and zero exceptions!
+        for _summ_kw41 in (dict(total_llm_calls=None), dict(total_fork_replay_ms=[]), dict(shared_tool_turns=None)):
+            _rep41_sm = verify_fork_equivalence(ind38, dataclasses.replace(frk38, **_summ_kw41), expected_roster=ro_2step38)
+            assert _rep41_sm.verdict == "inconclusive" and _rep41_sm.mismatches == ()
+        for _del_sf41 in ("has_unknown_usage", "total_llm_calls", "total_wall_ms"):
+            _f41_del = dataclasses.replace(frk38)
+            object.__delattr__(_f41_del, _del_sf41)
+            _rep41_ds = verify_fork_equivalence(ind38, _f41_del, expected_roster=ro_2step38)
+            assert _rep41_ds.verdict == "inconclusive" and _rep41_ds.mismatches == ()
+        for _br_kw41 in (
+            dict(fork_replay_completed=None),
+            dict(fork_replay_completed=[]),
+            dict(completed_summarizer_prompt_tokens=None),
+            dict(completed_summarizer_completion_tokens=[]),
+            dict(llm_calls_attributed=10**5000),
+        ):
+            _f41_b = dataclasses.replace(frk38, traces={**frk38.traces, "B38": dataclasses.replace(_b38, **_br_kw41)})
+            _rep41_b = verify_fork_equivalence(ind38, _f41_b, expected_roster=ro_2step38)
+            assert _rep41_b.verdict == "inconclusive" and _rep41_b.mismatches == ()
+        _b41_del = dataclasses.replace(_b38)
+        object.__delattr__(_b41_del, "has_unknown_llm_usage")
+        _rep41_db = verify_fork_equivalence(ind38, dataclasses.replace(frk38, traces={**frk38.traces, "B38": _b41_del}), expected_roster=ro_2step38)
+        assert _rep41_db.verdict == "inconclusive" and _rep41_db.mismatches == ()

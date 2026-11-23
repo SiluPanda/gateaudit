@@ -1378,3 +1378,50 @@ def test_s1_r9_mixture_binding_cross_arm_intervention_pairing_and_sub_ulp_ni():
         n_bootstrap=100,
     )
     assert _hh40_ext.holds is False and _m40a.isfinite(_hh40_ext.relative_regret_reduction)
+    # 34. S1-R41 M8 closure regressions:
+    #     a) Array-like post-init substitutions whose __eq__/__ne__ returns ambiguous-truth objects across ALL FOUR
+    #        confirmatory component classes MUST return clean Row-1 HOLD (zero ValueError truth-value crashes!);
+    #     b) Extreme finite Hypothesis X costs (1e300 vs 1e-300) return valid non-holding result without OverflowError!
+    class _AmbigBool41:
+        def __bool__(self):
+            raise ValueError("The truth value of an array with more than one element is ambiguous.")
+    class _ArrayLike41:
+        def __eq__(self, other):
+            return _AmbigBool41()
+        def __ne__(self, other):
+            return _AmbigBool41()
+    _arr41 = _ArrayLike41()
+    for _comp41, _fld41 in (
+        ("regime_b_best_fixed", "regime"),
+        ("regime_b_best_fixed", "timing_provenance"),
+        ("regime_b_utility", "regime"),
+        ("regime_b_utility", "timing_provenance"),
+        ("hypothesis_H", "timing_provenance"),
+        ("hypothesis_X", "timing_provenance"),
+        ("hypothesis_X", "evidence_kind"),
+        ("hypothesis_X", "prespecified_manifest_sha256"),
+    ):
+        _kw41 = dict(
+            integrity_invariance_passed=True, dev_separation_and_proxy_passed=True,
+            regime_b_best_fixed=_cp30a.copy(bf), regime_b_utility=_cp30a.copy(ut_ok),
+            hypothesis_H=_cp30a.copy(hh_ok), hypothesis_X=_cp30a.copy(xx),
+            dev_screen_manifest_sha256="a" * 64, committed_regime_b_margin=Fr(1, 100),
+            required_fixed_menu=frozenset({"fixed_lazy_row", "fixed_atomic_cell", "fixed_full_no_proxy"}),
+        )
+        object.__setattr__(_kw41[_comp41], _fld41, _arr41)
+        _dec41 = evaluate_confirmatory_preregistered_decision(ConfirmatoryStudyBundle(**_kw41))
+        assert _dec41.precedence_row == 1 and _dec41.authorize_gpu_expansion is False
+    _xx41_ext = evaluate_hypothesis_X(
+        evidence_kind="native_regime_a",
+        row_wins_cohort_ids=("r1", "r2"),
+        row_wins_lazy_row_costs={"r1": Fr(10**300), "r2": Fr(10**300)},
+        row_wins_atomic_cell_costs={"r1": Fr(1, 10**300), "r2": Fr(1, 10**300)},
+        row_wins_weights={"r1": Fr(1, 2), "r2": Fr(1, 2)},
+        atom_wins_cohort_ids=("a1", "a2"),
+        atom_wins_lazy_row_costs={"a1": Fr(1, 10**300), "a2": Fr(1, 10**300)},
+        atom_wins_atomic_cell_costs={"a1": Fr(10**300), "a2": Fr(10**300)},
+        atom_wins_weights={"a1": Fr(1, 2), "a2": Fr(1, 2)},
+        n_bootstrap=100,
+    )
+    assert _xx41_ext.crossover_verified is False
+    assert _m40a.isfinite(_xx41_ext.row_side_rel_saving) and _m40a.isfinite(_xx41_ext.atom_side_rel_saving)

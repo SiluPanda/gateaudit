@@ -798,7 +798,7 @@ def _mult_sum_feasible(
     (lo0, hi0, st0), (lo1, hi1, st1) = ordered[-2], ordered[-1]
     min_last2 = lo0 + lo1
     max_last2 = hi0 + hi1
-    # Fast zero-memory exact streaming for m == 3 terms (len(prefix) == 1):
+    # Fast exact streaming & O(log d)-jumping solver for m == 3 terms (len(prefix) == 1):
     if len(prefix) == 1:
         p_lo, p_hi, p_st = prefix[0]
         val_lo = max(p_lo, lo_rem - max_last2)
@@ -819,6 +819,65 @@ def _mult_sum_feasible(
                 if lp <= rp and _two_var_interval_diophantine_feasible(lo0, hi0, st0, lo1, hi1, st1, lp, rp):
                     return True
             return False
+        if ones_count == 0 and lo0 == 0 and lo1 == 0:
+            # Exact O(log d)-jumping 3-term linear Diophantine solver: x*p_st + y*st0 + z*st1 == lo_rem
+            x_lo = val_lo // p_st
+            x_hi = val_hi // p_st
+            u0 = hi0 // st0
+            u1 = hi1 // st1
+            g01 = math.gcd(st0, st1)
+            if g01 > 1:
+                x_mod = (lo_rem * pow(p_st, -1, g01)) % g01
+                x_start = x_lo + ((x_mod - x_lo) % g01)
+                if x_start > x_hi:
+                    return False
+                t_max = (x_hi - x_start) // g01
+            else:
+                x_start = x_lo
+                t_max = x_hi - x_lo
+            d1 = st0 // g01
+            d2 = st1 // g01
+            r0_full = (lo_rem - x_start * p_st) // g01
+            max_r2 = u0 * d1 + u1 * d2
+            t_lo = max(0, (r0_full - max_r2 + p_st - 1) // p_st)
+            t_hi = min(t_max, r0_full // p_st)
+            if t_lo > t_hi:
+                return False
+            r0 = r0_full - t_lo * p_st
+            n_t = t_hi - t_lo
+            # Orient so u0 / d2 <= u1 / d1 (tightest residue window mod d2):
+            if u1 * d2 < u0 * d1:
+                d1, d2 = d2, d1
+                u0, u1 = u1, u0
+            if u0 >= d2 - 1 and u1 >= d1 - 1:
+                frob = (d1 - 1) * (d2 - 1)
+                t_f_lo = max(0, (r0 - (max_r2 - frob) + p_st - 1) // p_st)
+                t_f_hi = min(n_t, (r0 - frob) // p_st)
+                if t_f_lo <= t_f_hi:
+                    if _two_var_diophantine_feasible(0, u0 * d1, d1, 0, u1 * d2, d2, r0 - t_f_lo * p_st):
+                        return True
+            if u0 < d2 - 1:
+                inv_d1 = pow(d1, -1, d2)
+                y_cur = (r0 * inv_d1) % d2
+                step_y = ((-p_st) * inv_d1) % d2
+                t_cur = 0
+                jumps = 0
+                while t_cur <= n_t and jumps < 500_000:
+                    jumps += 1
+                    if y_cur <= u0:
+                        rem_z = (r0 - t_cur * p_st) - d1 * y_cur
+                        if 0 <= rem_z <= u1 * d2:
+                            return True
+                        t_cur += 1
+                        y_cur = (y_cur + step_y) % d2
+                    else:
+                        dt = _min_k_mod_interval(step_y, d2, d2 - y_cur, d2 - y_cur + u0)
+                        if dt is None:
+                            return False
+                        t_cur += dt
+                        y_cur = (y_cur + dt * step_y) % d2
+                if t_cur > n_t:
+                    return False
     # Suffix capacities for exact pruning of unreachable partial sums in prefix:
     suf_max: List[int] = [0] * (len(prefix) + 1)
     suf_max[len(prefix)] = max_last2
@@ -861,7 +920,42 @@ def _mult_sum_feasible(
             if lp <= rp and _two_var_interval_diophantine_feasible(lo0, hi0, st0, lo1, hi1, st1, lp, rp):
                 return True
         return False
-    return True
+    # Constructive witness probes before failing closed (NEVER certify an unverified receipt on cap hit!):
+    if prefix:
+        cand_psums: Set[int] = set()
+        for frac_num, frac_den in ((0, 1), (1, 1), (1, 2), (1, 3), (2, 3), (1, 4), (3, 4)):
+            acc = 0
+            for lo_p, hi_p, st_p in prefix:
+                u_p = (hi_p - lo_p) // st_p
+                k_p = (u_p * frac_num) // frac_den
+                acc += lo_p + k_p * st_p
+            cand_psums.add(acc)
+        # Proportional-to-target greedy prefix sums:
+        tot_cap = sum(hi_p for _, hi_p, _ in ordered)
+        if tot_cap > 0:
+            for tgt_c in (lo_rem, (lo_rem + hi_rem) // 2, hi_rem):
+                acc = 0
+                for lo_p, hi_p, st_p in prefix:
+                    want = (hi_p * tgt_c) // tot_cap
+                    want = max(lo_p, min(hi_p, ((want // st_p) * st_p)))
+                    acc += want
+                cand_psums.add(acc)
+                # Neighbor steps around proportional prefix sum:
+                for _, hi_p, st_p in prefix[:4]:
+                    if acc + st_p <= hi_rem - min_last2:
+                        cand_psums.add(acc + st_p)
+                    if acc - st_p >= 0:
+                        cand_psums.add(acc - st_p)
+        for p_sum in cand_psums:
+            if ones_count == 0:
+                if _two_var_diophantine_feasible(lo0, hi0, st0, lo1, hi1, st1, lo_rem - p_sum):
+                    return True
+            else:
+                lp = max(lo0 + lo1, lo_rem - p_sum)
+                rp = min(hi0 + hi1, hi_rem - p_sum)
+                if lp <= rp and _two_var_interval_diophantine_feasible(lo0, hi0, st0, lo1, hi1, st1, lp, rp):
+                    return True
+    return False
 
 
 def _floor_sum(n: int, m: int, a: int, b: int) -> int:
@@ -949,22 +1043,21 @@ def _exact_binary_mean_ap_bounds(
     return (first_k, last_k)
 
 
-def _has_exact_binary_mean_in_ap(score: float, bv: int, step: int, k_min: int, k_max: int) -> bool:
+def _count_exact_binary_mean_in_ap(score: float, bv: int, step: int, k_min: int, k_max: int) -> int:
     """
-    Exact O(log Q) check whether there exists k in [k_min, k_max] such that
-    `score` is an exact binary64-rounded mean `m / (bv + k * step)` for some integer `0 <= m <= n`.
-    Handles arbitrarily wide wave-count spans (e.g. k_max - k_min ~ 10^15) with zero iteration caps.
+    Exact O(log Q) count of integers k in [k_min, k_max] such that `score` is an exact
+    binary64-rounded mean `m / (bv + k * step)` for some integer `0 <= m <= n`.
     """
     if k_min > k_max or step <= 0:
-        return False
+        return 0
     n_lo = bv + k_min * step
     if n_lo < 1:
         k_min += (1 - n_lo + step - 1) // step
         if k_min > k_max:
-            return False
+            return 0
         n_lo = bv + k_min * step
     if score == 0.0 or score == 1.0:
-        return True
+        return k_max - k_min + 1
     s_fr = Fr(score)
     lo_I = (Fr(math.nextafter(score, 0.0)) + s_fr) / 2
     hi_I = (s_fr + Fr(math.nextafter(score, 1.0))) / 2
@@ -977,7 +1070,33 @@ def _has_exact_binary_mean_in_ap(score: float, bv: int, step: int, k_min: int, k
     return (
         _floor_sum(cnt_n, Q, step * H_num, n_lo * H_num - eps)
         - _floor_sum(cnt_n, Q, step * L_num, n_lo * L_num + eps - 1)
-    ) > 0
+    )
+
+
+def _has_exact_binary_mean_in_ap(score: float, bv: int, step: int, k_min: int, k_max: int) -> bool:
+    """
+    Exact O(log Q) check whether there exists k in [k_min, k_max] such that
+    `score` is an exact binary64-rounded mean `m / (bv + k * step)` for some integer `0 <= m <= n`.
+    Handles arbitrarily wide wave-count spans (e.g. k_max - k_min ~ 10^15) with zero iteration caps.
+    """
+    return _count_exact_binary_mean_in_ap(score, bv, step, k_min, k_max) > 0
+
+
+def _cf_convergent_denominators(fr: Fr) -> Tuple[int, ...]:
+    """Exact continued-fraction convergent denominators q >= 2 of rational `fr` (O(log denom))."""
+    num, den = fr.numerator, fr.denominator
+    if den <= 1:
+        return ()
+    q_prev2, q_prev1 = 0, 1
+    out: List[int] = []
+    while den > 0:
+        a, rem = divmod(num, den)
+        q_cur = a * q_prev1 + q_prev2
+        if q_cur >= 2:
+            out.append(q_cur)
+        q_prev2, q_prev1 = q_prev1, q_cur
+        num, den = den, rem
+    return tuple(out)
 
 
 def _ucbe_wave_k_prog(
@@ -1116,9 +1235,20 @@ def _ucbe_reachable_states_bounded(
     + single-arm fill (with saturation spillover) across all waves, bounded by `max_states`.
     Returns None if the state space exceeds `max_states` so callers fall back to analytic feasibility.
     """
-    def _fill_single_arm_wave(st: Tuple[int, ...], cells_left: int, out: Set[Tuple[int, ...]]) -> bool:
+    def _fill_single_arm_wave(
+        st: Tuple[int, ...],
+        cells_left: int,
+        out: Set[Tuple[int, ...]],
+        visited_fill: Set[Tuple[Tuple[int, ...], int]],
+    ) -> bool:
+        key_f = (st, cells_left)
+        if key_f in visited_fill:
+            return True
+        visited_fill.add(key_f)
+        if len(visited_fill) > max_states * 64:
+            return False
         if cells_left == 0:
-            out.add(tuple(sorted(st)))
+            out.add(st)
             return len(out) <= max_states
         seen_vals: Set[int] = set()
         for idx_a, cnt_a in enumerate(st):
@@ -1128,7 +1258,8 @@ def _ucbe_reachable_states_bounded(
             take = min(cells_left, n_tasks - cnt_a)
             nxt = list(st)
             nxt[idx_a] = cnt_a + take
-            if not _fill_single_arm_wave(tuple(nxt), cells_left - take, out):
+            nxt.sort()
+            if not _fill_single_arm_wave(tuple(nxt), cells_left - take, out, visited_fill):
                 return False
         return True
 
@@ -1138,6 +1269,7 @@ def _ucbe_reachable_states_bounded(
         w_sz = min(rem_cells, max_batch)
         rem_cells -= w_sz
         nxt_states: Set[Tuple[int, ...]] = set()
+        visited_fill: Set[Tuple[Tuple[int, ...], int]] = set()
         for st in states:
             cur = list(st)
             left = w_sz
@@ -1149,12 +1281,127 @@ def _ucbe_reachable_states_bounded(
                 for pos_z, arm_z in enumerate(zeros):
                     cur[arm_z] = q_z + (1 if pos_z < r_z else 0)
                 left -= use
-            if not _fill_single_arm_wave(tuple(cur), left, nxt_states):
+            cur.sort()
+            if not _fill_single_arm_wave(tuple(cur), left, nxt_states, visited_fill):
                 return None
         states = nxt_states
         if not states:
             return frozenset()
     return frozenset(states)
+
+
+def _lift_binary_mean_ap(
+    score: float,
+    bv: int,
+    step_b: int,
+    prog: Tuple[int, int, int],
+) -> Optional[Tuple[Tuple[int, int, int], Optional[Tuple[int, ...]], bool]]:
+    """
+    Exact IEEE-754 binary64 realizability refinement for an arithmetic progression `prog = (k0, k_hi, st_k)`
+    of wave counts (denominators `bv + k * step_b`):
+      - Computes exact `(first_k, last_k)` endpoints and exact count `valid_cnt` via O(log Q) `floor_sum`.
+      - When interior holes exist (`valid_cnt < ap_len`), lifts `st_k` by any exact modulus `q`
+        (from first-gap `second_k - first_k`, continued-fraction convergents of `score`/`lo_I`/`hi_I`,
+        and small primes) in a SINGLE O(log Q) `floor_sum` call per candidate `q`.
+      - If non-AP holes still remain and `ap_len <= 65536`, enumerates exact `valid_ks`.
+      - Returns `(lifted_prog, exact_k_set_or_None, has_unresolved_holes)`, or `None` if empty.
+    """
+    k0, k_hi, st_k = prog
+    span = (k_hi - k0) // st_k
+    ap_b = _exact_binary_mean_ap_bounds(score, bv + k0 * step_b, st_k * step_b, 0, span)
+    if ap_b is None:
+        return None
+    k0 = k0 + ap_b[0] * st_k
+    k_hi = k0 + (ap_b[1] - ap_b[0]) * st_k
+    ap_len = (k_hi - k0) // st_k + 1
+    if ap_len == 1:
+        return ((k0, k0, st_k), None, False)
+    valid_cnt = _count_exact_binary_mean_in_ap(score, bv + k0 * step_b, st_k * step_b, 0, ap_len - 1)
+    if valid_cnt <= 0:
+        return None
+    if valid_cnt == ap_len:
+        return ((k0, k_hi, st_k), None, False)
+
+    s_fr = Fr(score)
+    lo_I = (Fr(math.nextafter(score, 0.0)) + s_fr) / 2
+    hi_I = (s_fr + Fr(math.nextafter(score, 1.0))) / 2
+    cf_denoms: List[int] = [2, 3, 5, 7]
+    for fr_c in (s_fr, lo_I, hi_I):
+        cf_denoms.extend(_cf_convergent_denominators(fr_c))
+
+    for _round in range(6):
+        if valid_cnt == ap_len:
+            return ((k0, k_hi, st_k), None, False)
+        cands: List[int] = []
+        if valid_cnt >= 2 and ap_len >= 3:
+            ap2 = _exact_binary_mean_ap_bounds(
+                score, bv + (k0 + st_k) * step_b, st_k * step_b, 0, ap_len - 2
+            )
+            if ap2 is not None:
+                d_gap = 1 + ap2[0]
+                if d_gap >= 2:
+                    cands.append(d_gap)
+                    g_end = math.gcd(d_gap, ap_len - 1)
+                    if g_end >= 2 and g_end != d_gap:
+                        cands.append(g_end)
+        cands.extend(cf_denoms)
+        seen_q: Set[int] = set()
+        lifted = False
+        span_cur = ap_len - 1
+        for q in cands:
+            if q < 2 or q > span_cur or q in seen_q:
+                continue
+            seen_q.add(q)
+            if span_cur % q != 0:
+                continue
+            sub_cnt = _count_exact_binary_mean_in_ap(
+                score, bv + k0 * step_b, (st_k * q) * step_b, 0, span_cur // q
+            )
+            if sub_cnt == valid_cnt:
+                st_k *= q
+                ap_len = (k_hi - k0) // st_k + 1
+                lifted = True
+                break
+        if not lifted:
+            break
+
+    if valid_cnt == ap_len:
+        return ((k0, k_hi, st_k), None, False)
+    if ap_len <= 65536:
+        valid_ks = tuple(
+            kc for kc in range(k0, k_hi + 1, st_k)
+            if _is_exact_binary_mean(score, bv + kc * step_b)
+        )
+        if not valid_ks:
+            return None
+        if len(valid_ks) == 1:
+            return ((valid_ks[0], valid_ks[0], st_k), None, False)
+        g0 = valid_ks[1] - valid_ks[0]
+        if all(valid_ks[j + 1] - valid_ks[j] == g0 for j in range(len(valid_ks) - 1)):
+            return ((valid_ks[0], valid_ks[-1], g0), None, False)
+        return ((valid_ks[0], valid_ks[-1], st_k), valid_ks, False)
+    return ((k0, k_hi, st_k), None, True)
+
+
+def _intersect_two_aps(
+    a0: int, a1: int, sa: int, b0: int, b1: int, sb: int
+) -> Optional[Tuple[int, int, int]]:
+    """Exact intersection of two integer APs `a0 + i*sa in [a0, a1]` and `b0 + j*sb in [b0, b1]`."""
+    lo = max(a0, b0)
+    hi = min(a1, b1)
+    if lo > hi:
+        return None
+    g = math.gcd(sa, sb)
+    if (b0 - a0) % g != 0:
+        return None
+    lcm_s = (sa // g) * sb
+    t0 = (((b0 - a0) // g) * pow(sa // g, -1, sb // g)) % (sb // g)
+    x0 = a0 + t0 * sa
+    first = lo + ((x0 - lo) % lcm_s)
+    if first > hi:
+        return None
+    last = first + ((hi - first) // lcm_s) * lcm_s
+    return (first, last, lcm_s)
 
 
 def _ucbe_scores_jointly_feasible(
@@ -1342,6 +1589,7 @@ def _ucbe_scores_jointly_feasible(
             def _check_bv_tuple(bvs: Tuple[int, ...]) -> bool:
                 arm_progs: List[Tuple[int, int, int]] = []
                 exact_k_sets: List[Optional[Tuple[int, ...]]] = []
+                arm_has_holes: List[bool] = []
                 for idx_a, (bv, d_c) in enumerate(zip(bvs, d_mins)):
                     hi_a = arm_hi[idx_a]
                     lo_a = arm_lo[idx_a]
@@ -1352,93 +1600,104 @@ def _ucbe_scores_jointly_feasible(
                     prog = _ucbe_wave_k_prog(bv, B, d_c, k_cap, k_min=k_min_a)
                     if prog is None:
                         return False
-                    # When hi_a > 2^26 fell back to d_c == 1 for a non-extremal score, filter exact
-                    # binary64 realizability: exact enumeration for bounded spans, AND exact O(log Q)
-                    # AP feasibility check (`_has_exact_binary_mean_in_ap`) for arbitrarily wide spans!
+                    # When hi_a > 2^26 fell back to d_c == 1 for a non-extremal score, refine with exact
+                    # floor_sum bounds + exact hole-count check + convergent/gap modulus lifting!
                     if d_c == 1 and scores_f[idx_a] not in (0.0, 1.0):
-                        if (prog[1] - prog[0]) <= 4096:
-                            valid_ks = tuple(
-                                kc for kc in range(prog[0], prog[1] + 1)
-                                if _is_exact_binary_mean(scores_f[idx_a], bv + kc * B)
-                            )
-                            if not valid_ks:
-                                return False
-                            prog = (valid_ks[0], valid_ks[-1], 1)
-                            exact_k_sets.append(valid_ks)
-                        else:
-                            ap_b = _exact_binary_mean_ap_bounds(
-                                scores_f[idx_a], bv + prog[0] * B, prog[2] * B, 0, (prog[1] - prog[0]) // prog[2]
-                            )
-                            if ap_b is None:
-                                return False
-                            prog = (prog[0] + ap_b[0] * prog[2], prog[0] + ap_b[1] * prog[2], prog[2])
-                            # Exact residue-class lifting over small primes (2, 3, 5): detects gapped APs
-                            # (e.g. nextafter(0.5, 1.0) valid only on odd denominators) even across 10^15 spans!
-                            for _p_lift in (2, 3, 5):
-                                span_p = (prog[1] - prog[0]) // prog[2]
-                                if span_p < _p_lift:
-                                    break
-                                live_res: List[Tuple[int, int, int]] = []
-                                for _r_l in range(_p_lift):
-                                    if _r_l > span_p:
-                                        break
-                                    k_base_r = prog[0] + _r_l * prog[2]
-                                    st_r = prog[2] * _p_lift
-                                    k_cnt_r = (prog[1] - k_base_r) // st_r
-                                    if _has_exact_binary_mean_in_ap(
-                                        scores_f[idx_a], bv + k_base_r * B, st_r * B, 0, k_cnt_r
-                                    ):
-                                        live_res.append((k_base_r, st_r, k_cnt_r))
-                                        if len(live_res) > 1:
-                                            break
-                                if not live_res:
-                                    return False
-                                if len(live_res) == 1:
-                                    kb_1, st_1, kc_1 = live_res[0]
-                                    sub_b = _exact_binary_mean_ap_bounds(
-                                        scores_f[idx_a], bv + kb_1 * B, st_1 * B, 0, kc_1
-                                    )
-                                    if sub_b is None:
-                                        return False
-                                    prog = (kb_1 + sub_b[0] * st_1, kb_1 + sub_b[1] * st_1, st_1)
-                            if (prog[1] - prog[0]) // prog[2] <= 4096:
-                                valid_ks = tuple(
-                                    kc for kc in range(prog[0], prog[1] + 1, prog[2])
-                                    if _is_exact_binary_mean(scores_f[idx_a], bv + kc * B)
-                                )
-                                if not valid_ks:
-                                    return False
-                                prog = (valid_ks[0], valid_ks[-1], 1)
-                                exact_k_sets.append(valid_ks)
-                            else:
-                                exact_k_sets.append(None)
+                        lifted = _lift_binary_mean_ap(scores_f[idx_a], bv, B, prog)
+                        if lifted is None:
+                            return False
+                        prog, ks_opt, has_h = lifted
+                        exact_k_sets.append(ks_opt)
+                        arm_has_holes.append(has_h)
                     else:
                         exact_k_sets.append(None)
+                        arm_has_holes.append(False)
                     arm_progs.append(prog)
+
+                if any(arm_has_holes):
+                    # Exact M == 2 intersection when one arm is hole-free AP and the other has non-AP holes:
+                    if m_cur == 2 and sum(1 for h in arm_has_holes if h) == 1 and all(ks is None for ks in exact_k_sets):
+                        idx_h = 0 if arm_has_holes[0] else 1
+                        idx_d = 1 - idx_h
+                        k0_h, kh_h, st_h = arm_progs[idx_h]
+                        k0_d, kh_d, st_d = arm_progs[idx_d]
+                        inter = _intersect_two_aps(k0_h, kh_h, st_h, n_full - kh_d, n_full - k0_d, st_d)
+                        if inter is None:
+                            return False
+                        i0, i1, ist = inter
+                        return _has_exact_binary_mean_in_ap(
+                            scores_f[idx_h], bvs[idx_h] + i0 * B, ist * B, 0, (i1 - i0) // ist
+                        )
+                    # Constructive verified witness check before failing closed (NEVER treat gapped AP as dense!)
+                    if m_cur == 2:
+                        k0_0, kh_0, st_0 = arm_progs[0]
+                        k0_1, kh_1, st_1 = arm_progs[1]
+                        for kc in (k0_0, kh_0, k0_0 + (((kh_0 - k0_0) // st_0) // 2) * st_0):
+                            other = n_full - kc
+                            if (
+                                k0_1 <= other <= kh_1
+                                and (other - k0_1) % st_1 == 0
+                                and _is_exact_binary_mean(scores_f[0], bvs[0] + kc * B)
+                                and _is_exact_binary_mean(scores_f[1], bvs[1] + other * B)
+                            ):
+                                return True
+                    return False
+
                 if any(ks is not None for ks in exact_k_sets):
-                    # Exact subset-sum over filtered exact wave counts for small-span non-extremal arms
-                    if all(ks is not None or (p[1] - p[0]) // p[2] <= 4096 for ks, p in zip(exact_k_sets, arm_progs)):
-                        reach_k: Set[int] = {0}
-                        for idx_a, (ks, (k0, kh, st_k)) in enumerate(zip(exact_k_sets, arm_progs)):
-                            vals_a = ks if ks is not None else range(k0, kh + 1, st_k)
-                            nxt_rk: Set[int] = set()
-                            for acc_k in reach_k:
-                                for kv in vals_a:
-                                    nv = acc_k + kv
-                                    if nv <= n_full:
-                                        nxt_rk.add(nv)
-                                        if len(nxt_rk) > 65536:
-                                            break
-                                if len(nxt_rk) > 65536:
-                                    break
-                            if len(nxt_rk) > 65536:
-                                reach_k = set()
-                                break
-                            reach_k = nxt_rk
-                            if not reach_k:
+                    base_sum = sum(p[0] for p in arm_progs)
+                    rem_exact = n_full - base_sum
+                    if rem_exact < 0:
+                        return False
+                    if rem_exact <= 262_144:
+                        mask_e = (1 << (rem_exact + 1)) - 1
+                        bits_e = 1
+                        for ks, (k0, kh, st_k) in zip(exact_k_sets, arm_progs):
+                            if ks is not None:
+                                nxt_b = 0
+                                for kv in ks:
+                                    sh = kv - k0
+                                    if sh <= rem_exact:
+                                        nxt_b |= (bits_e << sh) & mask_e
+                                bits_e = nxt_b
+                            else:
+                                cnt_s = min((kh - k0) // st_k, rem_exact // st_k)
+                                pw = 1
+                                while cnt_s > 0:
+                                    take = min(pw, cnt_s)
+                                    bits_e |= (bits_e << (take * st_k)) & mask_e
+                                    cnt_s -= take
+                                    pw <<= 1
+                            if not bits_e:
                                 return False
-                        if reach_k:
-                            return n_full in reach_k
+                        return bool((bits_e >> rem_exact) & 1)
+                    if m_cur == 2:
+                        idx_set = 0 if exact_k_sets[0] is not None else 1
+                        idx_oth = 1 - idx_set
+                        ks_s = exact_k_sets[idx_set]
+                        assert ks_s is not None
+                        oth_ks = exact_k_sets[idx_oth]
+                        if oth_ks is not None:
+                            oth_lookup = set(oth_ks)
+                            return any((n_full - kv) in oth_lookup for kv in ks_s)
+                        k0_o, kh_o, st_o = arm_progs[idx_oth]
+                        return any(k0_o <= n_full - kv <= kh_o and (n_full - kv - k0_o) % st_o == 0 for kv in ks_s)
+                    # General M >= 3 with huge rem_exact and a gapped finite set: bounded exact sparse DP (fail closed!)
+                    reach_k: Set[int] = {0}
+                    for ks, (k0, kh, st_k) in zip(exact_k_sets, arm_progs):
+                        vals_a = ks if ks is not None else range(k0, kh + 1, st_k)
+                        nxt_rk: Set[int] = set()
+                        for acc_k in reach_k:
+                            for kv in vals_a:
+                                nv = acc_k + kv
+                                if nv <= n_full:
+                                    nxt_rk.add(nv)
+                                    if len(nxt_rk) > 65536:
+                                        return False
+                        reach_k = nxt_rk
+                        if not reach_k:
+                            return False
+                    return n_full in reach_k
+
                 rem_k = n_full - sum(p[0] for p in arm_progs)
                 if rem_k < 0:
                     return False
@@ -1582,24 +1841,96 @@ def _ucbe_scores_jointly_feasible(
                             return False
                     return bool((dp3.get((c1, c2, need_t), 0) >> n_full) & 1)
 
-    non_ones: List[Tuple[int, int, int]] = []
-    one_lo_sum = 0
-    one_hi_sum = 0
-    ones = 0
+    fb_progs: List[Tuple[int, int, int]] = []
+    fb_exact_sets: List[Optional[Tuple[int, ...]]] = []
+    fb_holes: List[bool] = []
     for idx_a, d in enumerate(d_mins):
         lo = ((arm_lo[idx_a] + d - 1) // d) * d
         hi = (arm_hi[idx_a] // d) * d
         if lo > hi:
             return False
-        if d == 1:
-            ones += 1
-            one_lo_sum += lo
-            one_hi_sum += hi
+        if d == 1 and scores_f[idx_a] not in (0.0, 1.0):
+            lifted_fb = _lift_binary_mean_ap(scores_f[idx_a], 0, 1, (lo, hi, 1))
+            if lifted_fb is None:
+                return False
+            p_fb, ks_fb, h_fb = lifted_fb
+            fb_progs.append(p_fb)
+            fb_exact_sets.append(ks_fb)
+            fb_holes.append(h_fb)
         else:
-            non_ones.append((lo, hi, d))
-    if ones == 0:
-        return _mult_sum_feasible(non_ones, 0, 0, 0, paid_cells)
-    return _mult_sum_feasible(non_ones, 1, one_lo_sum, one_hi_sum, paid_cells)
+            fb_progs.append((lo, hi, d))
+            fb_exact_sets.append(None)
+            fb_holes.append(False)
+    if any(fb_holes):
+        if m_cur == 2 and sum(1 for h in fb_holes if h) == 1 and all(ks is None for ks in fb_exact_sets):
+            idx_h = 0 if fb_holes[0] else 1
+            idx_d = 1 - idx_h
+            k0_h, kh_h, st_h = fb_progs[idx_h]
+            k0_d, kh_d, st_d = fb_progs[idx_d]
+            inter_fb = _intersect_two_aps(k0_h, kh_h, st_h, paid_cells - kh_d, paid_cells - k0_d, st_d)
+            if inter_fb is None:
+                return False
+            i0, i1, ist = inter_fb
+            return _has_exact_binary_mean_in_ap(scores_f[idx_h], i0, ist, 0, (i1 - i0) // ist)
+        if m_cur == 2:
+            k0_0, kh_0, st_0 = fb_progs[0]
+            k0_1, kh_1, st_1 = fb_progs[1]
+            for nc in (k0_0, kh_0, k0_0 + (((kh_0 - k0_0) // st_0) // 2) * st_0):
+                other = paid_cells - nc
+                if (
+                    k0_1 <= other <= kh_1
+                    and (other - k0_1) % st_1 == 0
+                    and _is_exact_binary_mean(scores_f[0], nc)
+                    and _is_exact_binary_mean(scores_f[1], other)
+                ):
+                    return True
+        return False
+    if any(ks is not None for ks in fb_exact_sets):
+        rem_fb = paid_cells - sum(p[0] for p in fb_progs)
+        if rem_fb < 0:
+            return False
+        if rem_fb <= 262_144:
+            mask_fb = (1 << (rem_fb + 1)) - 1
+            bits_fb = 1
+            for ks, (k0, kh, st_k) in zip(fb_exact_sets, fb_progs):
+                if ks is not None:
+                    nxt_fb = 0
+                    for nv in ks:
+                        sh = nv - k0
+                        if sh <= rem_fb:
+                            nxt_fb |= (bits_fb << sh) & mask_fb
+                    bits_fb = nxt_fb
+                else:
+                    cnt_s = min((kh - k0) // st_k, rem_fb // st_k)
+                    pw = 1
+                    while cnt_s > 0:
+                        take = min(pw, cnt_s)
+                        bits_fb |= (bits_fb << (take * st_k)) & mask_fb
+                        cnt_s -= take
+                        pw <<= 1
+                if not bits_fb:
+                    return False
+            return bool((bits_fb >> rem_fb) & 1)
+        if m_cur == 2:
+            idx_set = 0 if fb_exact_sets[0] is not None else 1
+            idx_oth = 1 - idx_set
+            ks_s = fb_exact_sets[idx_set]
+            assert ks_s is not None
+            oth_ks = fb_exact_sets[idx_oth]
+            if oth_ks is not None:
+                oth_lookup = set(oth_ks)
+                return any((paid_cells - nv) in oth_lookup for nv in ks_s)
+            k0_o, kh_o, st_o = fb_progs[idx_oth]
+            return any(k0_o <= paid_cells - nv <= kh_o and (paid_cells - nv - k0_o) % st_o == 0 for nv in ks_s)
+        return False
+    rem_c = paid_cells - sum(p[0] for p in fb_progs)
+    if rem_c < 0:
+        return False
+    non_ones = [(0, hi - lo, st) for lo, hi, st in fb_progs if st > 1]
+    unit_caps_fb = [hi - lo for lo, hi, st in fb_progs if st == 1]
+    if not unit_caps_fb:
+        return _mult_sum_feasible(non_ones, 0, 0, 0, rem_c)
+    return _mult_sum_feasible(non_ones, 1, 0, sum(unit_caps_fb), rem_c)
 
 
 @dataclass(frozen=True)
