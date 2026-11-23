@@ -1573,3 +1573,34 @@ def test_s1_r9_mixture_binding_cross_arm_intervention_pairing_and_sub_ulp_ni():
             object.__setattr__(_kw45[_slot45], _fld45, _tcls45(getattr(_kw45[_slot45], _fld45)))
             _dec45 = evaluate_confirmatory_preregistered_decision(ConfirmatoryStudyBundle(**_kw45))
             assert _dec45.precedence_row == 1 and _dec45.authorize_gpu_expansion is False
+
+    # 39. S1-R46 M8 closure regressions:
+    #     a) Impossible None-relative subnormal HypothesisHResult (p=5e-324, n=0.0, d=0.0, rel=None) MUST be rejected
+    #        since naive_exact == 0 forces regret_diff_exact == prospective_exact (d_f == p_f bit-exactly);
+    #     b) Unreadable `Fraction` subclass injected into ANY component's `alpha_exact` MUST return clean Row-1 HOLD!
+    with pytest.raises(ValueError, match="None relative_regret_reduction_exact"):
+        dataclasses.replace(
+            _hh45, **_no_ex45,
+            prospective_regret_ms=5e-324, naive_cell_only_regret_ms=0.0,
+            regret_diff_ms=0.0, regret_diff_ci_low_ms=0.0, regret_diff_ci_high_ms=0.0,
+            regret_diff_ci_low_exact=Fr(0), regret_diff_ci_high_exact=Fr(0),
+            relative_regret_reduction=None, relative_regret_reduction_exact=None, holds=False,
+        )
+    class _BadFr46(Fr):
+        def __eq__(self, other):
+            raise RuntimeError("unreadable Fraction subclass")
+        def __ne__(self, other):
+            raise RuntimeError("unreadable Fraction subclass")
+        def __float__(self):
+            raise RuntimeError("unreadable Fraction subclass")
+    for _slot46 in ("regime_b_best_fixed", "regime_b_utility", "hypothesis_H", "hypothesis_X"):
+        _kw46 = dict(
+            integrity_invariance_passed=True, dev_separation_and_proxy_passed=True,
+            regime_b_best_fixed=_cp30a.copy(bf), regime_b_utility=_cp30a.copy(ut_ok),
+            hypothesis_H=_cp30a.copy(hh_ok), hypothesis_X=_cp30a.copy(xx),
+            dev_screen_manifest_sha256="a" * 64, committed_regime_b_margin=Fr(1, 100),
+            required_fixed_menu=frozenset({"fixed_lazy_row", "fixed_atomic_cell", "fixed_full_no_proxy"}),
+        )
+        object.__setattr__(_kw46[_slot46], "alpha_exact", _BadFr46(1, 20))
+        _dec46 = evaluate_confirmatory_preregistered_decision(ConfirmatoryStudyBundle(**_kw46))
+        assert _dec46.precedence_row == 1 and _dec46.authorize_gpu_expansion is False

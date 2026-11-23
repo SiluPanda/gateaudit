@@ -1927,3 +1927,89 @@ def test_m3_3_m3_4_m3_7_parallel_isolation_timeout_error_accounting_and_transcri
                 w45_o.close()
         finally:
             del _sys45.modules[_m45.__name__]
+
+    # S1-R46 M3 closure regressions:
+    #   a) Unbound `sqlite3.Connection.execute(w.conn, 'SELECT FROM')` bypassing `_TrackedSQLiteConnection` is
+    #      caught via read-only native `sqlite3_errcode`, downgrades to DB-only with distinct digest, and preserves
+    #      native error state across repeated observations (non-mutating & idempotent);
+    #   b) Restrictive SQLITE_LIMIT_* (`SQL_LENGTH=16`, `LENGTH=20`, `COLUMN=1`, `EXPR_DEPTH=1`) take the
+    #      non-mutating DB-only fast path with `_last_sql_error == None` and identical repeated digests, while
+    #      normal `SQL_LENGTH=1_000_000_000` stays `local_sqlite_state_v2`;
+    #   c) Monitored `StringIO`/`BytesIO`/`Random`/`Decimal`/`sqlite3.Connection` subclasses incur ZERO user
+    #      method calls during `LocalSQLiteWorld.__init__` and `state_digest_with_kind()`.
+    import decimal as _dec46, io as _io46, random as _rnd46
+    with tempfile.TemporaryDirectory(dir="/tmp") as td46:
+        tp46 = pathlib.Path(td46)
+        w46_clean = LocalSQLiteWorld("dev_fam_000_1", "r46_clean", tp46 / "f", tp46 / "w")
+        try:
+            d46_cl, k46_cl = w46_clean.state_digest_with_kind()
+        finally:
+            w46_clean.close()
+        w46_base = LocalSQLiteWorld("dev_fam_000_1", "r46_base_err", tp46 / "f", tp46 / "w")
+        try:
+            try:
+                _sq32.Connection.execute(w46_base.conn, "SELECT FROM")
+            except _sq32.Error:
+                pass
+            assert w46_base.conn._last_sql_error is None
+            _err46_0 = _ap31._read_native_sqlite_errcode(w46_base.conn)
+            d46_b1, k46_b1 = w46_base.state_digest_with_kind()
+            _err46_1 = _ap31._read_native_sqlite_errcode(w46_base.conn)
+            d46_b2, k46_b2 = w46_base.state_digest_with_kind()
+            _err46_2 = _ap31._read_native_sqlite_errcode(w46_base.conn)
+            assert k46_cl == LOCAL_STATE_DIGEST_VERSION
+            assert k46_b1 == k46_b2 == LOCAL_DB_ONLY_DIGEST_VERSION
+            assert d46_b1 == d46_b2 and d46_b1 != d46_cl
+            assert _err46_0 is not None and _err46_0[0] == 1 and _err46_0 == _err46_1 == _err46_2
+        finally:
+            w46_base.close()
+        for _tag46, _cat46, _val46, _exp_k46 in (
+            ("sql_len", _sq32.SQLITE_LIMIT_SQL_LENGTH, 16, LOCAL_DB_ONLY_DIGEST_VERSION),
+            ("val_len", _sq32.SQLITE_LIMIT_LENGTH, 20, LOCAL_DB_ONLY_DIGEST_VERSION),
+            ("col_cnt", _sq32.SQLITE_LIMIT_COLUMN, 1, LOCAL_DB_ONLY_DIGEST_VERSION),
+            ("expr_dp", _sq32.SQLITE_LIMIT_EXPR_DEPTH, 1, LOCAL_DB_ONLY_DIGEST_VERSION),
+            ("ctrl_ok", _sq32.SQLITE_LIMIT_SQL_LENGTH, 1_000_000_000, LOCAL_STATE_DIGEST_VERSION),
+        ):
+            w46_l = LocalSQLiteWorld("dev_fam_000_1", f"r46_lim_{_tag46}", tp46 / "f", tp46 / "w")
+            try:
+                w46_l.conn.setlimit(_cat46, _val46)
+                dl1, kl1 = w46_l.state_digest_with_kind()
+                dl2, kl2 = w46_l.state_digest_with_kind()
+                assert kl1 == kl2 == _exp_k46 and dl1 == dl2 and w46_l.conn._last_sql_error is None
+            finally:
+                w46_l.close()
+        _obs46 = []
+        class _CntSIO46(_io46.StringIO):
+            def tell(self):
+                _obs46.append("sio.tell")
+                return _io46.StringIO.tell(self)
+        class _CntBIO46(_io46.BytesIO):
+            def getvalue(self):
+                _obs46.append("bio.getvalue")
+                return _io46.BytesIO.getvalue(self)
+        class _CntRnd46(_rnd46.Random):
+            def getstate(self):
+                _obs46.append("rng.getstate")
+                return _rnd46.Random.getstate(self)
+        class _CntDec46(_dec46.Decimal):
+            def as_tuple(self):
+                _obs46.append("dec.as_tuple")
+                return _dec46.Decimal.as_tuple(self)
+        class _CntConn46(_sq32.Connection):
+            def getlimit(self, cat):
+                _obs46.append("conn.getlimit")
+                return _sq32.Connection.getlimit(self, cat)
+        _m46 = _ty45.ModuleType("_r46_obs_sub")
+        _m46.vals = (_CntSIO46("abc"), _CntBIO46(b"abc"), _CntRnd46(1), _CntDec46("1.0"), _sq32.connect(":memory:", factory=_CntConn46))
+        _sys45.modules[_m46.__name__] = _m46
+        try:
+            w46_o = LocalSQLiteWorld("dev_fam_000_1", "r46_obs_sub", tp46 / "f", tp46 / "w")
+            try:
+                do1, ko1 = w46_o.state_digest_with_kind()
+                do2, ko2 = w46_o.state_digest_with_kind()
+                assert ko1 == ko2 == LOCAL_STATE_DIGEST_VERSION and do1 == do2 and _obs46 == []
+            finally:
+                w46_o.close()
+        finally:
+            _m46.vals[4].close()
+            del _sys45.modules[_m46.__name__]

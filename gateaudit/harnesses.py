@@ -891,6 +891,26 @@ class HarnessContextBuilder:
                         self.total_summarizer_completion_tokens = None
                     raise ValueError(f"Summarizer returned malformed SummarizerOutput: {exc}") from exc
 
+                def _add_failed_wall_safe(b_ms: float, e_ms: float, r_ms: float, mark_unknown_tokens: bool) -> None:
+                    # Never poison exported wall totals with `inf` when adding huge finite latencies!
+                    nw = self.total_summarizer_wall_ms + b_ms
+                    no = self.total_summarizer_observed_wall_ms + e_ms
+                    nr = self.total_summarizer_reported_wall_ms + r_ms
+                    overflowed = not (math.isfinite(nw) and math.isfinite(no) and math.isfinite(nr))
+                    if math.isfinite(nw):
+                        self.total_summarizer_wall_ms = nw
+                    elif math.isfinite(self.total_summarizer_wall_ms + e_ms):
+                        self.total_summarizer_wall_ms += e_ms
+                    if math.isfinite(no):
+                        self.total_summarizer_observed_wall_ms = no
+                    if math.isfinite(nr):
+                        self.total_summarizer_reported_wall_ms = nr
+                    self._active_summarizer_started_ts = None
+                    if mark_unknown_tokens or overflowed:
+                        self.has_unknown_summarizer_usage = True
+                        self.total_summarizer_prompt_tokens = None
+                        self.total_summarizer_completion_tokens = None
+
                 rep_wall_ms = float(s_out.wall_ms)
                 billed_wall_ms = max(rep_wall_ms, elapsed_sum_ms)
                 try:
@@ -898,13 +918,7 @@ class HarnessContextBuilder:
                 except BaseException:
                     with self._summ_lock:
                         self.total_summarizer_calls_failed += 1
-                        self.total_summarizer_wall_ms += billed_wall_ms
-                        self.total_summarizer_observed_wall_ms += elapsed_sum_ms
-                        self.total_summarizer_reported_wall_ms += rep_wall_ms
-                        self._active_summarizer_started_ts = None
-                        self.has_unknown_summarizer_usage = True
-                        self.total_summarizer_prompt_tokens = None
-                        self.total_summarizer_completion_tokens = None
+                        _add_failed_wall_safe(billed_wall_ms, elapsed_sum_ms, rep_wall_ms, mark_unknown_tokens=True)
                     raise
                 if (
                     not s_out.summary_text.strip()
@@ -915,13 +929,7 @@ class HarnessContextBuilder:
                 ):
                     with self._summ_lock:
                         self.total_summarizer_calls_failed += 1
-                        self.total_summarizer_wall_ms += billed_wall_ms
-                        self.total_summarizer_observed_wall_ms += elapsed_sum_ms
-                        self.total_summarizer_reported_wall_ms += rep_wall_ms
-                        self._active_summarizer_started_ts = None
-                        self.has_unknown_summarizer_usage = True
-                        self.total_summarizer_prompt_tokens = None
-                        self.total_summarizer_completion_tokens = None
+                        _add_failed_wall_safe(billed_wall_ms, elapsed_sum_ms, rep_wall_ms, mark_unknown_tokens=True)
                     raise ValueError(
                         f"Summarizer returned empty summary or underbilled usage: "
                         f"prompt_tokens={s_out.prompt_tokens} (rendered={rendered_req_tokens}), "
@@ -935,10 +943,7 @@ class HarnessContextBuilder:
                             self.total_summarizer_prompt_tokens += s_out.prompt_tokens
                         if self.total_summarizer_completion_tokens is not None:
                             self.total_summarizer_completion_tokens += s_out.completion_tokens
-                        self.total_summarizer_wall_ms += billed_wall_ms
-                        self.total_summarizer_observed_wall_ms += elapsed_sum_ms
-                        self.total_summarizer_reported_wall_ms += rep_wall_ms
-                        self._active_summarizer_started_ts = None
+                        _add_failed_wall_safe(billed_wall_ms, elapsed_sum_ms, rep_wall_ms, mark_unknown_tokens=False)
                     raise ValueError(
                         f"Summarizer billed {s_out.prompt_tokens} prompt tokens exceeding cap "
                         f"{self.config.max_summarizer_input_tokens}."

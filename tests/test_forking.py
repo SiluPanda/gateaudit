@@ -1915,3 +1915,39 @@ def test_s1_r9_roster_hash_step_status_replay_completion_tokens_and_late_branch_
             },
         )
         assert verify_fork_equivalence(ind32, _f45_bt, expected_roster=ro_r32).verdict == "inconclusive"
+
+        # S1-R46 M5 closure regressions:
+        #   a) Symmetric relabeling of C3's terminal `compaction_overflow` (with terminal-step compaction event) to
+        #      `context_overflow` MUST return verdict='inconclusive' / provenance='unverified' (never 'equivalent');
+        #   b) Unreadable `float` subclass in `WorldTimingBreakdown` MUST return 'inconclusive' (zero RuntimeError)!
+        _c3_ov_tr_i = ind_sov.traces["C3_s"]
+        _c3_ov_tr_f = frk_sov.traces["C3_s"]
+        assert _c3_ov_tr_i.terminal_reason == "compaction_overflow"
+        _i46_rel = dataclasses.replace(
+            ind_sov,
+            traces={**ind_sov.traces, "C3_s": dataclasses.replace(_c3_ov_tr_i, terminal_reason="context_overflow")},
+        )
+        _f46_rel = dataclasses.replace(
+            frk_sov,
+            traces={**frk_sov.traces, "C3_s": dataclasses.replace(_c3_ov_tr_f, terminal_reason="context_overflow")},
+        )
+        _rep46_rel = verify_fork_equivalence(_i46_rel, _f46_rel, expected_roster=c3_sum_ov_h)
+        assert _rep46_rel.verdict == "inconclusive" and _rep46_rel.equivalence_scope == "unverified"
+        class _BadFloat46(float):
+            def __float__(self):
+                raise RuntimeError("unreadable float subclass")
+        _tb46 = frk38.traces["A38"].eval_result.timing
+        _f46_bf = dataclasses.replace(
+            frk38,
+            traces={
+                **frk38.traces,
+                "A38": dataclasses.replace(
+                    frk38.traces["A38"],
+                    eval_result=dataclasses.replace(
+                        frk38.traces["A38"].eval_result,
+                        timing=dataclasses.replace(_tb46, tool_exec_ms=_BadFloat46(1.0)),
+                    ),
+                ),
+            },
+        )
+        assert verify_fork_equivalence(ind38, _f46_bf, expected_roster=ro_2step38).verdict == "inconclusive"

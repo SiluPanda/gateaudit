@@ -45,6 +45,7 @@ import operator
 import os
 import pathlib
 import queue as std_queue
+import _random
 import random
 import re
 try:
@@ -54,6 +55,7 @@ except ImportError:
 import shutil
 import signal
 import socket
+import _sqlite3
 import sqlite3
 import struct
 import sys
@@ -344,6 +346,122 @@ _CLEAN_SQLITE_CONN_REFERENT_COUNT: int = (
 )(sqlite3.connect(":memory:"))
 
 
+class _SQLiteConnPrefix(ctypes.Structure):
+    """CPython read-only pysqlite_connection header prefix exposing the native sqlite3* handle."""
+
+    _fields_ = [
+        ("refcnt", ctypes.c_ssize_t),
+        ("typeptr", ctypes.c_void_p),
+        ("db", ctypes.c_void_p),
+    ]
+
+
+def _init_native_sqlite_errcode_fns() -> Optional[Tuple[Any, Any]]:
+    """
+    Self-verify read-only CPython sqlite3_errcode / sqlite3_extended_errcode binding ONCE at
+    module import time on a scratch :memory: connection (0 -> 1 -> 0). Returns None cleanly on
+    any non-CPython runtime or ABI mismatch (never writes memory and never mutates globals later).
+    """
+    if getattr(sys, "implementation", None) is None or sys.implementation.name != "cpython":
+        return None
+    for lib_target in (getattr(_sqlite3, "__file__", None), None):
+        probe_c: Optional[sqlite3.Connection] = None
+        try:
+            lib = ctypes.CDLL(lib_target)
+            err_fn = lib.sqlite3_errcode
+            err_fn.argtypes = [ctypes.c_void_p]
+            err_fn.restype = ctypes.c_int
+            try:
+                xerr_fn = lib.sqlite3_extended_errcode
+                xerr_fn.argtypes = [ctypes.c_void_p]
+                xerr_fn.restype = ctypes.c_int
+            except AttributeError:
+                xerr_fn = err_fn
+            probe_c = sqlite3.connect(":memory:")
+            db_ptr = _SQLiteConnPrefix.from_address(id(probe_c)).db
+            if not db_ptr:
+                continue
+            if int(err_fn(db_ptr)) != 0 or int(xerr_fn(db_ptr)) != 0:
+                continue
+            try:
+                probe_c.execute("SELECT FROM")
+                continue
+            except sqlite3.Error:
+                pass
+            if int(err_fn(db_ptr)) != 1:
+                continue
+            probe_c.execute("SELECT 1")
+            if int(err_fn(db_ptr)) != 0 or int(xerr_fn(db_ptr)) != 0:
+                continue
+            return (err_fn, xerr_fn)
+        except Exception:
+            continue
+        finally:
+            if probe_c is not None:
+                try:
+                    probe_c.close()
+                except Exception:
+                    pass
+    return None
+
+
+_NATIVE_SQLITE_ERRCODE_FNS: Optional[Tuple[Any, Any]] = _init_native_sqlite_errcode_fns()
+
+
+def _read_native_sqlite_errcode(conn: Any) -> Optional[Tuple[int, int]]:
+    """
+    Non-mutating, zero-SQL read of native SQLite `(errcode, extended_errcode)` on a live CPython
+    `sqlite3.Connection`. Returns None if closed or unsupported on this runtime.
+    """
+    if _NATIVE_SQLITE_ERRCODE_FNS is None or not isinstance(conn, sqlite3.Connection):
+        return None
+    try:
+        db_ptr = _SQLiteConnPrefix.from_address(id(conn)).db
+        if not db_ptr:
+            return None
+        err_fn, xerr_fn = _NATIVE_SQLITE_ERRCODE_FNS
+        return (int(err_fn(db_ptr)), int(xerr_fn(db_ptr)))
+    except Exception:
+        return None
+
+
+_SQLITE_OBSERVER_MIN_LIMITS: Tuple[Tuple[int, int, bool], ...] = tuple(
+    (getattr(sqlite3, nm), min_val, zero_means_unlimited)
+    for nm, min_val, zero_means_unlimited in (
+        ("SQLITE_LIMIT_SQL_LENGTH", 65_536, False),
+        ("SQLITE_LIMIT_LENGTH", 1_048_576, False),
+        ("SQLITE_LIMIT_COLUMN", 128, False),
+        ("SQLITE_LIMIT_EXPR_DEPTH", 64, True),
+        ("SQLITE_LIMIT_COMPOUND_SELECT", 16, True),
+        ("SQLITE_LIMIT_FUNCTION_ARG", 16, False),
+        ("SQLITE_LIMIT_LIKE_PATTERN_LENGTH", 64, False),
+        ("SQLITE_LIMIT_VARIABLE_NUMBER", 16, False),
+        ("SQLITE_LIMIT_VDBE_OP", 1_000_000, True),
+    )
+    if isinstance(getattr(sqlite3, nm, None), int)
+)
+
+
+def _sqlite_limits_restrict_observer(conn: sqlite3.Connection) -> bool:
+    """
+    Pure-C check (via unbound `sqlite3.Connection.getlimit`, zero SQL, zero subclass dispatch)
+    of whether lowered SQLite connection limits could cause observer queries to fail or mutate
+    native `sqlite3_errcode`!
+    """
+    for cat, min_val, zero_unlimited in _SQLITE_OBSERVER_MIN_LIMITS:
+        try:
+            cur_val = int(sqlite3.Connection.getlimit(conn, cat))
+        except Exception:
+            return True
+        if cur_val < 0:
+            return True
+        if zero_unlimited and cur_val == 0:
+            continue
+        if cur_val < min_val:
+            return True
+    return False
+
+
 def _deep_process_globals_digest(
     *,
     include_main: bool,
@@ -374,10 +492,20 @@ def _deep_process_globals_digest(
     def _push_instance_state(obj_in: Any, t_in: type, stack_in: List[Any]) -> None:
         if t_in.__module__ != "builtins":
             stack_in.append(t_in)
-        try:
-            obj_d = object.__getattribute__(obj_in, "__dict__")
-        except AttributeError:
-            obj_d = None
+        obj_d: Any = None
+        for cls_d in t_in.__mro__:
+            d_desc = cls_d.__dict__.get("__dict__")
+            if isinstance(d_desc, types.GetSetDescriptorType):
+                try:
+                    obj_d = d_desc.__get__(obj_in, cls_d)
+                except Exception:
+                    obj_d = None
+                break
+        if obj_d is None and not any("__dict__" in cls_d.__dict__ for cls_d in t_in.__mro__):
+            try:
+                obj_d = object.__getattribute__(obj_in, "__dict__")
+            except AttributeError:
+                obj_d = None
         if isinstance(obj_d, dict):
             instance_dict_ids.add(id(obj_d))
             stack_in.append(obj_d)
@@ -395,8 +523,11 @@ def _deep_process_globals_digest(
                     cname = cls_m.__name__.lstrip("_")
                     if cname:
                         sname = f"_{cname}{sname}"
+                slot_desc = cls_m.__dict__.get(sname)
+                if not isinstance(slot_desc, types.MemberDescriptorType):
+                    continue
                 try:
-                    sval = object.__getattribute__(obj_in, sname)
+                    sval = slot_desc.__get__(obj_in, cls_m)
                 except AttributeError:
                     h.update(b"U")
                 else:
@@ -487,7 +618,7 @@ def _deep_process_globals_digest(
                 if t is not bytes:
                     _push_instance_state(obj, t, stack)
             elif isinstance(obj, bytearray):
-                b_obj = bytes(memoryview(obj))
+                b_obj = bytes(bytearray.copy(obj))
                 h.update(b"A")
                 h.update(len(b_obj).to_bytes(4, "little"))
                 h.update(bytearray.__sizeof__(obj).to_bytes(8, "little"))
@@ -527,7 +658,7 @@ def _deep_process_globals_digest(
             elif isinstance(obj, array.array):
                 b_arr = array.array.tobytes(obj)
                 h.update(b"a")
-                h.update(str.encode(obj.typecode, "ascii"))
+                h.update(str.encode(array.array.typecode.__get__(obj), "ascii"))
                 h.update(len(b_arr).to_bytes(4, "little"))
                 h.update(b_arr)
                 h.update(array.array.__sizeof__(obj).to_bytes(8, "little"))
@@ -543,45 +674,62 @@ def _deep_process_globals_digest(
                 _c_defer_fk: Optional[int] = None
                 _c_restored_factories = False
                 _c_orig_dbconfigs: List[Tuple[int, bool]] = []
+                _c_native_err = _read_native_sqlite_errcode(obj)
                 try:
-                    # Capture limits and DBCONFIG flags BEFORE executing any SQL on `obj`, because
-                    # SQLite resets SQLITE_DBCONFIG_LEGACY_FILE_FORMAT on the first statement executed!
+                    # Capture limits, DBCONFIG flags, and native errcode via pure-C base-class methods
+                    # BEFORE executing any SQL on `obj` (never invoking user subclass overrides, and
+                    # never resetting SQLITE_DBCONFIG_LEGACY_FILE_FORMAT or native sqlite3_errcode!).
+                    if _c_native_err is not None:
+                        h.update(b"NE")
+                        h.update(int(_c_native_err[0]).to_bytes(4, "little", signed=True))
+                        h.update(int(_c_native_err[1]).to_bytes(4, "little", signed=True))
                     for _cat_c in _SQLITE_LIMIT_CATEGORIES:
-                        h.update(int(obj.getlimit(_cat_c)).to_bytes(8, "little", signed=True))
-                    if hasattr(obj, "getconfig"):
+                        h.update(int(sqlite3.Connection.getlimit(obj, _cat_c)).to_bytes(8, "little", signed=True))
+                    _c_getcfg = getattr(sqlite3.Connection, "getconfig", None)
+                    if _c_getcfg is not None:
                         for _op_c in _SQLITE_DBCONFIG_OPS:
-                            _cfg_b = bool(obj.getconfig(_op_c))
+                            _cfg_b = bool(_c_getcfg(obj, _op_c))
                             _c_orig_dbconfigs.append((_op_c, _cfg_b))
                             h.update(b"1" if _cfg_b else b"0")
-                    _c_in_tx = bool(obj.in_transaction)
-                    _c_saved_rf = obj.row_factory
-                    _c_saved_tf = obj.text_factory
-                    h.update(int(obj.total_changes).to_bytes(8, "little", signed=True))
+                    _c_in_tx = bool(sqlite3.Connection.in_transaction.__get__(obj))
+                    _c_saved_rf = sqlite3.Connection.row_factory.__get__(obj)
+                    _c_saved_tf = sqlite3.Connection.text_factory.__get__(obj)
+                    h.update(int(sqlite3.Connection.total_changes.__get__(obj)).to_bytes(8, "little", signed=True))
                     h.update(b"1" if _c_in_tx else b"0")
-                    iso_s = str(obj.isolation_level).encode("utf-8", "surrogatepass")
+                    iso_s = str(sqlite3.Connection.isolation_level.__get__(obj)).encode("utf-8", "surrogatepass")
                     h.update(len(iso_s).to_bytes(4, "little"))
                     h.update(iso_s)
                     stack.append(_c_saved_rf)
                     stack.append(_c_saved_tf)
-                    stack.append(getattr(obj, "autocommit", None))
-                    _c_exp_refs = _CLEAN_SQLITE_CONN_REFERENT_COUNT + (1 if hasattr(obj, "__dict__") else 0)
+                    _c_ac_desc = getattr(sqlite3.Connection, "autocommit", None)
+                    stack.append(_c_ac_desc.__get__(obj) if _c_ac_desc is not None else None)
+                    try:
+                        _c_dict = object.__getattribute__(obj, "__dict__")
+                    except AttributeError:
+                        _c_dict = None
+                    _c_exp_refs = _CLEAN_SQLITE_CONN_REFERENT_COUNT + (1 if isinstance(_c_dict, dict) else 0)
+                    _c_limits_restricted = _sqlite_limits_restrict_observer(obj)
                     _c_has_hooks = (
-                        getattr(obj, "_custom_hooks_registered", False)
-                        or getattr(obj, "_ga_hooks_touched", False)
+                        (isinstance(_c_dict, dict) and bool(_c_dict.get("_custom_hooks_registered", False)))
+                        or (isinstance(_c_dict, dict) and bool(_c_dict.get("_ga_hooks_touched", False)))
+                        or (isinstance(_c_dict, dict) and _c_dict.get("_last_sql_error") is not None)
+                        or (_c_native_err is not None and _c_native_err != (0, 0))
+                        or _c_limits_restricted
                         or _c_saved_rf is not None
                         or _c_saved_tf is not str
                         or len(gc.get_referents(obj)) != _c_exp_refs
                     )
                     if _c_has_hooks:
-                        # Non-mutating pure-C inspection when any SQLite hook/callback/factory is attached:
-                        # NEVER execute SQL or `serialize()` on `obj` (even `serialize()` fires trace callbacks!).
+                        # Non-mutating pure-C inspection when any SQLite hook/callback/factory, pending
+                        # native SQLite error, or restrictive SQLITE_LIMIT_* is active: NEVER execute SQL
+                        # or `serialize()` on `obj`!
                         if out_opaque is not None:
                             out_opaque.append("sqlite3.Connection_has_callbacks")
                     else:
-                        obj.row_factory = None
-                        obj.text_factory = str
+                        sqlite3.Connection.row_factory.__set__(obj, None)
+                        sqlite3.Connection.text_factory.__set__(obj, str)
                         _c_restored_factories = True
-                        _df_row = obj.execute("PRAGMA defer_foreign_keys").fetchone()
+                        _df_row = sqlite3.Connection.execute(obj, "PRAGMA defer_foreign_keys").fetchone()
                         if _df_row is None:
                             if out_opaque is not None:
                                 out_opaque.append("sqlite3.Connection_pragma_ignored")
@@ -591,28 +739,30 @@ def _deep_process_globals_digest(
                         # Inspect PRAGMA database_list FIRST so we NEVER query `temp.*` / `sqlite_temp_master`
                         # on a connection whose `temp` schema has not been created yet (which would mutate
                         # `PRAGMA database_list` from ('main',) to ('main', 'temp')!).
-                        _c_dblist = tuple(obj.execute("PRAGMA database_list").fetchall())
+                        _c_dblist = tuple(sqlite3.Connection.execute(obj, "PRAGMA database_list").fetchall())
                         stack.append(tuple((r[0], r[1]) for r in _c_dblist))
                         _c_has_temp = any(len(r) >= 2 and r[1] == "temp" for r in _c_dblist)
                         _c_schemas = ("main", "temp") if _c_has_temp else ("main",)
                         for _sch_c in _c_schemas:
                             for _pr_c in _ALL_READABLE_SQLITE_PRAGMAS:
-                                rows_c = obj.execute(f"PRAGMA {_sch_c}.{_pr_c}").fetchall()
+                                rows_c = sqlite3.Connection.execute(obj, f"PRAGMA {_sch_c}.{_pr_c}").fetchall()
                                 stack.append(tuple(rows_c))
-                        _like_row = obj.execute("SELECT ('a' LIKE 'A')").fetchone()
+                        _like_row = sqlite3.Connection.execute(obj, "SELECT ('a' LIKE 'A')").fetchone()
                         stack.append(_like_row)
                         stack.append(
                             tuple(
-                                obj.execute(
-                                    "SELECT rowid, rootpage, type, name, tbl_name, sql FROM sqlite_master ORDER BY rowid"
+                                sqlite3.Connection.execute(
+                                    obj,
+                                    "SELECT rowid, rootpage, type, name, tbl_name, sql FROM sqlite_master ORDER BY rowid",
                                 ).fetchall()
                             )
                         )
                         if _c_has_temp:
                             stack.append(
                                 tuple(
-                                    obj.execute(
-                                        "SELECT rowid, rootpage, type, name, tbl_name, sql FROM sqlite_temp_master ORDER BY rowid"
+                                    sqlite3.Connection.execute(
+                                        obj,
+                                        "SELECT rowid, rootpage, type, name, tbl_name, sql FROM sqlite_temp_master ORDER BY rowid",
                                     ).fetchall()
                                 )
                             )
@@ -621,14 +771,15 @@ def _deep_process_globals_digest(
                         # Skip `serialize(name=...)` when `page_count == 0`: on empty `:memory:` DBs,
                         # SQLite's `sqlite3_serialize()` allocates page 1 (mutating page_count 0 -> 1!).
                         _ser_ok = False
-                        if hasattr(obj, "serialize"):
+                        _c_ser_fn = getattr(sqlite3.Connection, "serialize", None)
+                        if _c_ser_fn is not None:
                             try:
                                 for _ser_db in _c_schemas:
                                     try:
-                                        _pc_row = obj.execute(f"PRAGMA {_ser_db}.page_count").fetchone()
+                                        _pc_row = sqlite3.Connection.execute(obj, f"PRAGMA {_ser_db}.page_count").fetchone()
                                         if not _pc_row or int(_pc_row[0]) <= 0:
                                             continue
-                                        _sb = obj.serialize(name=_ser_db)
+                                        _sb = _c_ser_fn(obj, name=_ser_db)
                                         if _sb:
                                             h.update(b"SB")
                                             h.update(hashlib.sha256(_sb).digest())
@@ -644,11 +795,12 @@ def _deep_process_globals_digest(
                                 else (("main", "sqlite_master"),)
                             )
                             for _tbl_sch, _tbl_src in _tbl_pairs:
-                                for (_t_nm,) in obj.execute(
-                                    f"SELECT name FROM {_tbl_src} WHERE type='table' AND name NOT LIKE 'sqlite_%' ORDER BY name"
+                                for (_t_nm,) in sqlite3.Connection.execute(
+                                    obj,
+                                    f"SELECT name FROM {_tbl_src} WHERE type='table' AND name NOT LIKE 'sqlite_%' ORDER BY name",
                                 ).fetchall():
                                     _q_t = '"' + str(_t_nm).replace('"', '""') + '"'
-                                    _rows_t = obj.execute(f"SELECT * FROM {_tbl_sch}.{_q_t}").fetchall()
+                                    _rows_t = sqlite3.Connection.execute(obj, f"SELECT * FROM {_tbl_sch}.{_q_t}").fetchall()
                                     stack.append((_tbl_sch, _t_nm, tuple(_rows_t)))
                 except Exception:
                     h.update(b"ERR")
@@ -657,20 +809,27 @@ def _deep_process_globals_digest(
                 finally:
                     if _c_restored_factories:
                         try:
-                            obj.row_factory = _c_saved_rf
-                            obj.text_factory = _c_saved_tf
+                            sqlite3.Connection.row_factory.__set__(obj, _c_saved_rf)
+                            sqlite3.Connection.text_factory.__set__(obj, _c_saved_tf)
+                        except Exception:
+                            pass
+                    if _c_native_err == (0, 0) and _read_native_sqlite_errcode(obj) not in (None, (0, 0)):
+                        try:
+                            sqlite3.Connection.execute(obj, "SELECT 1")
                         except Exception:
                             pass
                     if (not _c_in_tx) and _c_defer_fk == 1:
                         try:
-                            obj.execute("PRAGMA defer_foreign_keys = ON")
+                            sqlite3.Connection.execute(obj, "PRAGMA defer_foreign_keys = ON")
                         except Exception:
                             pass
-                    if _c_orig_dbconfigs and hasattr(obj, "setconfig"):
+                    _c_setcfg = getattr(sqlite3.Connection, "setconfig", None)
+                    _c_getcfg_f = getattr(sqlite3.Connection, "getconfig", None)
+                    if _c_orig_dbconfigs and _c_setcfg is not None and _c_getcfg_f is not None:
                         for _op_c, _cfg_b in _c_orig_dbconfigs:
                             try:
-                                if bool(obj.getconfig(_op_c)) != _cfg_b:
-                                    obj.setconfig(_op_c, _cfg_b)
+                                if bool(_c_getcfg_f(obj, _op_c)) != _cfg_b:
+                                    _c_setcfg(obj, _op_c, _cfg_b)
                             except Exception:
                                 pass
                 _push_instance_state(obj, t, stack)
@@ -681,21 +840,27 @@ def _deep_process_globals_digest(
                 if out_opaque is not None:
                     out_opaque.append("sqlite3.Cursor")
                 try:
-                    h.update(int(obj.rowcount).to_bytes(8, "little", signed=True))
-                    h.update(int(obj.arraysize).to_bytes(8, "little", signed=True))
-                    stack.append(obj.description)
-                    stack.append(obj.lastrowid)
-                    c_conn = obj.connection
+                    h.update(int(sqlite3.Cursor.rowcount.__get__(obj)).to_bytes(8, "little", signed=True))
+                    h.update(int(sqlite3.Cursor.arraysize.__get__(obj)).to_bytes(8, "little", signed=True))
+                    stack.append(sqlite3.Cursor.description.__get__(obj))
+                    stack.append(sqlite3.Cursor.lastrowid.__get__(obj))
+                    c_conn = sqlite3.Cursor.connection.__get__(obj)
                     if c_conn is not None and id(c_conn) not in ignore_obj_ids:
                         stack.append(c_conn)
                 except Exception:
                     pass
+                if t is not sqlite3.Cursor:
+                    _push_instance_state(obj, t, stack)
             elif isinstance(obj, types.ModuleType):
                 if obj is not mod:
                     h.update(b"m")
-                    h.update(str(getattr(obj, "__name__", "")).encode("utf-8", "surrogatepass"))
+                    try:
+                        _m_nm = object.__getattribute__(obj, "__name__")
+                    except AttributeError:
+                        _m_nm = ""
+                    h.update(str(_m_nm).encode("utf-8", "surrogatepass"))
                     continue
-                md = obj.__dict__
+                md = object.__getattribute__(obj, "__dict__")
                 for k, v in md.items():
                     if mname == "builtins" and k == "_":
                         continue
@@ -854,18 +1019,21 @@ def _deep_process_globals_digest(
             elif isinstance(obj, (operator.methodcaller, operator.attrgetter, operator.itemgetter)):
                 h.update(b"OP")
                 try:
-                    stack.append(obj.__reduce__())
+                    if isinstance(obj, operator.methodcaller):
+                        stack.append(operator.methodcaller.__reduce__(obj))
+                    elif isinstance(obj, operator.attrgetter):
+                        stack.append(operator.attrgetter.__reduce__(obj))
+                    else:
+                        stack.append(operator.itemgetter.__reduce__(obj))
                 except Exception:
                     pass
                 _push_instance_state(obj, t, stack)
             elif isinstance(obj, functools.partial):
                 h.update(b"P")
-                stack.append(obj.func)
-                stack.append(obj.args)
-                stack.append(obj.keywords)
-                obj_d = getattr(obj, "__dict__", None)
-                if isinstance(obj_d, dict):
-                    stack.append(obj_d)
+                stack.append(functools.partial.func.__get__(obj))
+                stack.append(functools.partial.args.__get__(obj))
+                stack.append(functools.partial.keywords.__get__(obj))
+                _push_instance_state(obj, t, stack)
             elif isinstance(obj, types.CellType):
                 h.update(b"c")
                 try:
@@ -874,23 +1042,35 @@ def _deep_process_globals_digest(
                     h.update(b"E")
             elif isinstance(obj, (staticmethod, classmethod)):
                 h.update(b"g")
-                stack.append(obj.__func__)
-                obj_d = getattr(obj, "__dict__", None)
-                if isinstance(obj_d, dict):
-                    stack.append(obj_d)
+                stack.append(
+                    staticmethod.__func__.__get__(obj)
+                    if isinstance(obj, staticmethod)
+                    else classmethod.__func__.__get__(obj)
+                )
+                _push_instance_state(obj, t, stack)
             elif isinstance(obj, property):
                 h.update(b"p")
-                stack.append(obj.__doc__)
-                stack.append(getattr(obj, "__isabstractmethod__", False))
-                stack.append(obj.fget)
-                stack.append(obj.fset)
-                stack.append(obj.fdel)
+                _p_doc_desc = property.__dict__.get("__doc__")
+                stack.append(_p_doc_desc.__get__(obj) if _p_doc_desc is not None else None)
+                try:
+                    _p_d = object.__getattribute__(obj, "__dict__")
+                    stack.append(bool(_p_d.get("__isabstractmethod__", False)) if isinstance(_p_d, dict) else False)
+                except AttributeError:
+                    stack.append(False)
+                stack.append(property.fget.__get__(obj))
+                stack.append(property.fset.__get__(obj))
+                stack.append(property.fdel.__get__(obj))
+                if t is not property:
+                    _push_instance_state(obj, t, stack)
             elif isinstance(obj, random.Random):
                 h.update(b"RNG")
-                try:
-                    stack.append(obj.getstate())
-                except NotImplementedError:
+                if isinstance(obj, random.SystemRandom):
                     h.update(b"SYS")
+                else:
+                    try:
+                        stack.append(_random.Random.getstate(obj))
+                    except Exception:
+                        h.update(b"SYS")
                 _push_instance_state(obj, t, stack)
             elif isinstance(obj, itertools.count):
                 h.update(b"IC")
@@ -938,73 +1118,100 @@ def _deep_process_globals_digest(
                 stack.append((obj.start, obj.stop, obj.step))
             elif isinstance(obj, complex):
                 h.update(b"CX")
-                stack.append((obj.real, obj.imag))
+                stack.append((complex.real.__get__(obj), complex.imag.__get__(obj)))
+                if t is not complex:
+                    _push_instance_state(obj, t, stack)
             elif isinstance(obj, decimal.Decimal):
                 h.update(b"DEC")
-                stack.append(obj.as_tuple())
+                stack.append(decimal.Decimal.as_tuple(obj))
                 if t is not decimal.Decimal:
                     _push_instance_state(obj, t, stack)
             elif isinstance(obj, io.StringIO):
                 h.update(b"SIO")
-                h.update(b"1" if obj.closed else b"0")
-                if not obj.closed:
-                    h.update(int(obj.tell()).to_bytes(8, "little", signed=True))
-                    stack.append(obj.getvalue())
+                _sio_closed = bool(io.StringIO.closed.__get__(obj))
+                h.update(b"1" if _sio_closed else b"0")
+                if not _sio_closed:
+                    h.update(int(io.StringIO.tell(obj)).to_bytes(8, "little", signed=True))
+                    stack.append(io.StringIO.getvalue(obj))
                 _push_instance_state(obj, t, stack)
             elif isinstance(obj, io.BytesIO):
                 h.update(b"BIO")
-                h.update(b"1" if obj.closed else b"0")
-                if not obj.closed:
-                    h.update(int(obj.tell()).to_bytes(8, "little", signed=True))
-                    stack.append(obj.getvalue())
+                _bio_closed = bool(io.BytesIO.closed.__get__(obj))
+                h.update(b"1" if _bio_closed else b"0")
+                if not _bio_closed:
+                    h.update(int(io.BytesIO.tell(obj)).to_bytes(8, "little", signed=True))
+                    stack.append(io.BytesIO.getvalue(obj))
                 _push_instance_state(obj, t, stack)
             elif isinstance(obj, _LOCK_TYPE):
                 h.update(b"LCK")
-                h.update(b"1" if obj.locked() else b"0")
+                h.update(b"1" if _LOCK_TYPE.locked(obj) else b"0")
             elif isinstance(obj, _RLOCK_TYPE):
                 h.update(b"RLK")
                 try:
-                    _r_rep = repr(obj).split(" at 0x", 1)[0].encode("utf-8", "surrogatepass")
+                    _r_rep = _RLOCK_TYPE.__repr__(obj).split(" at 0x", 1)[0].encode("utf-8", "surrogatepass")
                     h.update(len(_r_rep).to_bytes(4, "little"))
                     h.update(_r_rep)
                 except Exception:
                     pass
+                if t is not _RLOCK_TYPE:
+                    _push_instance_state(obj, t, stack)
             elif isinstance(obj, decimal.Context):
                 h.update(b"DCX")
+                _dc_cp = decimal.Context.copy(obj)
                 stack.append((
-                    obj.prec, obj.rounding, obj.Emin, obj.Emax, obj.capitals, obj.clamp,
-                    tuple(sorted((k.__name__, bool(v)) for k, v in obj.traps.items())),
-                    tuple(sorted((k.__name__, bool(v)) for k, v in obj.flags.items())),
+                    _dc_cp.prec, _dc_cp.rounding, _dc_cp.Emin, _dc_cp.Emax, _dc_cp.capitals, _dc_cp.clamp,
+                    tuple(sorted((k.__name__, bool(v)) for k, v in _dc_cp.traps.items())),
+                    tuple(sorted((k.__name__, bool(v)) for k, v in _dc_cp.flags.items())),
                 ))
+                if t is not decimal.Context:
+                    _push_instance_state(obj, t, stack)
             elif (
                 getattr(t, "__module__", "")
                 in ("_hashlib", "_sha1", "_sha2", "_sha3", "_sha256", "_sha512", "_md5", "_blake2", "hmac")
-                and callable(getattr(obj, "digest", None))
+                and (
+                    isinstance(getattr(t, "digest", None), types.MethodDescriptorType)
+                    or (t.__module__ == "hmac" and t.__qualname__ == "HMAC")
+                )
             ):
                 h.update(b"HSH")
                 try:
-                    _h_nm = str(getattr(obj, "name", "")).encode("utf-8", "surrogatepass")
+                    _h_nm_desc = getattr(t, "name", None)
+                    _h_nm_raw = (
+                        _h_nm_desc.__get__(obj)
+                        if isinstance(_h_nm_desc, (types.GetSetDescriptorType, types.MemberDescriptorType))
+                        else (getattr(obj, "name", "") if t.__module__ == "hmac" else "")
+                    )
+                    _h_nm = str(_h_nm_raw).encode("utf-8", "surrogatepass")
                     h.update(len(_h_nm).to_bytes(4, "little"))
                     h.update(_h_nm)
+                    _dig_fn = getattr(t, "digest")
                     try:
-                        _h_dig = obj.digest()
+                        _h_dig = _dig_fn(obj)
                     except TypeError:
-                        _h_dig = obj.digest(32)
+                        _h_dig = _dig_fn(obj, 32)
                     h.update(len(_h_dig).to_bytes(4, "little"))
                     h.update(_h_dig)
                 except Exception:
                     if out_opaque is not None:
                         out_opaque.append("hashlib_unreadable")
                 _push_instance_state(obj, t, stack)
-            elif hasattr(collections.abc, "Buffer") and isinstance(obj, collections.abc.Buffer):
+            elif (
+                hasattr(collections.abc, "Buffer")
+                and isinstance(obj, collections.abc.Buffer)
+                and (
+                    isinstance(getattr(t, "__buffer__", None), types.WrapperDescriptorType)
+                    or t.__module__ in ("mmap", "ctypes", "_ctypes", "builtins")
+                )
+            ):
                 h.update(b"BUF")
                 try:
                     with memoryview(obj) as _mv_b:
                         _raw_b = _mv_b.tobytes()
                         h.update(len(_raw_b).to_bytes(8, "little"))
                         h.update(hashlib.sha256(_raw_b).digest())
-                    if callable(getattr(obj, "tell", None)):
-                        h.update(int(obj.tell()).to_bytes(8, "little", signed=True))
+                    _buf_tell = getattr(t, "tell", None)
+                    if isinstance(_buf_tell, types.MethodDescriptorType):
+                        h.update(int(_buf_tell(obj)).to_bytes(8, "little", signed=True))
                 except Exception:
                     if out_opaque is not None:
                         out_opaque.append(f"buffer_unreadable:{t.__qualname__}")
@@ -2828,7 +3035,7 @@ class LocalSQLiteWorld:
         quoted_tbl = '"' + table_name.replace('"', '""') + '"'
         complete = True
         try:
-            xinfo = conn.execute(f"PRAGMA {scope_name}.table_xinfo({quoted_tbl})").fetchall()
+            xinfo = sqlite3.Connection.execute(conn, f"PRAGMA {scope_name}.table_xinfo({quoted_tbl})").fetchall()
             if not xinfo:
                 complete = False
                 rid_alias = None
@@ -2844,12 +3051,12 @@ class LocalSQLiteWorld:
             complete = False
         if rid_alias is not None:
             try:
-                raw_rows = conn.execute(f"SELECT {rid_alias}, * FROM {scope_name}.{quoted_tbl}").fetchall()
+                raw_rows = sqlite3.Connection.execute(conn, f"SELECT {rid_alias}, * FROM {scope_name}.{quoted_tbl}").fetchall()
             except sqlite3.OperationalError:
                 # WITHOUT ROWID table or virtual/special internal table without hidden rowid
-                raw_rows = conn.execute(f"SELECT * FROM {scope_name}.{quoted_tbl}").fetchall()
+                raw_rows = sqlite3.Connection.execute(conn, f"SELECT * FROM {scope_name}.{quoted_tbl}").fetchall()
         else:
-            raw_rows = conn.execute(f"SELECT * FROM {scope_name}.{quoted_tbl}").fetchall()
+            raw_rows = sqlite3.Connection.execute(conn, f"SELECT * FROM {scope_name}.{quoted_tbl}").fetchall()
             complete = False
         tbl_rows = [[cls._canon_sql_val(v) for v in r] for r in raw_rows]
         tbl_rows.sort()
@@ -2859,23 +3066,27 @@ class LocalSQLiteWorld:
         """Return (sha256_digest, digest_kind); gracefully degrades to DB-only digest if opaque Python objects exist."""
         self._check_open()
         assert self.conn is not None
-        # Sample in_transaction, SQLITE_LIMIT_*, SQLITE_DBCONFIG_*, defer_foreign_keys, and last DML counters
-        # FIRST (BEFORE any SELECT!), because SQLite resets SQLITE_DBCONFIG_LEGACY_FILE_FORMAT on the first
-        # statement executed and resets PRAGMA defer_foreign_keys=1 at the end of an implicit transaction;
-        # restore changed DBCONFIG flags, defer_foreign_keys, and row_factory/text_factory in finally so
-        # state_digest_with_kind() is non-mutating and idempotent!
+        # Sample in_transaction, SQLITE_LIMIT_*, SQLITE_DBCONFIG_*, native sqlite3_errcode,
+        # defer_foreign_keys, and last DML counters FIRST via pure-C base-class methods (BEFORE any
+        # SELECT!), because SQLite resets SQLITE_DBCONFIG_LEGACY_FILE_FORMAT on the first statement
+        # executed and resets PRAGMA defer_foreign_keys=1 at the end of an implicit transaction;
+        # restore changed DBCONFIG flags, defer_foreign_keys, and row_factory/text_factory in finally
+        # so state_digest_with_kind() is strictly non-mutating and idempotent!
         sql_complete = True
-        in_tx = bool(self.conn.in_transaction)
-        conn_total_changes = int(self.conn.total_changes)
-        conn_limits = [int(self.conn.getlimit(cat)) for cat in _SQLITE_LIMIT_CATEGORIES]
+        native_errcode = _read_native_sqlite_errcode(self.conn)
+        limits_restricted = _sqlite_limits_restrict_observer(self.conn)
+        in_tx = bool(sqlite3.Connection.in_transaction.__get__(self.conn))
+        conn_total_changes = int(sqlite3.Connection.total_changes.__get__(self.conn))
+        conn_limits = [int(sqlite3.Connection.getlimit(self.conn, cat)) for cat in _SQLITE_LIMIT_CATEGORIES]
+        _getcfg_fn = getattr(sqlite3.Connection, "getconfig", None)
         orig_dbconfigs: List[Tuple[int, bool]] = (
-            [(op, bool(self.conn.getconfig(op))) for op in _SQLITE_DBCONFIG_OPS]
-            if hasattr(self.conn, "getconfig")
+            [(op, bool(_getcfg_fn(self.conn, op))) for op in _SQLITE_DBCONFIG_OPS]
+            if _getcfg_fn is not None
             else []
         )
         conn_dbconfig_vals = [val for _, val in orig_dbconfigs]
-        saved_rf = self.conn.row_factory
-        saved_tf = self.conn.text_factory
+        saved_rf = sqlite3.Connection.row_factory.__get__(self.conn)
+        saved_tf = sqlite3.Connection.text_factory.__get__(self.conn)
         try:
             conn_dict = object.__getattribute__(self.conn, "__dict__")
         except AttributeError:
@@ -2892,17 +3103,20 @@ class LocalSQLiteWorld:
         if (
             self._sqlite_hook_registered
             or conn_attr_drifted
-            or bool(conn_dict.get("_custom_hooks_registered"))
+            or (isinstance(conn_dict, dict) and bool(conn_dict.get("_custom_hooks_registered")))
             or conn_last_sql_error is not None
+            or (native_errcode is not None and native_errcode != (0, 0))
+            or limits_restricted
             or len(gc.get_referents(self.conn)) != self._init_conn_referent_count
             or saved_rf is not None
             or saved_tf is not str
         ):
             # Non-mutating DB-only fast path: NEVER execute SQL or `serialize()` on `self.conn`
             # when a user trace callback / authorizer / progress handler / custom factory / extra
-            # Python connection attribute / pending native SQLite last-error state is present
-            # (running SQL would invoke hooks or clobber native `sqlite3_errcode`!). Read ONLY
-            # pure C getters on `self.conn` + on-disk DB bytes / separate read-only connection!
+            # Python connection attribute / pending native SQLite last-error state / restrictive
+            # SQLITE_LIMIT_* is present (running SQL would invoke hooks, fail with DataError, or
+            # clobber native `sqlite3_errcode`!). Read ONLY pure C getters on `self.conn` + on-disk
+            # DB bytes / separate read-only connection!
             disk_sha: Optional[str] = None
             try:
                 disk_sha = hashlib.sha256(self.db_path.read_bytes()).hexdigest()
@@ -2944,6 +3158,8 @@ class LocalSQLiteWorld:
                 "conn_total_changes": conn_total_changes,
                 "conn_limits": conn_limits,
                 "conn_dbconfigs": conn_dbconfig_vals,
+                "conn_native_errcode": list(native_errcode) if native_errcode is not None else None,
+                "conn_limits_restricted": bool(limits_restricted),
                 "conn_last_sql_error": list(conn_last_sql_error) if isinstance(conn_last_sql_error, tuple) else str(conn_last_sql_error),
                 "conn_attr_drifted": bool(conn_attr_drifted),
                 "hook_disk_db_sha256": disk_sha,
@@ -2967,10 +3183,10 @@ class LocalSQLiteWorld:
         sqlite_pragmas: List[Any] = []
         extra_tables: List[Any] = []
         try:
-            self.conn.row_factory = None
-            self.conn.text_factory = str
+            sqlite3.Connection.row_factory.__set__(self.conn, None)
+            sqlite3.Connection.text_factory.__set__(self.conn, str)
             try:
-                _df_row = self.conn.execute("PRAGMA defer_foreign_keys").fetchone()
+                _df_row = sqlite3.Connection.execute(self.conn, "PRAGMA defer_foreign_keys").fetchone()
                 if _df_row is None or len(_df_row) < 1:
                     sql_complete = False
                 else:
@@ -2978,7 +3194,7 @@ class LocalSQLiteWorld:
             except (sqlite3.Error, TypeError, ValueError, KeyError, IndexError):
                 sql_complete = False
             try:
-                _lr_row = self.conn.execute("SELECT last_insert_rowid(), changes()").fetchone()
+                _lr_row = sqlite3.Connection.execute(self.conn, "SELECT last_insert_rowid(), changes()").fetchone()
                 if _lr_row is None or len(_lr_row) < 2:
                     sql_complete = False
                 else:
@@ -3001,7 +3217,7 @@ class LocalSQLiteWorld:
             # `sqlite_temp_master` or `PRAGMA temp.*` when `temp` has not yet been attached
             # (which would mutate `PRAGMA database_list` from ('main',) to ('main', 'temp')!).
             try:
-                db_list_rows = self.conn.execute("PRAGMA database_list").fetchall()
+                db_list_rows = sqlite3.Connection.execute(self.conn, "PRAGMA database_list").fetchall()
                 if not db_list_rows:
                     sql_complete = False
                 db_list = [(str(r[1]), str(r[2])) for r in db_list_rows]
@@ -3010,16 +3226,18 @@ class LocalSQLiteWorld:
                 sql_complete = False
             has_temp_db = any(db_nm == "temp" for db_nm, _ in db_list)
             try:
-                schema_rows_raw = self.conn.execute(
-                    "SELECT rowid, rootpage, type, name, tbl_name, sql FROM sqlite_master ORDER BY rowid"
+                schema_rows_raw = sqlite3.Connection.execute(
+                    self.conn,
+                    "SELECT rowid, rootpage, type, name, tbl_name, sql FROM sqlite_master ORDER BY rowid",
                 ).fetchall()
             except (sqlite3.Error, TypeError, ValueError, KeyError, IndexError):
                 schema_rows_raw = []
                 sql_complete = False
             if has_temp_db:
                 try:
-                    temp_schema_rows_raw = self.conn.execute(
-                        "SELECT rowid, rootpage, type, name, tbl_name, sql FROM sqlite_temp_master ORDER BY rowid"
+                    temp_schema_rows_raw = sqlite3.Connection.execute(
+                        self.conn,
+                        "SELECT rowid, rootpage, type, name, tbl_name, sql FROM sqlite_temp_master ORDER BY rowid",
                     ).fetchall()
                 except (sqlite3.Error, TypeError, ValueError, KeyError, IndexError):
                     temp_schema_rows_raw = []
@@ -3033,13 +3251,13 @@ class LocalSQLiteWorld:
                 for _pr in _ALL_READABLE_SQLITE_PRAGMAS:
                     try:
                         pragma_vals_list.append(
-                            [self._canon_sql_val(v) for row in self.conn.execute(f"PRAGMA {_sch}.{_pr}").fetchall() for v in row]
+                            [self._canon_sql_val(v) for row in sqlite3.Connection.execute(self.conn, f"PRAGMA {_sch}.{_pr}").fetchall() for v in row]
                         )
                     except (sqlite3.Error, TypeError, ValueError, KeyError, IndexError):
                         pragma_vals_list.append(["pragma_error", _sch, _pr])
                         sql_complete = False
             try:
-                _like_r = self.conn.execute("SELECT ('a' LIKE 'A')").fetchone()
+                _like_r = sqlite3.Connection.execute(self.conn, "SELECT ('a' LIKE 'A')").fetchone()
                 if _like_r is None or len(_like_r) < 1:
                     like_ci = -1
                     sql_complete = False
@@ -3048,11 +3266,12 @@ class LocalSQLiteWorld:
             except (sqlite3.Error, TypeError, ValueError, KeyError, IndexError):
                 like_ci = -1
                 sql_complete = False
+            _ac_desc_w = getattr(sqlite3.Connection, "autocommit", None)
             sqlite_pragmas = [
                 defer_fk_val,
                 pragma_vals_list,
-                self._canon_sql_val(self.conn.isolation_level),
-                self._canon_sql_val(getattr(self.conn, "autocommit", None)),
+                self._canon_sql_val(sqlite3.Connection.isolation_level.__get__(self.conn)),
+                self._canon_sql_val(_ac_desc_w.__get__(self.conn) if _ac_desc_w is not None else None),
                 like_ci,
                 conn_limits,
                 conn_dbconfig_vals,
@@ -3061,9 +3280,9 @@ class LocalSQLiteWorld:
                 self._canon_sql_val(last_changes),
             ]
             try:
-                fn_list_now = sorted(r for r in self.conn.execute("PRAGMA function_list").fetchall() if r[0] != "like")
-                coll_list_now = sorted(self.conn.execute("PRAGMA collation_list").fetchall())
-                mod_list_now = sorted(self.conn.execute("PRAGMA module_list").fetchall())
+                fn_list_now = sorted(r for r in sqlite3.Connection.execute(self.conn, "PRAGMA function_list").fetchall() if r[0] != "like")
+                coll_list_now = sorted(sqlite3.Connection.execute(self.conn, "PRAGMA collation_list").fetchall())
+                mod_list_now = sorted(sqlite3.Connection.execute(self.conn, "PRAGMA module_list").fetchall())
                 builtin_coll_ov = _has_overridden_builtin_collation(self.conn)
             except (sqlite3.Error, TypeError, ValueError, KeyError, IndexError):
                 fn_list_now = None
@@ -3073,7 +3292,7 @@ class LocalSQLiteWorld:
                 sql_complete = False
             if (
                 self._sqlite_hook_registered
-                or getattr(self.conn, "_custom_hooks_registered", False)
+                or (isinstance(conn_dict, dict) and bool(conn_dict.get("_custom_hooks_registered")))
                 or saved_rf is not None
                 or saved_tf is not str
                 or len(gc.get_referents(self.conn)) != self._init_conn_referent_count
@@ -3143,29 +3362,35 @@ class LocalSQLiteWorld:
             ]
         finally:
             try:
-                self.conn.row_factory = saved_rf
-                self.conn.text_factory = saved_tf
+                sqlite3.Connection.row_factory.__set__(self.conn, saved_rf)
+                sqlite3.Connection.text_factory.__set__(self.conn, saved_tf)
             except Exception:
                 pass
-            if (not in_tx) and defer_fk_val == 1:
+            if native_errcode == (0, 0) and _read_native_sqlite_errcode(self.conn) not in (None, (0, 0)):
                 try:
-                    self.conn.execute("PRAGMA defer_foreign_keys = ON")
+                    sqlite3.Connection.execute(self.conn, "SELECT 1")
                 except Exception:
                     pass
-            if orig_dbconfigs and hasattr(self.conn, "setconfig"):
+            if (not in_tx) and defer_fk_val == 1:
+                try:
+                    sqlite3.Connection.execute(self.conn, "PRAGMA defer_foreign_keys = ON")
+                except Exception:
+                    pass
+            _setcfg_fn = getattr(sqlite3.Connection, "setconfig", None)
+            if orig_dbconfigs and _setcfg_fn is not None and _getcfg_fn is not None:
                 for _op_r, _val_r in orig_dbconfigs:
                     try:
-                        if bool(self.conn.getconfig(_op_r)) != _val_r:
-                            self.conn.setconfig(_op_r, _val_r)
+                        if bool(_getcfg_fn(self.conn, _op_r)) != _val_r:
+                            _setcfg_fn(self.conn, _op_r, _val_r)
                     except Exception:
                         pass
         try:
             if (
                 type(self.namespace) is not dict
                 or self.conn is not self._init_conn
-                or self.conn.row_factory is not None
-                or self.conn.text_factory is not str
-                or self.conn.isolation_level != self._init_isolation_level
+                or sqlite3.Connection.row_factory.__get__(self.conn) is not None
+                or sqlite3.Connection.text_factory.__get__(self.conn) is not str
+                or sqlite3.Connection.isolation_level.__get__(self.conn) != self._init_isolation_level
                 or not sql_complete
                 or bool(unexpected_attached_dbs)
                 or self._process_set_mutated

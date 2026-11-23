@@ -615,7 +615,7 @@ def test_m2_4_evaluate_fixed_budget_curve_immutable_and_validates():
                 estimated_scores=(0.875, 0.125), zero_denom_fallbacks=fb_p,
                 is_external_adaptation=ext_p, seed=0, n_tasks=1,
             )
-        with pytest.raises(ValueError, match="exact binary mean"):
+        with pytest.raises(ValueError, match="exact binary mean|forcing scores in"):
             evaluate_fixed_budget_curve(
                 [2, 3], [0], true_winner=0,
                 runner_factory=lambda b, s, _m=m_p, _e=ext_p, _fb=fb_p: FixedBudgetResult(
@@ -1090,6 +1090,34 @@ def test_m2_4_evaluate_fixed_budget_curve_immutable_and_validates():
         )
     with pytest.raises(ValueError, match="same-seed UCB-E curve prefix"):
         evaluate_fixed_budget_curve(list(_rs45), [4503], 0, lambda b, s: _rs45[b])
+
+    # S1-R46 M2 closure regressions:
+    #   a) PULSE-ext & Native-PULSE-adapted reject out-of-range scores (42.0) and paid_tasks=1 non-binary PULSE-ext;
+    #   b) PULSE-ext partial-vs-census rejects (1,1,1,1) vs (0,0,0,0) contradiction across N in (4, 57) while accepting
+    #      same-world curves and warmup-only Native-PULSE-adapted interior estimates;
+    #   c) O(M) uniform-init saturation-wave solver rejects M=513/516, N=4, B=M, C=2*M with score 1/3;
+    #   d) Iterative DFS handles genuine M=1024 multi-budget UCB-E curve without RecursionError!
+    for _m46_nm, _ext46, _c46, _fb46 in (("PULSE-ext", True, 1, 1), ("Native-PULSE-adapted", False, 2, 0)):
+        with pytest.raises(ValueError, match="estimated_scores must lie in"):
+            FixedBudgetResult(_m46_nm, 0, _c46, 1, 1, _c46, _c46, _c46, (42.0, 0.0), _ext46, _fb46, 46, 4)
+    with pytest.raises(ValueError, match="forcing scores in"):
+        FixedBudgetResult("PULSE-ext", 0, 2, 1, 1, 2, 2, 2, (0.5, 0.0), True, 2, 46, 4)
+    for _n46 in (4, 57):
+        _ch46 = [[0, 0, 0, 0] for _ in range(_n46)]
+        _r46_1 = run_pulse_ext(_ch46, make_matrix_oracle([[1] * 4 for _ in range(_n46)], _n46, 4), (0, 1, 2, 3), 4, b_cells=4, seed=46)
+        _r46_0 = run_pulse_ext(_ch46, make_matrix_oracle([[0] * 4 for _ in range(_n46)], _n46, 4), (0, 1, 2, 3), 4 * _n46, b_cells=4, seed=46)
+        with pytest.raises(ValueError, match="contradicts all-zero full-census"):
+            evaluate_fixed_budget_curve([4, 4 * _n46], [46], 0, lambda b, s, _a=_r46_1, _z=_r46_0: _a if b == 4 else _z)
+    for _m46 in (513, 516):
+        with pytest.raises(ValueError, match="not jointly realizable"):
+            FixedBudgetResult("UCB-E", 0, 2 * _m46, 4, 2, _m46, 2 * _m46, 2 * _m46, (1 / 3,) + (0.0,) * (_m46 - 1), False, 0, 46, 4)
+    _m46_big = 1024
+    _or46_big = make_matrix_oracle([[0] * _m46_big for _ in range(3)], 3, _m46_big)
+    _c46_big = evaluate_fixed_budget_curve(
+        [_m46_big, _m46_big + 1], [46], 0,
+        lambda b, s: run_ucbe_fixed_budget(3, _m46_big, _or46_big, tuple(range(_m46_big)), b, b_cells=1, seed=s),
+    )
+    assert len(_c46_big) == 2 and _c46_big[0]["effective_budget_cells"] == _m46_big
 
 
 def test_tie_broken_argmax_max_first_and_production_pulse_prefix_unbiasedness():

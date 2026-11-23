@@ -1759,7 +1759,7 @@ class HypothesisHResult:
                 raise ValueError("Contradictory HypothesisHResult regret_diff_ms vs prospective - naive regrets.")
 
         if self.relative_regret_reduction_exact is None:
-            if self.relative_regret_reduction is not None or n_f > 0.0:
+            if self.relative_regret_reduction is not None or n_f > 0.0 or d_f != p_f:
                 raise ValueError("Contradictory HypothesisHResult None relative_regret_reduction_exact.")
         else:
             if not isinstance(self.relative_regret_reduction_exact, Fr):
@@ -3304,7 +3304,7 @@ def evaluate_confirmatory_preregistered_decision(bundle: ConfirmatoryStudyBundle
     def _fmt_exact_safe(val: Any) -> str:
         if val is _MISSING:
             return "<missing>"
-        if isinstance(val, Fr):
+        if type(val) is Fr:
             try:
                 return repr(float(val))
             except OverflowError:
@@ -3471,10 +3471,10 @@ def evaluate_confirmatory_preregistered_decision(bundle: ConfirmatoryStudyBundle
         ("H", _ga(hh, "alpha_exact")),
         ("X", _ga(xx, "alpha_exact")),
     ):
-        if not isinstance(a_ex, Fr) or a_ex != PREREGISTERED_ALPHA:
+        if type(a_ex) is not Fr or a_ex != PREREGISTERED_ALPHA:
             reasons.append(f"non_preregistered_alpha({lbl}={_fmt_exact_safe(a_ex)})")
     ut_margin_ex = _ga(ut, "noninferiority_margin_exact")
-    if not isinstance(ut_margin_ex, Fr) or ut_margin_ex > MAX_PREREGISTERED_UTILITY_MARGIN:
+    if type(ut_margin_ex) is not Fr or ut_margin_ex > MAX_PREREGISTERED_UTILITY_MARGIN:
         reasons.append(f"relaxed_utility_margin({_fmt_exact_safe(ut_margin_ex)}>0.01)")
     comm_margin_raw = _ga(bundle, "committed_regime_b_margin")
     if comm_margin_raw is None or comm_margin_raw is _MISSING:
@@ -3483,15 +3483,15 @@ def evaluate_confirmatory_preregistered_decision(bundle: ConfirmatoryStudyBundle
         comm_m = _try_exact_pos_fr(comm_margin_raw)
         if comm_m is None or comm_m > MAX_PREREGISTERED_UTILITY_MARGIN:
             reasons.append("invalid_committed_regime_b_margin")
-        elif not isinstance(ut_margin_ex, Fr) or ut_margin_ex != comm_m:
+        elif type(ut_margin_ex) is not Fr or ut_margin_ex != comm_m:
             reasons.append(
                 f"utility_margin_mismatch_vs_committed_regime_b({_fmt_exact_safe(ut_margin_ex)}!={_fmt_exact_safe(comm_m)})"
             )
     hh_min_red = _ga(hh, "min_relative_reduction_exact")
-    if not isinstance(hh_min_red, Fr) or hh_min_red < PREREGISTERED_MIN_EFFECT:
+    if type(hh_min_red) is not Fr or hh_min_red < PREREGISTERED_MIN_EFFECT:
         reasons.append(f"relaxed_H_threshold({_fmt_exact_safe(hh_min_red)}<0.05)")
     xx_min_eff = _ga(xx, "min_relative_effect_exact")
-    if not isinstance(xx_min_eff, Fr) or xx_min_eff < PREREGISTERED_MIN_EFFECT:
+    if type(xx_min_eff) is not Fr or xx_min_eff < PREREGISTERED_MIN_EFFECT:
         reasons.append(f"relaxed_X_threshold({_fmt_exact_safe(xx_min_eff)}<0.05)")
 
     # 6. Provenance of H, X, dev screen manifest, and exact receipt attachment!
@@ -3590,9 +3590,11 @@ def evaluate_confirmatory_preregistered_decision(bundle: ConfirmatoryStudyBundle
     def _safe_or_none(val: Any) -> Any:
         return None if val is _MISSING else val
 
+    bf_ci_lo_in = _ga(bf, "ci_low_exact")
+    bf_ci_hi_in = _ga(bf, "ci_high_exact")
     return _evaluate_decision_precedence_internal(
-        L_B=_safe_or_none(_ga(bf, "ci_low_exact")),
-        U_B=_safe_or_none(_ga(bf, "ci_high_exact")),
+        L_B=bf_ci_lo_in if type(bf_ci_lo_in) is Fr else None,
+        U_B=bf_ci_hi_in if type(bf_ci_hi_in) is Fr else None,
         H_holds=_safe_or_none(_ga(hh, "holds")),
         native_X_holds=_safe_or_none(_ga(xx, "native_X_holds")),
         same_oracle_X_holds=_safe_or_none(_ga(xx, "same_oracle_X_holds")),

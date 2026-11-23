@@ -1431,7 +1431,7 @@ def _reconstruct_expected_fork_tree(
 
 
 def _is_valid_nonneg_ms(val: Any) -> bool:
-    if type(val) is bool or not isinstance(val, (int, float)):
+    if type(val) not in (int, float):
         return False
     try:
         fv = float(val)
@@ -1668,6 +1668,29 @@ def verify_fork_equivalence(
             if tr_r == "step_limit_reached":
                 return type(tc) is int and tc == 0 and tso is None
             if tr_r == "context_overflow":
+                att_co = getattr(tr_x.eval_result, "attempted_steps", _MISSING_TOP)
+                cevs_co = getattr(tr_x, "compaction_events", _MISSING_TOP)
+                if type(cevs_co) is not tuple or type(att_co) is not int:
+                    return False
+                has_term_cev_co = (
+                    len(cevs_co) >= 1
+                    and type(cevs_co[-1]) is CompactionEvent
+                    and getattr(cevs_co[-1], "step_index", None) == att_co + 1
+                )
+                if has_term_cev_co:
+                    return False
+                if (
+                    cfg_x.strategy == "working_memory"
+                    and type(tc) is int
+                    and tc > cfg_x.compaction_trigger_tokens
+                ):
+                    last_ct = 0
+                    if cevs_co and type(cevs_co[-1]) is CompactionEvent:
+                        ctis = getattr(cevs_co[-1], "compacted_turn_indices", None)
+                        if type(ctis) is tuple and ctis and type(ctis[-1]) is int:
+                            last_ct = ctis[-1]
+                    if att_co - last_ct > cfg_x.compaction_keep_recent:
+                        return False
                 return type(tc) is int and tc > cfg_x.admissible_prompt_tokens and tso is None
             if tr_r == "compaction_overflow":
                 att_x = getattr(tr_x.eval_result, "attempted_steps", _MISSING_TOP)
@@ -2319,6 +2342,36 @@ def verify_fork_equivalence(
                         inconclusive.append(
                             f"{name} ({side_lbl}): terminal_reason='context_overflow' requires valid 64-hex terminal_prompt_token_hash"
                         )
+                    cevs_co_s = getattr(tr_s, "compaction_events", _MISSING_HASH_ATTR)
+                    has_term_cev_co_s = (
+                        type(cevs_co_s) is tuple
+                        and len(cevs_co_s) >= 1
+                        and type(cevs_co_s[-1]) is CompactionEvent
+                        and getattr(cevs_co_s[-1], "step_index", None) == n_act + 1
+                    )
+                    if has_term_cev_co_s:
+                        inconclusive.append(
+                            f"{name} ({side_lbl}): terminal_reason='context_overflow' contradicts terminal-step "
+                            f"compaction event at step {n_act + 1} (producer emits 'compaction_overflow')"
+                        )
+                    if (
+                        cfg_h.strategy == "working_memory"
+                        and type(tr_s.terminal_prompt_token_count) is int
+                        and tr_s.terminal_prompt_token_count > cfg_h.compaction_trigger_tokens
+                        and type(cevs_co_s) is tuple
+                    ):
+                        last_ct_s = 0
+                        if cevs_co_s and type(cevs_co_s[-1]) is CompactionEvent:
+                            ctis_s = getattr(cevs_co_s[-1], "compacted_turn_indices", None)
+                            if type(ctis_s) is tuple and ctis_s and type(ctis_s[-1]) is int:
+                                last_ct_s = ctis_s[-1]
+                        if n_act - last_ct_s > cfg_h.compaction_keep_recent:
+                            inconclusive.append(
+                                f"{name} ({side_lbl}): working_memory trace with {n_act - last_ct_s} active turns "
+                                f"(> compaction_keep_recent={cfg_h.compaction_keep_recent}) and terminal prompt "
+                                f"{tr_s.terminal_prompt_token_count} > compaction_trigger_tokens={cfg_h.compaction_trigger_tokens} "
+                                f"must enter compaction (cannot emit 'context_overflow')"
+                            )
                     if (
                         type(tr_s.terminal_prompt_token_count) is not int
                         or tr_s.terminal_prompt_token_count <= cfg_h.admissible_prompt_tokens

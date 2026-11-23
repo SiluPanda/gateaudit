@@ -456,3 +456,30 @@ def test_m4_7_divergence_step_alignment_and_censoring_distinction():
     snap45_ov = b_r45_ov.summarizer_usage_snapshot()
     assert snap45_ov["completed"] == 1 and snap45_ov["failed"] == 1 and snap45_ov["has_unknown_usage"] is True
     assert _m43h.isfinite(snap45_ov["wall_ms"])
+
+    # S1-R46 M4 closure regression: after one valid max-float summarizer latency, a second huge finite call failing
+    # via underbill, overcap, or empty MUST keep wall_ms and reported_wall_ms strictly finite with has_unknown_usage=True!
+    for _mode46 in ("underbill", "overcap", "empty"):
+        _calls46 = [0]
+        def _two_huge_sum46(sys_p, inst, turns, _m=_mode46, _c=_calls46):
+            _c[0] += 1
+            _, rids = tok_r30.render_and_tokenize(format_summarizer_messages(sys_p, inst, turns), False)
+            cids = tok_r30.encode_text("ok sum")
+            if _c[0] == 1:
+                return SummarizerOutput("ok sum", len(rids), len(cids), _sys45h.float_info.max, True, tuple(cids))
+            if _m == "underbill":
+                return SummarizerOutput("ok sum", len(rids) - 1, len(cids), _sys45h.float_info.max, True, tuple(cids))
+            if _m == "overcap":
+                return SummarizerOutput("ok sum", cfg_r30.max_summarizer_input_tokens + 1, len(cids), _sys45h.float_info.max, True, tuple(cids))
+            return SummarizerOutput("", len(rids), 0, _sys45h.float_info.max, True, ())
+        b_r46 = HarnessContextBuilder(cfg_r30, "dev_fam_000_1", "inst", tok_r30, summarizer=_two_huge_sum46)
+        b_r46.record_turn(1, "a1", "o1 " * 20)
+        b_r46.record_turn(2, "a2", "o2 " * 20)
+        b_r46.build_next_prompt()
+        b_r46.record_turn(3, "a3", "o3 " * 20)
+        b_r46.record_turn(4, "a4", "o4 " * 20)
+        with pytest.raises(ValueError):
+            b_r46.build_next_prompt()
+        snap46 = b_r46.summarizer_usage_snapshot()
+        assert snap46["completed"] == 1 and snap46["failed"] == 1 and snap46["has_unknown_usage"] is True
+        assert _m43h.isfinite(snap46["wall_ms"]) and _m43h.isfinite(snap46["reported_wall_ms"])

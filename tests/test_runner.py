@@ -1427,8 +1427,8 @@ def test_s1_r9_runner_entropy_protected_challenge_phase2_auth_hex_and_full_censu
         p1_matrix_sha256="1" * 64, p1_wave1_positive_units=81,
         post_p1_cache=CacheResidencySnapshot("post_p1", 0.0, 0, 0, 0),
     )
-    assert replace(rec38_rp, **_lr38_kw, paid_cells=228).paid_cells == 228
-    for _bad_c38 in (227, 203):
+    assert replace(rec38_rp, **_lr38_kw, paid_cells=234).paid_cells == 234
+    for _bad_c38 in (233, 228, 227, 203):
         with pytest.raises(ValueError, match="wave/task/survivor partition"):
             replace(rec38_rp, **_lr38_kw, paid_cells=_bad_c38)
     assert replace(rec38_rp, **_base38, policy_arm="fixed_row_poll", final_action="row_poll", paid_cells=252).paid_cells == 252
@@ -1625,3 +1625,24 @@ def test_s1_r9_runner_entropy_protected_challenge_phase2_auth_hex_and_full_censu
                         p1_wave1_positive_units=n44, paid_cells=c44, paid_tasks=n44,
                         paid_waves=w44, max_executed_batch=mx44,
                     )
+
+    # S1-R46 M7 closure regressions:
+    #   a) Exact CPPS first-elimination locked prefix for `lazy_row` rejects impossible 12-cell / 4-task / 3-wave
+    #      early certificate on N=57, M=4, b_cells=4 at default eta=17/20, delta=1/20 (where wealth after 2 rows < 20);
+    #   b) Sparse positive support (P_1 < N, e.g. N=9, M=4, b_cells=8, P_1=5, eta=1/100) authentic `lazy_row` run
+    #      passes both SealedCohortRecord construction and verify_record_route_commit cleanly!
+    rec46_lr = run_sealed_cohort_policy(
+        "dev_r46_lr57", dev_57, 4, [0, 1, 2, 3], "A_same_oracle_deterministic", "fixed_lazy_row",
+        SimulatedServingBackend([[1, 0, 0, 0]] * 57, [[1, 0, 0, 0]] * 57, cm),
+        harness_roster_sha256=ROSTER_SHA, b_cells=4, delta=Fr(1, 20), eta=Fr(17, 20), audit_seed_provider=lambda _: 42,
+    )
+    assert rec46_lr.paid_waves == 5 and rec46_lr.early_certificate is True
+    with pytest.raises(ValueError, match="locked-prefix wave floor"):
+        replace(rec46_lr, paid_cells=12, paid_tasks=4, paid_waves=3, max_executed_batch=4)
+    _ch46_sp = [[1, 0, 0, 0]] * 5 + [[0, 1, 1, 1]] * 4
+    rec46_sp = run_sealed_cohort_policy(
+        "dev_r46_lr_sparse", dev_9, 4, [0, 1, 2, 3], "A_same_oracle_deterministic", "fixed_lazy_row",
+        SimulatedServingBackend(_ch46_sp, [[1, 0, 0, 0]] * 9, cm),
+        harness_roster_sha256=ROSTER_SHA, b_cells=8, delta=Fr(1, 20), eta=Fr(1, 100), audit_seed_provider=lambda _: 46,
+    )
+    assert rec46_sp.p1_wave1_positive_units == 5 and verify_record_route_commit(rec46_sp)

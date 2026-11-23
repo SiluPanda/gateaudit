@@ -1608,6 +1608,63 @@ def _ucbe_scores_jointly_feasible(
         if forced_partial_arms > w_post:
             return False
 
+        # Exact O(M) uniform-init saturation-wave multiset solver (catches M=513/516/100000 when
+        # w_post == 1 or B is divisible by span = N - init_v): every full saturation step consumes
+        # exact `span` cells, fixing the exact final count multiset `{N x n_sat, init+rem x 1, init x rest}`!
+        if len(init_set) == 1 and w_post >= 1:
+            init_v = init_counts[0]
+            span = eff_n_tasks - init_v
+            if span >= 1 and (w_post == 1 or B % span == 0):
+                n_sat_ex, part_rem = divmod(rem_post, span)
+                if n_sat_ex > m_cur or (part_rem > 0 and n_sat_ex + 1 > m_cur):
+                    return False
+                can_init_flags = [
+                    arm_lo[c] <= init_v <= arm_hi[c]
+                    and init_v % d_mins[c] == 0
+                    and _is_exact_binary_mean(scores_f[c], init_v)
+                    for c in range(m_cur)
+                ]
+                can_sat_flags = [
+                    arm_lo[c] <= eff_n_tasks <= arm_hi[c]
+                    and eff_n_tasks % d_mins[c] == 0
+                    and _is_exact_binary_mean(scores_f[c], eff_n_tasks)
+                    for c in range(m_cur)
+                ]
+                if part_rem == 0:
+                    if any(not (ci or cs) for ci, cs in zip(can_init_flags, can_sat_flags)):
+                        return False
+                    must_sat = sum(1 for ci, cs in zip(can_init_flags, can_sat_flags) if cs and not ci)
+                    can_sat_cnt = sum(1 for cs in can_sat_flags if cs)
+                    if not (must_sat <= n_sat_ex <= can_sat_cnt):
+                        return False
+                else:
+                    part_v = init_v + part_rem
+                    can_part_flags = [
+                        arm_lo[c] <= part_v <= arm_hi[c]
+                        and part_v % d_mins[c] == 0
+                        and _is_exact_binary_mean(scores_f[c], part_v)
+                        for c in range(m_cur)
+                    ]
+                    neither_is = [c for c in range(m_cur) if not (can_init_flags[c] or can_sat_flags[c])]
+                    if len(neither_is) > 1:
+                        return False
+                    part_cands = neither_is if len(neither_is) == 1 else [c for c in range(m_cur) if can_part_flags[c]]
+                    if not part_cands or not any(can_part_flags[c] for c in part_cands):
+                        return False
+                    tot_must_sat = sum(1 for ci, cs in zip(can_init_flags, can_sat_flags) if cs and not ci)
+                    tot_can_sat = sum(1 for cs in can_sat_flags if cs)
+                    feasible_p = False
+                    for p_c in part_cands:
+                        if not can_part_flags[p_c]:
+                            continue
+                        ms_o = tot_must_sat - (1 if (can_sat_flags[p_c] and not can_init_flags[p_c]) else 0)
+                        cs_o = tot_can_sat - (1 if can_sat_flags[p_c] else 0)
+                        if ms_o <= n_sat_ex <= cs_o:
+                            feasible_p = True
+                            break
+                    if not feasible_p:
+                        return False
+
         # Exact zero-spillover characterization: spillover into another arm can ONLY occur if at least
         # one arm reaches N (`can_saturate == True`). When no arm can realize its reported score at N,
         # saturation spillover is mathematically impossible even when `paid_tasks == N`!
@@ -2157,6 +2214,23 @@ class FixedBudgetResult:
         elif self.method == "PULSE-ext":
             if not self.is_external_adaptation:
                 raise ValueError("Contradictory PULSE-ext FixedBudgetResult: is_external_adaptation must be True.")
+            # Sequential finite-population residual estimator with y, p in [0, 1] and beta in [0, 1]
+            # satisfies z_t in [-1.0, 2.0] for all t; when paid_tasks == 1, every pulled arm has n_obs == 1
+            # so beta == 0 and est in [0.0, 1.0] (and in {0.0, 1.0} if paid_cells == M, every arm pulled once)!
+            if any(not (-1.0 <= s <= 2.0) for s in scores_f):
+                raise ValueError(
+                    f"Contradictory PULSE-ext FixedBudgetResult: estimated_scores must lie in [-1.0, 2.0], got {scores_f!r}."
+                )
+            if self.paid_tasks == 1:
+                if any(not (0.0 <= s <= 1.0) for s in scores_f):
+                    raise ValueError(
+                        f"Contradictory PULSE-ext FixedBudgetResult: paid_tasks=1 forces beta=0 and scores in [0, 1], got {scores_f!r}."
+                    )
+                if self.paid_cells == m_cur and any(s not in (0.0, 1.0) for s in scores_f):
+                    raise ValueError(
+                        f"Contradictory PULSE-ext FixedBudgetResult: paid_cells==M with paid_tasks==1 pulls every arm once "
+                        f"with beta=0, forcing scores in {{0.0, 1.0}}, got {scores_f!r}."
+                    )
             exp_waves = (self.paid_cells + self.max_executed_batch - 1) // self.max_executed_batch
             if self.paid_waves != exp_waves:
                 raise ValueError(
@@ -2184,6 +2258,14 @@ class FixedBudgetResult:
             if self.is_external_adaptation:
                 raise ValueError(
                     "Contradictory Native-PULSE-adapted FixedBudgetResult: is_external_adaptation must be False."
+                )
+            if any(not (-1.0 <= s <= 2.0) for s in scores_f):
+                raise ValueError(
+                    f"Contradictory Native-PULSE-adapted FixedBudgetResult: estimated_scores must lie in [-1.0, 2.0], got {scores_f!r}."
+                )
+            if self.paid_tasks == 1 and any(not (0.0 <= s <= 1.0) for s in scores_f):
+                raise ValueError(
+                    f"Contradictory Native-PULSE-adapted FixedBudgetResult: paid_tasks=1 forces beta=0 and scores in [0, 1], got {scores_f!r}."
                 )
             # Native PULSE requires equal per-candidate warmup (w * M non-betting cells, w >= 1) in its OWN
             # wave loop, followed by post-warmup draws (post = paid_cells - w*M) in a SEPARATE wave loop!
@@ -3556,6 +3638,51 @@ def evaluate_fixed_budget_curve(
                                 f"{min_fb_i} for paid_cells={eff_b_i}, M={expected_M}, paid_tasks={r_i.paid_tasks}, "
                                 f"max_batch={r_i.max_executed_batch}, N={expected_N}."
                             )
+            if census_scores is not None and expected_method in ("PULSE-ext", "Native-PULSE-adapted"):
+                # Exact partial-vs-census invariant for PULSE-ext and Native-PULSE-adapted:
+                # Guard constant-column inference with exact IEEE-754 binary64 pre-image checks
+                # (all-zero requires (nextafter(0,1)/2)*N < 1; all-one requires N <= 2^53).
+                all_zero_exact = (Fr(math.nextafter(0.0, 1.0)) / 2) * expected_N < 1
+                all_one_exact = expected_N <= (1 << 53)
+                for req_b_i, eff_b_i, grp_results in all_curve_points:
+                    for r_i in grp_results:
+                        if expected_method == "PULSE-ext" and r_i.paid_cells >= expected_M:
+                            # PULSE-ext has warmup=0, so paid_cells >= M guarantees m_c >= 1 on EVERY arm.
+                            # On a constant column, cov(p, y) == 0 => beta_t == 0 at every step t, forcing
+                            # exact 0.0 (when all y==0) or exact 1.0 (when all y==1, N <= 2^53)!
+                            for c_idx, sc_p in enumerate(r_i.estimated_scores):
+                                sc_full = census_scores[c_idx]
+                                if sc_full == 0.0 and all_zero_exact and sc_p != 0.0:
+                                    raise ValueError(
+                                        f"Inconsistent PULSE-ext curve scores at budget={req_b_i}, seed={r_i.seed}: "
+                                        f"arm {c_idx} partial estimate {sc_p!r} contradicts all-zero full-census mean 0.0."
+                                    )
+                                if sc_full == 1.0 and all_one_exact and sc_p != 1.0:
+                                    raise ValueError(
+                                        f"Inconsistent PULSE-ext curve scores at budget={req_b_i}, seed={r_i.seed}: "
+                                        f"arm {c_idx} partial estimate {sc_p!r} contradicts all-one full-census mean 1.0."
+                                    )
+                        elif expected_method == "Native-PULSE-adapted":
+                            # Native-PULSE-adapted has equal warmup w_c >= 1 on every arm. If m_c >= 1,
+                            # constant-column beta_t == 0 forces 0.0 (or 1.0); if m_c == 0 (warmup-only),
+                            # est = (warmup_y + r_tot * pred_mean) / N lies in [0, (N-1)/N] (all-zero)
+                            # or [1/N, 1] (all-one)!
+                            for c_idx, sc_p in enumerate(r_i.estimated_scores):
+                                sc_full = census_scores[c_idx]
+                                if sc_full == 0.0 and all_zero_exact:
+                                    hi_zero = (expected_N - 1) / expected_N if expected_N <= (1 << 53) else 1.0
+                                    if sc_p < 0.0 or sc_p > hi_zero:
+                                        raise ValueError(
+                                            f"Inconsistent Native-PULSE-adapted curve scores at budget={req_b_i}, seed={r_i.seed}: "
+                                            f"arm {c_idx} partial estimate {sc_p!r} exceeds all-zero bound [0, {hi_zero!r}]."
+                                        )
+                                if sc_full == 1.0 and all_one_exact:
+                                    lo_one = 1.0 / expected_N
+                                    if sc_p < lo_one or sc_p > 1.0:
+                                        raise ValueError(
+                                            f"Inconsistent Native-PULSE-adapted curve scores at budget={req_b_i}, seed={r_i.seed}: "
+                                            f"arm {c_idx} partial estimate {sc_p!r} falls outside all-one bound [{lo_one!r}, 1]."
+                                        )
             if census_scores is not None and expected_method == "UCB-E":
                 # Reconcile EVERY partial UCB-E point against the exact valid census success interval
                 # [k_lo_t, k_hi_t] for each arm (exact O(1) IEEE-754 binary64 pre-image on expected_N,
@@ -4200,12 +4327,12 @@ def evaluate_fixed_budget_curve(
                     allocs_r: List[Tuple[int, ...]] = []
                     cur_a = [0] * expected_M
                     overflowed_r = False
-
-                    def _enum_allocs(c_i: int, rem_sum: int) -> None:
-                        nonlocal overflowed_r
-                        if overflowed_r:
-                            return
+                    # Iterative explicit-stack DFS (immune to Python recursion depth at M >= 1000!):
+                    enum_stack: List[Tuple[int, int, int]] = [(0, r_r.paid_cells, 0)]
+                    while enum_stack and not overflowed_r:
+                        c_i, rem_sum, v_idx = enum_stack[-1]
                         if c_i == expected_M:
+                            enum_stack.pop()
                             if rem_sum == 0:
                                 tup = tuple(cur_a)
                                 if max(tup) <= r_r.paid_tasks and (
@@ -4214,21 +4341,21 @@ def evaluate_fixed_budget_curve(
                                     allocs_r.append(tup)
                                     if len(allocs_r) > max_allocs_per_run:
                                         overflowed_r = True
-                            return
-                        lo_rem = suf_min[c_i + 1]
-                        hi_rem = suf_max[c_i + 1]
-                        for v in doms_r_exact[c_i]:
-                            rem_next = rem_sum - v
-                            if rem_next < lo_rem:
-                                break
-                            if rem_next > hi_rem:
-                                continue
-                            cur_a[c_i] = v
-                            _enum_allocs(c_i + 1, rem_next)
-                            if overflowed_r:
-                                return
-
-                    _enum_allocs(0, r_r.paid_cells)
+                            continue
+                        dom_c = doms_r_exact[c_i]
+                        if v_idx >= len(dom_c):
+                            enum_stack.pop()
+                            continue
+                        enum_stack[-1] = (c_i, rem_sum, v_idx + 1)
+                        v = dom_c[v_idx]
+                        rem_next = rem_sum - v
+                        if rem_next < suf_min[c_i + 1]:
+                            enum_stack.pop()
+                            continue
+                        if rem_next > suf_max[c_i + 1]:
+                            continue
+                        cur_a[c_i] = v
+                        enum_stack.append((c_i + 1, rem_next, 0))
                     if not allocs_r:
                         raise ValueError(
                             f"Inconsistent same-seed UCB-E curve prefix on seed={seed_val} at budget={req_r}: "

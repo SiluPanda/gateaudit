@@ -1197,11 +1197,16 @@ class SealedCohortRecord:
 
             if w_cnt < locked_m_waves:
                 return False
-            prefix_r = min(self.n_tasks, locked_m_waves * fw_r)
+            prefix_cap = (
+                self.p1_wave1_positive_units
+                if (is_lazy_row and self.p1_wave1_positive_units is not None)
+                else self.n_tasks
+            )
+            prefix_r = min(prefix_cap, locked_m_waves * fw_r)
             prefix_c = prefix_r * self.n_candidates
             if w_cnt == locked_m_waves:
                 return t_cnt == prefix_r and c_cnt == prefix_c and max_b == fw_c
-            if prefix_r >= self.n_tasks:
+            if prefix_r >= prefix_cap:
                 return False
 
             if w_cnt == locked_m_waves + 1:
@@ -1974,6 +1979,43 @@ class SealedCohortRecord:
             if self.used_completion and fw_rows_full >= 1:
                 min_mid_cells = min((self.b_cells // s) * s for s in range(2, self.n_candidates + 1))
                 _validate_completion_wave_capacity(fw_cells, min_mid_cells, fw_rows == fw_rows_full)
+            # Exact first-elimination locked prefix theorem for lazy_row CPPS (certifier.py:859-960):
+            # Regardless of cheap matrix `ch`, `U_rem_0[rv] - h_map[rv] = N - kappa >= N - 1`, and each
+            # revealed row decreases that margin by at most 2, so NO deterministic elimination can occur
+            # before `t_det_min = ceil(N/2)` rows; and NO statistical elimination can occur before
+            # `t_stat_before_det` rows where the universal CPPS wealth upper bound reaches 1/delta.
+            # Hence the first `w_lock_lr` waves MUST ALL run at full k = M survivors!
+            t_det_min_lr = (self.n_tasks + 1) // 2
+            t_cap_lr = min(self.p1_wave1_positive_units, t_det_min_lr)
+            t_stat_before_det_lr, _ = _min_stat_elim_steps(t_cap_lr)
+            t_first_elim_lr = t_stat_before_det_lr if t_stat_before_det_lr is not None else t_cap_lr
+            w_lock_lr = (t_first_elim_lr + fw_rows_full - 1) // fw_rows_full if fw_rows_full >= 1 else 1
+            locked_rows_lr = min(self.p1_wave1_positive_units, w_lock_lr * fw_rows_full)
+            locked_cells_lr = locked_rows_lr * self.n_candidates
+            if (
+                self.paid_waves < w_lock_lr
+                or self.paid_tasks < locked_rows_lr
+                or self.paid_cells < locked_cells_lr
+                or (
+                    self.paid_waves == w_lock_lr
+                    and (
+                        self.used_completion
+                        or self.paid_tasks != locked_rows_lr
+                        or self.paid_cells != locked_cells_lr
+                        or self.max_executed_batch != fw_cells
+                    )
+                )
+            ):
+                raise ValueError(
+                    f"Impossible SealedCohortRecord locked-prefix wave floor for final_action='lazy_row' "
+                    f"(N={self.n_tasks}, M={self.n_candidates}, P_1={self.p1_wave1_positive_units}, "
+                    f"b_cells={self.b_cells}, delta={self.delta_rational}, eta={self.eta_rational}): "
+                    f"no rival elimination is possible before {t_first_elim_lr} positive row(s), so the first "
+                    f"{w_lock_lr} wave(s) MUST run at k={self.n_candidates} (requires paid_waves >= {w_lock_lr}, "
+                    f"paid_tasks >= {locked_rows_lr}, paid_cells >= {locked_cells_lr}), got "
+                    f"paid_waves={self.paid_waves}, paid_tasks={self.paid_tasks}, paid_cells={self.paid_cells}, "
+                    f"max_executed_batch={self.max_executed_batch}."
+                )
             if (
                 self.used_completion
                 and self.n_candidates == 2
@@ -2074,7 +2116,13 @@ class SealedCohortRecord:
                         f"got paid_cells={self.paid_cells}, paid_tasks={self.paid_tasks}."
                     )
                 if not _row_noncompletion_waves_feasible(
-                    self.paid_waves, self.paid_tasks, self.paid_cells, self.max_executed_batch, fw_rows, fw_cells
+                    self.paid_waves,
+                    self.paid_tasks,
+                    self.paid_cells,
+                    self.max_executed_batch,
+                    fw_rows,
+                    fw_cells,
+                    locked_m_waves=w_lock_lr,
                 ):
                     part_lbl = "2-wave partition" if self.paid_waves == 2 else "wave/task/survivor partition"
                     raise ValueError(
