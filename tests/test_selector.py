@@ -466,3 +466,16 @@ def test_s1_r9_exact_fraction_validation_and_pricing():
         [(1, 0)], (0, 1), m41_huge_b, 0.0, 0.0, b_cells=10**400, n_mc=1, selector_seed=0
     )
     assert d41_huge_b.predicted_mean_waves["complete_full"] == 1.0
+    # 16. S1-R43 M6 nit regression: selector_elapsed_ms includes model_fingerprint_sha256 & Stage-1 ranking/SE work!
+    import time as _t43s
+    from unittest.mock import patch as _patch43
+    _orig_fp43 = ProspectiveSelectorModel.model_fingerprint_sha256.fget
+    def _slow_fp43(self):
+        t_p = _t43s.process_time()
+        while _t43s.process_time() - t_p < 0.015:
+            pass
+        return _orig_fp43(self)
+    with _patch43.object(ProspectiveSelectorModel, "model_fingerprint_sha256", property(_slow_fp43)):
+        d43_s0 = select_stage0_pre_proxy(3, 2, (0, 1), m41_huge_b, 0.0, b_cells=2, n_outer_mc=1, n_inner_select=1, n_inner_eval=1)
+        d43_s1 = select_stage1_post_proxy([(1, 0)] * 3, (0, 1), m41_huge_b, 0.0, 0.0, b_cells=2, n_mc=1, selector_seed=0)
+    assert d43_s0.selector_elapsed_ms >= 14.0 and d43_s1.selector_elapsed_ms >= 14.0

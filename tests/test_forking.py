@@ -1815,3 +1815,30 @@ def test_s1_r9_roster_hash_step_status_replay_completion_tokens_and_late_branch_
                 verify_fork_equivalence(dataclasses.replace(ind38, roster_names=_bad_rn42), frk38)
         with pytest.raises(ValueError, match="Mismatched or empty task_id"):
             verify_fork_equivalence(dataclasses.replace(ind38, task_id=10**5000), frk38)
+
+        # S1-R43 M5 closure regressions:
+        #   a) Relabeling zero-step, zero-compaction C3 initial prompt overflow from context_overflow to
+        #      compaction_overflow on BOTH sides MUST return verdict='inconclusive' (NOT 'equivalent')!
+        _c3_r43 = make_default_full_harnesses()[-1]
+        _ro43_c3 = (_c3_r43, dataclasses.replace(_c3_r43, name="C3_repeat"))
+        _t43_ov = TaskDescriptor("dev_fam_430_1", "dev_fam_430", "dev", 1, "x" * 34000)
+        _sums43 = {c.name: make_mock_test_summarizer(tok) for c in _ro43_c3}
+        _i43_ov = run_independent_full_task(p_r32f, _t43_ov, _ro43_c3, tok, MockDeterministicLLM(lambda *_: ("ok", None)), summarizers=_sums43, experiment_prefix="r43_ovi")
+        _f43_ov = run_forked_full_task(p_r32f, _t43_ov, _ro43_c3, tok, MockDeterministicLLM(lambda *_: ("ok", None)), summarizers=_sums43, experiment_prefix="r43_ovf")
+        assert verify_fork_equivalence(_i43_ov, _f43_ov, expected_roster=_ro43_c3).equivalent is True
+        _i43_bad = dataclasses.replace(_i43_ov, traces={k: dataclasses.replace(v, terminal_reason="compaction_overflow") for k, v in _i43_ov.traces.items()})
+        _f43_bad = dataclasses.replace(_f43_ov, traces={k: dataclasses.replace(v, terminal_reason="compaction_overflow") for k, v in _f43_ov.traces.items()})
+        assert verify_fork_equivalence(_i43_bad, _f43_bad, expected_roster=_ro43_c3).verdict == "inconclusive"
+        #   b) Nested roster_configs field deletion (even defaulted fields!) & huge-int / malformed substitution
+        #      MUST raise clean semantic ValueError (never AttributeError / OverflowError / 4300-digit / equivalent)!
+        import copy as _cp43
+        _i43_del = _cp43.deepcopy(ind38)
+        object.__delattr__(_i43_del.roster_configs[0], "max_context_tokens")
+        with pytest.raises(ValueError, match="roster_configs"):
+            verify_fork_equivalence(_i43_del, frk38)
+        _i43_huge = _cp43.deepcopy(ind38)
+        _f43_huge = _cp43.deepcopy(frk38)
+        object.__setattr__(_i43_huge.roster_configs[0], "temperature", 10**5000)
+        object.__setattr__(_f43_huge.roster_configs[0], "temperature", 10**5000)
+        with pytest.raises(ValueError, match="roster_configs"):
+            verify_fork_equivalence(_i43_huge, _f43_huge)

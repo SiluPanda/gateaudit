@@ -1944,6 +1944,20 @@ class SealedCohortRecord:
             if self.used_completion and fw_rows_full >= 1:
                 min_mid_cells = min((self.b_cells // s) * s for s in range(2, self.n_candidates + 1))
                 _validate_completion_wave_capacity(fw_cells, min_mid_cells, fw_rows == fw_rows_full)
+            if (
+                self.used_completion
+                and self.n_candidates == 2
+                and self.p1_wave1_positive_units == self.n_tasks
+            ):
+                # Exact full-support M=2 theorem (certifier.py:859-990): with 1 rival and every row in
+                # positive support, either the sole rival latches (immediate early_certificate or
+                # global_exact_winner -> used_completion=False), or the main loop runs until all N rows
+                # are revealed (`missing == []` -> used_completion=False)!
+                raise ValueError(
+                    f"Impossible SealedCohortRecord completion for final_action='lazy_row' "
+                    f"(N={self.n_tasks}, M=2, p1_pos_rows={self.p1_wave1_positive_units} == N): "
+                    f"with a single rival and full positive row support, used_completion=True is unreachable."
+                )
             if not self.used_completion and (
                 self.paid_tasks > self.p1_wave1_positive_units
                 or self.paid_cells > self.p1_wave1_positive_units * self.n_candidates
@@ -2025,6 +2039,40 @@ class SealedCohortRecord:
                 )
             if self.used_completion:
                 _validate_completion_wave_capacity(fw_cells, self.b_cells, fw_cells == self.b_cells)
+                if self.p1_wave1_positive_units == self.n_tasks * self.n_candidates:
+                    # Exact full-support theorem for atomic_cell (certifier.py:1015-1152):
+                    # P_1 == N*M iff ch[i][w_hat]==1 and ch[i][rv]==0 for EVERY row i and rival rv,
+                    # so EVERY cell of w_hat and EVERY live rival has positive weight!
+                    # - For M == 2: the sole rival either latches (immediate early/global return,
+                    #   used_completion=False) or the main loop reveals all 2*N cells (`missing == []`).
+                    # - For M >= 3: without a main-loop statistical elimination, the true winner c*
+                    #   never leaves [w_hat]+live and all cells of every survivor are revealed before
+                    #   loop exit (`missing == []`, `did_complete=False`).
+                    if self.n_candidates == 2:
+                        raise ValueError(
+                            f"Impossible SealedCohortRecord completion for final_action='atomic_cell' "
+                            f"(N={self.n_tasks}, M=2, p1_pos_cells={self.p1_wave1_positive_units} == N*M): "
+                            f"with a single rival and full positive cell support, used_completion=True is unreachable."
+                        )
+                    t_stat_ac_comp, stat_thresh_ac_comp = _min_stat_elim_steps(
+                        min(2 * self.n_tasks, self.paid_cells - 1)
+                    )
+                    if t_stat_ac_comp is None:
+                        raise ValueError(
+                            f"Impossible SealedCohortRecord completion for final_action='atomic_cell' "
+                            f"(N={self.n_tasks}, M={self.n_candidates}, p1_pos_cells={self.p1_wave1_positive_units} == N*M, "
+                            f"delta={self.delta_rational}, eta={self.eta_rational}, paid_cells={self.paid_cells}): "
+                            f"full-support used_completion=True requires an attainable main-loop statistical elimination "
+                            f"(threshold {stat_thresh_ac_comp}) within <= {self.paid_cells - 1} cells."
+                        )
+                    min_comp_waves_ac = ((t_stat_ac_comp + self.b_cells - 1) // self.b_cells) + 1
+                    if self.paid_waves < min_comp_waves_ac or self.paid_cells < t_stat_ac_comp + 1:
+                        raise ValueError(
+                            f"Impossible SealedCohortRecord completion wave/cell floor for final_action='atomic_cell' "
+                            f"(N={self.n_tasks}, M={self.n_candidates}, b_cells={self.b_cells}, t_stat_min={t_stat_ac_comp}): "
+                            f"full-support used_completion=True requires paid_waves >= {min_comp_waves_ac} and "
+                            f"paid_cells >= {t_stat_ac_comp + 1}, got paid_waves={self.paid_waves}, paid_cells={self.paid_cells}."
+                        )
             else:
                 exp_waves_nc = (self.paid_cells + self.b_cells - 1) // self.b_cells
                 if self.paid_waves != exp_waves_nc or (self.paid_waves >= 2 and self.max_executed_batch != self.b_cells):

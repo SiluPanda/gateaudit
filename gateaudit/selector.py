@@ -1214,7 +1214,6 @@ def select_stage0_pre_proxy(
     p1_cont_exact = sum(outer_p1_exact, Fr(0)) / len(outer_p1_exact)
     p1_cont_ms = _fraction_to_finite_float(p1_cont_exact, "predicted_p1_continuation_ms")
     diff_se = _sample_se_exact([full_cont_exact - c for c in outer_p1_exact])
-    elapsed_ms = (time.perf_counter() - t0) * 1000.0
 
     if full_cont_exact > Fr(0):
         rel_saving_exact = (full_cont_exact - p1_cont_exact) / full_cont_exact
@@ -1233,6 +1232,9 @@ def select_stage0_pre_proxy(
         rel_saving = 0.0
         action = "full_forked_no_proxy"
 
+    fp_s0 = model.model_fingerprint_sha256
+    elapsed_ms = (time.perf_counter() - t0) * 1000.0
+
     return Stage0Decision(
         action=action,
         predicted_full_continuation_ms=full_cont_ms,
@@ -1246,7 +1248,7 @@ def select_stage0_pre_proxy(
         selector_seed=selector_seed,
         sampling_mode="family_block" if eff_fam_mode else "iid_row",
         expected_post_p1_residency=float(eff_post_res),
-        model_fingerprint_sha256=model.model_fingerprint_sha256,
+        model_fingerprint_sha256=fp_s0,
     )
 
 
@@ -1316,14 +1318,9 @@ def compare_stage1_selectors_paired(
         ch, tr, model, d_fr, b_cells, e_fr, post_res, n_mc=n_mc, rng=rng, family_ids=family_ids,
         per_task_cold_setup_ms=pt_setup, per_task_post_p1_residency=pt_res,
     )
-    elapsed_ms = (time.perf_counter() - t0) * 1000.0
 
     pred_post_exact = {arm: sum(vs, Fr(0)) / len(vs) for arm, vs in arm_samples_exact.items()}
     pred_post = {arm: _fraction_to_finite_float(v, f"pred_post[{arm}]") for arm, v in pred_post_exact.items()}
-    pred_e2e = {
-        arm: _check_finite_result(sunk_ms + elapsed_ms + pt, f"pred_e2e[{arm}]")
-        for arm, pt in pred_post.items()
-    }
     mean_cells = {arm: tot_cells[arm] / n_mc for arm in tot_cells}
     mean_tasks = {arm: tot_tasks[arm] / n_mc for arm in tot_tasks}
     mean_waves = {arm: tot_waves[arm] / n_mc for arm in tot_waves}
@@ -1345,12 +1342,17 @@ def compare_stage1_selectors_paired(
     )
 
     frozen_post = MappingProxyType(pred_post)
-    frozen_e2e = MappingProxyType(pred_e2e)
     frozen_cells = MappingProxyType(mean_cells)
     frozen_tasks = MappingProxyType(mean_tasks)
     frozen_waves = MappingProxyType(mean_waves)
     mode_str = "family_block" if eff_fam else "iid_row"
     fp = model.model_fingerprint_sha256
+    elapsed_ms = (time.perf_counter() - t0) * 1000.0
+    pred_e2e = {
+        arm: _check_finite_result(sunk_ms + elapsed_ms + pt, f"pred_e2e[{arm}]")
+        for arm, pt in pred_post.items()
+    }
+    frozen_e2e = MappingProxyType(pred_e2e)
 
     d_time = Stage1Decision(
         action=chosen_time,

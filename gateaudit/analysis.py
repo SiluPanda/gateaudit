@@ -64,8 +64,35 @@ _SHA256_RE = re.compile(r"\A[0-9a-f]{64}\Z")
 NumericInput = Union[int, float, Fr, Decimal]
 
 
+_MAX_FINITE_FR = Fr(sys.float_info.max)
+_MIN_SUBNORMAL_FLOAT = math.nextafter(0.0, 1.0)
+
+
 def _fr_str(f: Fr) -> str:
+    if f.numerator.bit_length() > 14000 or f.denominator.bit_length() > 14000:
+        return f"0x{f.numerator:x}/0x{f.denominator:x}"
     return f"{f.numerator}/{f.denominator}"
+
+
+def _fr_to_pos_display_float(f: Fr, *, allow_zero_underflow: bool = False) -> float:
+    """Convert strictly positive exact Fraction to finite binary64 display float (clamping overflow/underflow cleanly)."""
+    if f > _MAX_FINITE_FR:
+        return sys.float_info.max
+    try:
+        v = float(f)
+    except OverflowError:
+        return sys.float_info.max
+    if not math.isfinite(v):
+        return sys.float_info.max
+    if v == 0.0 and f > 0 and not allow_zero_underflow:
+        return _MIN_SUBNORMAL_FLOAT
+    return v
+
+
+def _pos_float_matches_exact_clamped(fval: Any, exact: Fr, *, allow_zero_underflow: bool = False) -> bool:
+    if type(fval) is bool or not isinstance(fval, (int, float)) or not math.isfinite(float(fval)):
+        return False
+    return float(fval) == _fr_to_pos_display_float(exact, allow_zero_underflow=allow_zero_underflow)
 
 
 def _sha256_json(obj: Any) -> str:
@@ -606,9 +633,9 @@ class BestFixedComparisonResult:
         if not (Fr(0) < self.alpha_exact < Fr(1, 2)) or not _float_matches_exact(self.alpha, self.alpha_exact):
             raise ValueError("Contradictory BestFixedComparisonResult alpha.")
         if not (
-            _float_matches_exact(self.point_ratio, self.point_ratio_exact)
-            and _float_matches_exact(self.ci_low, self.ci_low_exact)
-            and _float_matches_exact(self.ci_high, self.ci_high_exact)
+            _pos_float_matches_exact_clamped(self.point_ratio, self.point_ratio_exact)
+            and _pos_float_matches_exact_clamped(self.ci_low, self.ci_low_exact)
+            and _pos_float_matches_exact_clamped(self.ci_high, self.ci_high_exact)
             and float(self.ci_low) <= float(self.point_ratio) <= float(self.ci_high)
         ):
             raise ValueError("Contradictory BestFixedComparisonResult float vs exact ratio/CI summaries.")
@@ -681,78 +708,93 @@ class BestFixedComparisonResult:
                     "Contradictory BestFixedComparisonResult: zero float mixture cost (numerator or denominator) "
                     "is forbidden unless verified as binary64 underflow of strictly positive exact Fraction receipts."
                 )
-        if prosp_f > 0.0 and best_f > 0.0:
-            if not _positive_float_ratio_matches(prosp_f, best_f, self.point_ratio_exact):
-                raise ValueError(
-                    f"Contradictory BestFixedComparisonResult: prospective/best_fixed mixture ratio "
-                    f"({prosp_f}/{best_f}) disagrees with point_ratio_exact={float(self.point_ratio_exact)}."
-                )
-            if not _positive_float_rounded_ratio_matches(prosp_f, best_f, float(self.point_ratio)):
-                raise ValueError(
-                    f"Contradictory BestFixedComparisonResult: displayed point_ratio={float(self.point_ratio)} "
-                    f"disagrees with prospective/best_fixed mixture cost ({prosp_f}/{best_f})."
-                )
-        # Joint shared-numerator binary64 pre-image consistency across ALL arms:
-        # a single exact prospective cost `p in I(prosp_f)` must simultaneously satisfy
-        # `p in point_ratio_exact * I(best_f)` AND `p in I(per_arm_point_ratio[arm]) * I(arm_cost[arm])`
-        # (plus any attached `per_arm_point_ratio_exact[arm] * I(arm_cost[arm])`) for every arm!
-        if prosp_f > 0.0:
-            p_lo, p_lo_cl, p_hi, p_hi_cl = _float_preimage_interval(prosp_f)
-
-            def _intersect_p(q_lo: Fr, q_lo_cl: bool, q_hi: Fr, q_hi_cl: bool) -> bool:
-                nonlocal p_lo, p_lo_cl, p_hi, p_hi_cl
-                if q_lo > p_lo:
-                    p_lo, p_lo_cl = q_lo, q_lo_cl
-                elif q_lo == p_lo:
-                    p_lo_cl = p_lo_cl and q_lo_cl
-                if q_hi < p_hi:
-                    p_hi, p_hi_cl = q_hi, q_hi_cl
-                elif q_hi == p_hi:
-                    p_hi_cl = p_hi_cl and q_hi_cl
-                return (p_lo < p_hi) or (p_lo == p_hi and p_lo_cl and p_hi_cl)
-
-            if best_f > 0.0:
-                b_lo, b_lo_cl, b_hi, b_hi_cl = _float_preimage_interval(best_f)
-                if not _intersect_p(self.point_ratio_exact * b_lo, b_lo_cl, self.point_ratio_exact * b_hi, b_hi_cl):
+        has_all_exact_mix = (
+            self.prospective_mixture_cost_exact is not None
+            and self.best_fixed_mixture_cost_exact is not None
+            and self.fixed_arm_mixture_costs_exact is not None
+            and self.per_arm_point_ratio_exact is not None
+            and self.per_arm_simultaneous_ci_exact is not None
+        )
+        any_display_clamped = has_all_exact_mix and (
+            prosp_f == sys.float_info.max
+            or best_f == sys.float_info.max
+            or any(ac_f == sys.float_info.max for ac_f in arm_costs_f.values())
+            or any(rv in (sys.float_info.max, _MIN_SUBNORMAL_FLOAT) for rv in arm_ratios_f.values())
+            or float(self.point_ratio) in (sys.float_info.max, _MIN_SUBNORMAL_FLOAT)
+        )
+        if not any_display_clamped:
+            if prosp_f > 0.0 and best_f > 0.0:
+                if not _positive_float_ratio_matches(prosp_f, best_f, self.point_ratio_exact):
                     raise ValueError(
-                        "Contradictory BestFixedComparisonResult: no shared exact prospective cost satisfies "
-                        "prospective_mixture_cost and best_fixed point_ratio_exact."
+                        f"Contradictory BestFixedComparisonResult: prospective/best_fixed mixture ratio "
+                        f"({prosp_f}/{best_f}) disagrees with point_ratio_exact={_fr_to_pos_display_float(self.point_ratio_exact)}."
                     )
-        for arm, ac_f in arm_costs_f.items():
-            if prosp_f > 0.0 and ac_f > 0.0:
-                a_lo, a_lo_cl, a_hi, a_hi_cl = _float_preimage_interval(ac_f)
-                if (
-                    self.per_arm_point_ratio_exact is not None
-                    and isinstance(self.per_arm_point_ratio_exact, Mapping)
-                    and arm in self.per_arm_point_ratio_exact
-                    and isinstance(self.per_arm_point_ratio_exact[arm], Fr)
-                ):
-                    r_arm_ex = self.per_arm_point_ratio_exact[arm]
-                    if not _positive_float_ratio_matches(prosp_f, ac_f, r_arm_ex):
+                if not _positive_float_rounded_ratio_matches(prosp_f, best_f, float(self.point_ratio)):
+                    raise ValueError(
+                        f"Contradictory BestFixedComparisonResult: displayed point_ratio={float(self.point_ratio)} "
+                        f"disagrees with prospective/best_fixed mixture cost ({prosp_f}/{best_f})."
+                    )
+            # Joint shared-numerator binary64 pre-image consistency across ALL arms:
+            # a single exact prospective cost `p in I(prosp_f)` must simultaneously satisfy
+            # `p in point_ratio_exact * I(best_f)` AND `p in I(per_arm_point_ratio[arm]) * I(arm_cost[arm])`
+            # (plus any attached `per_arm_point_ratio_exact[arm] * I(arm_cost[arm])`) for every arm!
+            if prosp_f > 0.0:
+                p_lo, p_lo_cl, p_hi, p_hi_cl = _float_preimage_interval(prosp_f)
+
+                def _intersect_p(q_lo: Fr, q_lo_cl: bool, q_hi: Fr, q_hi_cl: bool) -> bool:
+                    nonlocal p_lo, p_lo_cl, p_hi, p_hi_cl
+                    if q_lo > p_lo:
+                        p_lo, p_lo_cl = q_lo, q_lo_cl
+                    elif q_lo == p_lo:
+                        p_lo_cl = p_lo_cl and q_lo_cl
+                    if q_hi < p_hi:
+                        p_hi, p_hi_cl = q_hi, q_hi_cl
+                    elif q_hi == p_hi:
+                        p_hi_cl = p_hi_cl and q_hi_cl
+                    return (p_lo < p_hi) or (p_lo == p_hi and p_lo_cl and p_hi_cl)
+
+                if best_f > 0.0:
+                    b_lo, b_lo_cl, b_hi, b_hi_cl = _float_preimage_interval(best_f)
+                    if not _intersect_p(self.point_ratio_exact * b_lo, b_lo_cl, self.point_ratio_exact * b_hi, b_hi_cl):
                         raise ValueError(
-                            f"Contradictory BestFixedComparisonResult: per_arm_point_ratio_exact[{arm!r}]="
-                            f"{r_arm_ex} disagrees with prospective/arm mixture cost ({prosp_f}/{ac_f})."
+                            "Contradictory BestFixedComparisonResult: no shared exact prospective cost satisfies "
+                            "prospective_mixture_cost and best_fixed point_ratio_exact."
                         )
-                    if not _intersect_p(r_arm_ex * a_lo, a_lo_cl, r_arm_ex * a_hi, a_hi_cl):
+            for arm, ac_f in arm_costs_f.items():
+                if prosp_f > 0.0 and ac_f > 0.0:
+                    a_lo, a_lo_cl, a_hi, a_hi_cl = _float_preimage_interval(ac_f)
+                    if (
+                        self.per_arm_point_ratio_exact is not None
+                        and isinstance(self.per_arm_point_ratio_exact, Mapping)
+                        and arm in self.per_arm_point_ratio_exact
+                        and isinstance(self.per_arm_point_ratio_exact[arm], Fr)
+                    ):
+                        r_arm_ex = self.per_arm_point_ratio_exact[arm]
+                        if not _positive_float_ratio_matches(prosp_f, ac_f, r_arm_ex):
+                            raise ValueError(
+                                f"Contradictory BestFixedComparisonResult: per_arm_point_ratio_exact[{arm!r}]="
+                                f"{r_arm_ex} disagrees with prospective/arm mixture cost ({prosp_f}/{ac_f})."
+                            )
+                        if not _intersect_p(r_arm_ex * a_lo, a_lo_cl, r_arm_ex * a_hi, a_hi_cl):
+                            raise ValueError(
+                                f"Contradictory BestFixedComparisonResult: no shared exact prospective cost satisfies "
+                                f"all per-arm exact ratios (failed at arm {arm!r})."
+                            )
+                    if not _positive_float_rounded_ratio_matches(prosp_f, ac_f, arm_ratios_f[arm]):
+                        raise ValueError(
+                            f"Contradictory BestFixedComparisonResult: per_arm_point_ratio[{arm!r}]={arm_ratios_f[arm]} "
+                            f"disagrees with prospective/arm mixture cost ({prosp_f}/{ac_f})."
+                        )
+                    r_lo, r_lo_cl, r_hi, r_hi_cl = _float_preimage_interval(arm_ratios_f[arm])
+                    if not _intersect_p(r_lo * a_lo, r_lo_cl and a_lo_cl, r_hi * a_hi, r_hi_cl and a_hi_cl):
                         raise ValueError(
                             f"Contradictory BestFixedComparisonResult: no shared exact prospective cost satisfies "
-                            f"all per-arm exact ratios (failed at arm {arm!r})."
+                            f"joint binary64 pre-images across arms (conflict at arm {arm!r})."
                         )
-                if not _positive_float_rounded_ratio_matches(prosp_f, ac_f, arm_ratios_f[arm]):
-                    raise ValueError(
-                        f"Contradictory BestFixedComparisonResult: per_arm_point_ratio[{arm!r}]={arm_ratios_f[arm]} "
-                        f"disagrees with prospective/arm mixture cost ({prosp_f}/{ac_f})."
-                    )
-                r_lo, r_lo_cl, r_hi, r_hi_cl = _float_preimage_interval(arm_ratios_f[arm])
-                if not _intersect_p(r_lo * a_lo, r_lo_cl and a_lo_cl, r_hi * a_hi, r_hi_cl and a_hi_cl):
-                    raise ValueError(
-                        f"Contradictory BestFixedComparisonResult: no shared exact prospective cost satisfies "
-                        f"joint binary64 pre-images across arms (conflict at arm {arm!r})."
-                    )
 
-        pr_f = float(self.point_ratio_exact)
-        cl_f = float(self.ci_low_exact)
-        ch_f = float(self.ci_high_exact)
+        pr_f = _fr_to_pos_display_float(self.point_ratio_exact)
+        cl_f = _fr_to_pos_display_float(self.ci_low_exact)
+        ch_f = _fr_to_pos_display_float(self.ci_high_exact)
         max_arm_r = max(arm_ratios_f.values())
         if max_arm_r != pr_f:
             raise ValueError(
@@ -810,8 +852,8 @@ class BestFixedComparisonResult:
                 or not isinstance(b_ex, Fr)
                 or p_ex <= 0
                 or b_ex <= 0
-                or not _float_matches_exact(prosp_f, p_ex)
-                or not _float_matches_exact(best_f, b_ex)
+                or not _pos_float_matches_exact_clamped(prosp_f, p_ex, allow_zero_underflow=True)
+                or not _pos_float_matches_exact_clamped(best_f, b_ex, allow_zero_underflow=True)
                 or not isinstance(self.fixed_arm_mixture_costs_exact, Mapping)
                 or not isinstance(self.per_arm_point_ratio_exact, Mapping)
                 or not isinstance(self.per_arm_simultaneous_ci_exact, Mapping)
@@ -831,10 +873,10 @@ class BestFixedComparisonResult:
                     or ar_ex != (p_ex / ac_ex)
                     or not (isinstance(aci_ex, tuple) and len(aci_ex) == 2 and isinstance(aci_ex[0], Fr) and isinstance(aci_ex[1], Fr))
                     or not (Fr(0) < aci_ex[0] <= ar_ex <= aci_ex[1])
-                    or not _float_matches_exact(arm_costs_f[arm], ac_ex)
-                    or not _float_matches_exact(arm_ratios_f[arm], ar_ex)
-                    or not _float_matches_exact(arm_cis_f[arm][0], aci_ex[0])
-                    or not _float_matches_exact(arm_cis_f[arm][1], aci_ex[1])
+                    or not _pos_float_matches_exact_clamped(arm_costs_f[arm], ac_ex, allow_zero_underflow=True)
+                    or not _pos_float_matches_exact_clamped(arm_ratios_f[arm], ar_ex)
+                    or not _pos_float_matches_exact_clamped(arm_cis_f[arm][0], aci_ex[0])
+                    or not _pos_float_matches_exact_clamped(arm_cis_f[arm][1], aci_ex[1])
                 ):
                     raise ValueError(f"Contradictory BestFixedComparisonResult exact vs float values for arm {arm!r}.")
             if (
@@ -1175,7 +1217,7 @@ def evaluate_policy_vs_best_fixed(
             outward_eps = Decimal(10) ** (-(arm_prec[arm] - 20))
             if is_const_arm[arm]:
                 exact_r = point_ratios_fr[arm]
-                rf = _fr_to_float_checked(exact_r, f"ratio[{arm}]")
+                rf = _fr_to_pos_display_float(exact_r)
                 per_arm_ci_fr[arm] = (exact_r, exact_r)
                 per_arm_ci_f[arm] = (rf, rf)
             elif arm_sd_dec[arm] == 0 or crit_dec == 0:
@@ -1188,7 +1230,7 @@ def evaluate_policy_vs_best_fixed(
                     lo_ex = point_ratios_fr[arm]
                     hi_ex = point_ratios_fr[arm]
                 per_arm_ci_fr[arm] = (lo_ex, hi_ex)
-                per_arm_ci_f[arm] = (_fr_to_float_checked(lo_ex, f"lo[{arm}]"), _fr_to_float_checked(hi_ex, f"hi[{arm}]"))
+                per_arm_ci_f[arm] = (_fr_to_pos_display_float(lo_ex), _fr_to_pos_display_float(hi_ex))
             else:
                 half_d = crit_dec * arm_sd_dec[arm]
                 lo_d = (point_log_dec[arm] - half_d).exp() * (Decimal(1) - outward_eps)
@@ -1198,7 +1240,7 @@ def evaluate_policy_vs_best_fixed(
                 lo_ex = min(point_ratios_fr[arm], Fr(lo_d))
                 hi_ex = max(point_ratios_fr[arm], Fr(hi_d))
                 per_arm_ci_fr[arm] = (lo_ex, hi_ex)
-                per_arm_ci_f[arm] = (_fr_to_float_checked(lo_ex, f"lo[{arm}]"), _fr_to_float_checked(hi_ex, f"hi[{arm}]"))
+                per_arm_ci_f[arm] = (_fr_to_pos_display_float(lo_ex), _fr_to_pos_display_float(hi_ex))
 
     ci_low_fr = max(per_arm_ci_fr[arm][0] for arm in arm_names)
     ci_high_fr = max(per_arm_ci_fr[arm][1] for arm in arm_names)
@@ -1222,19 +1264,19 @@ def evaluate_policy_vs_best_fixed(
         prospective_costs_sha256=prosp_sha,
         locked_menu_sha256=menu_sha,
         best_fixed_arm=best_arm,
-        prospective_mixture_cost=_fr_to_float_checked(prosp_mix_fr, "prospective_mixture_cost"),
-        best_fixed_mixture_cost=_fr_to_float_checked(best_mix_fr, "best_fixed_mixture_cost"),
+        prospective_mixture_cost=_fr_to_pos_display_float(prosp_mix_fr, allow_zero_underflow=True),
+        best_fixed_mixture_cost=_fr_to_pos_display_float(best_mix_fr, allow_zero_underflow=True),
         fixed_arm_mixture_costs=MappingProxyType(
-            {arm: _fr_to_float_checked(arm_mix_fr[arm], f"arm_mix[{arm}]") for arm in arm_names}
+            {arm: _fr_to_pos_display_float(arm_mix_fr[arm], allow_zero_underflow=True) for arm in arm_names}
         ),
-        point_ratio=_fr_to_float_checked(point_max_ratio_fr, "point_ratio"),
+        point_ratio=_fr_to_pos_display_float(point_max_ratio_fr),
         point_ratio_exact=point_max_ratio_fr,
-        ci_low=_fr_to_float_checked(ci_low_fr, "ci_low"),
-        ci_high=_fr_to_float_checked(ci_high_fr, "ci_high"),
+        ci_low=_fr_to_pos_display_float(ci_low_fr),
+        ci_high=_fr_to_pos_display_float(ci_high_fr),
         ci_low_exact=ci_low_fr,
         ci_high_exact=ci_high_fr,
         per_arm_point_ratio=MappingProxyType(
-            {arm: _fr_to_float_checked(point_ratios_fr[arm], f"per_arm_ratio[{arm}]") for arm in arm_names}
+            {arm: _fr_to_pos_display_float(point_ratios_fr[arm]) for arm in arm_names}
         ),
         per_arm_simultaneous_ci=MappingProxyType(per_arm_ci_f),
         simultaneous_critical_value=crit,
@@ -3278,11 +3320,19 @@ def evaluate_confirmatory_preregistered_decision(bundle: ConfirmatoryStudyBundle
             reasons.append("invalid_locked_menu_digest_between_best_fixed_and_H")
     elif bf_lmsha != hh_lmsha:
         reasons.append("mismatched_locked_menu_between_best_fixed_and_H")
+    def _safe_snapshot_plain_mapping(m: Any) -> Optional[Dict[Any, Any]]:
+        if type(m) not in (dict, MappingProxyType):
+            return None
+        try:
+            return dict(m.items())
+        except Exception:
+            return None
+
     xx_ev = _ga(xx, "evidence_kind")
     xx_row_cids = _ga(xx, "row_wins_cohort_ids")
     xx_atom_cids = _ga(xx, "atom_wins_cohort_ids")
-    bf_fdigs = _ga(bf, "cohort_family_digests")
-    xx_fdigs = _ga(xx, "cohort_family_digests")
+    bf_fdigs_snap = _safe_snapshot_plain_mapping(_ga(bf, "cohort_family_digests"))
+    xx_fdigs_snap = _safe_snapshot_plain_mapping(_ga(xx, "cohort_family_digests"))
     if type(xx_ev) is str and xx_ev == "native_regime_a":
         if _ga(xx, "family_disjointness_verified") is not True:
             reasons.append("unverified_family_disjointness_on_native_X")
@@ -3290,8 +3340,8 @@ def evaluate_confirmatory_preregistered_decision(bundle: ConfirmatoryStudyBundle
             not _is_str_tuple(xx_row_cids)
             or not _is_str_tuple(xx_atom_cids)
             or not _is_str_tuple(bf_cids)
-            or type(bf_fdigs) not in (dict, MappingProxyType)
-            or type(xx_fdigs) not in (dict, MappingProxyType)
+            or bf_fdigs_snap is None
+            or xx_fdigs_snap is None
         ):
             reasons.append("invalid_native_X_cohort_or_family_metadata")
         else:
@@ -3301,29 +3351,29 @@ def evaluate_confirmatory_preregistered_decision(bundle: ConfirmatoryStudyBundle
                 reasons.append(f"native_X_cohorts_outside_locked_study(extra={sorted(x_cids - study_cids)})")
             else:
                 for xc in sorted(x_cids):
-                    bf_fd_v = bf_fdigs.get(xc, _MISSING)
-                    xx_fd_v = xx_fdigs.get(xc, _MISSING)
+                    bf_fd_v = bf_fdigs_snap.get(xc, _MISSING)
+                    xx_fd_v = xx_fdigs_snap.get(xc, _MISSING)
                     if type(bf_fd_v) is not str or type(xx_fd_v) is not str or xx_fd_v != bf_fd_v:
                         reasons.append(f"native_X_family_partition_mismatch_on_cohort({xc})")
                         break
 
     # 4. Complete CANONICAL locked fixed comparator menu (MUST include fixed_full_no_proxy + row + atomic!)
     req_menu = _ga(bundle, "required_fixed_menu")
-    bf_fmc = _ga(bf, "fixed_arm_mixture_costs")
+    bf_fmc_snap = _safe_snapshot_plain_mapping(_ga(bf, "fixed_arm_mixture_costs"))
     if (
         not isinstance(req_menu, frozenset)
         or any(type(arm_name) is not str or not arm_name for arm_name in req_menu)
         or len(req_menu) < len(CANONICAL_REQUIRED_FIXED_ARMS)
     ):
         reasons.append(f"invalid_required_fixed_menu(must_include={sorted(CANONICAL_REQUIRED_FIXED_ARMS)})")
-    elif type(bf_fmc) not in (dict, MappingProxyType):
+    elif bf_fmc_snap is None:
         reasons.append("invalid_fixed_arm_mixture_costs_mapping")
     else:
         missing_canonical_req = CANONICAL_REQUIRED_FIXED_ARMS - req_menu
         if missing_canonical_req:
             reasons.append(f"required_menu_omits_canonical_arms(missing={sorted(missing_canonical_req)})")
-        bf_fmc_keys = {k for k in bf_fmc.keys() if type(k) is str}
-        if len(bf_fmc_keys) != len(bf_fmc):
+        bf_fmc_keys = {k for k in bf_fmc_snap.keys() if type(k) is str}
+        if len(bf_fmc_keys) != len(bf_fmc_snap):
             reasons.append("invalid_fixed_arm_mixture_costs_mapping")
         else:
             missing_arms = (req_menu | CANONICAL_REQUIRED_FIXED_ARMS) - bf_fmc_keys

@@ -3757,6 +3757,74 @@ def evaluate_fixed_budget_curve(
                         break
                 return los, his
 
+            def _tighten_ucbe_arm_against_peer(
+                sc_a: float, lo_a: int, hi_a: int, sc_b: float, lo_b: int, hi_b: int
+            ) -> Optional[Tuple[int, int]]:
+                kmin_b_lo, kmax_b_lo = _ucbe_k_bounds_at_n(sc_b, lo_b)
+                zmin_b_lo = lo_b - kmax_b_lo
+                if hi_b == lo_b:
+                    kmin_b_hi, kmax_b_hi = kmin_b_lo, kmax_b_lo
+                else:
+                    kmin_b_hi, kmax_b_hi = _ucbe_k_bounds_at_n(sc_b, hi_b)
+                zmax_b_hi = hi_b - kmin_b_hi
+
+                # Sub-interval A: n_a <= n_b (monotone upper-bounded in [lo_a, min(hi_a, hi_b)])
+                has_le = False
+                best_hi_le = lo_a - 1
+                hi_cand = min(hi_a, hi_b)
+                if lo_a <= hi_cand:
+                    def _ok_le(nv: int) -> bool:
+                        ka1, ka2 = _ucbe_k_bounds_at_n(sc_a, nv)
+                        return ka1 <= kmax_b_hi and (nv - ka2) <= zmax_b_hi
+                    if _ok_le(lo_a):
+                        has_le = True
+                        if _ok_le(hi_cand):
+                            best_hi_le = hi_cand
+                        else:
+                            l_bs, r_bs = lo_a, hi_cand
+                            while l_bs < r_bs:
+                                mid_bs = (l_bs + r_bs + 1) // 2
+                                if _ok_le(mid_bs):
+                                    l_bs = mid_bs
+                                else:
+                                    r_bs = mid_bs - 1
+                            best_hi_le = l_bs
+
+                # Sub-interval B: n_a >= n_b (monotone lower-bounded in [max(lo_a, lo_b), hi_a])
+                has_ge = False
+                best_lo_ge = hi_a + 1
+                lo_cand = max(lo_a, lo_b)
+                if lo_cand <= hi_a:
+                    def _ok_ge(nv: int) -> bool:
+                        ka1, ka2 = _ucbe_k_bounds_at_n(sc_a, nv)
+                        return ka2 >= kmin_b_lo and (nv - ka1) >= zmin_b_lo
+                    if _ok_ge(hi_a):
+                        has_ge = True
+                        if _ok_ge(lo_cand):
+                            best_lo_ge = lo_cand
+                        else:
+                            l_bs, r_bs = lo_cand, hi_a
+                            while l_bs < r_bs:
+                                mid_bs = (l_bs + r_bs) // 2
+                                if _ok_ge(mid_bs):
+                                    r_bs = mid_bs
+                                else:
+                                    l_bs = mid_bs + 1
+                            best_lo_ge = l_bs
+
+                if not (has_le or has_ge):
+                    return None
+                new_lo = lo_a if has_le else best_lo_ge
+                new_hi = hi_a if has_ge else best_hi_le
+                if 0.0 < sc_a < 1.0 and new_hi <= 67_108_864:
+                    d_snap = Fr(sc_a).limit_denominator(new_hi).denominator
+                    if d_snap >= 1:
+                        new_lo = ((new_lo + d_snap - 1) // d_snap) * d_snap
+                        new_hi = (new_hi // d_snap) * d_snap
+                if new_lo > new_hi:
+                    return None
+                return new_lo, new_hi
+
             by_seed_runs: Dict[int, List[Tuple[int, FixedBudgetResult]]] = {}
             for req_b_i, _, grp_results in all_curve_points:
                 for r_i in grp_results:
@@ -3766,27 +3834,14 @@ def evaluate_fixed_budget_curve(
                 if len(s_runs) < 2:
                     continue
                 s_runs.sort(key=lambda item: (item[1].paid_cells, item[0]))
-                # Precompute per-arm (lo, hi, kmin_lo, kmax_hi, zmin_lo, zmax_hi) once per run:
-                run_meta: List[Tuple[int, FixedBudgetResult, List[Tuple[int, int, int, int, int, int]]]] = []
-                for req_b_i, r_i in s_runs:
-                    los, his = _ucbe_run_arm_bounds(r_i)
-                    arm_info: List[Tuple[int, int, int, int, int, int]] = []
-                    for c_idx, sc in enumerate(r_i.estimated_scores):
-                        lo_c, hi_c = los[c_idx], his[c_idx]
-                        if lo_c >= 1 and lo_c <= hi_c:
-                            kmin_lo, kmax_lo = _ucbe_k_bounds_at_n(sc, lo_c)
-                            if hi_c == lo_c:
-                                kmin_hi, kmax_hi = kmin_lo, kmax_lo
-                            else:
-                                kmin_hi, kmax_hi = _ucbe_k_bounds_at_n(sc, hi_c)
-                            zmin_lo = lo_c - kmax_lo
-                            zmax_hi = hi_c - kmin_hi
-                            arm_info.append((lo_c, hi_c, kmin_lo, kmax_hi, zmin_lo, zmax_hi))
-                        else:
-                            arm_info.append((lo_c, hi_c, 0, hi_c, 0, hi_c))
-                    run_meta.append((req_b_i, r_i, arm_info))
+                n_sr = len(s_runs)
+                run_los: List[List[int]] = []
+                run_his: List[List[int]] = []
+                for _, r_i in s_runs:
+                    los_i, his_i = _ucbe_run_arm_bounds(r_i)
+                    run_los.append(los_i)
+                    run_his.append(his_i)
 
-                n_sr = len(run_meta)
                 if n_sr <= 64:
                     pair_indices = [(i_p, j_p) for i_p in range(n_sr) for j_p in range(i_p + 1, n_sr)]
                 else:
@@ -3797,22 +3852,92 @@ def evaluate_fixed_budget_curve(
                         pair_set.add((i_p, n_sr - 1))
                     pair_indices = sorted(pair_set)
 
-                for i_p, j_p in pair_indices:
-                    req_a, r_a, info_a = run_meta[i_p]
-                    req_b, r_b, info_b = run_meta[j_p]
-                    for c_idx in range(expected_M):
-                        lo_a, hi_a, kmin_a, kmax_a, zmin_a, zmax_a = info_a[c_idx]
-                        lo_b, hi_b, kmin_b, kmax_b, zmin_b, zmax_b = info_b[c_idx]
-                        if lo_a < 1 or lo_b < 1:
-                            continue
-                        can_a_le_b = (lo_a <= hi_b) and (kmin_a <= kmax_b) and (zmin_a <= zmax_b)
-                        can_b_le_a = (lo_b <= hi_a) and (kmin_b <= kmax_a) and (zmin_b <= zmax_a)
-                        if not (can_a_le_b or can_b_le_a):
-                            raise ValueError(
-                                f"Inconsistent same-seed UCB-E curve prefix on seed={seed_val}, arm={c_idx}: "
-                                f"budget={req_a} (paid_cells={r_a.paid_cells}, score={r_a.estimated_scores[c_idx]!r}, "
-                                f"pulls in [{lo_a}, {hi_a}]) contradicts budget={req_b} "
-                                f"(paid_cells={r_b.paid_cells}, score={r_b.estimated_scores[c_idx]!r}, "
-                                f"pulls in [{lo_b}, {hi_b}])."
+                for _iter_fp in range(8):
+                    any_tightened = False
+                    for i_p, j_p in pair_indices:
+                        req_a, r_a = s_runs[i_p]
+                        req_b, r_b = s_runs[j_p]
+                        for c_idx in range(expected_M):
+                            lo_a, hi_a = run_los[i_p][c_idx], run_his[i_p][c_idx]
+                            lo_b, hi_b = run_los[j_p][c_idx], run_his[j_p][c_idx]
+                            if lo_a < 1 or lo_b < 1:
+                                continue
+                            res_a = _tighten_ucbe_arm_against_peer(
+                                r_a.estimated_scores[c_idx], lo_a, hi_a,
+                                r_b.estimated_scores[c_idx], lo_b, hi_b,
                             )
+                            if res_a is None:
+                                raise ValueError(
+                                    f"Inconsistent same-seed UCB-E curve prefix on seed={seed_val}, arm={c_idx}: "
+                                    f"budget={req_a} (paid_cells={r_a.paid_cells}, score={r_a.estimated_scores[c_idx]!r}, "
+                                    f"pulls in [{lo_a}, {hi_a}]) contradicts budget={req_b} "
+                                    f"(paid_cells={r_b.paid_cells}, score={r_b.estimated_scores[c_idx]!r}, "
+                                    f"pulls in [{lo_b}, {hi_b}])."
+                                )
+                            if res_a != (lo_a, hi_a):
+                                run_los[i_p][c_idx], run_his[i_p][c_idx] = res_a
+                                lo_a, hi_a = res_a
+                                any_tightened = True
+                            res_b = _tighten_ucbe_arm_against_peer(
+                                r_b.estimated_scores[c_idx], lo_b, hi_b,
+                                r_a.estimated_scores[c_idx], lo_a, hi_a,
+                            )
+                            if res_b is None:
+                                raise ValueError(
+                                    f"Inconsistent same-seed UCB-E curve prefix on seed={seed_val}, arm={c_idx}: "
+                                    f"budget={req_b} (paid_cells={r_b.paid_cells}, score={r_b.estimated_scores[c_idx]!r}, "
+                                    f"pulls in [{lo_b}, {hi_b}]) contradicts budget={req_a} "
+                                    f"(paid_cells={r_a.paid_cells}, score={r_a.estimated_scores[c_idx]!r}, "
+                                    f"pulls in [{lo_a}, {hi_a}])."
+                                )
+                            if res_b != (lo_b, hi_b):
+                                run_los[j_p][c_idx], run_his[j_p][c_idx] = res_b
+                                any_tightened = True
+
+                    # Propagate per-run total paid_cells conservation across the tightened arm intervals!
+                    for idx_r, (req_r, r_r) in enumerate(s_runs):
+                        los_r = run_los[idx_r]
+                        his_r = run_his[idx_r]
+                        s_lo = sum(los_r)
+                        s_hi = sum(his_r)
+                        if s_lo > r_r.paid_cells or s_hi < r_r.paid_cells or any(los_r[c] > his_r[c] for c in range(expected_M)):
+                            raise ValueError(
+                                f"Inconsistent same-seed UCB-E curve prefix on seed={seed_val} at budget={req_r}: "
+                                f"prefix-constrained arm pull bounds (lo={los_r}, hi={his_r}) cannot sum to "
+                                f"paid_cells={r_r.paid_cells}."
+                            )
+                        for c_idx in range(expected_M):
+                            hc = r_r.paid_cells - (s_lo - los_r[c_idx])
+                            lc = r_r.paid_cells - (s_hi - his_r[c_idx])
+                            if hc < his_r[c_idx]:
+                                his_r[c_idx] = hc
+                                any_tightened = True
+                            if lc > los_r[c_idx]:
+                                los_r[c_idx] = lc
+                                any_tightened = True
+                            if los_r[c_idx] > his_r[c_idx]:
+                                raise ValueError(
+                                    f"Inconsistent same-seed UCB-E curve prefix on seed={seed_val} at budget={req_r}: "
+                                    f"arm {c_idx} tightened pull interval [{los_r[c_idx]}, {his_r[c_idx]}] is empty."
+                                )
+                    if not any_tightened:
+                        break
+
+                # Jointly verify EVERY run's wave allocation against its prefix-tightened pull bounds!
+                for idx_r, (req_r, r_r) in enumerate(s_runs):
+                    if r_r.paid_cells >= expected_M and not _ucbe_scores_jointly_feasible(
+                        r_r.estimated_scores,
+                        r_r.paid_cells,
+                        r_r.paid_tasks,
+                        r_r.paid_waves,
+                        r_r.max_executed_batch,
+                        expected_N,
+                        per_arm_min_pulls=run_los[idx_r],
+                        per_arm_max_pulls=run_his[idx_r],
+                    ):
+                        raise ValueError(
+                            f"Inconsistent same-seed UCB-E curve prefix on seed={seed_val} at budget={req_r}: "
+                            f"no reachable UCB-E wave allocation realizes scores {r_r.estimated_scores!r} within "
+                            f"prefix-tightened arm pull bounds (lo={run_los[idx_r]}, hi={run_his[idx_r]})."
+                        )
     return out

@@ -1523,8 +1523,8 @@ def verify_fork_equivalence(
     ):
         raise ValueError("Committed 64-hex harness rosters differ or are malformed between independent and forked summaries.")
 
-    # Verify cryptographic roster commitment: roster_configs MUST be present, match across both runs,
-    # match roster_names, and hash EXACTLY to roster_sha256 (preventing relabeling to another roster's SHA!).
+    # Verify cryptographic roster commitment: roster_configs MUST be present, intact (no deleted fields!),
+    # match across both runs, match roster_names, and hash EXACTLY to roster_sha256!
     ind_rcfgs = getattr(indep, "roster_configs", _MISSING_HDR)
     frk_rcfgs = getattr(forked, "roster_configs", _MISSING_HDR)
     if (
@@ -1532,17 +1532,30 @@ def verify_fork_equivalence(
         or not isinstance(frk_rcfgs, tuple)
         or len(ind_rcfgs) != len(ind_rnames)
         or len(frk_rcfgs) != len(frk_rnames)
-        or ind_rcfgs != frk_rcfgs
-        or any(not isinstance(h, HarnessConfig) for h in ind_rcfgs)
-        or any(not isinstance(h, HarnessConfig) for h in frk_rcfgs)
+        or any(type(h) is not HarnessConfig or bool(_missing_dataclass_fields(h)) for h in ind_rcfgs)
+        or any(type(h) is not HarnessConfig or bool(_missing_dataclass_fields(h)) for h in frk_rcfgs)
+    ):
+        raise ValueError("TaskExecutionSummary.roster_configs missing, malformed, or incomplete across summaries.")
+    for h_cfg in (*ind_rcfgs, *frk_rcfgs):
+        try:
+            h_cfg.__post_init__()
+        except Exception as exc:
+            raise ValueError(
+                f"TaskExecutionSummary.roster_configs contains invalid HarnessConfig ({type(exc).__name__})."
+            ) from None
+    if (
+        ind_rcfgs != frk_rcfgs
         or tuple(h.name for h in ind_rcfgs) != ind_rnames
         or tuple(h.name for h in frk_rcfgs) != frk_rnames
     ):
         raise ValueError("TaskExecutionSummary.roster_configs missing, malformed, or mismatched across summaries.")
-    for h_cfg in (*ind_rcfgs, *frk_rcfgs):
-        h_cfg.__post_init__()
-    computed_indep_sha = _roster_fingerprint(ind_rcfgs)
-    computed_forked_sha = _roster_fingerprint(frk_rcfgs)
+    try:
+        computed_indep_sha = _roster_fingerprint(ind_rcfgs)
+        computed_forked_sha = _roster_fingerprint(frk_rcfgs)
+    except Exception as exc:
+        raise ValueError(
+            f"TaskExecutionSummary.roster_configs cannot be hashed ({type(exc).__name__})."
+        ) from None
     if computed_indep_sha != ind_rsha or computed_forked_sha != frk_rsha:
         raise ValueError(
             f"roster_sha256 ({ind_rsha}) does not match committed roster_configs "
@@ -1647,9 +1660,29 @@ def verify_fork_equivalence(
             if tr_r == "context_overflow":
                 return type(tc) is int and tc > cfg_x.admissible_prompt_tokens and tso is None
             if tr_r == "compaction_overflow":
-                main_ov = type(tc) is int and tc > cfg_x.admissible_prompt_tokens and tso is None
+                att_x = getattr(tr_x.eval_result, "attempted_steps", _MISSING_TOP)
+                cevs_x = getattr(tr_x, "compaction_events", _MISSING_TOP)
+                has_turns_to_compact = (
+                    cfg_x.strategy == "working_memory"
+                    and type(att_x) is int
+                    and att_x > cfg_x.compaction_keep_recent
+                )
+                has_terminal_comp_ev = (
+                    isinstance(cevs_x, tuple)
+                    and len(cevs_x) >= 1
+                    and type(cevs_x[-1]) is CompactionEvent
+                    and getattr(cevs_x[-1], "step_index", None) == att_x + 1
+                )
+                main_ov = (
+                    has_turns_to_compact
+                    and has_terminal_comp_ev
+                    and type(tc) is int
+                    and tc > cfg_x.admissible_prompt_tokens
+                    and tso is None
+                )
                 sum_ov = (
-                    type(tso) is int
+                    has_turns_to_compact
+                    and type(tso) is int
                     and tso > cfg_x.max_summarizer_input_tokens
                     and type(tc) is int
                     and tc >= 1
@@ -2234,24 +2267,39 @@ def verify_fork_equivalence(
                         inconclusive.append(
                             f"{name} ({side_lbl}): terminal_reason='compaction_overflow' requires valid 64-hex terminal_prompt_token_hash"
                         )
+                    cevs_chk = getattr(tr_s, "compaction_events", _MISSING_HASH_ATTR)
+                    has_turns_for_compact = (
+                        cfg_h.strategy == "working_memory" and n_act > cfg_h.compaction_keep_recent
+                    )
+                    has_term_compact_ev = (
+                        isinstance(cevs_chk, tuple)
+                        and len(cevs_chk) >= 1
+                        and type(cevs_chk[-1]) is CompactionEvent
+                        and getattr(cevs_chk[-1], "step_index", None) == n_act + 1
+                    )
                     main_prompt_overflow = (
-                        type(tr_s.terminal_prompt_token_count) is int
+                        has_turns_for_compact
+                        and has_term_compact_ev
+                        and type(tr_s.terminal_prompt_token_count) is int
                         and tr_s.terminal_prompt_token_count > cfg_h.admissible_prompt_tokens
                         and tr_s.terminal_summarizer_overflow_input_tokens is None
                     )
                     sum_input_overflow = (
-                        type(tr_s.terminal_summarizer_overflow_input_tokens) is int
+                        has_turns_for_compact
+                        and type(tr_s.terminal_summarizer_overflow_input_tokens) is int
                         and tr_s.terminal_summarizer_overflow_input_tokens > cfg_h.max_summarizer_input_tokens
                         and type(tr_s.terminal_prompt_token_count) is int
                         and tr_s.terminal_prompt_token_count >= 1
                     )
                     if not (main_prompt_overflow or sum_input_overflow):
                         inconclusive.append(
-                            f"{name} ({side_lbl}): terminal_reason='compaction_overflow' requires either "
-                            f"terminal_prompt_token_count > admissible_prompt_tokens ({cfg_h.admissible_prompt_tokens}) "
-                            f"or terminal_summarizer_overflow_input_tokens > max_summarizer_input_tokens "
-                            f"({cfg_h.max_summarizer_input_tokens}), got "
-                            f"(prompt={_safe_val_repr(tr_s.terminal_prompt_token_count)}, sum_in={_safe_val_repr(tr_s.terminal_summarizer_overflow_input_tokens)})"
+                            f"{name} ({side_lbl}): terminal_reason='compaction_overflow' requires "
+                            f"actions ({n_act}) > compaction_keep_recent ({cfg_h.compaction_keep_recent}) and either "
+                            f"a terminal-step compaction event with terminal_prompt_token_count > admissible_prompt_tokens "
+                            f"({cfg_h.admissible_prompt_tokens}) or terminal_summarizer_overflow_input_tokens > "
+                            f"max_summarizer_input_tokens ({cfg_h.max_summarizer_input_tokens}), got "
+                            f"(prompt={_safe_val_repr(tr_s.terminal_prompt_token_count)}, sum_in={_safe_val_repr(tr_s.terminal_summarizer_overflow_input_tokens)}, "
+                            f"terminal_compaction_event={has_term_compact_ev})"
                         )
                 else:
                     inconclusive.append(f"{name} ({side_lbl}): unexpected terminal_reason={_safe_val_repr(tr_s.terminal_reason)} for ok trace")

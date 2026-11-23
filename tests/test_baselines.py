@@ -1018,6 +1018,18 @@ def test_m2_4_evaluate_fixed_budget_curve_immutable_and_validates():
                 "UCB-E", 0, b, 2, b, 1, b, b, (1.0, 1.0) if b == 2 else (0.0, 0.0), False, 0, s, 3
             ),
         )
+    # S1-R43 M2 closure regression: iterative joint same-seed prefix tightening rejects individually genuine
+    # receipts from DIFFERENT 5x2 matrices (B=6 -> (0,0) requiring 6 zeros vs B=8 -> (0.4, 1/3) with only 5 zeros!)
+    # while accepting a genuine single-matrix curve!
+    _mat43_a = ((1, 0), (0, 0), (0, 1), (0, 1), (1, 0))
+    _mat43_b = ((0, 0), (0, 0), (1, 1), (1, 1), (0, 1))
+    _r43_6 = run_ucbe_fixed_budget(5, 2, make_matrix_oracle(_mat43_a, 5, 2), (0, 1), 6, b_cells=1, seed=7)
+    _r43_8 = run_ucbe_fixed_budget(5, 2, make_matrix_oracle(_mat43_b, 5, 2), (0, 1), 8, b_cells=1, seed=7)
+    assert len(evaluate_fixed_budget_curve(
+        [6, 8], [7], 0, lambda b, s: run_ucbe_fixed_budget(5, 2, make_matrix_oracle(_mat43_a, 5, 2), (0, 1), b, b_cells=1, seed=s)
+    )) == 2
+    with pytest.raises(ValueError, match="same-seed UCB-E curve prefix"):
+        evaluate_fixed_budget_curve([6, 8], [7], 0, lambda b, s: _r43_6 if b == 6 else _r43_8)
 
 
 def test_tie_broken_argmax_max_first_and_production_pulse_prefix_unbiasedness():

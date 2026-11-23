@@ -870,6 +870,21 @@ class HarnessContextBuilder:
                         self.total_summarizer_prompt_tokens = None
                         self.total_summarizer_completion_tokens = None
                     raise ValueError(f"Summarizer must return SummarizerOutput, got {type(s_out).__name__}.")
+                try:
+                    # Re-validate at consumer boundary so post-init damaged receipts (e.g. wall_ms=NaN,
+                    # mutated token counts, or corrupted completion_token_ids) are rejected with finite
+                    # observed elapsed latency billed!
+                    s_out.__post_init__()
+                except BaseException as exc:
+                    with self._summ_lock:
+                        self.total_summarizer_calls_failed += 1
+                        self.total_summarizer_wall_ms += elapsed_sum_ms
+                        self.total_summarizer_observed_wall_ms += elapsed_sum_ms
+                        self._active_summarizer_started_ts = None
+                        self.has_unknown_summarizer_usage = True
+                        self.total_summarizer_prompt_tokens = None
+                        self.total_summarizer_completion_tokens = None
+                    raise ValueError(f"Summarizer returned malformed SummarizerOutput: {exc}") from exc
 
                 rep_wall_ms = float(s_out.wall_ms)
                 billed_wall_ms = max(rep_wall_ms, elapsed_sum_ms)

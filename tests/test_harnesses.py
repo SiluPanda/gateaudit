@@ -389,3 +389,21 @@ def test_m4_7_divergence_step_alignment_and_censoring_distinction():
     rp_r38 = b_r38.build_next_prompt()
     assert rp_r38.is_terminal is True and rp_r38.terminal_reason == "compaction_overflow"
     assert rp_r38.intervention_active is True and b_r38.first_intervention_step == rp_r38.step_index == 3
+
+    # S1-R43 M4 nit regression: post-init damaged SummarizerOutput (wall_ms=NaN) MUST be rejected with
+    # finite observed elapsed wall_ms billed and failed call counted!
+    def _nan_sum43(sys_p, inst, turns):
+        _, rids = tok_r30.render_and_tokenize(format_summarizer_messages(sys_p, inst, turns), False)
+        cids = tok_r30.encode_text("ok sum")
+        so = SummarizerOutput("ok sum", len(rids), len(cids), 0.1, True, tuple(cids))
+        object.__setattr__(so, "wall_ms", float("nan"))
+        return so
+    b_r43 = HarnessContextBuilder(cfg_r30, "dev_fam_000_1", "inst", tok_r30, summarizer=_nan_sum43)
+    b_r43.record_turn(1, "a1", "o1 " * 20)
+    b_r43.record_turn(2, "a2", "o2 " * 20)
+    with pytest.raises(ValueError, match="malformed SummarizerOutput"):
+        b_r43.build_next_prompt()
+    import math as _m43h
+    snap43 = b_r43.summarizer_usage_snapshot()
+    assert snap43["completed"] == 0 and snap43["failed"] == 1
+    assert _m43h.isfinite(snap43["wall_ms"]) and _m43h.isfinite(snap43["observed_wall_ms"])

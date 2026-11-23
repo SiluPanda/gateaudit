@@ -1474,3 +1474,39 @@ def test_s1_r9_mixture_binding_cross_arm_intervention_pairing_and_sub_ulp_ni():
             object.__setattr__(_kw42[_comp42], _fld42, _bad_map42)
             _dec42 = evaluate_confirmatory_preregistered_decision(ConfirmatoryStudyBundle(**_kw42))
             assert _dec42.precedence_row == 1 and _dec42.authorize_gpu_expansion is False
+
+    # 36. S1-R43 M8 closure regressions:
+    #     a) Read-only MappingProxyType backed by a closed shelve MUST return clean Row-1 HOLD (0 exceptions!)
+    #        in BOTH cohort_family_digests and fixed_arm_mixture_costs;
+    #     b) Exact costs > sys.float_info.max (10**309 with ratio=1) and extreme ratio (1e300 / 1e-300)
+    #        succeed cleanly with exact rational receipts and finite clamped display floats!
+    import shelve as _sh43, tempfile as _tf43, pathlib as _pl43
+    from types import MappingProxyType as _MPT43
+    with _tf43.TemporaryDirectory(dir="/tmp") as _td43:
+        for _comp43, _fld43 in (
+            ("hypothesis_X", "cohort_family_digests"),
+            ("regime_b_best_fixed", "fixed_arm_mixture_costs"),
+        ):
+            _kw43 = dict(
+                integrity_invariance_passed=True, dev_separation_and_proxy_passed=True,
+                regime_b_best_fixed=_cp30a.copy(bf), regime_b_utility=_cp30a.copy(ut_ok),
+                hypothesis_H=_cp30a.copy(hh_ok), hypothesis_X=_cp30a.copy(xx),
+                dev_screen_manifest_sha256="a" * 64, committed_regime_b_margin=Fr(1, 100),
+                required_fixed_menu=frozenset({"fixed_lazy_row", "fixed_atomic_cell", "fixed_full_no_proxy"}),
+            )
+            _db43 = str(_pl43.Path(_td43) / f"sh_{_fld43}")
+            with _sh43.open(_db43) as _s43:
+                _s43.update(dict(getattr(_kw43[_comp43], _fld43)))
+                object.__setattr__(_kw43[_comp43], _fld43, _MPT43(_s43))
+            _dec43_closed = evaluate_confirmatory_preregistered_decision(ConfirmatoryStudyBundle(**_kw43))
+            assert _dec43_closed.precedence_row == 1 and _dec43_closed.authorize_gpu_expansion is False
+    _bf43_big = evaluate_policy_vs_best_fixed(
+        ("a", "b"), {"a": 10**309, "b": 10**309}, {"fixed": {"a": 10**309, "b": 10**309}},
+        {"a": Fr(1, 2), "b": Fr(1, 2)}, n_bootstrap=100,
+    )
+    assert _bf43_big.point_ratio == 1.0 and _bf43_big.point_ratio_exact == Fr(1)
+    _bf43_rat = evaluate_policy_vs_best_fixed(
+        ("a", "b"), {"a": 1e300, "b": 1e300}, {"fixed": {"a": 1e-300, "b": 1e-300}},
+        {"a": Fr(1, 2), "b": Fr(1, 2)}, n_bootstrap=100,
+    )
+    assert _m40a.isfinite(_bf43_rat.point_ratio) and _bf43_rat.point_ratio_exact == Fr(10**600)

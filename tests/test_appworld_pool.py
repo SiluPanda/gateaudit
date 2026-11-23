@@ -1812,3 +1812,36 @@ def test_m3_3_m3_4_m3_7_parallel_isolation_timeout_error_accounting_and_transcri
             assert trace_hits42[0] == 0
         finally:
             w42.close()
+
+    # S1-R43 M3 regressions:
+    #   a) Observing a clean LocalSQLiteWorld digest MUST NOT mutate `PRAGMA database_list` (must stay ('main',)
+    #      without lazily attaching 'temp') while returning identical local_sqlite_state_v2 digests!
+    #   b) Registered NOCASE / LIKE / BINARY / changes hooks via tracked connection methods invoke ZERO callbacks
+    #      during state_digest_with_kind() and cleanly return LOCAL_DB_ONLY_DIGEST_VERSION!
+    with tempfile.TemporaryDirectory(dir="/tmp") as td43:
+        tp43 = pathlib.Path(td43)
+        w43_c = LocalSQLiteWorld("dev_fam_000_1", "r43_clean", tp43 / "f", tp43 / "w")
+        try:
+            db_before43 = tuple(r[1] for r in w43_c.conn.execute("PRAGMA database_list").fetchall())
+            d43_a, k43_a = w43_c.state_digest_with_kind()
+            db_after43 = tuple(r[1] for r in w43_c.conn.execute("PRAGMA database_list").fetchall())
+            d43_b, k43_b = w43_c.state_digest_with_kind()
+            assert k43_a == k43_b == LOCAL_STATE_DIGEST_VERSION and d43_a == d43_b
+            assert db_before43 == db_after43 == ("main",)
+        finally:
+            w43_c.close()
+        for hk43 in ("NOCASE", "LIKE", "BINARY", "changes"):
+            w43_h = LocalSQLiteWorld("dev_fam_000_1", f"r43_{hk43}", tp43 / "f", tp43 / "w")
+            try:
+                hits43 = []
+                cb43 = lambda *a, _h=hits43: (_h.append(a), 0)[1]
+                if hk43 in ("NOCASE", "BINARY"):
+                    w43_h.conn.create_collation(hk43, cb43)
+                elif hk43 == "LIKE":
+                    w43_h.conn.create_function("like", 2, cb43)
+                else:
+                    w43_h.conn.create_function("changes", 0, cb43)
+                _, kh43 = w43_h.state_digest_with_kind()
+                assert kh43 == LOCAL_DB_ONLY_DIGEST_VERSION and hits43 == []
+            finally:
+                w43_h.close()

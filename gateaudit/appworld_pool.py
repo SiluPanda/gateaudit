@@ -561,7 +561,8 @@ def _deep_process_globals_digest(
                     stack.append(getattr(obj, "autocommit", None))
                     _c_exp_refs = _CLEAN_SQLITE_CONN_REFERENT_COUNT + (1 if hasattr(obj, "__dict__") else 0)
                     _c_has_hooks = (
-                        getattr(obj, "_ga_hooks_touched", False)
+                        getattr(obj, "_custom_hooks_registered", False)
+                        or getattr(obj, "_ga_hooks_touched", False)
                         or _c_saved_rf is not None
                         or _c_saved_tf is not str
                         or len(gc.get_referents(obj)) != _c_exp_refs
@@ -582,7 +583,14 @@ def _deep_process_globals_digest(
                         else:
                             _c_defer_fk = int(_df_row[0])
                             h.update(_c_defer_fk.to_bytes(4, "little", signed=True))
-                        for _sch_c in ("main", "temp"):
+                        # Inspect PRAGMA database_list FIRST so we NEVER query `temp.*` / `sqlite_temp_master`
+                        # on a connection whose `temp` schema has not been created yet (which would mutate
+                        # `PRAGMA database_list` from ('main',) to ('main', 'temp')!).
+                        _c_dblist = tuple(obj.execute("PRAGMA database_list").fetchall())
+                        stack.append(tuple((r[0], r[1]) for r in _c_dblist))
+                        _c_has_temp = any(len(r) >= 2 and r[1] == "temp" for r in _c_dblist)
+                        _c_schemas = ("main", "temp") if _c_has_temp else ("main",)
+                        for _sch_c in _c_schemas:
                             for _pr_c in _ALL_READABLE_SQLITE_PRAGMAS:
                                 rows_c = obj.execute(f"PRAGMA {_sch_c}.{_pr_c}").fetchall()
                                 stack.append(tuple(rows_c))
@@ -595,13 +603,14 @@ def _deep_process_globals_digest(
                                 ).fetchall()
                             )
                         )
-                        stack.append(
-                            tuple(
-                                obj.execute(
-                                    "SELECT rowid, rootpage, type, name, tbl_name, sql FROM sqlite_temp_master ORDER BY rowid"
-                                ).fetchall()
+                        if _c_has_temp:
+                            stack.append(
+                                tuple(
+                                    obj.execute(
+                                        "SELECT rowid, rootpage, type, name, tbl_name, sql FROM sqlite_temp_master ORDER BY rowid"
+                                    ).fetchall()
+                                )
                             )
-                        )
                         # Hash full database bytes (serialize) + fallback table rows so deserialize() or
                         # same-counter row replacements on a preloaded global Connection are always detected!
                         # Skip `serialize(name=...)` when `page_count == 0`: on empty `:memory:` DBs,
@@ -609,7 +618,7 @@ def _deep_process_globals_digest(
                         _ser_ok = False
                         if hasattr(obj, "serialize"):
                             try:
-                                for _ser_db in ("main", "temp"):
+                                for _ser_db in _c_schemas:
                                     try:
                                         _pc_row = obj.execute(f"PRAGMA {_ser_db}.page_count").fetchone()
                                         if not _pc_row or int(_pc_row[0]) <= 0:
@@ -624,7 +633,12 @@ def _deep_process_globals_digest(
                             except Exception:
                                 _ser_ok = False
                         if not _ser_ok:
-                            for _tbl_sch, _tbl_src in (("main", "sqlite_master"), ("temp", "sqlite_temp_master")):
+                            _tbl_pairs = (
+                                (("main", "sqlite_master"), ("temp", "sqlite_temp_master"))
+                                if _c_has_temp
+                                else (("main", "sqlite_master"),)
+                            )
+                            for _tbl_sch, _tbl_src in _tbl_pairs:
                                 for (_t_nm,) in obj.execute(
                                     f"SELECT name FROM {_tbl_src} WHERE type='table' AND name NOT LIKE 'sqlite_%' ORDER BY name"
                                 ).fetchall():
@@ -2735,6 +2749,7 @@ class LocalSQLiteWorld:
         saved_tf = self.conn.text_factory
         if (
             self._sqlite_hook_registered
+            or getattr(self.conn, "_custom_hooks_registered", False)
             or getattr(self.conn, "_ga_hooks_touched", False)
             or len(gc.get_referents(self.conn)) != self._init_conn_referent_count
             or saved_rf is not None
@@ -2836,6 +2851,18 @@ class LocalSQLiteWorld:
                 prot_rows, prot_ok = [], False
             if not (kv_ok and prot_ok):
                 sql_complete = False
+            # Check PRAGMA database_list FIRST so observing a clean connection NEVER queries
+            # `sqlite_temp_master` or `PRAGMA temp.*` when `temp` has not yet been attached
+            # (which would mutate `PRAGMA database_list` from ('main',) to ('main', 'temp')!).
+            try:
+                db_list_rows = self.conn.execute("PRAGMA database_list").fetchall()
+                if not db_list_rows:
+                    sql_complete = False
+                db_list = [(str(r[1]), str(r[2])) for r in db_list_rows]
+            except (sqlite3.Error, TypeError, ValueError, KeyError, IndexError):
+                db_list = []
+                sql_complete = False
+            has_temp_db = any(db_nm == "temp" for db_nm, _ in db_list)
             try:
                 schema_rows_raw = self.conn.execute(
                     "SELECT rowid, rootpage, type, name, tbl_name, sql FROM sqlite_master ORDER BY rowid"
@@ -2843,17 +2870,20 @@ class LocalSQLiteWorld:
             except (sqlite3.Error, TypeError, ValueError, KeyError, IndexError):
                 schema_rows_raw = []
                 sql_complete = False
-            try:
-                temp_schema_rows_raw = self.conn.execute(
-                    "SELECT rowid, rootpage, type, name, tbl_name, sql FROM sqlite_temp_master ORDER BY rowid"
-                ).fetchall()
-            except (sqlite3.Error, TypeError, ValueError, KeyError, IndexError):
+            if has_temp_db:
+                try:
+                    temp_schema_rows_raw = self.conn.execute(
+                        "SELECT rowid, rootpage, type, name, tbl_name, sql FROM sqlite_temp_master ORDER BY rowid"
+                    ).fetchall()
+                except (sqlite3.Error, TypeError, ValueError, KeyError, IndexError):
+                    temp_schema_rows_raw = []
+                    sql_complete = False
+            else:
                 temp_schema_rows_raw = []
-                sql_complete = False
             schema_rows = [[self._canon_sql_val(v) for v in row] for row in schema_rows_raw]
             temp_schema_rows = [[self._canon_sql_val(v) for v in row] for row in temp_schema_rows_raw]
-            pragma_vals_list: List[Any] = []
-            for _sch in ("main", "temp"):
+            pragma_vals_list: List[Any] = [has_temp_db]
+            for _sch in (("main", "temp") if has_temp_db else ("main",)):
                 for _pr in _ALL_READABLE_SQLITE_PRAGMAS:
                     try:
                         pragma_vals_list.append(
@@ -2956,14 +2986,6 @@ class LocalSQLiteWorld:
                             ro_conn.close()
                         except Exception:
                             pass
-            try:
-                db_list_rows = self.conn.execute("PRAGMA database_list").fetchall()
-                if not db_list_rows:
-                    sql_complete = False
-                db_list = [(str(r[1]), str(r[2])) for r in db_list_rows]
-            except (sqlite3.Error, TypeError, ValueError, KeyError, IndexError):
-                db_list = []
-                sql_complete = False
             resolved_db_path = os.path.realpath(str(self.db_path))
             unexpected_attached_dbs = [
                 (db_nm, db_file)

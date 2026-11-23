@@ -1576,3 +1576,25 @@ def test_s1_r9_runner_entropy_protected_challenge_phase2_auth_hex_and_full_censu
     )
     with pytest.raises(ValueError, match="completion"):
         replace(rec42_cp3, used_completion=True)
+
+    # S1-R43 M7 closure regressions:
+    #   a) Full-support M=2 lazy_row (P_1 == N) and atomic_cell (P_1 == 2*N) cannot set used_completion=True
+    #      even at N=57, delta=1/20 (sole rival either latches or main loop reveals all cells)!
+    for arm43 in ("fixed_lazy_row", "fixed_atomic_cell"):
+        rec43_2 = run_sealed_cohort_policy(
+            f"dev_r43_{arm43}", dev_57, 2, [0, 1], "A_same_oracle_deterministic", arm43,
+            SimulatedServingBackend([(1, 0)] * 57, [(0, 0)] * 57, cm),
+            harness_roster_sha256=ROSTER_SHA, b_cells=16, delta=Fr(1, 20), audit_seed_provider=lambda _: 7,
+        )
+        assert rec43_2.used_completion is False
+        with pytest.raises(ValueError, match="completion"):
+            replace(rec43_2, used_completion=True)
+    #   b) Full-support M=4 atomic_cell (P_1 == N*M = 12) at delta=10^-60 cannot set used_completion=True!
+    rec43_4 = run_sealed_cohort_policy(
+        "dev_r43_ac4", dev_3, 4, [0, 1, 2, 3], "A_same_oracle_deterministic", "fixed_atomic_cell",
+        SimulatedServingBackend([(1, 0, 0, 0)] * 3, [(0, 0, 0, 0)] * 3, cm),
+        harness_roster_sha256=ROSTER_SHA, b_cells=4, delta=Fr(1, 10**60), audit_seed_provider=lambda _: 7,
+    )
+    assert rec43_4.p1_wave1_positive_units == 12 and rec43_4.used_completion is False
+    with pytest.raises(ValueError, match="completion"):
+        replace(rec43_4, used_completion=True)
