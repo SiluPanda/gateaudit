@@ -99,50 +99,57 @@ def _sha256_json(obj: Any) -> str:
     return hashlib.sha256(json.dumps(obj, sort_keys=True, separators=(",", ":")).encode("utf-8")).hexdigest()
 
 
-def _to_exact_fr(x: Any, name: str) -> Fr:
-    """Convert strict numeric input (int | float | Fraction | Decimal; never bool) to exact Fraction."""
-    if type(x) is bool:
-        raise ValueError(f"{name} must be numeric (not bool), got {x!r}.")
-    if isinstance(x, Fr):
+def _to_exact_fr(x: Any, name: str, *, binary64_exact: bool = False) -> Fr:
+    """
+    Convert strict numeric input (exact int | float | Fraction | Decimal; never bool or subclasses)
+    to exact Fraction.
+    - For measurement vectors (`binary64_exact=True`), Python binary64 floats convert via exact IEEE-754
+      `Fr(x)` (preserving exact subnormal/dyadic ratios such as `12*ulp(0) / 15*ulp(0) == 4/5` without
+      per-float shortest-decimal distortion!).
+    - For preregistered decimal scalar thresholds (`binary64_exact=False`, e.g. `alpha=0.05`, `margin=0.01`),
+      Python float defaults convert via `Fr(str(x))`.
+    """
+    tx = type(x)
+    if tx is Fr:
         return x
-    if type(x) is int:
+    if tx is int:
         return Fr(x)
-    if isinstance(x, Decimal):
+    if tx is Decimal:
         if not x.is_finite():
             raise ValueError(f"{name} must be finite Decimal, got {x!r}.")
         return Fr(x)
-    if isinstance(x, float):
+    if tx is float:
         if not math.isfinite(x):
             raise ValueError(f"{name} must be finite float, got {x!r}.")
-        return Fr(str(x))
-    raise ValueError(f"{name} must be finite numeric (int/float/Fraction/Decimal), got {x!r}.")
+        return Fr(x) if binary64_exact else Fr(str(x))
+    raise ValueError(f"{name} must be exact finite numeric (int/float/Fraction/Decimal), got {tx.__name__}.")
 
 
 def _try_exact_pos_fr(x: Any) -> Optional[Fr]:
-    """Fail-closed helper returning exact positive Fraction or None (never raising OverflowError)."""
+    """Fail-closed helper returning exact positive Fraction or None (never raising on subclasses/unreadable)."""
     try:
         f = _to_exact_fr(x, "value")
+        return f if f > 0 else None
     except Exception:
         return None
-    return f if f > 0 else None
 
 
-def _validate_positive_fr(x: Any, name: str) -> Fr:
-    f = _to_exact_fr(x, name)
+def _validate_positive_fr(x: Any, name: str, *, binary64_exact: bool = False) -> Fr:
+    f = _to_exact_fr(x, name, binary64_exact=binary64_exact)
     if f <= 0:
         raise ValueError(f"{name} must be strictly positive, got {x!r}.")
     return f
 
 
-def _validate_nonneg_fr(x: Any, name: str) -> Fr:
-    f = _to_exact_fr(x, name)
+def _validate_nonneg_fr(x: Any, name: str, *, binary64_exact: bool = False) -> Fr:
+    f = _to_exact_fr(x, name, binary64_exact=binary64_exact)
     if f < 0:
         raise ValueError(f"{name} must be nonnegative, got {x!r}.")
     return f
 
 
-def _validate_unit_fr(x: Any, name: str) -> Fr:
-    f = _validate_nonneg_fr(x, name)
+def _validate_unit_fr(x: Any, name: str, *, binary64_exact: bool = False) -> Fr:
+    f = _validate_nonneg_fr(x, name, binary64_exact=binary64_exact)
     if f > 1:
         raise ValueError(f"{name} must lie in [0, 1], got {x!r}.")
     return f
@@ -199,7 +206,7 @@ def _validate_cohorts_weights_and_strata(
     if not isinstance(weights, Mapping) or set(weights.keys()) != set(cids):
         raise ValueError("weights must be a Mapping matching cohort_ids exactly.")
 
-    w_frs = tuple(_validate_positive_fr(weights[c], f"weights[{c!r}]") for c in cids)
+    w_frs = tuple(_validate_positive_fr(weights[c], f"weights[{c!r}]", binary64_exact=True) for c in cids)
     w_sum = sum(w_frs, Fr(0))
     if abs(_fr_to_float_checked(w_sum, "sum(weights)") - 1.0) > 1e-9:
         raise ValueError(f"Locked cohort mixture weights must sum to 1.0 (got {float(w_sum):.12f}).")
@@ -944,7 +951,7 @@ def evaluate_policy_vs_best_fixed(
         raise ValueError("fixed_arm_costs must map at least 1 fixed arm name to cohort costs.")
 
     G = len(cids)
-    prosp_frs = tuple(_validate_positive_fr(prospective_costs[c], f"prospective_costs[{c!r}]") for c in cids)
+    prosp_frs = tuple(_validate_positive_fr(prospective_costs[c], f"prospective_costs[{c!r}]", binary64_exact=True) for c in cids)
     arm_names = tuple(sorted(fixed_arm_costs.keys()))
     if any(type(a) is not str or not a for a in arm_names):
         raise ValueError("Fixed arm names must be non-empty strict strings.")
@@ -954,7 +961,9 @@ def evaluate_policy_vs_best_fixed(
         amap = fixed_arm_costs[arm]
         if not isinstance(amap, Mapping) or set(amap.keys()) != set(cids):
             raise ValueError(f"fixed_arm_costs[{arm!r}] keys must match cohort_ids exactly.")
-        arm_frs[arm] = tuple(_validate_positive_fr(amap[c], f"fixed_arm_costs[{arm!r}][{c!r}]") for c in cids)
+        arm_frs[arm] = tuple(
+            _validate_positive_fr(amap[c], f"fixed_arm_costs[{arm!r}][{c!r}]", binary64_exact=True) for c in cids
+        )
 
     prosp_sha = _sha256_json(sorted((c, _fr_str(p)) for c, p in zip(cids, prosp_frs)))
     menu_sha = _sha256_json(
@@ -1488,8 +1497,8 @@ def check_regime_b_utility_noninferiority(
         raise ValueError("reference_utilities keys must match cohort_ids exactly.")
 
     G = len(cids)
-    u_p_frs = tuple(_validate_unit_fr(prospective_utilities[c], f"prospective_utilities[{c!r}]") for c in cids)
-    u_r_frs = tuple(_validate_unit_fr(reference_utilities[c], f"reference_utilities[{c!r}]") for c in cids)
+    u_p_frs = tuple(_validate_unit_fr(prospective_utilities[c], f"prospective_utilities[{c!r}]", binary64_exact=True) for c in cids)
+    u_r_frs = tuple(_validate_unit_fr(reference_utilities[c], f"reference_utilities[{c!r}]", binary64_exact=True) for c in cids)
     diff_frs = tuple(u_p_frs[i] - u_r_frs[i] for i in range(G))
 
     w_tot_fr = sum(w_frs, Fr(0))
@@ -1909,9 +1918,9 @@ def _evaluate_hypothesis_H_impl(
     n_reg_frs: List[Fr] = []
     diff_frs: List[Fr] = []
     for c in cids:
-        pc = _validate_positive_fr(prospective_costs[c], f"prospective_costs[{c!r}]")
-        nc = _validate_positive_fr(naive_cell_only_costs[c], f"naive_cell_only_costs[{c!r}]")
-        oc = _validate_positive_fr(oracle_menu_best_costs[c], f"oracle_menu_best_costs[{c!r}]")
+        pc = _validate_positive_fr(prospective_costs[c], f"prospective_costs[{c!r}]", binary64_exact=True)
+        nc = _validate_positive_fr(naive_cell_only_costs[c], f"naive_cell_only_costs[{c!r}]", binary64_exact=True)
+        oc = _validate_positive_fr(oracle_menu_best_costs[c], f"oracle_menu_best_costs[{c!r}]", binary64_exact=True)
         if pc < oc:
             raise ValueError(f"Cohort {c!r}: prospective cost {float(pc)} < oracle_menu_best {float(oc)}.")
         if nc < oc:
@@ -2059,7 +2068,9 @@ def evaluate_hypothesis_H_from_menu(
         amap = locked_menu_arm_costs[arm]
         if not isinstance(amap, Mapping) or set(amap.keys()) != set(cids):
             raise ValueError(f"locked_menu_arm_costs[{arm!r}] keys must match cohort_ids exactly.")
-        arm_frs[arm] = tuple(_validate_positive_fr(amap[c], f"locked_menu_arm_costs[{arm!r}][{c!r}]") for c in cids)
+        arm_frs[arm] = tuple(
+            _validate_positive_fr(amap[c], f"locked_menu_arm_costs[{arm!r}][{c!r}]", binary64_exact=True) for c in cids
+        )
     menu_sha = _sha256_json(
         [(arm, sorted((c, _fr_str(v)) for c, v in zip(cids, arm_frs[arm]))) for arm in arm_names]
     )
@@ -2383,8 +2394,8 @@ def _eval_one_crossover_side(
     if not isinstance(worse_costs, Mapping) or set(worse_costs.keys()) != set(cids):
         raise ValueError("worse_costs keys must match cohort_ids exactly.")
     G = len(cids)
-    b_frs = tuple(_validate_positive_fr(better_costs[c], f"better[{c!r}]") for c in cids)
-    w_frs_cost = tuple(_validate_positive_fr(worse_costs[c], f"worse[{c!r}]") for c in cids)
+    b_frs = tuple(_validate_positive_fr(better_costs[c], f"better[{c!r}]", binary64_exact=True) for c in cids)
+    w_frs_cost = tuple(_validate_positive_fr(worse_costs[c], f"worse[{c!r}]", binary64_exact=True) for c in cids)
 
     w_tot_fr = sum(w_frs, Fr(0))
     b_mix_fr = sum((w_frs[i] * b_frs[i] for i in range(G)), Fr(0)) / w_tot_fr
@@ -2986,7 +2997,7 @@ def evaluate_hypothesis_X_from_interventions(
     rev = next(iter(all_revs))
     if not isinstance(weights, Mapping) or set(weights.keys()) != set(cids):
         raise ValueError("weights keys must match intervention cohort_ids exactly.")
-    w_exact_map = {c: _validate_positive_fr(weights[c], f"weights[{c!r}]") for c in cids}
+    w_exact_map = {c: _validate_positive_fr(weights[c], f"weights[{c!r}]", binary64_exact=True) for c in cids}
     receipts_digest = _sha256_json({
         "digest_version": "gateaudit_x_intervention_receipts_v2",
         "timing_provenance": prov,
@@ -3002,10 +3013,10 @@ def evaluate_hypothesis_X_from_interventions(
                 "row_cold_commit": by_cid_r[c].cold_record.route_commit_sha256,
                 "atom_warm_commit": by_cid_a[c].warm_record.route_commit_sha256,
                 "atom_cold_commit": by_cid_a[c].cold_record.route_commit_sha256,
-                "row_warm_ms": _fr_str(_validate_positive_fr(by_cid_r[c].warm_record.total_critical_path_ms, "row_warm_ms")),
-                "row_cold_ms": _fr_str(_validate_positive_fr(by_cid_r[c].cold_record.total_critical_path_ms, "row_cold_ms")),
-                "atom_warm_ms": _fr_str(_validate_positive_fr(by_cid_a[c].warm_record.total_critical_path_ms, "atom_warm_ms")),
-                "atom_cold_ms": _fr_str(_validate_positive_fr(by_cid_a[c].cold_record.total_critical_path_ms, "atom_cold_ms")),
+                "row_warm_ms": _fr_str(_validate_positive_fr(by_cid_r[c].warm_record.total_critical_path_ms, "row_warm_ms", binary64_exact=True)),
+                "row_cold_ms": _fr_str(_validate_positive_fr(by_cid_r[c].cold_record.total_critical_path_ms, "row_cold_ms", binary64_exact=True)),
+                "atom_warm_ms": _fr_str(_validate_positive_fr(by_cid_a[c].warm_record.total_critical_path_ms, "atom_warm_ms", binary64_exact=True)),
+                "atom_cold_ms": _fr_str(_validate_positive_fr(by_cid_a[c].cold_record.total_critical_path_ms, "atom_cold_ms", binary64_exact=True)),
             }
             for c in cids
         ],
@@ -3588,24 +3599,31 @@ def evaluate_confirmatory_preregistered_decision(bundle: ConfirmatoryStudyBundle
     ):
         reasons.append("duplicate_cohort_ids_in_study_receipts")
 
+    b_integ = _ga(bundle, "integrity_invariance_passed")
+    if type(b_integ) is not bool:
+        reasons.append("invalid_integrity_invariance_flag")
+    b_devsep = _ga(bundle, "dev_separation_and_proxy_passed")
+    if type(b_devsep) is not bool:
+        reasons.append("invalid_dev_separation_and_proxy_flag")
+
     conf_eligible = len(reasons) == 0
 
-    def _safe_or_none(val: Any) -> Any:
-        return None if val is _MISSING else val
+    def _safe_bool_or_none(val: Any) -> Optional[bool]:
+        return val if type(val) is bool else None
 
     bf_ci_lo_in = _ga(bf, "ci_low_exact")
     bf_ci_hi_in = _ga(bf, "ci_high_exact")
     return _evaluate_decision_precedence_internal(
         L_B=bf_ci_lo_in if type(bf_ci_lo_in) is Fr else None,
         U_B=bf_ci_hi_in if type(bf_ci_hi_in) is Fr else None,
-        H_holds=_safe_or_none(_ga(hh, "holds")),
-        native_X_holds=_safe_or_none(_ga(xx, "native_X_holds")),
-        same_oracle_X_holds=_safe_or_none(_ga(xx, "same_oracle_X_holds")),
-        integrity_invariance_passed=_safe_or_none(_ga(bundle, "integrity_invariance_passed")),
-        regime_b_utility_matched=_safe_or_none(_ga(ut, "passed")),
-        dev_separation_and_proxy_passed=_safe_or_none(_ga(bundle, "dev_separation_and_proxy_passed")),
+        H_holds=_safe_bool_or_none(_ga(hh, "holds")),
+        native_X_holds=_safe_bool_or_none(_ga(xx, "native_X_holds")),
+        same_oracle_X_holds=_safe_bool_or_none(_ga(xx, "same_oracle_X_holds")),
+        integrity_invariance_passed=_safe_bool_or_none(b_integ),
+        regime_b_utility_matched=_safe_bool_or_none(_ga(ut, "passed")),
+        dev_separation_and_proxy_passed=_safe_bool_or_none(b_devsep),
         n_independent_cohorts=len(distinct_bf_cids) if distinct_bf_cids is not None else None,
-        constructed_only_X=_safe_or_none(_ga(xx, "is_constructed_only")),
+        constructed_only_X=_safe_bool_or_none(_ga(xx, "is_constructed_only")),
         confirmatory_eligible=conf_eligible,
         extra_hold_reasons=reasons,
     )

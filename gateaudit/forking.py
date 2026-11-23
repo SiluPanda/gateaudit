@@ -1341,6 +1341,11 @@ def _reconstruct_expected_fork_tree(
             ref_touts = getattr(ref, "tool_outputs", None)
             ref_sstat = getattr(ref, "step_statuses", None)
             ref_ccnts = getattr(ref, "completion_token_counts", None)
+            def _exact_prim_eq(a: Any, b: Any, allowed: Tuple[type, ...]) -> bool:
+                if type(a) not in allowed or type(b) not in allowed or type(a) is not type(b):
+                    return False
+                return bool(a == b)
+
             if len(active) > 1:
                 shared_llm += 1
                 ref_c_hashes = getattr(ref, "completion_token_hashes", None)
@@ -1367,9 +1372,9 @@ def _reconstruct_expected_fork_tree(
                         or idx >= len(ref_c_hashes)
                         or idx >= len(ftr_ccnts)
                         or idx >= len(ref_ccnts)
-                        or ftr_aouts[idx] != ref_aouts[idx]
-                        or ftr_c_hashes[idx] != ref_c_hashes[idx]
-                        or ftr_ccnts[idx] != ref_ccnts[idx]
+                        or not _exact_prim_eq(ftr_aouts[idx], ref_aouts[idx], (str,))
+                        or not _exact_prim_eq(ftr_c_hashes[idx], ref_c_hashes[idx], (str,))
+                        or not _exact_prim_eq(ftr_ccnts[idx], ref_ccnts[idx], (int,))
                         or (idx < len(ftr_acts)) != (idx < len(ref_acts))
                     ):
                         shared_inconsistencies.append(
@@ -1385,9 +1390,9 @@ def _reconstruct_expected_fork_tree(
                         or idx >= len(ref_touts)
                         or idx >= len(ftr_sstat)
                         or idx >= len(ref_sstat)
-                        or ftr_acts[idx] != ref_acts[idx]
-                        or ftr_touts[idx] != ref_touts[idx]
-                        or ftr_sstat[idx] != ref_sstat[idx]
+                        or not _exact_prim_eq(ftr_acts[idx], ref_acts[idx], (str,))
+                        or not _exact_prim_eq(ftr_touts[idx], ref_touts[idx], (str,))
+                        or not _exact_prim_eq(ftr_sstat[idx], ref_sstat[idx], (bool,))
                     ):
                         shared_inconsistencies.append(
                             f"shared tool turn at step {step} between {ref_nm} and {fol_nm} "
@@ -1405,19 +1410,25 @@ def _reconstruct_expected_fork_tree(
         exp_fork_step[leader] = fork_step_in
         exp_leader[leader] = None
         _M_END = object()
+
+        def _exact_end_eq(a: Any, b: Any, allowed: Tuple[type, ...]) -> bool:
+            if type(a) not in allowed or type(b) not in allowed or type(a) is not type(b):
+                return False
+            return bool(a == b)
+
         for follower in active[1:]:
             exp_fork_step[follower] = fork_step_in
             exp_leader[follower] = leader
             ftr_end = traces[follower]
             if (
-                getattr(ftr_end, "terminal_reason", _M_END) != getattr(ref_end, "terminal_reason", _M_END)
-                or getattr(ftr_end, "terminal_prompt_token_hash", _M_END) != getattr(ref_end, "terminal_prompt_token_hash", _M_END)
-                or getattr(ftr_end, "terminal_prompt_token_count", _M_END) != getattr(ref_end, "terminal_prompt_token_count", _M_END)
-                or getattr(ftr_end, "terminal_summarizer_overflow_input_tokens", _M_END) != getattr(ref_end, "terminal_summarizer_overflow_input_tokens", _M_END)
-                or getattr(ftr_end.eval_result, "tgc_pass", _M_END) != getattr(ref_end.eval_result, "tgc_pass", _M_END)
-                or getattr(ftr_end.eval_result, "collateral_intact", _M_END) != getattr(ref_end.eval_result, "collateral_intact", _M_END)
-                or getattr(ftr_end.eval_result, "digest", _M_END) != getattr(ref_end.eval_result, "digest", _M_END)
-                or getattr(ftr_end.eval_result, "digest_kind", _M_END) != getattr(ref_end.eval_result, "digest_kind", _M_END)
+                not _exact_end_eq(getattr(ftr_end, "terminal_reason", _M_END), getattr(ref_end, "terminal_reason", _M_END), (str,))
+                or not _exact_end_eq(getattr(ftr_end, "terminal_prompt_token_hash", _M_END), getattr(ref_end, "terminal_prompt_token_hash", _M_END), (str, type(None)))
+                or not _exact_end_eq(getattr(ftr_end, "terminal_prompt_token_count", _M_END), getattr(ref_end, "terminal_prompt_token_count", _M_END), (int, type(None)))
+                or not _exact_end_eq(getattr(ftr_end, "terminal_summarizer_overflow_input_tokens", _M_END), getattr(ref_end, "terminal_summarizer_overflow_input_tokens", _M_END), (int, type(None)))
+                or not _exact_end_eq(getattr(ftr_end.eval_result, "tgc_pass", _M_END), getattr(ref_end.eval_result, "tgc_pass", _M_END), (int, type(None)))
+                or not _exact_end_eq(getattr(ftr_end.eval_result, "collateral_intact", _M_END), getattr(ref_end.eval_result, "collateral_intact", _M_END), (bool, type(None)))
+                or not _exact_end_eq(getattr(ftr_end.eval_result, "digest", _M_END), getattr(ref_end.eval_result, "digest", _M_END), (str,))
+                or not _exact_end_eq(getattr(ftr_end.eval_result, "digest_kind", _M_END), getattr(ref_end.eval_result, "digest_kind", _M_END), (str,))
             ):
                 shared_inconsistencies.append(
                     f"shared follower {follower} disagrees with leader {leader} on terminal outcome/digest"
@@ -1673,6 +1684,8 @@ def verify_fork_equivalence(
 
         def _terminal_counts_valid(tr_x: BranchExecutionTrace, cfg_x: HarnessConfig) -> bool:
             tr_r = getattr(tr_x, "terminal_reason", _MISSING_TOP)
+            if type(tr_r) is not str:
+                return False
             tc = getattr(tr_x, "terminal_prompt_token_count", _MISSING_TOP)
             tso = getattr(tr_x, "terminal_summarizer_overflow_input_tokens", _MISSING_TOP)
             if tr_r == "agent_done":
@@ -1684,11 +1697,8 @@ def verify_fork_equivalence(
                 cevs_co = getattr(tr_x, "compaction_events", _MISSING_TOP)
                 if type(cevs_co) is not tuple or type(att_co) is not int:
                     return False
-                has_term_cev_co = (
-                    len(cevs_co) >= 1
-                    and type(cevs_co[-1]) is CompactionEvent
-                    and getattr(cevs_co[-1], "step_index", None) == att_co + 1
-                )
+                last_si_co = getattr(cevs_co[-1], "step_index", None) if (len(cevs_co) >= 1 and type(cevs_co[-1]) is CompactionEvent) else None
+                has_term_cev_co = type(last_si_co) is int and last_si_co == att_co + 1
                 if has_term_cev_co:
                     return False
                 if (
@@ -1712,12 +1722,12 @@ def verify_fork_equivalence(
                     and type(att_x) is int
                     and att_x > cfg_x.compaction_keep_recent
                 )
-                has_terminal_comp_ev = (
-                    type(cevs_x) is tuple
-                    and len(cevs_x) >= 1
-                    and type(cevs_x[-1]) is CompactionEvent
-                    and getattr(cevs_x[-1], "step_index", None) == att_x + 1
+                last_si_x = (
+                    getattr(cevs_x[-1], "step_index", None)
+                    if (type(cevs_x) is tuple and len(cevs_x) >= 1 and type(cevs_x[-1]) is CompactionEvent)
+                    else None
                 )
+                has_terminal_comp_ev = type(last_si_x) is int and type(att_x) is int and last_si_x == att_x + 1
                 main_ov = (
                     has_turns_to_compact
                     and has_terminal_comp_ev
@@ -1859,7 +1869,9 @@ def verify_fork_equivalence(
             i_kind = getattr(ti.eval_result, "digest_kind", _MISSING_EV)
             f_kind = getattr(tf.eval_result, "digest_kind", _MISSING_EV)
             if require_full_state_digest and (
-                i_kind != LOCAL_STATE_DIGEST_VERSION
+                type(i_kind) is not str
+                or type(f_kind) is not str
+                or i_kind != LOCAL_STATE_DIGEST_VERSION
                 or f_kind != LOCAL_STATE_DIGEST_VERSION
             ):
                 inconclusive.append(
@@ -1928,12 +1940,18 @@ def verify_fork_equivalence(
                 )
             else:
                 if all_ok_traces:
-                    if tf.fork_step != exp_fork_step[name]:
+                    if (
+                        (tf.fork_step is not None and type(tf.fork_step) is not int)
+                        or tf.fork_step != exp_fork_step[name]
+                    ):
                         inconclusive.append(
                             f"{name}: declared fork_step={_safe_val_repr(tf.fork_step)} contradicts reconstructed "
                             f"prompt-divergence fork_step={_safe_val_repr(exp_fork_step[name])}"
                         )
-                    if tf.shared_worker_leader != exp_leader[name]:
+                    if (
+                        (tf.shared_worker_leader is not None and type(tf.shared_worker_leader) is not str)
+                        or tf.shared_worker_leader != exp_leader[name]
+                    ):
                         inconclusive.append(
                             f"{name}: declared shared_worker_leader={_safe_val_repr(tf.shared_worker_leader)} contradicts "
                             f"reconstructed subgroup leader={_safe_val_repr(exp_leader[name])}"
@@ -1958,11 +1976,18 @@ def verify_fork_equivalence(
                         tf_acts_r = getattr(tf, "actions", _MISSING_EV)
                         root_acts_r = getattr(root_tf, "actions", _MISSING_EV)
                         if (
-                            tf.shared_worker_leader != root_name
+                            type(tf.shared_worker_leader) is not str
+                            or tf.shared_worker_leader != root_name
                             or type(tf_ph) is not tuple
                             or type(root_ph) is not tuple
+                            or any(type(x) is not str for x in tf_ph)
+                            or any(type(x) is not str for x in root_ph)
                             or type(tf_acts_r) is not tuple
                             or type(root_acts_r) is not tuple
+                            or any(type(x) is not str for x in tf_acts_r)
+                            or any(type(x) is not str for x in root_acts_r)
+                            or type(tf.terminal_reason) is not str
+                            or type(root_tf.terminal_reason) is not str
                             or tf_ph != root_ph
                             or tf.terminal_reason != root_tf.terminal_reason
                             or tf_acts_r != root_acts_r
@@ -2019,6 +2044,7 @@ def verify_fork_equivalence(
                                     ldr is None
                                     or ldr_name == name
                                     or ldr.shared_worker_leader is not None
+                                    or type(ldr.fork_step) is not int
                                     or ldr.fork_step != tf.fork_step
                                     or ldr_acts_f != tf_acts_f
                                     or (ri, rc, rv) != (0, 0, 0)
@@ -2040,7 +2066,11 @@ def verify_fork_equivalence(
                                         mismatches.append(
                                             f"{name}: invalid shared_worker_leader={_safe_val_repr(ldr_name)} replay delegation"
                                         )
-                                    elif ldr_ph != tf_ph_l:
+                                    elif (
+                                        any(type(x) is not str for x in ldr_ph)
+                                        or any(type(x) is not str for x in tf_ph_l)
+                                        or ldr_ph != tf_ph_l
+                                    ):
                                         inconclusive.append(
                                             f"{name}: incomplete/malformed prompt_token_hashes on shared_worker_leader delegation"
                                         )
@@ -2076,8 +2106,8 @@ def verify_fork_equivalence(
             i_coll = getattr(ti.eval_result, "collateral_intact", _MISSING_EV)
             f_coll = getattr(tf.eval_result, "collateral_intact", _MISSING_EV)
             local_digest_present = (
-                i_kind in (LOCAL_STATE_DIGEST_VERSION, LOCAL_DB_ONLY_DIGEST_VERSION)
-                or f_kind in (LOCAL_STATE_DIGEST_VERSION, LOCAL_DB_ONLY_DIGEST_VERSION)
+                (type(i_kind) is str and i_kind in (LOCAL_STATE_DIGEST_VERSION, LOCAL_DB_ONLY_DIGEST_VERSION))
+                or (type(f_kind) is str and f_kind in (LOCAL_STATE_DIGEST_VERSION, LOCAL_DB_ONLY_DIGEST_VERSION))
             )
             if type(i_coll) is bool and type(f_coll) is bool:
                 if i_coll != f_coll:
@@ -2319,7 +2349,8 @@ def verify_fork_equivalence(
                     )
                 cfg_h = roster_by_name[name]
                 s_th = getattr(tr_s, "terminal_prompt_token_hash", _MISSING_HASH_ATTR)
-                if tr_s.terminal_reason == "agent_done":
+                s_tr = getattr(tr_s, "terminal_reason", _MISSING_HASH_ATTR)
+                if type(s_tr) is str and s_tr == "agent_done":
                     if n_gen != n_act + 1:
                         inconclusive.append(
                             f"{name} ({side_lbl}): terminal_reason='agent_done' requires n_generations={n_act + 1}, got {n_gen}"
@@ -2332,12 +2363,12 @@ def verify_fork_equivalence(
                         inconclusive.append(
                             f"{name} ({side_lbl}): terminal_reason='agent_done' cannot carry terminal_prompt_token_hash/count"
                         )
-                elif tr_s.terminal_reason == "step_limit_reached":
+                elif type(s_tr) is str and s_tr == "step_limit_reached":
                     if n_gen != n_act:
                         inconclusive.append(
                             f"{name} ({side_lbl}): terminal_reason='step_limit_reached' requires n_generations={n_act}, got {n_gen}"
                         )
-                    if s_th != _hash_tokens(()):
+                    if type(s_th) is not str or s_th != _hash_tokens(()):
                         inconclusive.append(
                             f"{name} ({side_lbl}): terminal_reason='step_limit_reached' requires empty terminal_prompt_token_hash"
                         )
@@ -2350,7 +2381,7 @@ def verify_fork_equivalence(
                             f"{name} ({side_lbl}): terminal_reason='step_limit_reached' requires terminal_prompt_token_count==0 "
                             f"and no summarizer overflow count, got ({_safe_val_repr(tr_s.terminal_prompt_token_count)}, {_safe_val_repr(tr_s.terminal_summarizer_overflow_input_tokens)})"
                         )
-                elif tr_s.terminal_reason == "context_overflow":
+                elif type(s_tr) is str and s_tr == "context_overflow":
                     if n_gen != n_act:
                         inconclusive.append(
                             f"{name} ({side_lbl}): terminal_reason='context_overflow' requires n_generations={n_act}, got {n_gen}"
@@ -2360,12 +2391,12 @@ def verify_fork_equivalence(
                             f"{name} ({side_lbl}): terminal_reason='context_overflow' requires valid 64-hex terminal_prompt_token_hash"
                         )
                     cevs_co_s = getattr(tr_s, "compaction_events", _MISSING_HASH_ATTR)
-                    has_term_cev_co_s = (
-                        type(cevs_co_s) is tuple
-                        and len(cevs_co_s) >= 1
-                        and type(cevs_co_s[-1]) is CompactionEvent
-                        and getattr(cevs_co_s[-1], "step_index", None) == n_act + 1
+                    _si_co_s = (
+                        getattr(cevs_co_s[-1], "step_index", None)
+                        if (type(cevs_co_s) is tuple and len(cevs_co_s) >= 1 and type(cevs_co_s[-1]) is CompactionEvent)
+                        else None
                     )
+                    has_term_cev_co_s = type(_si_co_s) is int and _si_co_s == n_act + 1
                     if has_term_cev_co_s:
                         inconclusive.append(
                             f"{name} ({side_lbl}): terminal_reason='context_overflow' contradicts terminal-step "
@@ -2399,7 +2430,7 @@ def verify_fork_equivalence(
                             f"terminal_prompt_token_count > admissible_prompt_tokens ({cfg_h.admissible_prompt_tokens}), "
                             f"got {_safe_val_repr(tr_s.terminal_prompt_token_count)}"
                         )
-                elif tr_s.terminal_reason == "compaction_overflow":
+                elif type(s_tr) is str and s_tr == "compaction_overflow":
                     if n_gen != n_act:
                         inconclusive.append(
                             f"{name} ({side_lbl}): terminal_reason='compaction_overflow' requires n_generations={n_act}, got {n_gen}"
@@ -2412,12 +2443,12 @@ def verify_fork_equivalence(
                     has_turns_for_compact = (
                         cfg_h.strategy == "working_memory" and n_act > cfg_h.compaction_keep_recent
                     )
-                    has_term_compact_ev = (
-                        type(cevs_chk) is tuple
-                        and len(cevs_chk) >= 1
-                        and type(cevs_chk[-1]) is CompactionEvent
-                        and getattr(cevs_chk[-1], "step_index", None) == n_act + 1
+                    _si_chk = (
+                        getattr(cevs_chk[-1], "step_index", None)
+                        if (type(cevs_chk) is tuple and len(cevs_chk) >= 1 and type(cevs_chk[-1]) is CompactionEvent)
+                        else None
                     )
+                    has_term_compact_ev = type(_si_chk) is int and _si_chk == n_act + 1
                     main_prompt_overflow = (
                         has_turns_for_compact
                         and has_term_compact_ev
@@ -2550,7 +2581,11 @@ def verify_fork_equivalence(
                         f"{name} ({side_lbl}): completion_token_counts {_safe_val_repr(s_ccnt)} "
                         f"violates committed roster max_generation_tokens={cfg_h.max_generation_tokens}"
                     )
-                if tr_s.eval_result.collateral_intact is False and tr_s.eval_result.tgc_pass == 1:
+                if (
+                    tr_s.eval_result.collateral_intact is False
+                    and type(tr_s.eval_result.tgc_pass) is int
+                    and tr_s.eval_result.tgc_pass == 1
+                ):
                     inconclusive.append(
                         f"{name} ({side_lbl}): contradictory eval_result (tgc_pass=1 cannot coexist with collateral_intact=False)"
                     )
@@ -2562,24 +2597,24 @@ def verify_fork_equivalence(
                     inconclusive.append(
                         f"{name} ({side_lbl}): assistant generations count {n_gen} exceeds committed roster max_steps={cfg_h.max_steps}"
                     )
-                if tr_s.terminal_reason == "step_limit_reached" and n_act != cfg_h.max_steps:
+                if type(s_tr) is str and s_tr == "step_limit_reached" and n_act != cfg_h.max_steps:
                     inconclusive.append(
                         f"{name} ({side_lbl}): terminal_reason='step_limit_reached' requires actions==max_steps "
                         f"({cfg_h.max_steps}), got {n_act}"
                     )
-                if tr_s.terminal_reason == "compaction_overflow" and cfg_h.strategy != "working_memory":
+                if type(s_tr) is str and s_tr == "compaction_overflow" and cfg_h.strategy != "working_memory":
                     inconclusive.append(
                         f"{name} ({side_lbl}): terminal_reason='compaction_overflow' is impossible for "
                         f"non-working_memory harness strategy={cfg_h.strategy!r}"
                     )
-                if tr_s.terminal_reason in ("context_overflow", "compaction_overflow") and n_act >= cfg_h.max_steps:
+                if type(s_tr) is str and s_tr in ("context_overflow", "compaction_overflow") and n_act >= cfg_h.max_steps:
                     inconclusive.append(
-                        f"{name} ({side_lbl}): terminal_reason={tr_s.terminal_reason!r} cannot occur at "
+                        f"{name} ({side_lbl}): terminal_reason={s_tr!r} cannot occur at "
                         f"actions={n_act} >= max_steps={cfg_h.max_steps} (step_limit_reached takes precedence)"
                     )
                 ev_t = getattr(tr_s.eval_result, "timing", None)
                 eval_timing_ok = (
-                    isinstance(ev_t, WorldTimingBreakdown)
+                    type(ev_t) is WorldTimingBreakdown
                     and not _missing_dataclass_fields(ev_t)
                     and _is_valid_nonneg_ms(getattr(ev_t, "controller_wall_ms", _MISSING_EV))
                     and all(
@@ -2598,15 +2633,15 @@ def verify_fork_equivalence(
                     or not _is_valid_nonneg_ms(tr_s.fork_replay_ms)
                     or not _is_valid_nonneg_ms(tr_s.llm_simulated_or_wall_ms)
                     or not _is_valid_nonneg_ms(tr_s.summarizer_wall_ms)
-                    or (tr_s.fork_replay_issued == 0 and float(tr_s.fork_replay_ms) != 0.0)
+                    or (type(tr_s.fork_replay_issued) is int and tr_s.fork_replay_issued == 0 and float(tr_s.fork_replay_ms) != 0.0)
                 ):
-                    cw_v = getattr(ev_t, "controller_wall_ms", None) if isinstance(ev_t, WorldTimingBreakdown) else None
+                    cw_v = getattr(ev_t, "controller_wall_ms", None) if type(ev_t) is WorldTimingBreakdown else None
                     inconclusive.append(
                         f"{name} ({side_lbl}): invalid negative/non-finite or incomplete timing counters "
                         f"(replay_ms={_safe_val_repr(tr_s.fork_replay_ms)}, llm_ms={_safe_val_repr(tr_s.llm_simulated_or_wall_ms)}, "
                         f"sum_ms={_safe_val_repr(tr_s.summarizer_wall_ms)}, world_wall_ms={_safe_val_repr(cw_v)})"
                     )
-                if tr_s.has_unknown_llm_usage or tr_s.has_unknown_summarizer_usage:
+                if tr_s.has_unknown_llm_usage is not False or tr_s.has_unknown_summarizer_usage is not False:
                     inconclusive.append(
                         f"{name} ({side_lbl}): unresolved unknown usage flags "
                         f"(llm={_safe_val_repr(tr_s.has_unknown_llm_usage)}, summarizer={_safe_val_repr(tr_s.has_unknown_summarizer_usage)})"

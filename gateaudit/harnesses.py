@@ -247,6 +247,18 @@ class SummarizerOutput:
     completion_token_ids: Optional[Tuple[int, ...]] = None
 
     def __post_init__(self) -> None:
+        # Canonicalize and validate completion_token_ids FIRST, accepting ONLY exact tuple/list
+        # (never arbitrary custom iterables whose `__iter__` could mutate fields mid-validation!).
+        raw_cids = self.completion_token_ids
+        if raw_cids is not None:
+            if type(raw_cids) not in (tuple, list):
+                raise ValueError(
+                    f"completion_token_ids must be exact tuple, list, or None, got {type(raw_cids).__name__}."
+                )
+            c_ids = _validate_token_ids(raw_cids, "completion_token_ids")
+            object.__setattr__(self, "completion_token_ids", c_ids)
+        else:
+            c_ids = None
         if type(self.summary_text) is not str:
             raise ValueError("summary_text must be strict str.")
         if type(self.prompt_tokens) is not int or self.prompt_tokens < 0:
@@ -262,13 +274,10 @@ class SummarizerOutput:
         object.__setattr__(self, "wall_ms", float(self.wall_ms))
         if type(self.is_mock) is not bool:
             raise ValueError(f"is_mock must be strict bool, got {self.is_mock!r}.")
-        if self.completion_token_ids is not None:
-            c_ids = _validate_token_ids(self.completion_token_ids, "completion_token_ids")
-            if len(c_ids) != self.completion_tokens:
-                raise ValueError(
-                    f"len(completion_token_ids)={len(c_ids)} != completion_tokens={self.completion_tokens}."
-                )
-            object.__setattr__(self, "completion_token_ids", c_ids)
+        if c_ids is not None and len(c_ids) != self.completion_tokens:
+            raise ValueError(
+                f"len(completion_token_ids)={len(c_ids)} != completion_tokens={self.completion_tokens}."
+            )
 
 
 # Summarizer receives (summarizer_system_prompt, protected_task_instruction, turns_to_compact)
@@ -871,15 +880,25 @@ class HarnessContextBuilder:
                         self.total_summarizer_completion_tokens = None
                     raise ValueError(f"Summarizer must return exact SummarizerOutput, got {type(s_out).__name__}.")
                 try:
-                    # Re-validate exact dataclass fields directly in __dict__ (catching deleted defaulted
-                    # fields like `is_mock`!) and call SummarizerOutput.__post_init__ explicitly so post-init
-                    # damaged receipts (e.g. wall_ms=NaN) are rejected with finite observed elapsed latency billed!
+                    # Copy all dataclass fields out of `s_out.__dict__` ONCE into a brand-new private
+                    # validated SummarizerOutput snapshot so neither lazy iterables nor post-validation
+                    # mutations on the caller's object can ever poison consumer billing!
+                    so_dict = object.__getattribute__(s_out, "__dict__")
+                    if type(so_dict) is not dict:
+                        raise ValueError("SummarizerOutput __dict__ must be exact dict.")
                     missing_so = [
-                        f.name for f in fields(SummarizerOutput) if f.name not in s_out.__dict__
+                        f.name for f in fields(SummarizerOutput) if f.name not in so_dict
                     ]
                     if missing_so:
                         raise ValueError(f"SummarizerOutput missing required field(s): {missing_so}")
-                    SummarizerOutput.__post_init__(s_out)
+                    s_snap = SummarizerOutput(
+                        summary_text=dict.__getitem__(so_dict, "summary_text"),
+                        prompt_tokens=dict.__getitem__(so_dict, "prompt_tokens"),
+                        completion_tokens=dict.__getitem__(so_dict, "completion_tokens"),
+                        wall_ms=dict.__getitem__(so_dict, "wall_ms"),
+                        is_mock=dict.__getitem__(so_dict, "is_mock"),
+                        completion_token_ids=dict.__getitem__(so_dict, "completion_token_ids"),
+                    )
                 except BaseException as exc:
                     with self._summ_lock:
                         self.total_summarizer_calls_failed += 1
@@ -911,41 +930,46 @@ class HarnessContextBuilder:
                         self.total_summarizer_prompt_tokens = None
                         self.total_summarizer_completion_tokens = None
 
-                rep_wall_ms = float(s_out.wall_ms)
+                s_text = s_snap.summary_text
+                s_pt = s_snap.prompt_tokens
+                s_ct = s_snap.completion_tokens
+                s_mock = s_snap.is_mock
+                s_cids = s_snap.completion_token_ids
+                rep_wall_ms = float(s_snap.wall_ms)
                 billed_wall_ms = max(rep_wall_ms, elapsed_sum_ms)
                 try:
-                    rendered_summary_tokens = len(self.tokenizer.encode_text(s_out.summary_text)) if s_out.summary_text else 0
+                    rendered_summary_tokens = len(self.tokenizer.encode_text(s_text)) if s_text else 0
                 except BaseException:
                     with self._summ_lock:
                         self.total_summarizer_calls_failed += 1
                         _add_failed_wall_safe(billed_wall_ms, elapsed_sum_ms, rep_wall_ms, mark_unknown_tokens=True)
                     raise
                 if (
-                    not s_out.summary_text.strip()
+                    not s_text.strip()
                     or rendered_summary_tokens < 1
-                    or s_out.completion_tokens < 1
-                    or s_out.prompt_tokens < rendered_req_tokens
-                    or s_out.completion_tokens < rendered_summary_tokens
+                    or s_ct < 1
+                    or s_pt < rendered_req_tokens
+                    or s_ct < rendered_summary_tokens
                 ):
                     with self._summ_lock:
                         self.total_summarizer_calls_failed += 1
                         _add_failed_wall_safe(billed_wall_ms, elapsed_sum_ms, rep_wall_ms, mark_unknown_tokens=True)
                     raise ValueError(
                         f"Summarizer returned empty summary or underbilled usage: "
-                        f"prompt_tokens={s_out.prompt_tokens} (rendered={rendered_req_tokens}), "
-                        f"completion_tokens={s_out.completion_tokens} (encoded={rendered_summary_tokens})."
+                        f"prompt_tokens={s_pt} (rendered={rendered_req_tokens}), "
+                        f"completion_tokens={s_ct} (encoded={rendered_summary_tokens})."
                     )
 
-                if s_out.prompt_tokens > self.config.max_summarizer_input_tokens:
+                if s_pt > self.config.max_summarizer_input_tokens:
                     with self._summ_lock:
                         self.total_summarizer_calls_failed += 1
                         if self.total_summarizer_prompt_tokens is not None:
-                            self.total_summarizer_prompt_tokens += s_out.prompt_tokens
+                            self.total_summarizer_prompt_tokens += s_pt
                         if self.total_summarizer_completion_tokens is not None:
-                            self.total_summarizer_completion_tokens += s_out.completion_tokens
+                            self.total_summarizer_completion_tokens += s_ct
                         _add_failed_wall_safe(billed_wall_ms, elapsed_sum_ms, rep_wall_ms, mark_unknown_tokens=False)
                     raise ValueError(
-                        f"Summarizer billed {s_out.prompt_tokens} prompt tokens exceeding cap "
+                        f"Summarizer billed {s_pt} prompt tokens exceeding cap "
                         f"{self.config.max_summarizer_input_tokens}."
                     )
 
@@ -971,21 +995,21 @@ class HarnessContextBuilder:
                             "Aggregate summarizer wall_ms overflowed finite float64 range."
                         )
                     self.total_summarizer_calls_completed += 1
-                    self.completed_summarizer_prompt_tokens += s_out.prompt_tokens
-                    self.completed_summarizer_completion_tokens += s_out.completion_tokens
+                    self.completed_summarizer_prompt_tokens += s_pt
+                    self.completed_summarizer_completion_tokens += s_ct
                     if self.total_summarizer_prompt_tokens is not None:
-                        self.total_summarizer_prompt_tokens += s_out.prompt_tokens
+                        self.total_summarizer_prompt_tokens += s_pt
                     if self.total_summarizer_completion_tokens is not None:
-                        self.total_summarizer_completion_tokens += s_out.completion_tokens
+                        self.total_summarizer_completion_tokens += s_ct
                     self.total_summarizer_wall_ms = next_wall_ms
                     self.total_summarizer_observed_wall_ms = next_obs_ms
                     self.total_summarizer_reported_wall_ms = next_rep_ms
                     self._active_summarizer_started_ts = None
                 comp_tok_hash: Optional[str] = None
-                if s_out.completion_token_ids is not None:
+                if s_cids is not None:
                     h_ct = hashlib.sha256()
-                    h_ct.update(len(s_out.completion_token_ids).to_bytes(8, "little"))
-                    for tok_i in s_out.completion_token_ids:
+                    h_ct.update(len(s_cids).to_bytes(8, "little"))
+                    for tok_i in s_cids:
                         hb = format(tok_i, "x").encode("ascii")
                         h_ct.update(len(hb).to_bytes(4, "little"))
                         h_ct.update(hb)
@@ -995,16 +1019,16 @@ class HarnessContextBuilder:
                     event_id=ev_id,
                     step_index=step_index,
                     compacted_turn_indices=tuple(t.step_index for t in actual_compacted),
-                    prompt_tokens=s_out.prompt_tokens,
-                    completion_tokens=s_out.completion_tokens,
+                    prompt_tokens=s_pt,
+                    completion_tokens=s_ct,
                     wall_ms=billed_wall_ms,
-                    is_mock=s_out.is_mock,
+                    is_mock=s_mock,
                     observed_wall_ms=elapsed_sum_ms,
                     reported_wall_ms=rep_wall_ms,
                     completion_token_hash=comp_tok_hash,
                 )
                 # Advance _compacted_count ONLY by turns actually summarized (unsummarized turns are retained!)
-                self._summary_text = s_out.summary_text
+                self._summary_text = s_text
                 self._compacted_count += len(actual_compacted)
                 intervention_active = True
                 self.compaction_events.append(comp_event)

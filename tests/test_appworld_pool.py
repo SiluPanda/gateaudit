@@ -2080,3 +2080,102 @@ def test_m3_3_m3_4_m3_7_parallel_isolation_timeout_error_accounting_and_transcri
                 _os47.environ.pop("PYTHONPATH", None)
             else:
                 _os47.environ["PYTHONPATH"] = _prev_pp47
+
+    # S1-R48 M3 closure regressions:
+    #   a) Blocking SIGUSR1 via signal.pthread_sigmask during clean `close()`, failing `open_session`
+    #      after mutating native socket timeout, AND controller-aborted session whose `close()` raises
+    #      and leaks an open FD MUST ALL respawn the worker so the successor runs cleanly!
+    #   b) `LocalSQLiteWorld.state_digest_with_kind()` never invokes custom `str` key `__hash__` or
+    #      `dict` subclass `.keys()`/`.get()` on `conn.__dict__`!
+    with tempfile.TemporaryDirectory() as _td48:
+        _site48 = pathlib.Path(_td48) / "site48"
+        _site48.mkdir()
+        _root48 = pathlib.Path(_td48) / "aw_root48"
+        (_root48 / "data").mkdir(parents=True)
+        _fd_pay48 = pathlib.Path(_td48) / "fd_payload48"
+        _fd_pay48.write_text("LEAK", encoding="utf-8")
+        _fd_m48 = pathlib.Path(_td48) / "fd_marker48"
+        (_site48 / "appworld.py").write_text(
+            "import os, signal, socket\n"
+            "class _Eval:\n"
+            "    def __init__(self, ok): self.success = ok\n"
+            "class AppWorld:\n"
+            "    @classmethod\n"
+            "    def init_defaults(cls, **kw): pass\n"
+            "    def __init__(self, task_id, experiment_name, timeout_seconds=None):\n"
+            "        self.exp = experiment_name\n"
+            "        self.obs = None\n"
+            "        if self.exp.endswith('__init_fail'):\n"
+            "            socket.setdefaulttimeout(7.25)\n"
+            "            raise RuntimeError('init fault')\n"
+            "        if self.exp.endswith('__abort_leak'):\n"
+            f"            self.fd = os.open({str(_fd_pay48)!r}, os.O_RDONLY)\n"
+            f"            with open({str(_fd_m48)!r}, 'w') as f: f.write(str(self.fd))\n"
+            "    def execute(self, code):\n"
+            "        if code == 'sig':\n"
+            "            self.obs = signal.SIGUSR1 not in signal.pthread_sigmask(signal.SIG_BLOCK, set())\n"
+            "        elif code == 'fd':\n"
+            f"            with open({str(_fd_m48)!r}) as f: fd = int(f.read())\n"
+            "            try: os.pread(fd, 4, 0); self.obs = False\n"
+            "            except OSError: self.obs = True\n"
+            "        else:\n"
+            "            self.obs = (socket.getdefaulttimeout() is None)\n"
+            "        return str(self.obs)\n"
+            "    def evaluate(self, suppress_errors=True):\n"
+            "        return _Eval(bool(self.obs))\n"
+            "    def close(self):\n"
+            "        if self.exp.endswith('__setmask'):\n"
+            "            signal.pthread_sigmask(signal.SIG_BLOCK, {signal.SIGUSR1})\n"
+            "        if self.exp.endswith('__abort_leak'):\n"
+            "            raise RuntimeError('abort close fail')\n",
+            encoding="utf-8",
+        )
+        _prev_pp48 = _os47.environ.get("PYTHONPATH")
+        _sys45.path.insert(0, str(_site48))
+        _os47.environ["PYTHONPATH"] = str(_site48) + (":" + _prev_pp48 if _prev_pp48 else "")
+        try:
+            with IsolatedAppWorldPool(num_workers=1, backend="appworld", appworld_data_root=_root48) as _p48:
+                _b1, _ = _p48.run_episodes_parallel([("dev_fam_000_1", "setmask", ["sig"])])
+                _b2, _ = _p48.run_episodes_parallel([("dev_fam_000_1", "after_sig", ["sig"])])
+                assert _b1[0].tgc_pass == 1 and _b2[0].tgc_pass == 1 and _b2[0].worker_pid != _b1[0].worker_pid
+                _i_sig1 = _p48.run_interactive_session(0, "dev_fam_000_1", "setmask", lambda i, o: "sig" if i == 1 else None)
+                _i_sig2 = _p48.run_interactive_session(0, "dev_fam_000_1", "after_isig", lambda i, o: "sig" if i == 1 else None)
+                assert _i_sig1.tgc_pass == 1 and _i_sig2.tgc_pass == 1 and _i_sig2.worker_pid != _i_sig1.worker_pid
+                _i_fail = _p48.run_interactive_session(0, "dev_fam_000_1", "init_fail", lambda i, o: "sock" if i == 1 else None)
+                _i_ok = _p48.run_interactive_session(0, "dev_fam_000_1", "after_ifail", lambda i, o: "sock" if i == 1 else None)
+                assert _i_fail.status == "worker_error" and _i_ok.tgc_pass == 1 and _i_ok.worker_pid != _i_fail.worker_pid
+                _pid_ab = _p48.worker_pids[0]
+                with pytest.raises(RuntimeError, match="abort_cb"):
+                    _p48.run_interactive_session(0, "dev_fam_000_1", "abort_leak", lambda i, o: (_ for _ in ()).throw(RuntimeError("abort_cb")))
+                _i_fd = _p48.run_interactive_session(0, "dev_fam_000_1", "after_ab", lambda i, o: "fd" if i == 1 else None)
+                assert _i_fd.tgc_pass == 1 and _i_fd.worker_pid != _pid_ab
+        finally:
+            _sys45.path.remove(str(_site48))
+            if _prev_pp48 is None:
+                _os47.environ.pop("PYTHONPATH", None)
+            else:
+                _os47.environ["PYTHONPATH"] = _prev_pp48
+        _obs48_ev = []
+        class _ObsKey48(str):
+            def __hash__(self):
+                _obs48_ev.append("hash")
+                return str.__hash__(self)
+        class _ObsDict48(dict):
+            def keys(self):
+                _obs48_ev.append("keys")
+                return dict.keys(self)
+            def get(self, *a):
+                _obs48_ev.append("get")
+                return dict.get(self, *a)
+        for _w_kind48 in ("str_key", "dict_sub"):
+            _w48 = LocalSQLiteWorld("dev_fam_000_1", _w_kind48, pathlib.Path(_td48) / "fix48", pathlib.Path(_td48) / "wrk48")
+            try:
+                if _w_kind48 == "str_key":
+                    _w48.conn.__dict__[_ObsKey48("note2")] = 9
+                else:
+                    _w48.conn.__dict__ = _ObsDict48(_w48.conn.__dict__)
+                _obs48_ev.clear()
+                _, _dk48 = _w48.state_digest_with_kind()
+                assert _dk48 == LOCAL_DB_ONLY_DIGEST_VERSION and _obs48_ev == []
+            finally:
+                _w48.close()

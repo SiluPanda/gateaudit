@@ -1410,6 +1410,29 @@ def _snapshot_stdio_and_sqlite_process_state() -> Tuple[Any, ...]:
         sig_snap = tuple(_sig_items)
     except Exception:
         sig_snap = ("__signal_error__",)
+    sigmask_snap: Any = None
+    if hasattr(signal, "pthread_sigmask") and hasattr(signal, "SIG_BLOCK"):
+        try:
+            sigmask_snap = tuple(sorted(int(s) for s in signal.pthread_sigmask(signal.SIG_BLOCK, set())))
+        except Exception:
+            sigmask_snap = "__sigmask_error__"
+    sigpending_snap: Any = None
+    if hasattr(signal, "sigpending"):
+        try:
+            sigpending_snap = tuple(sorted(int(s) for s in signal.sigpending()))
+        except Exception:
+            sigpending_snap = "__sigpending_error__"
+    itimer_snap: Any = None
+    if hasattr(signal, "getitimer"):
+        _it_items: List[Tuple[str, Any]] = []
+        for _it_name in ("ITIMER_REAL", "ITIMER_VIRTUAL", "ITIMER_PROF"):
+            _it_cat = getattr(signal, _it_name, None)
+            if _it_cat is not None:
+                try:
+                    _it_items.append((_it_name, signal.getitimer(_it_cat)))
+                except Exception:
+                    _it_items.append((_it_name, "__itimer_error__"))
+        itimer_snap = tuple(_it_items)
     loc_snap: Tuple[Tuple[str, Any], ...] = ()
     _loc_items: List[Tuple[str, Any]] = []
     for _lc_name in ("LC_CTYPE", "LC_NUMERIC", "LC_TIME", "LC_COLLATE", "LC_MONETARY", "LC_MESSAGES"):
@@ -1515,6 +1538,9 @@ def _snapshot_stdio_and_sqlite_process_state() -> Tuple[Any, ...]:
         tuple(cv_items),
         cur_umask,
         sig_snap,
+        sigmask_snap,
+        sigpending_snap,
+        itimer_snap,
         loc_snap,
         rlim_snap,
         prio_snap,
@@ -1530,6 +1556,40 @@ def _snapshot_stdio_and_sqlite_process_state() -> Tuple[Any, ...]:
         data_dir_pr,
     )
     return stdio_snap, soft_hl, hard_hl, hooks_snap
+
+
+def _snapshot_open_fds() -> Any:
+    """
+    Snapshot all currently open OS file descriptors (excluding our temporary directory-listing FD)
+    as a deterministic sorted tuple of `(fd, st_dev, st_ino, st_mode)` so leaked, closed, or
+    rebound native file descriptors are always detected after backend cleanup.
+    """
+    fd_dir = "/dev/fd" if os.path.isdir("/dev/fd") else ("/proc/self/fd" if os.path.isdir("/proc/self/fd") else None)
+    if fd_dir is None:
+        return None
+    try:
+        dfd = os.open(fd_dir, os.O_RDONLY)
+        try:
+            names = os.listdir(dfd)
+        finally:
+            os.close(dfd)
+        fds: List[Tuple[int, int, int, int]] = []
+        for nm in names:
+            try:
+                fd_num = int(nm)
+            except ValueError:
+                continue
+            if fd_num == dfd:
+                continue
+            try:
+                st = os.fstat(fd_num)
+                fds.append((fd_num, int(st.st_dev), int(st.st_ino), int(st.st_mode)))
+            except OSError:
+                fds.append((fd_num, -1, -1, -1))
+        fds.sort()
+        return tuple(fds)
+    except OSError:
+        return "__fd_snap_error__"
 
 
 def _capture_process_globals_baseline(
@@ -3091,19 +3151,42 @@ class LocalSQLiteWorld:
             conn_dict = object.__getattribute__(self.conn, "__dict__")
         except AttributeError:
             conn_dict = None
+        # Pure-C zero-dispatch inspection of `self.conn.__dict__`: require exact `dict` and exact
+        # `str` keys BEFORE any equality/hash/lookup so custom `dict` subclasses (`Attrs.keys`/`.get`)
+        # and custom `str` key subtypes (`K.__hash__`/`K.__eq__`) are NEVER invoked during observation!
+        conn_dict_is_exact = type(conn_dict) is dict
+        conn_keys_ok = False
+        conn_hooks_flag: Any = None
+        conn_last_sql_error: Any = "__missing__"
+        if conn_dict_is_exact and dict.__len__(conn_dict) == len(_EXPECTED_TRACKED_CONN_ATTRS):
+            saw_hooks = False
+            saw_err = False
+            all_exact_keys = True
+            for _ck in dict.keys(conn_dict):
+                if type(_ck) is not str:
+                    all_exact_keys = False
+                    break
+                if _ck == "_custom_hooks_registered":
+                    saw_hooks = True
+                elif _ck == "_last_sql_error":
+                    saw_err = True
+                else:
+                    all_exact_keys = False
+                    break
+            if all_exact_keys and saw_hooks and saw_err:
+                conn_keys_ok = True
+                conn_hooks_flag = dict.__getitem__(conn_dict, "_custom_hooks_registered")
+                conn_last_sql_error = dict.__getitem__(conn_dict, "_last_sql_error")
         conn_attr_drifted = (
             type(self.conn) is not _TrackedSQLiteConnection
-            or not isinstance(conn_dict, dict)
-            or set(conn_dict.keys()) != _EXPECTED_TRACKED_CONN_ATTRS
-            or type(conn_dict.get("_custom_hooks_registered")) is not bool
-        )
-        conn_last_sql_error = (
-            conn_dict.get("_last_sql_error") if isinstance(conn_dict, dict) else "__missing__"
+            or not conn_dict_is_exact
+            or not conn_keys_ok
+            or type(conn_hooks_flag) is not bool
         )
         if (
             self._sqlite_hook_registered
             or conn_attr_drifted
-            or (isinstance(conn_dict, dict) and bool(conn_dict.get("_custom_hooks_registered")))
+            or (conn_hooks_flag is True)
             or conn_last_sql_error is not None
             or (native_errcode is not None and native_errcode != (0, 0))
             or limits_restricted
@@ -3630,6 +3713,7 @@ def _worker_main(
     _validate_safe_identifier("worker_boot_warmup", "task_id")
     resp_q.put({"type": "boot_warmup", "generation": generation})
     worker_clean_baseline = _capture_process_globals_baseline(include_main=True)
+    worker_clean_fds = _snapshot_open_fds()
     boot_ms = (time.perf_counter() - t_boot) * 1000.0
     resp_q.put({"type": "ready", "pid": os.getpid(), "generation": generation, "boot_ms": boot_ms})
 
@@ -3649,17 +3733,24 @@ def _worker_main(
 
         if cmd == "abort_session":
             abort_set_mut = bool(getattr(active_world, "_process_set_mutated", False))
+            abort_close_failed = False
             if active_world is not None:
                 try:
                     active_world.close()
                 except Exception:
-                    pass
+                    abort_close_failed = True
                 active_world = None
             active_session_outputs = []
             active_session_meta = None
             resp_q.put({
                 "type": "session_aborted", "cmd": cmd, "req_id": req_id, "generation": generation,
-                "pid": os.getpid(), "worker_dirty": abort_set_mut or _process_globals_drifted(worker_clean_baseline),
+                "pid": os.getpid(),
+                "worker_dirty": (
+                    abort_set_mut
+                    or abort_close_failed
+                    or _process_globals_drifted(worker_clean_baseline)
+                    or (_snapshot_open_fds() != worker_clean_fds)
+                ),
             })
             continue
 
@@ -3781,7 +3872,13 @@ def _worker_main(
                 "recoverable_step_errors": step_errors,
                 "error": fatal_err,
                 "worker_finished_ts": t_finished,
-                "worker_dirty": ep_set_mut or close_failed or _process_globals_drifted(worker_clean_baseline),
+                "worker_dirty": (
+                    (status != "ok")
+                    or ep_set_mut
+                    or close_failed
+                    or _process_globals_drifted(worker_clean_baseline)
+                    or (_snapshot_open_fds() != worker_clean_fds)
+                ),
                 "timing": {
                     "fixture_load_ms": fixture_ms,
                     "db_clone_reset_ms": reset_ms,
@@ -3827,6 +3924,13 @@ def _worker_main(
                         "error": None,
                     })
             except Exception:
+                if active_world is not None:
+                    try:
+                        active_world.close()
+                    except Exception:
+                        pass
+                    active_world = None
+                active_session_outputs = []
                 active_session_meta = None
                 resp_q.put({
                     "type": "session_opened", "cmd": cmd, "req_id": req_id, "generation": generation,
@@ -3834,6 +3938,7 @@ def _worker_main(
                     "fixture_load_ms": None,
                     "db_clone_reset_ms": None,
                     "error": traceback.format_exc(),
+                    "worker_dirty": True,
                 })
             continue
 
@@ -3956,7 +4061,13 @@ def _worker_main(
                 "tgc_pass": ev_tgc_pass, "collateral_intact": ev_collateral,
                 "digest": ev_digest, "digest_kind": ev_digest_kind,
                 "eval_tgc_ms": eval_ms, "error": ev_error, "backend_timed_out": ev_backend_timed_out,
-                "worker_dirty": eval_set_mut or close_failed or _process_globals_drifted(worker_clean_baseline),
+                "worker_dirty": (
+                    (ev_error is not None)
+                    or eval_set_mut
+                    or close_failed
+                    or _process_globals_drifted(worker_clean_baseline)
+                    or (_snapshot_open_fds() != worker_clean_fds)
+                ),
             })
 
 
@@ -4775,13 +4886,16 @@ class IsolatedAppWorldPool:
                 )
             _verify_reply_envelope(open_msg, "session_opened", "open_session", rid_open, gen, experiment_name, task_id)
             if open_msg["error"] is not None:
+                bad_pid = int(open_msg["pid"])
+                self._safe_respawn_slot(slot)
                 return WorldEvalResult(
                     task_id, experiment_name, "worker_error", None, None, "", "none",
                     0, 0, (), False, open_msg["error"],
                     WorldTimingBreakdown(None, None, None, None, None, (self._clock() - t_wall_start) * 1000.0),
-                    int(open_msg["pid"]),
+                    bad_pid,
                 )
             session_open = True
+            force_abort_respawn = False
             fixture_ms = open_msg["fixture_load_ms"]
             reset_ms = open_msg["db_clone_reset_ms"]
 
@@ -4972,7 +5086,8 @@ class IsolatedAppWorldPool:
                 _verify_reply_envelope(s_msg, "step_result", "step_session", rid_step, gen, experiment_name, task_id)
                 tool_ms += float(s_msg["tool_exec_ms"])
                 if s_msg.get("backend_timeout"):
-                    # Backend timeout MUST abort session and emit NO binary score!
+                    # Backend timeout MUST abort session, quarantine/respawn the worker, and emit NO binary score!
+                    force_abort_respawn = True
                     return WorldEvalResult(
                         task_id, experiment_name, "backend_timeout", None, None, "", "none",
                         attempted, completed, tuple(rec_errors), True,
@@ -5063,7 +5178,7 @@ class IsolatedAppWorldPool:
                             aborted_ok = not bool(ab_msg.get("worker_dirty"))
                     except Exception:
                         aborted_ok = False
-                    if not aborted_ok and not self._closed:
+                    if (force_abort_respawn or not aborted_ok) and not self._closed:
                         self._safe_respawn_slot(slot)
             finally:
                 if callable(session_gate_closer):

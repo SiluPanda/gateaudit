@@ -105,18 +105,42 @@ def main() -> int:
 
     # 2. M3 + M4 + M5 fork equivalence across the ACTUAL UNMODIFIED frozen default C0..C3 roster
     #    WITH genuine post-divergence forking, verified action replay, AND active C3 working-memory compaction!
+    #    Independently pin EVERY frozen roster parameter AND its literal SHA-256 digest so drifting
+    #    any shared dataclass default (e.g. `decode_seed: int = 42 -> 43`) fails immediately!
+    FROZEN_DEFAULT_ROSTER_SHA256 = "a917c6288d5319fb8202ca0eb4561db9c74bd7ff40c049474c8c2d2f1881a8f3"
+    FROZEN_SYSTEM_PROMPT = (
+        "You are an autonomous Python tool-use agent operating in an isolated AppWorld environment. "
+        "Solve the task completely using available APIs without modifying unrelated user records."
+    )
     roster = make_default_full_harnesses()
+    _common_frozen = dict(
+        max_steps=40,
+        max_context_tokens=32768,
+        max_generation_tokens=1024,
+        window_turns=10,
+        mask_keep_recent=4,
+        compaction_trigger_tokens=8192,
+        compaction_keep_recent=4,
+        max_summarizer_input_tokens=16384,
+        enable_thinking=True,
+        temperature=0.0,
+        top_p=1.0,
+        decode_seed=42,
+        system_prompt=FROZEN_SYSTEM_PROMPT,
+    )
     expected_default_roster = (
-        HarnessConfig(name="C0_full_history", strategy="full_history", max_steps=40, enable_thinking=True),
-        HarnessConfig(name="C1_sliding_window", strategy="sliding_window", max_steps=40, window_turns=10, enable_thinking=True),
-        HarnessConfig(name="C2_observation_masking", strategy="observation_masking", max_steps=40, mask_keep_recent=4, enable_thinking=True),
-        HarnessConfig(name="C3_working_memory", strategy="working_memory", max_steps=40, compaction_trigger_tokens=8192, compaction_keep_recent=4, enable_thinking=True),
+        HarnessConfig(name="C0_full_history", strategy="full_history", **_common_frozen),
+        HarnessConfig(name="C1_sliding_window", strategy="sliding_window", **_common_frozen),
+        HarnessConfig(name="C2_observation_masking", strategy="observation_masking", **_common_frozen),
+        HarnessConfig(name="C3_working_memory", strategy="working_memory", **_common_frozen),
     )
     _require(roster == expected_default_roster, "Default C0..C3 harness roster drifted from frozen paper specification")
     roster_sha = compute_harness_roster_sha256(roster)
     _require(
-        roster_sha == compute_harness_roster_sha256(expected_default_roster),
-        "Default C0..C3 harness roster SHA-256 drifted from frozen specification",
+        roster_sha == FROZEN_DEFAULT_ROSTER_SHA256
+        and roster_sha == compute_harness_roster_sha256(expected_default_roster),
+        f"Default C0..C3 harness roster SHA-256 drifted from frozen specification "
+        f"(got {roster_sha}, expected {FROZEN_DEFAULT_ROSTER_SHA256})",
     )
     tok = MockTestTokenizer()
     summ_map = {h.name: make_mock_test_summarizer(tok) for h in roster if h.strategy == "working_memory"}

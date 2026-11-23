@@ -111,9 +111,9 @@ def test_m8_4_exact_rational_boundaries_zero_float_rounding_flips():
     bf_01 = evaluate_policy_vs_best_fixed(c6, {c: 1 for c in c6}, {"a": {c: 10 for c in c6}}, w6_float, n_bootstrap=200, seed=1)
     assert bf_01.ci_low <= bf_01.point_ratio <= bf_01.ci_high and bf_01.ci_low_exact == Fr(1, 10)
 
-    # 5. Utility 0.59 vs 0.60, margin 0.01 -> exact -1/100 >= -1/100 -> PASS! (and relaxed margin 0.2 rejected!)
+    # 5. Utility exact 59/100 vs 60/100, margin 0.01 -> exact -1/100 >= -1/100 -> PASS! (and relaxed margin 0.2 rejected!)
     ni_eq = check_regime_b_utility_noninferiority(
-        c6, {c: 0.59 for c in c6}, {c: 0.60 for c in c6}, w6_float, noninferiority_margin=0.01, n_bootstrap=200, seed=1
+        c6, {c: Fr(59, 100) for c in c6}, {c: Fr(60, 100) for c in c6}, w6_float, noninferiority_margin=0.01, n_bootstrap=200, seed=1
     )
     assert ni_eq.passed is True and ni_eq.ci_low_exact == Fr(-1, 100)
     with pytest.raises(ValueError, match="0.01"):
@@ -1509,7 +1509,7 @@ def test_s1_r9_mixture_binding_cross_arm_intervention_pairing_and_sub_ulp_ni():
         ("a", "b"), {"a": 1e300, "b": 1e300}, {"fixed": {"a": 1e-300, "b": 1e-300}},
         {"a": Fr(1, 2), "b": Fr(1, 2)}, n_bootstrap=100,
     )
-    assert _m40a.isfinite(_bf43_rat.point_ratio) and _bf43_rat.point_ratio_exact == Fr(10**600)
+    assert _m40a.isfinite(_bf43_rat.point_ratio) and _bf43_rat.point_ratio_exact == Fr(1e300) / Fr(1e-300)
 
     # 37. S1-R44 M8 closure regression: HypothesisHResult exact binary64 pre-image ratio reconciliation accepts
     #     valid subnormal naive regret denominators (p=1e-300, n=1e-323 -> n_f=5e-324, o=5e-324) consistently with
@@ -1625,3 +1625,40 @@ def test_s1_r9_mixture_binding_cross_arm_intervention_pairing_and_sub_ulp_ni():
         object.__setattr__(_kw47[_slot47], "cohort_family_digests", _bad_fd47)
         _dec47 = evaluate_confirmatory_preregistered_decision(ConfirmatoryStudyBundle(**_kw47))
         assert _dec47.precedence_row == 1 and _dec47.authorize_gpu_expansion is False
+
+    # 41. S1-R48 M8 closure regressions:
+    #     a) Exact binary64 subnormal & extreme power-of-2 cost scales (12*k / 15*k for k in ulp(0), 2^-1000, 2^500)
+    #        preserve exact 4/5 point and CI without decimalization distortion (never 30/37!);
+    #     b) Bundle-envelope corruption (BadFr / Unreadable in committed_regime_b_margin or integrity flag)
+    #        MUST return clean Row-1 HOLD with 0 exceptions!
+    _u48 = _m40a.ulp(0.0)
+    for _k48 in (1.0, _u48, 2.0**-1000, 2.0**500, Fr(_u48)):
+        _bf48_s = evaluate_policy_vs_best_fixed(
+            c6, {c: 12 * _k48 for c in c6}, {"fixed": {c: 15 * _k48 for c in c6}},
+            {c: Fr(1, 6) for c in c6}, n_bootstrap=100, seed=23,
+        )
+        assert _bf48_s.point_ratio_exact == Fr(4, 5)
+        assert _bf48_s.ci_low_exact == Fr(4, 5) and _bf48_s.ci_high_exact == Fr(4, 5)
+    class _Unreadable48:
+        def __repr__(self):
+            raise RuntimeError("unreadable")
+        def __bool__(self):
+            raise RuntimeError("unreadable")
+    class _BadFrGt48(Fr):
+        def __gt__(self, other):
+            raise RuntimeError("unreadable fraction gt")
+    for _env_k48, _env_v48 in (
+        ("committed_regime_b_margin", _BadFrGt48(1, 100)),
+        ("committed_regime_b_margin", _Unreadable48()),
+        ("integrity_invariance_passed", _Unreadable48()),
+    ):
+        _kw48 = dict(
+            integrity_invariance_passed=True, dev_separation_and_proxy_passed=True,
+            regime_b_best_fixed=_cp30a.copy(bf), regime_b_utility=_cp30a.copy(ut_ok),
+            hypothesis_H=_cp30a.copy(hh_ok), hypothesis_X=_cp30a.copy(xx),
+            dev_screen_manifest_sha256="a" * 64, committed_regime_b_margin=Fr(1, 100),
+            required_fixed_menu=frozenset({"fixed_lazy_row", "fixed_atomic_cell", "fixed_full_no_proxy"}),
+        )
+        _kw48[_env_k48] = _env_v48
+        _dec48_env = evaluate_confirmatory_preregistered_decision(ConfirmatoryStudyBundle(**_kw48))
+        assert _dec48_env.precedence_row == 1 and _dec48_env.authorize_gpu_expansion is False

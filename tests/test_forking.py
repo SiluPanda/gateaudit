@@ -1979,3 +1979,20 @@ def test_s1_r9_roster_hash_step_status_replay_completion_tokens_and_late_branch_
         _sub_tr47 = _MaskedTrace47(**{f.name: getattr(_orig_tr47, f.name) for f in dataclasses.fields(_BET47)})
         _i47_sub = dataclasses.replace(ind38, traces={**ind38.traces, "A38": _sub_tr47})
         assert verify_fork_equivalence(_i47_sub, frk38, expected_roster=ro_2step38).verdict == "inconclusive"
+
+        # S1-R48 M5 closure regression: `str` subclass raising RuntimeError in `__eq__`/`__ne__` on
+        # `terminal_reason` MUST return verdict='inconclusive' (0 exceptions, never crash `_reconstruct_expected_fork_tree`)!
+        class _RaisingStr48(str):
+            def __eq__(self, other):
+                raise RuntimeError("raising str eq")
+            def __ne__(self, other):
+                raise RuntimeError("raising str ne")
+            __hash__ = str.__hash__
+        _f48_rs = dataclasses.replace(
+            frk38,
+            traces={
+                **frk38.traces,
+                "A38": dataclasses.replace(frk38.traces["A38"], terminal_reason=_RaisingStr48("agent_done")),
+            },
+        )
+        assert verify_fork_equivalence(ind38, _f48_rs, expected_roster=ro_2step38).verdict == "inconclusive"

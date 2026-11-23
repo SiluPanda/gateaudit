@@ -1651,7 +1651,9 @@ def _ucbe_scores_jointly_feasible(
                     else:
                         break
                 max_sat_u = min(sat_by_budget, sum(1 for fl in can_sat_univ if fl))
-            min_sat_u = 1 if (paid_tasks == eff_n_tasks and eff_n_tasks > max_init) else 0
+            # True Pigeonhole lower bound on saturated arms (n_c == eff_n_tasks):
+            # opening all eff_n_tasks across M arms does NOT imply any single arm saturated!
+            min_sat_u = max(0, paid_cells - m_cur * (eff_n_tasks - 1))
             if min_sat_u > max_sat_u:
                 return False
             init_sorted_asc = sorted(init_counts)
@@ -2129,6 +2131,94 @@ def _ucbe_scores_jointly_feasible(
     return _mult_sum_feasible(non_ones, 1, 0, sum(unit_caps_fb), rem_c)
 
 
+def _build_seed_rem_by_col(N: int, M: int, seed: int) -> Tuple[Tuple[int, ...], ...]:
+    """Reconstruct the exact per-arm without-replacement shuffle used by UCB-E, PULSE-ext, and Native-PULSE."""
+    rng = random.Random(seed)
+    cols: List[Tuple[int, ...]] = []
+    for _ in range(M):
+        col = list(range(N))
+        rng.shuffle(col)
+        cols.append(tuple(col))
+    return tuple(cols)
+
+
+def _seed_task_occupancy_feasible(
+    method: str,
+    N: int,
+    M: int,
+    seed: int,
+    paid_cells: int,
+    paid_tasks: int,
+    max_executed_batch: int,
+) -> bool:
+    """
+    Exact seed-bound task-union occupancy check for UCB-E, PULSE-ext, and Native-PULSE-adapted
+    whenever `N * M <= 100_000`.
+    All three methods initialize per-arm pools via `rng = random.Random(seed); shuffle(list(range(N)))`
+    and pop from the tail (`col[N - n_c :]`), deterministically pinning the initial-wave task union!
+    """
+    if N * M > 100_000:
+        return True
+    cols = _build_seed_rem_by_col(N, M, seed)
+    if paid_cells < M:
+        last_vals = [col[N - 1] for col in cols]
+        max_u = min(paid_cells, len(set(last_vals)))
+        freqs = sorted(collections.Counter(last_vals).values(), reverse=True)
+        rem_k = paid_cells
+        min_u = 0
+        for f_cnt in freqs:
+            if rem_k <= 0:
+                break
+            rem_k -= f_cnt
+            min_u += 1
+        return min_u <= paid_tasks <= max_u
+
+    if method == "Native-PULSE-adapted":
+        q_base = 1
+        r1 = 0
+    else:
+        wave1_sz = min(paid_cells, max_executed_batch)
+        q_base = max(1, min(N, wave1_sz // M))
+        r1 = (wave1_sz % M) if (wave1_sz >= M and q_base < N) else 0
+
+    base_union: Set[int] = set()
+    for col in cols:
+        base_union.update(col[N - q_base :])
+    base_sz = len(base_union)
+    extra = paid_cells - q_base * M
+    if paid_tasks < base_sz or paid_tasks > min(N, base_sz + extra):
+        return False
+    if extra == 0:
+        return paid_tasks == base_sz
+    if extra == 1 and q_base < N:
+        possible_1 = {
+            base_sz + (0 if col[N - q_base - 1] in base_union else 1)
+            for col in cols
+        }
+        return paid_tasks in possible_1
+    if r1 > 0 and q_base < N:
+        next_elems = [col[N - q_base - 1] for col in cols]
+        n_already_in = sum(1 for x in next_elems if x in base_union)
+        fresh_vals = [x for x in next_elems if x not in base_union]
+        need_fresh = max(0, r1 - n_already_in)
+        if need_fresh > 0:
+            f_freqs = sorted(collections.Counter(fresh_vals).values(), reverse=True)
+            rem_f = need_fresh
+            min_new = 0
+            for fc in f_freqs:
+                if rem_f <= 0:
+                    break
+                rem_f -= fc
+                min_new += 1
+            if paid_tasks < base_sz + min_new:
+                return False
+        if extra == r1:
+            max_new = min(r1, len(set(fresh_vals)))
+            if paid_tasks > base_sz + max_new:
+                return False
+    return True
+
+
 @dataclass(frozen=True)
 class FixedBudgetResult:
     method: str
@@ -2378,6 +2468,26 @@ class FixedBudgetResult:
                     f"paid_tasks={self.paid_tasks} are mathematically infeasible for any equal warmup w>=1 with "
                     f"paid_cells={self.paid_cells}, M={m_cur}, N={eff_n_tasks}."
                 )
+        # Exact seed-bound task-union occupancy check across UCB-E, PULSE-ext, and Native-PULSE-adapted:
+        if (
+            self.method in ("UCB-E", "PULSE-ext", "Native-PULSE-adapted")
+            and self.seed is not None
+            and eff_n_tasks is not None
+            and not _seed_task_occupancy_feasible(
+                self.method,
+                eff_n_tasks,
+                m_cur,
+                self.seed,
+                self.paid_cells,
+                self.paid_tasks,
+                self.max_executed_batch,
+            )
+        ):
+            raise ValueError(
+                f"Contradictory {self.method} FixedBudgetResult paid_tasks={self.paid_tasks}: "
+                f"infeasible under seed={self.seed} shuffle occupancy for N={eff_n_tasks}, M={m_cur}, "
+                f"paid_cells={self.paid_cells}, max_batch={self.max_executed_batch}."
+            )
 
     @property
     def budget_cells(self) -> int:
@@ -4435,6 +4545,15 @@ def evaluate_fixed_budget_curve(
                 max_allocs_per_run = 256
                 compact_run_indices: List[int] = []
                 per_run_allocs_by_idx: Dict[int, List[Tuple[int, ...]]] = {}
+                seed_cols: Optional[Tuple[Tuple[int, ...], ...]] = (
+                    _build_seed_rem_by_col(expected_N, expected_M, seed_val)
+                    if (
+                        expected_N is not None
+                        and seed_val is not None
+                        and expected_N * expected_M <= 100_000
+                    )
+                    else None
+                )
                 for idx_r, (req_r, r_r) in enumerate(s_runs):
                     if any(d is None for d in run_doms[idx_r]):
                         continue
@@ -4469,6 +4588,13 @@ def evaluate_fixed_budget_curve(
                                 if max(tup) <= r_r.paid_tasks and (
                                     reach_states is None or tuple(sorted(tup)) in reach_states
                                 ):
+                                    if seed_cols is not None and expected_N is not None:
+                                        occ_set: Set[int] = set()
+                                        for _c_o, _n_o in enumerate(tup):
+                                            if _n_o > 0:
+                                                occ_set.update(seed_cols[_c_o][expected_N - _n_o :])
+                                        if len(occ_set) != r_r.paid_tasks:
+                                            continue
                                     allocs_r.append(tup)
                                     if len(allocs_r) > max_allocs_per_run:
                                         overflowed_r = True
@@ -4561,6 +4687,39 @@ def evaluate_fixed_budget_curve(
                                     elif pt_r > prev_pt:
                                         if pt_r - prev_pt > sum(max(0, ca - pa) for pa, ca in zip(prev_alloc, alloc)):
                                             ok_tasks = False
+                                            break
+                                if ok_tasks and len(chosen_allocs) >= 2:
+                                    # Universal seed-independent submodular lattice bound on task-union
+                                    # cardinalities: for every pair (x, y) of pull allocations,
+                                    # |T(join(x,y))| + |T(meet(x,y))| <= |T(x)| + |T(y)|!
+                                    all_pts = chosen_allocs + [(pt_r, alloc)]
+                                    n_ap = len(all_pts)
+                                    for ix in range(n_ap):
+                                        pt_x, ax = all_pts[ix]
+                                        for iy in range(ix + 1, n_ap):
+                                            pt_y, ay = all_pts[iy]
+                                            best_join_lb = pt_x if pt_x >= pt_y else pt_y
+                                            best_meet_lb = 0
+                                            for pt_u, au in all_pts:
+                                                ex_j = 0
+                                                ex_m = 0
+                                                for uc, xc, yc in zip(au, ax, ay):
+                                                    j_c = xc if xc >= yc else yc
+                                                    m_c = xc if xc <= yc else yc
+                                                    if uc > j_c:
+                                                        ex_j += uc - j_c
+                                                    if uc > m_c:
+                                                        ex_m += uc - m_c
+                                                lb_j = pt_u - ex_j
+                                                lb_m = pt_u - ex_m
+                                                if lb_j > best_join_lb:
+                                                    best_join_lb = lb_j
+                                                if lb_m > best_meet_lb:
+                                                    best_meet_lb = lb_m
+                                            if best_join_lb + best_meet_lb > pt_x + pt_y:
+                                                ok_tasks = False
+                                                break
+                                        if not ok_tasks:
                                             break
                                 if not ok_tasks:
                                     continue

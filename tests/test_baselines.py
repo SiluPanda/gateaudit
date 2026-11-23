@@ -707,7 +707,7 @@ def test_m2_4_evaluate_fixed_budget_curve_immutable_and_validates():
         evaluate_fixed_budget_curve(
             [16, 228], [17], true_winner=0,
             runner_factory=lambda b_c, s_c: (
-                FixedBudgetResult("UCB-E", 0, 16, 4, 1, 16, 16, 16, (1.0, 0.0, 0.0, 0.0), False, 0, s_c, 57)
+                FixedBudgetResult("UCB-E", 0, 16, 15, 1, 16, 16, 16, (1.0, 0.0, 0.0, 0.0), False, 0, s_c, 57)
                 if b_c == 16
                 else FixedBudgetResult("UCB-E", 0, 228, 57, 15, 16, 228, 228, (1 / 57, 0.0, 0.0, 0.0), False, 0, s_c, 57)
             ),
@@ -1034,10 +1034,10 @@ def test_m2_4_evaluate_fixed_budget_curve_immutable_and_validates():
     # S1-R44 M2 closure regressions: exact per-run bitset domain tightening + joint multi-run witness
     # verification rejects infeasible discrete prefix curves across N in [6, 57, 2^53+1] and M in [3, 8]
     # while accepting the feasible [6, 10] and [6, 14] sub-curves!
-    _s44_map = {6: (1.0, 0.0, 2 / 3), 10: (2 / 3, 0.0, 0.5), 14: (2 / 3, 0.5, 2 / 3)}
+    _s44_map = {6: (4, (1.0, 0.0, 2 / 3)), 10: (6, (2 / 3, 0.0, 0.5)), 14: (6, (2 / 3, 0.5, 2 / 3))}
     _r44_map = {
-        b: FixedBudgetResult("UCB-E", sc.index(max(sc)), b, 6, b, 1, b, b, sc, False, 0, 4402, 6)
-        for b, sc in _s44_map.items()
+        b: FixedBudgetResult("UCB-E", sc.index(max(sc)), b, pt44, b, 1, b, b, sc, False, 0, 4402, 6)
+        for b, (pt44, sc) in _s44_map.items()
     }
     assert len(evaluate_fixed_budget_curve([6, 10], [4402], 0, lambda b, s: _r44_map[b])) == 2
     assert len(evaluate_fixed_budget_curve([6, 14], [4402], 0, lambda b, s: _r44_map[b])) == 2
@@ -1053,8 +1053,9 @@ def test_m2_4_evaluate_fixed_budget_curve_immutable_and_validates():
                 (2 / 3, 0.0, 0.5) + (1 / 5,) * (_m44 - 3),
                 (2 / 3, 0.5, 2 / 3) + (1 / 5,) * (_m44 - 3),
             ]
+            _pt44_c = 7 if (_n44 == 57 and _m44 == 8) else 6
             _rs44 = {
-                b: FixedBudgetResult("UCB-E", 0, b, 6, b, 1, b, b, sc, False, 0, 4402, _n44)
+                b: FixedBudgetResult("UCB-E", 0, b, _pt44_c, b, 1, b, b, sc, False, 0, 4402, _n44)
                 for b, sc in zip(_bs44, _scs44)
             }
             with pytest.raises(ValueError, match="same-seed UCB-E curve prefix"):
@@ -1079,14 +1080,14 @@ def test_m2_4_evaluate_fixed_budget_curve_immutable_and_validates():
         )
     _raw45 = {17: (0.5, 1.0, 0.5), 18: (2 / 3, 2 / 3, 0.5), 21: (2 / 3, 1 / 3, 2 / 3)}
     _rs45 = {
-        c: FixedBudgetResult("UCB-E", sc.index(max(sc)), c, 9, c, 1, c, c, sc, False, 0, 4503, 57)
+        c: FixedBudgetResult("UCB-E", sc.index(max(sc)), c, 9, c, 1, c, c, sc, False, 0, 4503, 100_001)
         for c, sc in _raw45.items()
     }
     for _np45 in range(15, 45):
         _kp45 = 9 + (_np45 - 15) // 2
         _rs45[3 * _np45] = FixedBudgetResult(
             "UCB-E", 0, 3 * _np45, _np45, 3 * _np45, 1, 3 * _np45, 3 * _np45,
-            (_kp45 / _np45,) * 3, False, 0, 4503, 57,
+            (_kp45 / _np45,) * 3, False, 0, 4503, 100_001,
         )
     with pytest.raises(ValueError, match="same-seed UCB-E curve prefix"):
         evaluate_fixed_budget_curve(list(_rs45), [4503], 0, lambda b, s: _rs45[b])
@@ -1150,6 +1151,32 @@ def test_m2_4_evaluate_fixed_budget_curve_immutable_and_validates():
         assert FixedBudgetResult(
             "UCB-E", 0, _c47, _n47, _c47 // 4, 4, _c47, _c47, (0.0, 0.0, 0.0, 0.0), False, 0, 47, _n47
         ).paid_cells == _c47
+
+    # S1-R48 M2 closure regressions:
+    #   a) Genuine M=513, N=5, B=513, C=514 UCB-E run MUST be accepted (opening all N tasks != arm saturation!);
+    #   b) Seed-bound occupancy rejects dev-sized counterfeit paid_tasks=4/5 at N=57, M=4, b=16, seed=48 (actual 14/15);
+    #   c) Universal seed-independent submodular task-union bound rejects [(1,1)->2,(1,2)->2,(3,1)->3,(3,2)->4]
+    #      even at huge N=200_000 (where per-seed shuffle enumeration is bypassed), while accepting last_tasks=3!
+    _r48_513 = run_ucbe_fixed_budget(5, 513, lambda req: {ij: 0 for ij in req}, tuple(range(513)), 514, b_cells=513, seed=2)
+    assert _r48_513.paid_cells == 514 and _r48_513.paid_tasks == 5
+    _r48_16 = run_ucbe_fixed_budget(57, 4, _or47_57, (0, 1, 2, 3), 16, b_cells=16, seed=48)
+    _r48_17 = run_ucbe_fixed_budget(57, 4, _or47_57, (0, 1, 2, 3), 17, b_cells=16, seed=48)
+    assert (_r48_16.paid_tasks, _r48_17.paid_tasks) == (14, 15)
+    with pytest.raises(ValueError, match="shuffle occupancy"):
+        _rep47_b(_r48_16, paid_tasks=4)
+    with pytest.raises(ValueError, match="shuffle occupancy"):
+        _rep47_b(_r48_17, paid_tasks=5)
+    _sub48_ok = {2: (2, (0.0, 0.0)), 3: (2, (0.0, 0.5)), 4: (3, (1 / 3, 0.0)), 5: (3, (1 / 3, 0.5))}
+    _sub48_bad = {**_sub48_ok, 5: (4, (1 / 3, 0.5))}
+    assert len(evaluate_fixed_budget_curve(
+        [2, 3, 4, 5], [48], 1,
+        lambda b, s: FixedBudgetResult("UCB-E", 1 if b in (3, 5) else 0, b, _sub48_ok[b][0], b, 1, b, b, _sub48_ok[b][1], False, 0, s, 200_000),
+    )) == 4
+    with pytest.raises(ValueError, match="same-seed UCB-E curve prefix"):
+        evaluate_fixed_budget_curve(
+            [2, 3, 4, 5], [48], 1,
+            lambda b, s: FixedBudgetResult("UCB-E", 1 if b in (3, 5) else 0, b, _sub48_bad[b][0], b, 1, b, b, _sub48_bad[b][1], False, 0, s, 200_000),
+        )
 
 
 def test_tie_broken_argmax_max_first_and_production_pulse_prefix_unbiasedness():

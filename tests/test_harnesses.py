@@ -506,3 +506,24 @@ def test_m4_7_divergence_step_alignment_and_censoring_distinction():
         b_r47_u.build_next_prompt()
     snap47_u = b_r47_u.summarizer_usage_snapshot()
     assert snap47_u["completed"] == 0 and snap47_u["failed"] == 1 and snap47_u["reported_wall_ms"] == 0.0
+
+    # S1-R48 M4 closure regression: custom iterable in `completion_token_ids` that mutates `prompt_tokens=NaN`
+    # mid-iteration MUST be rejected without dispatching `__iter__`, billing 1 failure and 0 NaN totals!
+    def _late_ids_sum48(sys_p, inst, turns):
+        _, rids = tok_r30.render_and_tokenize(format_summarizer_messages(sys_p, inst, turns), False)
+        cids = tok_r30.encode_text("ok sum")
+        so = SummarizerOutput("ok sum", len(rids), len(cids), 0.0, True, tuple(cids))
+        class _LateIds48:
+            def __iter__(self):
+                object.__setattr__(so, "prompt_tokens", float("nan"))
+                yield from cids
+        object.__setattr__(so, "completion_token_ids", _LateIds48())
+        return so
+    b_r48_l = HarnessContextBuilder(cfg_r30, "dev_fam_000_1", "inst", tok_r30, summarizer=_late_ids_sum48)
+    b_r48_l.record_turn(1, "a1", "o1 " * 20)
+    b_r48_l.record_turn(2, "a2", "o2 " * 20)
+    with pytest.raises(ValueError, match="exact tuple, list, or None"):
+        b_r48_l.build_next_prompt()
+    snap48_l = b_r48_l.summarizer_usage_snapshot()
+    assert snap48_l["completed"] == 0 and snap48_l["failed"] == 1 and snap48_l["has_unknown_usage"] is True
+    assert snap48_l["prompt_tokens"] is None and snap48_l["completed_prompt_tokens"] == 0
