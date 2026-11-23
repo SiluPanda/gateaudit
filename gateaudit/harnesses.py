@@ -254,12 +254,12 @@ class SummarizerOutput:
         if type(self.completion_tokens) is not int or self.completion_tokens < 0:
             raise ValueError(f"completion_tokens must be nonnegative strict int, got {self.completion_tokens!r}.")
         if (
-            type(self.wall_ms) is bool
-            or not isinstance(self.wall_ms, (int, float))
+            type(self.wall_ms) not in (int, float)
             or not math.isfinite(float(self.wall_ms))
             or float(self.wall_ms) < 0.0
         ):
-            raise ValueError(f"wall_ms must be finite nonnegative number, got {self.wall_ms!r}.")
+            raise ValueError(f"wall_ms must be finite nonnegative strict int/float, got {self.wall_ms!r}.")
+        object.__setattr__(self, "wall_ms", float(self.wall_ms))
         if type(self.is_mock) is not bool:
             raise ValueError(f"is_mock must be strict bool, got {self.is_mock!r}.")
         if self.completion_token_ids is not None:

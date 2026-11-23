@@ -1604,3 +1604,24 @@ def test_s1_r9_mixture_binding_cross_arm_intervention_pairing_and_sub_ulp_ni():
         object.__setattr__(_kw46[_slot46], "alpha_exact", _BadFr46(1, 20))
         _dec46 = evaluate_confirmatory_preregistered_decision(ConfirmatoryStudyBundle(**_kw46))
         assert _dec46.precedence_row == 1 and _dec46.authorize_gpu_expansion is False
+
+    # 40. S1-R47 M8 closure regression: unreadable `str`-subclass key injected post-init into
+    #     `cohort_family_digests` on either `regime_b_best_fixed` or `hypothesis_X` MUST return clean Row-1 HOLD!
+    class _UnreadableKey47(str):
+        __hash__ = str.__hash__
+        def __eq__(self, other):
+            raise ValueError("unreadable family key comparison")
+    for _slot47 in ("regime_b_best_fixed", "hypothesis_X"):
+        _kw47 = dict(
+            integrity_invariance_passed=True, dev_separation_and_proxy_passed=True,
+            regime_b_best_fixed=_cp30a.copy(bf), regime_b_utility=_cp30a.copy(ut_ok),
+            hypothesis_H=_cp30a.copy(hh_ok), hypothesis_X=_cp30a.copy(xx),
+            dev_screen_manifest_sha256="a" * 64, committed_regime_b_margin=Fr(1, 100),
+            required_fixed_menu=frozenset({"fixed_lazy_row", "fixed_atomic_cell", "fixed_full_no_proxy"}),
+        )
+        _orig_fd47 = getattr(_kw47[_slot47], "cohort_family_digests")
+        _first_k47 = next(iter(_orig_fd47))
+        _bad_fd47 = {_UnreadableKey47(k) if k == _first_k47 else k: v for k, v in _orig_fd47.items()}
+        object.__setattr__(_kw47[_slot47], "cohort_family_digests", _bad_fd47)
+        _dec47 = evaluate_confirmatory_preregistered_decision(ConfirmatoryStudyBundle(**_kw47))
+        assert _dec47.precedence_row == 1 and _dec47.authorize_gpu_expansion is False

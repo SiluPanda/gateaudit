@@ -483,3 +483,26 @@ def test_m4_7_divergence_step_alignment_and_censoring_distinction():
         snap46 = b_r46.summarizer_usage_snapshot()
         assert snap46["completed"] == 1 and snap46["failed"] == 1 and snap46["has_unknown_usage"] is True
         assert _m43h.isfinite(snap46["wall_ms"]) and _m43h.isfinite(snap46["reported_wall_ms"])
+
+    # S1-R47 M4 closure regression: stateful float subclass in `SummarizerOutput.wall_ms` MUST be rejected!
+    class _UnstableWall47(float):
+        def __new__(cls):
+            o = super().__new__(cls, 0.0)
+            o.n = 0
+            return o
+        def __float__(self):
+            self.n += 1
+            return 0.0 if self.n <= 2 else -5.0
+    def _unstable_sum47(sys_p, inst, turns):
+        _, rids = tok_r30.render_and_tokenize(format_summarizer_messages(sys_p, inst, turns), False)
+        cids = tok_r30.encode_text("ok sum")
+        so = SummarizerOutput("ok sum", len(rids), len(cids), 0.0, True, tuple(cids))
+        object.__setattr__(so, "wall_ms", _UnstableWall47())
+        return so
+    b_r47_u = HarnessContextBuilder(cfg_r30, "dev_fam_000_1", "inst", tok_r30, summarizer=_unstable_sum47)
+    b_r47_u.record_turn(1, "a1", "o1 " * 20)
+    b_r47_u.record_turn(2, "a2", "o2 " * 20)
+    with pytest.raises(ValueError, match="strict int/float"):
+        b_r47_u.build_next_prompt()
+    snap47_u = b_r47_u.summarizer_usage_snapshot()
+    assert snap47_u["completed"] == 0 and snap47_u["failed"] == 1 and snap47_u["reported_wall_ms"] == 0.0

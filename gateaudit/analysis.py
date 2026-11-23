@@ -3404,11 +3404,14 @@ def evaluate_confirmatory_preregistered_decision(bundle: ConfirmatoryStudyBundle
             reasons.append("invalid_locked_menu_digest_between_best_fixed_and_H")
     elif bf_lmsha != hh_lmsha:
         reasons.append("mismatched_locked_menu_between_best_fixed_and_H")
-    def _safe_snapshot_plain_mapping(m: Any) -> Optional[Dict[Any, Any]]:
+    def _safe_snapshot_plain_mapping(m: Any) -> Optional[Dict[str, Any]]:
         if type(m) not in (dict, MappingProxyType):
             return None
         try:
-            return dict(m.items())
+            items_m = list(m.items())
+            if any(type(k) is not str for k, _ in items_m):
+                return None
+            return {k: v for k, v in items_m}
         except Exception:
             return None
 
@@ -3445,7 +3448,7 @@ def evaluate_confirmatory_preregistered_decision(bundle: ConfirmatoryStudyBundle
     req_menu = _ga(bundle, "required_fixed_menu")
     bf_fmc_snap = _safe_snapshot_plain_mapping(_ga(bf, "fixed_arm_mixture_costs"))
     if (
-        not isinstance(req_menu, frozenset)
+        type(req_menu) is not frozenset
         or any(type(arm_name) is not str or not arm_name for arm_name in req_menu)
         or len(req_menu) < len(CANONICAL_REQUIRED_FIXED_ARMS)
     ):

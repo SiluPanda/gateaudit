@@ -1802,6 +1802,20 @@ class SealedCohortRecord:
                     f"paid_tasks={self.paid_tasks}, paid_cells={self.paid_cells}, max_executed_batch={self.max_executed_batch}."
                 )
             if self.used_completion:
+                # Exact M=2 single-row-wave impossibility theorem (certifier.py:551-628):
+                # On any single row of `row_poll`, at most one of `w_q[0][1]` and `w_q[1][0]` can gain
+                # wealth (on a win, the opposite direction multiplies by `1 - eta < 1`; on a tie `y_0 == y_1`,
+                # `s[0][1]+kap[0][1] + s[1][0]+kap[1][0] == 1` forces at least one denominator >= rem_rows).
+                # Since M=2 returns immediately on the first wave where either direction latches, both
+                # cannot latch simultaneously in a 1-row wave (`fw_rows_full == 1`), so `live_after`
+                # never empties and `used_completion=True` is unconditionally unreachable!
+                if self.n_candidates == 2 and fw_rows_full == 1:
+                    raise ValueError(
+                        f"Impossible SealedCohortRecord completion for final_action='row_poll' "
+                        f"(N={self.n_tasks}, M=2, b_cells={self.b_cells}, fw_rows_full=1): "
+                        f"with 1 row per wave on M=2, both candidates cannot latch statistically in the same wave, "
+                        f"so used_completion=True is unreachable."
+                    )
                 # Without a main-loop statistical elimination, the true full-matrix winner never leaves `live`,
                 # so `live` never empties and at `pos == N` every survivor already has all N rows revealed
                 # (`missing == []`, `did_complete=False`). Thus `used_completion=True` requires an attainable
@@ -1877,6 +1891,230 @@ class SealedCohortRecord:
                                 f"final_action={self.final_action!r} (fw_cells={fw_cells}, paid_cells={self.paid_cells}, "
                                 f"paid_tasks={self.paid_tasks}, paid_waves={self.paid_waves})."
                             )
+            if self.n_tasks <= 64 and fw_rows_full >= 1:
+                _e_rp = Fr(self.eta_rational)
+                _ec_rp = Fr(1, 1) - _e_rp
+                _th_rp = Fr(self.n_candidates - 1, 1) / Fr(self.delta_rational)
+
+                def _rp_nondet_first_hit(max_t_in: int, kap_v: int) -> Optional[int]:
+                    t_cap_in = min(self.n_tasks - 1, max_t_in)
+                    if t_cap_in < 1:
+                        return None
+                    dp_w: Dict[int, Fr] = {0: Fr(1, 1)}
+                    for j_st in range(1, t_cap_in + 1):
+                        rem_r = self.n_tasks - j_st + 1
+                        s_hi_j = (self.n_tasks - j_st) - kap_v
+                        nxt_w: Dict[int, Fr] = {}
+                        for sp, wp in dp_w.items():
+                            num_j = rem_r - sp - kap_v
+                            for ds_j in (-1, 0, 1):
+                                sn = sp + ds_j
+                                if sn > s_hi_j:
+                                    continue
+                                if 0 < num_j < 2 * rem_r:
+                                    wn = wp * (_ec_rp + _e_rp * Fr(rem_r * (1 + ds_j), num_j))
+                                    if wn >= _th_rp:
+                                        return j_st
+                                else:
+                                    wn = wp
+                                prev_wn = nxt_w.get(sn)
+                                if prev_wn is None or wn > prev_wn:
+                                    nxt_w[sn] = wn
+                        dp_w = nxt_w
+                        if not dp_w:
+                            break
+                    return None
+
+                if self.used_statistical_elimination or self.used_completion:
+                    if (
+                        _rp_nondet_first_hit(self.paid_tasks, 1) is None
+                        and _rp_nondet_first_hit(self.paid_tasks, 0) is None
+                    ):
+                        raise ValueError(
+                            f"Impossible SealedCohortRecord statistical elimination/completion for final_action='row_poll' "
+                            f"(N={self.n_tasks}, M={self.n_candidates}, paid_tasks={self.paid_tasks}, "
+                            f"delta={self.delta_rational}, eta={self.eta_rational}): exact non-deterministic pairwise "
+                            f"supermartingale wealth cannot reach threshold {_th_rp} without prior deterministic elimination."
+                        )
+
+                if self.n_candidates == 2 and not self.used_completion and (self.early_certificate or self.globally_determined):
+                    _other_2 = 1 - self.winner
+                    _kap_w = 1 if self.tie_ranks[self.winner] < self.tie_ranks[_other_2] else 0
+                    _kap_o = 1 - _kap_w
+                    # Fast exact-state path verifier (capped at 2048 exact (s, W_w, W_o) states,
+                    # falling back seamlessly to the sound conservative interval DP below if exceeded):
+                    _ex_states: Optional[Set[Tuple[int, Fr, Fr]]] = {(0, Fr(1, 1), Fr(1, 1))}
+                    _t_ex = 0
+                    _ex_done = False
+                    _ex_ok = False
+                    for _w_i in range(1, self.paid_waves + 1):
+                        if _ex_states is None:
+                            break
+                        _steps_w = min(fw_rows_full, self.paid_tasks - _t_ex)
+                        if _steps_w <= 0:
+                            _ex_done = True
+                            _ex_ok = False
+                            break
+                        _is_last_w = _w_i == self.paid_waves
+                        if _is_last_w and self.globally_determined:
+                            _t_end_g = _t_ex + _steps_w
+                            _s_hi_g = (self.n_tasks - _t_end_g) - _kap_w
+                            _ex_done = True
+                            _ex_ok = bool(_ex_states) and (max(st[0] for st in _ex_states) + _steps_w > _s_hi_g)
+                            break
+                        _cur_ex: Set[Tuple[int, Fr, Fr, bool, bool]] = {
+                            (sp, ww, wo, False, False) for sp, ww, wo in _ex_states
+                        }
+                        for _ in range(_steps_w):
+                            _t_ex += 1
+                            _rem_r = self.n_tasks - _t_ex + 1
+                            _nxt_ex: Set[Tuple[int, Fr, Fr, bool, bool]] = set()
+                            for sp, ww, wo, crw, cro in _cur_ex:
+                                num_w = _rem_r - sp - _kap_w
+                                num_o = _rem_r + sp - _kap_o
+                                for ds_w in (-1, 0, 1):
+                                    sn = sp + ds_w
+                                    hit_ex_w = sn > (self.n_tasks - _t_ex) - _kap_w
+                                    hit_ex_o = (-sn) > (self.n_tasks - _t_ex) - _kap_o
+                                    if 0 < num_w < 2 * _rem_r and not crw:
+                                        nww = ww * (_ec_rp + _e_rp * Fr(_rem_r * (1 + ds_w), num_w))
+                                        ncrw = (nww >= _th_rp) and (not hit_ex_w)
+                                    else:
+                                        nww = ww
+                                        ncrw = crw and (not hit_ex_w)
+                                    if 0 < num_o < 2 * _rem_r and not cro:
+                                        nwo = wo * (_ec_rp + _e_rp * Fr(_rem_r * (1 - ds_w), num_o))
+                                        ncro = (nwo >= _th_rp) and (not hit_ex_o)
+                                    else:
+                                        nwo = wo
+                                        ncro = cro and (not hit_ex_o)
+                                    _nxt_ex.add((sn, nww, nwo, ncrw, ncro))
+                                    if len(_nxt_ex) > 2048:
+                                        _ex_states = None
+                                        break
+                                if _ex_states is None:
+                                    break
+                            if _ex_states is None:
+                                break
+                            _cur_ex = _nxt_ex
+                        if _ex_states is None:
+                            break
+                        _s_lo_nd = -((self.n_tasks - _t_ex) - _kap_o)
+                        _s_hi_nd = (self.n_tasks - _t_ex) - _kap_w
+                        if not _is_last_w:
+                            _ex_states = {
+                                (se, ww, wo)
+                                for se, ww, wo, crw, cro in _cur_ex
+                                if (not crw) and (not cro) and (_s_lo_nd <= se <= _s_hi_nd)
+                            }
+                            if not _ex_states:
+                                _ex_done = True
+                                _ex_ok = False
+                                break
+                        else:
+                            _ex_done = True
+                            _ex_ok = any(
+                                crw and (not cro) and (_s_lo_nd <= se <= _s_hi_nd)
+                                for se, _ww, _wo, crw, cro in _cur_ex
+                            )
+                    if _ex_done:
+                        _stop_ok = _ex_ok
+                    else:
+                        _ws: Dict[int, Tuple[Fr, Fr, bool, Fr]] = {0: (Fr(1, 1), Fr(1, 1), False, Fr(1, 1))}
+                        _t_done = 0
+                        _stop_ok = False
+                        for _w_i in range(1, self.paid_waves + 1):
+                            _steps_w = min(fw_rows_full, self.paid_tasks - _t_done)
+                            if _steps_w <= 0:
+                                _stop_ok = False
+                                break
+                            _is_last_w = _w_i == self.paid_waves
+                            if _is_last_w and self.globally_determined:
+                                # `bounds.global_exact_winner()` runs BEFORE statistical updates on wave W (certifier.py:538)!
+                                _t_end_g = _t_done + _steps_w
+                                _s_hi_g = (self.n_tasks - _t_end_g) - _kap_w
+                                _stop_ok = bool(_ws) and (max(_ws.keys()) + _steps_w > _s_hi_g)
+                                break
+                            _cur_w: Dict[Tuple[int, bool], Tuple[Fr, Fr, bool, Fr]] = {
+                                (s_k, False): v_k for s_k, v_k in _ws.items()
+                            }
+                            for _ in range(_steps_w):
+                                _t_done += 1
+                                _rem_r = self.n_tasks - _t_done + 1
+                                _nxt_w: Dict[Tuple[int, bool], Tuple[Fr, Fr, bool, Fr]] = {}
+                                for (sp, cr_p), (mn_w, mx_w, st_lt, mn_o) in _cur_w.items():
+                                    num_w = _rem_r - sp - _kap_w
+                                    num_o = _rem_r + sp - _kap_o
+                                    for ds_w in (-1, 0, 1):
+                                        sn = sp + ds_w
+                                        if 0 < num_w < 2 * _rem_r:
+                                            fac_w = _ec_rp + _e_rp * Fr(_rem_r * (1 + ds_w), num_w)
+                                            n_mn_w = mn_w * fac_w
+                                            n_mx_w = mx_w * fac_w
+                                            n_st_lt = st_lt
+                                            can_cr = (n_mx_w > _th_rp) if n_st_lt else (n_mx_w >= _th_rp)
+                                            must_cr = n_mn_w >= _th_rp
+                                        else:
+                                            n_mn_w, n_mx_w, n_st_lt = mn_w, mx_w, st_lt
+                                            can_cr, must_cr = False, False
+                                        if 0 < num_o < 2 * _rem_r:
+                                            fac_o = _ec_rp + _e_rp * Fr(_rem_r * (1 - ds_w), num_o)
+                                            n_mn_o = mn_o * fac_o
+                                        else:
+                                            n_mn_o = mn_o
+                                        hit_ex_w = sn > (self.n_tasks - _t_done) - _kap_w
+                                        opts_n: List[Tuple[bool, Fr, Fr, bool]] = []
+                                        if cr_p:
+                                            opts_n.append((True, n_mn_w, n_mx_w, n_st_lt))
+                                        else:
+                                            if not must_cr:
+                                                if (n_mx_w > _th_rp) or (n_mx_w == _th_rp and not n_st_lt):
+                                                    opts_n.append((False, n_mn_w, _th_rp, True))
+                                                else:
+                                                    opts_n.append((False, n_mn_w, n_mx_w, n_st_lt))
+                                            if can_cr and not hit_ex_w:
+                                                opts_n.append((True, max(n_mn_w, _th_rp), n_mx_w, n_st_lt))
+                                        for cr_n, c_mn, c_mx, c_st in opts_n:
+                                            key_n = (sn, cr_n)
+                                            old_n = _nxt_w.get(key_n)
+                                            if old_n is None:
+                                                _nxt_w[key_n] = (c_mn, c_mx, c_st, n_mn_o)
+                                            else:
+                                                o_mn, o_mx, o_st, o_mno = old_n
+                                                b_mn = c_mn if c_mn < o_mn else o_mn
+                                                b_mno = n_mn_o if n_mn_o < o_mno else o_mno
+                                                if c_mx > o_mx:
+                                                    b_mx, b_st = c_mx, c_st
+                                                elif o_mx > c_mx:
+                                                    b_mx, b_st = o_mx, o_st
+                                                else:
+                                                    b_mx, b_st = c_mx, (c_st and o_st)
+                                                _nxt_w[key_n] = (b_mn, b_mx, b_st, b_mno)
+                                _cur_w = _nxt_w
+                            _s_lo_nd = -((self.n_tasks - _t_done) - _kap_o)
+                            _s_hi_nd = (self.n_tasks - _t_done) - _kap_w
+                            if not _is_last_w:
+                                _ws = {
+                                    s_e: val_e
+                                    for (s_e, cr_e), val_e in _cur_w.items()
+                                    if (not cr_e) and (_s_lo_nd <= s_e <= _s_hi_nd) and (val_e[3] < _th_rp)
+                                }
+                                if not _ws:
+                                    _stop_ok = False
+                                    break
+                            else:
+                                _stop_ok = any(
+                                    cr_e and (_s_lo_nd <= s_e <= _s_hi_nd)
+                                    for (s_e, cr_e) in _cur_w.keys()
+                                )
+                    if not _stop_ok:
+                        raise ValueError(
+                            f"Impossible SealedCohortRecord stopping provenance for final_action='row_poll' "
+                            f"(N={self.n_tasks}, M=2, winner={self.winner}, paid_waves={self.paid_waves}, "
+                            f"paid_tasks={self.paid_tasks}, delta={self.delta_rational}, eta={self.eta_rational}, "
+                            f"early_certificate={self.early_certificate}, globally_determined={self.globally_determined}): "
+                            f"no unstopped binary path realizes this stopping event at wave {self.paid_waves}."
+                        )
         elif self.final_action == "cell_poll":
             fw_cells = min(self.b_cells, self.n_tasks * self.n_candidates)
             fw_min_tasks = (fw_cells + self.n_candidates - 1) // self.n_candidates

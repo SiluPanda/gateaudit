@@ -1119,6 +1119,38 @@ def test_m2_4_evaluate_fixed_budget_curve_immutable_and_validates():
     )
     assert len(_c46_big) == 2 and _c46_big[0]["effective_budget_cells"] == _m46_big
 
+    # S1-R47 M2 closure regressions:
+    #   a) Same-seed UCB-E curve rejects impossible 4->2 paid_tasks drop from budget=4 to budget=5 on N=57, M=b=4;
+    #   b) Multiplicity-aware Hall partial-arm bound rejects M=513/514/517, B=M+1, C=2*B, N=5 with (.5,.5,1/3,0...);
+    #   c) Universal saturation-spillover mod-B congruence bound rejects N in (58, 8194, 10002, 2^26+2, 2^53+2),
+    #      M=4, B=4, C=N+6 with (.5, .5, .5, 0.) while accepting saturated (0., 0., 0., 0.)!
+    from dataclasses import replace as _rep47_b
+    _or47_57 = make_matrix_oracle([[0, 0, 0, 0] for _ in range(57)], 57, 4)
+    _r47_4 = run_ucbe_fixed_budget(57, 4, _or47_57, (0, 1, 2, 3), 4, b_cells=4, seed=47)
+    _r47_5 = run_ucbe_fixed_budget(57, 4, _or47_57, (0, 1, 2, 3), 5, b_cells=4, seed=47)
+    assert _r47_4.paid_tasks == 4 and _r47_5.paid_tasks == 5
+    with pytest.raises(ValueError, match="paid_tasks"):
+        evaluate_fixed_budget_curve(
+            [4, 5], [47], 0,
+            lambda b, s: _r47_4 if b == 4 else _rep47_b(_r47_5, paid_tasks=2),
+        )
+    for _m47 in (513, 514, 517):
+        _b47 = _m47 + 1
+        with pytest.raises(ValueError, match="not jointly realizable"):
+            FixedBudgetResult(
+                "UCB-E", 0, 2 * _b47, 5, 2, _b47, 2 * _b47, 2 * _b47,
+                (0.5, 0.5, 1 / 3) + (0.0,) * (_m47 - 3), False, 0, 47, 5,
+            )
+    for _n47 in (58, 8194, 10002, (1 << 26) + 2, (1 << 53) + 2):
+        _c47 = _n47 + 6
+        with pytest.raises(ValueError, match="not jointly realizable"):
+            FixedBudgetResult(
+                "UCB-E", 0, _c47, _n47, _c47 // 4, 4, _c47, _c47, (0.5, 0.5, 0.5, 0.0), False, 0, 47, _n47
+            )
+        assert FixedBudgetResult(
+            "UCB-E", 0, _c47, _n47, _c47 // 4, 4, _c47, _c47, (0.0, 0.0, 0.0, 0.0), False, 0, 47, _n47
+        ).paid_cells == _c47
+
 
 def test_tie_broken_argmax_max_first_and_production_pulse_prefix_unbiasedness():
     # S1-R2 polish: [1.5e-12, 0.75e-12, 0.0] with ranks (2, 1, 0) must NOT pick candidate 2 (> eps below max!)

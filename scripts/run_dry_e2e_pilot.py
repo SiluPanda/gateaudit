@@ -106,7 +106,18 @@ def main() -> int:
     # 2. M3 + M4 + M5 fork equivalence across the ACTUAL UNMODIFIED frozen default C0..C3 roster
     #    WITH genuine post-divergence forking, verified action replay, AND active C3 working-memory compaction!
     roster = make_default_full_harnesses()
+    expected_default_roster = (
+        HarnessConfig(name="C0_full_history", strategy="full_history", max_steps=40, enable_thinking=True),
+        HarnessConfig(name="C1_sliding_window", strategy="sliding_window", max_steps=40, window_turns=10, enable_thinking=True),
+        HarnessConfig(name="C2_observation_masking", strategy="observation_masking", max_steps=40, mask_keep_recent=4, enable_thinking=True),
+        HarnessConfig(name="C3_working_memory", strategy="working_memory", max_steps=40, compaction_trigger_tokens=8192, compaction_keep_recent=4, enable_thinking=True),
+    )
+    _require(roster == expected_default_roster, "Default C0..C3 harness roster drifted from frozen paper specification")
     roster_sha = compute_harness_roster_sha256(roster)
+    _require(
+        roster_sha == compute_harness_roster_sha256(expected_default_roster),
+        "Default C0..C3 harness roster SHA-256 drifted from frozen specification",
+    )
     tok = MockTestTokenizer()
     summ_map = {h.name: make_mock_test_summarizer(tok) for h in roster if h.strategy == "working_memory"}
 

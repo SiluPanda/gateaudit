@@ -1951,3 +1951,31 @@ def test_s1_r9_roster_hash_step_status_replay_completion_tokens_and_late_branch_
             },
         )
         assert verify_fork_equivalence(ind38, _f46_bf, expected_roster=ro_2step38).verdict == "inconclusive"
+
+        # S1-R47 M5 closure regressions:
+        #   a) `str` subclass comparing equal to 'ok' while storing 'timeout' MUST return 'inconclusive';
+        #   b) `BranchExecutionTrace` subclass concealing a deleted required field MUST return 'inconclusive'!
+        class _FalseOK47(str):
+            def __eq__(self, other):
+                return other == "ok"
+            def __ne__(self, other):
+                return other != "ok"
+            __hash__ = str.__hash__
+        _i47_fok = dataclasses.replace(
+            ind38,
+            traces={
+                **ind38.traces,
+                "A38": dataclasses.replace(
+                    ind38.traces["A38"],
+                    eval_result=dataclasses.replace(ind38.traces["A38"].eval_result, status=_FalseOK47("timeout")),
+                ),
+            },
+        )
+        assert verify_fork_equivalence(_i47_fok, frk38, expected_roster=ro_2step38).verdict == "inconclusive"
+        from gateaudit.forking import BranchExecutionTrace as _BET47
+        class _MaskedTrace47(_BET47):
+            pass
+        _orig_tr47 = ind38.traces["A38"]
+        _sub_tr47 = _MaskedTrace47(**{f.name: getattr(_orig_tr47, f.name) for f in dataclasses.fields(_BET47)})
+        _i47_sub = dataclasses.replace(ind38, traces={**ind38.traces, "A38": _sub_tr47})
+        assert verify_fork_equivalence(_i47_sub, frk38, expected_roster=ro_2step38).verdict == "inconclusive"

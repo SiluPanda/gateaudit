@@ -1463,7 +1463,10 @@ def _safe_val_repr(val: Any) -> str:
 def _missing_dataclass_fields(obj: Any) -> Tuple[str, ...]:
     """Detect dataclass fields deleted via `object.__delattr__` even when the class declares a default."""
     cls = type(obj)
-    d = getattr(obj, "__dict__", None)
+    try:
+        d = object.__getattribute__(obj, "__dict__")
+    except AttributeError:
+        d = None
     if isinstance(d, dict):
         return tuple(f.name for f in dataclass_fields(cls) if f.name not in d)
     return tuple(f.name for f in dataclass_fields(cls) if not hasattr(obj, f.name))
@@ -1497,7 +1500,7 @@ def verify_fork_equivalence(
         )
     ind_mode = getattr(indep, "mode", _MISSING_HDR)
     frk_mode = getattr(forked, "mode", _MISSING_HDR)
-    if ind_mode != "independent" or frk_mode != "forked":
+    if type(ind_mode) is not str or type(frk_mode) is not str or ind_mode != "independent" or frk_mode != "forked":
         raise ValueError(
             f"Expected (independent, forked) modes, got ({_safe_val_repr(ind_mode)}, {_safe_val_repr(frk_mode)})."
         )
@@ -1577,6 +1580,10 @@ def verify_fork_equivalence(
         LOCAL_DB_ONLY_DIGEST_VERSION,
         APPWORLD_TRANSCRIPT_DIGEST_VERSION,
     )
+    if type(indep) is not TaskExecutionSummary:
+        inconclusive.append(f"independent summary must be exact TaskExecutionSummary, got {type(indep).__name__}")
+    if type(forked) is not TaskExecutionSummary:
+        inconclusive.append(f"forked summary must be exact TaskExecutionSummary, got {type(forked).__name__}")
     indep_missing_fields = _missing_dataclass_fields(indep)
     forked_missing_fields = _missing_dataclass_fields(forked)
     if indep_missing_fields:
@@ -1590,22 +1597,25 @@ def verify_fork_equivalence(
     _MISSING_TOP = object()
     indep_sched = getattr(indep, "schedule_mode", _MISSING_TOP)
     forked_sched = getattr(forked, "schedule_mode", _MISSING_TOP)
-    if indep_sched != "independent_sequential":
+    if type(indep_sched) is not str or indep_sched != "independent_sequential":
         inconclusive.append(
             f"independent summary has unexpected schedule_mode={_safe_val_repr(indep_sched)} "
             f"(expected 'independent_sequential')"
         )
-    if forked_sched != "recursive_tree_fork_sequential_replay":
+    if type(forked_sched) is not str or forked_sched != "recursive_tree_fork_sequential_replay":
         inconclusive.append(
             f"forked summary has unexpected schedule_mode={_safe_val_repr(forked_sched)} "
             f"(expected 'recursive_tree_fork_sequential_replay')"
         )
 
-    def _safe_snapshot_traces_map(m: Any) -> Optional[Dict[Any, Any]]:
+    def _safe_snapshot_traces_map(m: Any) -> Optional[Dict[str, Any]]:
         if not isinstance(m, Mapping):
             return None
         try:
-            return dict(m.items())
+            items_t = list(m.items())
+            if any(type(k) is not str for k, _ in items_t):
+                return None
+            return {k: v for k, v in items_t}
         except Exception:
             return None
 
@@ -1619,22 +1629,24 @@ def verify_fork_equivalence(
     elif set(indep_traces.keys()) != expected_names or set(forked_traces.keys()) != expected_names:
         inconclusive.append("Missing or incomplete trace(s) relative to committed roster_names.")
     elif any(
-        not isinstance(indep_traces[nm], BranchExecutionTrace)
-        or not isinstance(forked_traces[nm], BranchExecutionTrace)
+        type(indep_traces[nm]) is not BranchExecutionTrace
+        or type(forked_traces[nm]) is not BranchExecutionTrace
         or bool(_missing_dataclass_fields(indep_traces[nm]))
         or bool(_missing_dataclass_fields(forked_traces[nm]))
-        or not isinstance(getattr(indep_traces[nm], "eval_result", None), WorldEvalResult)
-        or not isinstance(getattr(forked_traces[nm], "eval_result", None), WorldEvalResult)
+        or type(getattr(indep_traces[nm], "eval_result", None)) is not WorldEvalResult
+        or type(getattr(forked_traces[nm], "eval_result", None)) is not WorldEvalResult
         or bool(_missing_dataclass_fields(indep_traces[nm].eval_result))
         or bool(_missing_dataclass_fields(forked_traces[nm].eval_result))
         for nm in indep.roster_names
     ):
         inconclusive.append(
-            "Malformed or incomplete BranchExecutionTrace / WorldEvalResult entry (missing dataclass fields) in traces container."
+            "Malformed or incomplete BranchExecutionTrace / WorldEvalResult entry (exact class & fields required) in traces container."
         )
     else:
         all_ok_traces = all(
-            getattr(indep_traces[nm].eval_result, "status", None) == "ok"
+            type(getattr(indep_traces[nm].eval_result, "status", None)) is str
+            and getattr(indep_traces[nm].eval_result, "status", None) == "ok"
+            and type(getattr(forked_traces[nm].eval_result, "status", None)) is str
             and getattr(forked_traces[nm].eval_result, "status", None) == "ok"
             for nm in indep.roster_names
         )
@@ -1803,8 +1815,13 @@ def verify_fork_equivalence(
                 )
                 continue
 
-            if ti.eval_result.status != "ok" or tf.eval_result.status != "ok":
-                if tf.terminal_reason == "replay_mismatch":
+            if (
+                type(ti.eval_result.status) is not str
+                or type(tf.eval_result.status) is not str
+                or ti.eval_result.status != "ok"
+                or tf.eval_result.status != "ok"
+            ):
+                if type(tf.terminal_reason) is str and tf.terminal_reason == "replay_mismatch":
                     mismatches.append(f"{name}: forked replay_mismatch")
                 else:
                     inconclusive.append(

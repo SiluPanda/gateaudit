@@ -1591,22 +1591,105 @@ def _ucbe_scores_jointly_feasible(
         n_full, tail = divmod(rem_post, B)
         w_post = max(0, paid_waves - w_tr)
 
-        # Universal post-init partial-arm bound (exact for ALL M, N, B, C — including M > 512!):
-        # Every post-init wave pulls arms sequentially to saturation N, leaving AT MOST ONE arm
-        # strictly between its initial count and N when that wave ends. Thus the last-wave map
-        # from {c : n_c not in init_set U {N}} to post-init waves is injective -> count <= w_post!
+        # Universal multiplicity-aware Hall partial-arm bound (exact for ALL M, N, B, C — including M > 512!):
+        # Every post-init wave leaves AT MOST ONE arm strictly between its initial count and N when that
+        # wave ends (`|partial| <= w_post`). For every subset S of distinct initial counts (at most 2^3 = 8
+        # subsets!), arms that cannot realize N or any init value outside S must either stay at some v in S
+        # (<= sum_{v in S} init_mult[v]) or end partial (<= w_post)!
+        init_mult: Dict[int, int] = {}
+        for _iv in init_counts:
+            init_mult[_iv] = init_mult.get(_iv, 0) + 1
+        sorted_init_vals = tuple(sorted(init_mult.keys()))
+        n_init_vals = len(sorted_init_vals)
+        all_init_mask = (1 << n_init_vals) - 1
+        can_sat_univ = [
+            arm_lo[c] <= eff_n_tasks <= arm_hi[c]
+            and eff_n_tasks % d_mins[c] == 0
+            and _is_exact_binary_mean(scores_f[c], eff_n_tasks)
+            for c in range(m_cur)
+        ]
+        can_init_mask = [0] * m_cur
+        for c in range(m_cur):
+            lo_p, hi_p, d_p, sc_p = arm_lo[c], arm_hi[c], d_mins[c], scores_f[c]
+            mk = 0
+            for bit_i, v_i in enumerate(sorted_init_vals):
+                if lo_p <= v_i <= hi_p and v_i % d_p == 0 and _is_exact_binary_mean(sc_p, v_i):
+                    mk |= 1 << bit_i
+            can_init_mask[c] = mk
+        for s_mask in range(1 << n_init_vals):
+            comp_mask = all_init_mask ^ s_mask
+            cap_s = w_post
+            for bit_i, v_i in enumerate(sorted_init_vals):
+                if (s_mask >> bit_i) & 1:
+                    cap_s += init_mult[v_i]
+            need_s = sum(
+                1 for c in range(m_cur) if not can_sat_univ[c] and (can_init_mask[c] & comp_mask) == 0
+            )
+            if need_s > cap_s:
+                return False
+
+        # Exact universal saturation-spillover mod-B congruence bound (O(M log B), exact for ALL M, N, B, C!):
+        # Every non-saturating full post-init wave adds +B to a single arm, preserving `n_c == init_c (mod B)`.
+        # Only a wave saturating >= 1 arm (at most `k_sat` waves total) or the final tail wave (`has_tail`)
+        # can shift a non-saturated arm out of its initial congruence class mod B. Hence at most
+        # `k_sat + has_tail` non-saturated arms can escape `{init_c (mod B)}`, and at most `2*k_sat + has_tail`
+        # arms total can escape (saturated or shifted)!
+        has_tail_u = 1 if tail > 0 else 0
+        if B >= 2 and w_post >= 1:
+            if paid_tasks < eff_n_tasks:
+                max_sat_u = 0
+            else:
+                rem_cap_s = rem_post
+                sat_by_budget = 0
+                for _iv_desc in sorted(init_counts, reverse=True):
+                    need_sat = eff_n_tasks - _iv_desc
+                    if need_sat <= 0:
+                        sat_by_budget += 1
+                    elif rem_cap_s >= need_sat:
+                        rem_cap_s -= need_sat
+                        sat_by_budget += 1
+                    else:
+                        break
+                max_sat_u = min(sat_by_budget, sum(1 for fl in can_sat_univ if fl))
+            min_sat_u = 1 if (paid_tasks == eff_n_tasks and eff_n_tasks > max_init) else 0
+            if min_sat_u > max_sat_u:
+                return False
+            init_sorted_asc = sorted(init_counts)
+            sum_min_other = sum(init_sorted_asc[: max(0, m_cur - 1 - min_sat_u)])
+            non_sat_global_hi = (
+                eff_n_tasks - 1
+                if min_sat_u == 0
+                else min(eff_n_tasks - 1, paid_cells - min_sat_u * eff_n_tasks - sum_min_other)
+            )
+            must_escape_modB = 0
+            must_shift_only_modB = 0
+            for c in range(m_cur):
+                lo_c, hi_c, d_c = arm_lo[c], min(arm_hi[c], non_sat_global_hi), d_mins[c]
+                can_stay_modB = False
+                if lo_c <= hi_c:
+                    g_bd = math.gcd(B, d_c)
+                    lcm_bd = (B // g_bd) * d_c
+                    b_red = B // g_bd
+                    inv_d = pow(d_c // g_bd, -1, b_red) if b_red > 1 else 0
+                    for v_i in sorted_init_vals:
+                        if v_i % g_bd != 0:
+                            continue
+                        k_res = ((v_i // g_bd) * inv_d) % b_red if b_red > 1 else 0
+                        n0 = k_res * d_c
+                        low_req = max(lo_c, v_i)
+                        if n0 < low_req:
+                            n0 += ((low_req - n0 + lcm_bd - 1) // lcm_bd) * lcm_bd
+                        if n0 <= hi_c and (n0 < hi_c or _is_exact_binary_mean(scores_f[c], n0)):
+                            can_stay_modB = True
+                            break
+                if not can_stay_modB:
+                    must_escape_modB += 1
+                    if not can_sat_univ[c]:
+                        must_shift_only_modB += 1
+            if must_escape_modB > 2 * max_sat_u + has_tail_u or must_shift_only_modB > max_sat_u + has_tail_u:
+                return False
+
         init_set = frozenset(init_counts)
-        init_or_sat = init_set | {eff_n_tasks}
-        forced_partial_arms = 0
-        for idx_p in range(m_cur):
-            lo_p, hi_p, d_p, sc_p = arm_lo[idx_p], arm_hi[idx_p], d_mins[idx_p], scores_f[idx_p]
-            if not any(
-                lo_p <= v <= hi_p and v % d_p == 0 and _is_exact_binary_mean(sc_p, v)
-                for v in init_or_sat
-            ):
-                forced_partial_arms += 1
-        if forced_partial_arms > w_post:
-            return False
 
         # Exact O(M) uniform-init saturation-wave multiset solver (catches M=513/516/100000 when
         # w_post == 1 or B is divisible by span = N - init_v): every full saturation step consumes
@@ -3840,6 +3923,32 @@ def evaluate_fixed_budget_curve(
                         f"min(requested, observed_N*M={min_observed_N * expected_M})."
                     )
 
+        # Same-seed paid_tasks prefix consistency for PULSE-ext & Native-PULSE-adapted whenever
+        # a run with `paid_cells <= M` (1 pull per opened arm along the fixed seed permutation) is
+        # compared against any larger same-seed budget (`revealed(a) subset revealed(b)`):
+        if expected_method in ("PULSE-ext", "Native-PULSE-adapted"):
+            p_by_seed: Dict[int, List[Tuple[int, FixedBudgetResult]]] = {}
+            for req_b_i, _, grp_results in all_curve_points:
+                for r_i in grp_results:
+                    p_by_seed.setdefault(r_i.seed, []).append((req_b_i, r_i))
+            for seed_val, s_runs_p in p_by_seed.items():
+                if len(s_runs_p) < 2:
+                    continue
+                s_runs_p.sort(key=lambda item: (item[1].paid_cells, item[0]))
+                for i_p, (req_a, r_a) in enumerate(s_runs_p):
+                    if r_a.paid_cells > expected_M:
+                        break
+                    for req_b, r_b in s_runs_p[i_p + 1 :]:
+                        if (
+                            r_b.paid_tasks < r_a.paid_tasks
+                            or r_b.paid_tasks > r_a.paid_tasks + (r_b.paid_cells - r_a.paid_cells)
+                        ):
+                            raise ValueError(
+                                f"Inconsistent same-seed {expected_method} curve paid_tasks on seed={seed_val}: "
+                                f"budget={req_a} (paid_cells={r_a.paid_cells}, paid_tasks={r_a.paid_tasks}) "
+                                f"is a cell subset of budget={req_b} (paid_cells={r_b.paid_cells}, paid_tasks={r_b.paid_tasks})."
+                            )
+
         # Same-seed UCB-E prefix consistency across budgets on the same fixed matrix:
         # `run_ucbe_fixed_budget` shuffles each arm's column permutation `rem_by_col[c]` solely from
         # `(N, M, seed)`, so every run on the same `seed` draws a prefix of the exact same binary
@@ -4280,6 +4389,28 @@ def evaluate_fixed_budget_curve(
                     if not any_tightened:
                         break
 
+                # Universal same-seed `paid_tasks` prefix consistency across budgets:
+                # Whenever `r_a` opens a subset of `r_b`'s cells (`paid_cells_a <= M` and `paid_cells_b >= paid_cells_a`),
+                # OR more generally via `paid_tasks(A) - paid_tasks(B) <= sum_c max(0, n_A[c] - n_B[c])`!
+                for i_p, j_p in pair_indices:
+                    req_a, r_a = s_runs[i_p]
+                    req_b, r_b = s_runs[j_p]
+                    if r_a.paid_cells <= expected_M and r_b.paid_cells >= r_a.paid_cells:
+                        if r_b.paid_tasks < r_a.paid_tasks or r_b.paid_tasks > r_a.paid_tasks + (r_b.paid_cells - r_a.paid_cells):
+                            raise ValueError(
+                                f"Inconsistent same-seed UCB-E curve paid_tasks on seed={seed_val}: "
+                                f"budget={req_a} (paid_cells={r_a.paid_cells}, paid_tasks={r_a.paid_tasks}) "
+                                f"is a cell subset of budget={req_b} (paid_cells={r_b.paid_cells}, paid_tasks={r_b.paid_tasks})."
+                            )
+                    max_drop_ab = sum(max(0, run_his[i_p][c] - run_los[j_p][c]) for c in range(expected_M))
+                    max_drop_ba = sum(max(0, run_his[j_p][c] - run_los[i_p][c]) for c in range(expected_M))
+                    if r_a.paid_tasks - r_b.paid_tasks > max_drop_ab or r_b.paid_tasks - r_a.paid_tasks > max_drop_ba:
+                        raise ValueError(
+                            f"Inconsistent same-seed UCB-E curve paid_tasks on seed={seed_val}: "
+                            f"budget={req_a} (paid_tasks={r_a.paid_tasks}) vs budget={req_b} (paid_tasks={r_b.paid_tasks}) "
+                            f"exceeds maximum possible distinct-cell difference (ab<={max_drop_ab}, ba<={max_drop_ba})."
+                        )
+
                 # Jointly verify EVERY run's wave allocation against its prefix-tightened pull bounds!
                 for idx_r, (req_r, r_r) in enumerate(s_runs):
                     if r_r.paid_cells >= expected_M and not _ucbe_scores_jointly_feasible(
@@ -4405,6 +4536,7 @@ def evaluate_fixed_budget_curve(
                             continue
                         seen_orders.add(ord_key)
                         arm_obs: List[List[Tuple[int, int, int]]] = [[] for _ in range(expected_M)]
+                        chosen_allocs: List[Tuple[int, Tuple[int, ...]]] = []
                         dfs_nodes = 0
                         dfs_budget_hit = False
 
@@ -4414,11 +4546,24 @@ def evaluate_fixed_budget_curve(
                                 return True
                             idx_r = order_r[pos_o]
                             sc_r = s_runs[idx_r][1].estimated_scores
+                            pt_r = s_runs[idx_r][1].paid_tasks
                             for alloc in per_run_allocs_by_idx[idx_r]:
                                 dfs_nodes += 1
                                 if dfs_nodes > 50_000:
                                     dfs_budget_hit = True
                                     return True
+                                ok_tasks = True
+                                for prev_pt, prev_alloc in chosen_allocs:
+                                    if prev_pt > pt_r:
+                                        if prev_pt - pt_r > sum(max(0, pa - ca) for pa, ca in zip(prev_alloc, alloc)):
+                                            ok_tasks = False
+                                            break
+                                    elif pt_r > prev_pt:
+                                        if pt_r - prev_pt > sum(max(0, ca - pa) for pa, ca in zip(prev_alloc, alloc)):
+                                            ok_tasks = False
+                                            break
+                                if not ok_tasks:
+                                    continue
                                 pushed: List[int] = []
                                 ok_all = True
                                 for c_idx in range(expected_M):
@@ -4431,8 +4576,11 @@ def evaluate_fixed_budget_curve(
                                     if not _arm_prefix_realizable(arm_obs[c_idx]):
                                         ok_all = False
                                         break
-                                if ok_all and _find_joint_witness(pos_o + 1):
-                                    return True
+                                if ok_all:
+                                    chosen_allocs.append((pt_r, alloc))
+                                    if _find_joint_witness(pos_o + 1):
+                                        return True
+                                    chosen_allocs.pop()
                                 for c_idx in pushed:
                                     arm_obs[c_idx].pop()
                             return False

@@ -3149,6 +3149,19 @@ class LocalSQLiteWorld:
                         ro_conn_h.close()
                     except Exception:
                         pass
+            if conn_last_sql_error is None:
+                _hook_last_err_val: Any = None
+            elif (
+                type(conn_last_sql_error) is tuple
+                and len(conn_last_sql_error) == 3
+                and type(conn_last_sql_error[0]) is int
+                and type(conn_last_sql_error[1]) is str
+                and type(conn_last_sql_error[2]) is str
+            ):
+                _hook_last_err_val = [conn_last_sql_error[0], conn_last_sql_error[1], conn_last_sql_error[2]]
+            else:
+                # Pure-C tag: NEVER invoke untrusted `__str__` / `__repr__` / `__iter__` during observation!
+                _hook_last_err_val = ["corrupted_attr", type(conn_last_sql_error).__qualname__]
             payload_hook = {
                 "digest_version": LOCAL_DB_ONLY_DIGEST_VERSION,
                 "task_id": self.task_id,
@@ -3160,7 +3173,7 @@ class LocalSQLiteWorld:
                 "conn_dbconfigs": conn_dbconfig_vals,
                 "conn_native_errcode": list(native_errcode) if native_errcode is not None else None,
                 "conn_limits_restricted": bool(limits_restricted),
-                "conn_last_sql_error": list(conn_last_sql_error) if isinstance(conn_last_sql_error, tuple) else str(conn_last_sql_error),
+                "conn_last_sql_error": _hook_last_err_val,
                 "conn_attr_drifted": bool(conn_attr_drifted),
                 "hook_disk_db_sha256": disk_sha,
                 "hook_ro_tables": ro_tables_hook,
@@ -3740,11 +3753,12 @@ def _worker_main(
                 digest_kind = "none"
             finally:
                 ep_set_mut = bool(getattr(active_world, "_process_set_mutated", False))
+                close_failed = False
                 if active_world is not None:
                     try:
                         active_world.close()
                     except Exception:
-                        pass
+                        close_failed = True
                     active_world = None
 
             t_finished = time.perf_counter()
@@ -3767,7 +3781,7 @@ def _worker_main(
                 "recoverable_step_errors": step_errors,
                 "error": fatal_err,
                 "worker_finished_ts": t_finished,
-                "worker_dirty": ep_set_mut or _process_globals_drifted(worker_clean_baseline),
+                "worker_dirty": ep_set_mut or close_failed or _process_globals_drifted(worker_clean_baseline),
                 "timing": {
                     "fixture_load_ms": fixture_ms,
                     "db_clone_reset_ms": reset_ms,
@@ -3886,55 +3900,64 @@ def _worker_main(
             te = time.perf_counter()
             eval_ms: Optional[float] = None
             eval_set_mut = bool(getattr(active_world, "_process_set_mutated", False))
+            close_failed = False
+            ev_tgc_pass: Optional[int] = None
+            ev_collateral: Optional[bool] = None
+            ev_digest = ""
+            ev_digest_kind = "none"
+            ev_error: Optional[str] = None
+            ev_backend_timed_out = False
             try:
                 if backend == "local_sqlite":
                     try:
-                        tgc_pass, collateral_intact, _ = active_world.evaluate()
+                        ev_tgc_pass, ev_collateral, _ = active_world.evaluate()
                     finally:
                         eval_ms = (time.perf_counter() - te) * 1000.0
-                    digest, digest_kind = active_world.state_digest_with_kind()
+                    ev_digest, ev_digest_kind = active_world.state_digest_with_kind()
                 else:  # pragma: no cover
                     try:
                         eval_res = active_world.evaluate(suppress_errors=True)
                     finally:
                         eval_ms = (time.perf_counter() - te) * 1000.0
-                    tgc_pass = 1 if bool(eval_res.success) else 0
-                    collateral_intact = None
-                    digest = compute_appworld_transcript_digest(task_id, active_session_outputs, tgc_pass)
-                    digest_kind = APPWORLD_TRANSCRIPT_DIGEST_VERSION
-                resp_q.put({
-                    "type": "eval_result", "cmd": cmd, "req_id": req_id, "generation": generation,
-                    "pid": os.getpid(), "task_id": task_id, "experiment_name": experiment_name,
-                    "tgc_pass": tgc_pass, "collateral_intact": collateral_intact,
-                    "digest": digest, "digest_kind": digest_kind,
-                    "eval_tgc_ms": eval_ms, "error": None, "backend_timed_out": False,
-                    "worker_dirty": eval_set_mut or _process_globals_drifted(worker_clean_baseline),
-                })
+                    ev_tgc_pass = 1 if bool(eval_res.success) else 0
+                    ev_collateral = None
+                    ev_digest = compute_appworld_transcript_digest(task_id, active_session_outputs, ev_tgc_pass)
+                    ev_digest_kind = APPWORLD_TRANSCRIPT_DIGEST_VERSION
             except TimeoutError:
-                resp_q.put({
-                    "type": "eval_result", "cmd": cmd, "req_id": req_id, "generation": generation,
-                    "pid": os.getpid(), "task_id": task_id, "experiment_name": experiment_name,
-                    "tgc_pass": None, "collateral_intact": None, "digest": "", "digest_kind": "none",
-                    "eval_tgc_ms": eval_ms, "error": traceback.format_exc(), "backend_timed_out": True,
-                    "worker_dirty": eval_set_mut or _process_globals_drifted(worker_clean_baseline),
-                })
+                ev_tgc_pass = None
+                ev_collateral = None
+                ev_digest = ""
+                ev_digest_kind = "none"
+                ev_error = traceback.format_exc()
+                ev_backend_timed_out = True
             except Exception:
-                resp_q.put({
-                    "type": "eval_result", "cmd": cmd, "req_id": req_id, "generation": generation,
-                    "pid": os.getpid(), "task_id": task_id, "experiment_name": experiment_name,
-                    "tgc_pass": None, "collateral_intact": None, "digest": "", "digest_kind": "none",
-                    "eval_tgc_ms": eval_ms, "error": traceback.format_exc(), "backend_timed_out": False,
-                    "worker_dirty": eval_set_mut or _process_globals_drifted(worker_clean_baseline),
-                })
+                ev_tgc_pass = None
+                ev_collateral = None
+                ev_digest = ""
+                ev_digest_kind = "none"
+                ev_error = traceback.format_exc()
+                ev_backend_timed_out = False
             finally:
+                # ALWAYS execute backend cleanup BEFORE evaluating process-global drift and publishing
+                # `worker_dirty` to the parent pool (matches batch-path ordering and quarantines any
+                # worker whose `close()` raises or mutates process globals!).
+                eval_set_mut = eval_set_mut or bool(getattr(active_world, "_process_set_mutated", False))
                 if active_world is not None:
                     try:
                         active_world.close()
                     except Exception:
-                        pass
+                        close_failed = True
                     active_world = None
                 active_session_outputs = []
                 active_session_meta = None
+            resp_q.put({
+                "type": "eval_result", "cmd": cmd, "req_id": req_id, "generation": generation,
+                "pid": os.getpid(), "task_id": task_id, "experiment_name": experiment_name,
+                "tgc_pass": ev_tgc_pass, "collateral_intact": ev_collateral,
+                "digest": ev_digest, "digest_kind": ev_digest_kind,
+                "eval_tgc_ms": eval_ms, "error": ev_error, "backend_timed_out": ev_backend_timed_out,
+                "worker_dirty": eval_set_mut or close_failed or _process_globals_drifted(worker_clean_baseline),
+            })
 
 
 class PoolError(RuntimeError):

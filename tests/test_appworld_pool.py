@@ -2013,3 +2013,70 @@ def test_m3_3_m3_4_m3_7_parallel_isolation_timeout_error_accounting_and_transcri
         finally:
             _m46.vals[4].close()
             del _sys45.modules[_m46.__name__]
+
+    # S1-R47 M3 closure regressions:
+    #   a) Arbitrary stateful object stored in `w.conn._last_sql_error` incurs ZERO `__str__`/`__repr__` calls
+    #      and yields idempotent `local_sqlite_db_only_v2` digests across repeated `state_digest_with_kind()` calls;
+    #   b) Interactive `eval_and_close_session` runs `active_world.close()` BEFORE checking process-global drift
+    #      and returning `worker_dirty`, so cleanup-time drift (or close() error) immediately respawns the worker!
+    with tempfile.TemporaryDirectory(dir="/tmp") as td47:
+        tp47 = pathlib.Path(td47)
+        class _CountStr47:
+            def __init__(self):
+                self.calls = 0
+            def __str__(self):
+                self.calls += 1
+                return f"bad-{self.calls}"
+        _cs47 = _CountStr47()
+        w47_s = LocalSQLiteWorld("dev_fam_000_1", "r47_err_str", tp47 / "f", tp47 / "w")
+        try:
+            w47_s.conn._last_sql_error = _cs47
+            ds1, ks1 = w47_s.state_digest_with_kind()
+            ds2, ks2 = w47_s.state_digest_with_kind()
+            assert ks1 == ks2 == LOCAL_DB_ONLY_DIGEST_VERSION and ds1 == ds2 and _cs47.calls == 0
+        finally:
+            w47_s.close()
+        # Cleanup-time mutation via a synthetic `appworld` shim in a child worker (interactive vs batch parity!):
+        _site47 = tp47 / "site47"
+        _site47.mkdir()
+        _root47 = tp47 / "aw_root47"
+        (_root47 / "data").mkdir(parents=True)
+        (_site47 / "appworld.py").write_text(
+            "import socket\n"
+            "class _Eval:\n"
+            "    def __init__(self, s): self.success = s\n"
+            "class AppWorld:\n"
+            "    @classmethod\n"
+            "    def init_defaults(cls, **kw): pass\n"
+            "    def __init__(self, task_id, experiment_name, timeout_seconds=None):\n"
+            "        self.exp = experiment_name\n"
+            "        self.obs = None\n"
+            "    def execute(self, code):\n"
+            "        self.obs = socket.getdefaulttimeout()\n"
+            "        return str(self.obs)\n"
+            "    def evaluate(self, suppress_errors=True):\n"
+            "        return _Eval(self.obs is None)\n"
+            "    def close(self):\n"
+            "        if self.exp.endswith('__dirty'):\n"
+            "            socket.setdefaulttimeout(23.5)\n",
+            encoding="utf-8",
+        )
+        import os as _os47
+        _prev_pp47 = _os47.environ.get("PYTHONPATH")
+        _sys45.path.insert(0, str(_site47))
+        _os47.environ["PYTHONPATH"] = str(_site47) + (":" + _prev_pp47 if _prev_pp47 else "")
+        try:
+            with IsolatedAppWorldPool(num_workers=1, backend="appworld", appworld_data_root=_root47) as _p47:
+                def _st47(i, out):
+                    return "get" if i == 1 else None
+                _r47_c = _p47.run_interactive_session(0, "dev_fam_000_1", "clean", _st47)
+                _r47_d = _p47.run_interactive_session(0, "dev_fam_000_1", "dirty", _st47)
+                _r47_n = _p47.run_interactive_session(0, "dev_fam_000_1", "next", _st47)
+                assert _r47_c.tgc_pass == 1 and _r47_d.tgc_pass == 1 and _r47_n.tgc_pass == 1
+                assert _r47_c.worker_pid == _r47_d.worker_pid and _r47_n.worker_pid != _r47_d.worker_pid
+        finally:
+            _sys45.path.remove(str(_site47))
+            if _prev_pp47 is None:
+                _os47.environ.pop("PYTHONPATH", None)
+            else:
+                _os47.environ["PYTHONPATH"] = _prev_pp47

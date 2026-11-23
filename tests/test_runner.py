@@ -1646,3 +1646,33 @@ def test_s1_r9_runner_entropy_protected_challenge_phase2_auth_hex_and_full_censu
         harness_roster_sha256=ROSTER_SHA, b_cells=8, delta=Fr(1, 20), eta=Fr(1, 100), audit_seed_provider=lambda _: 46,
     )
     assert rec46_sp.p1_wave1_positive_units == 5 and verify_record_route_commit(rec46_sp)
+
+    # S1-R47 M7 closure regressions:
+    #   a) Exact M=2 single-row-wave impossibility rejects flipping only `used_completion=True` on N=6, M=2, b=2 row_poll;
+    #   b) Exact non-det pairwise wealth DP & M=2 wave-stopped verifier reject unreachable statistical/global stops on
+    #      (N=3, M=3, B=3, delta=2/5) and (N=6, M=2, B=2, delta=1/20 & 2/5)!
+    dev_6 = make_synthetic_appworld_split("dev")[:6]
+    rec47_rp6 = run_sealed_cohort_policy(
+        "dev_r47_rp6", dev_6, 2, [0, 1], "A_same_oracle_deterministic", "fixed_row_poll",
+        SimulatedServingBackend([[0, 0]] * 4 + [[1, 0]] * 2, [[0, 0]] * 4 + [[1, 0]] * 2, cm),
+        harness_roster_sha256=ROSTER_SHA, b_cells=2, delta=Fr(1, 20), eta=Fr(17, 20), audit_seed_provider=lambda _: 47,
+    )
+    assert rec47_rp6.used_completion is False and verify_record_route_commit(rec47_rp6)
+    with pytest.raises(ValueError, match="used_completion=True is unreachable"):
+        replace(rec47_rp6, used_completion=True)
+    with pytest.raises(ValueError, match="stopping provenance"):
+        replace(
+            rec47_rp6, winner=0, paid_cells=8, paid_tasks=4, paid_waves=4, max_executed_batch=2,
+            early_certificate=True, used_completion=False, globally_determined=False,
+            determined_among_survivors=False, used_statistical_elimination=True,
+        )
+    rec47_rp33 = run_sealed_cohort_policy(
+        "dev_r47_rp33", dev_3, 3, [0, 1, 2], "A_same_oracle_deterministic", "fixed_row_poll",
+        SimulatedServingBackend([[1, 0, 0]] * 3, [[1, 0, 0]] * 3, cm),
+        harness_roster_sha256=ROSTER_SHA, b_cells=3, delta=Fr(2, 5), eta=Fr(17, 20), audit_seed_provider=lambda _: 47,
+    )
+    with pytest.raises(ValueError, match="non-deterministic pairwise"):
+        replace(
+            rec47_rp33, early_certificate=True, used_completion=False, globally_determined=False,
+            determined_among_survivors=False, used_statistical_elimination=True,
+        )
