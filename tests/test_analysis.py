@@ -1828,3 +1828,34 @@ def test_s1_r9_mixture_binding_cross_arm_intervention_pairing_and_sub_ulp_ni():
         required_fixed_menu=frozenset({"fixed_lazy_row", "fixed_atomic_cell", "fixed_full_no_proxy"}),
     ))
     assert _dec53_sh.precedence_row == 1 and _dec53_sh.authorize_gpu_expansion is False
+
+    # 47. S1-R55 M8 closure regression: exact `__dict__` containing a raising-`__eq__` `str`-subclass
+    #     field-name key on `ConfirmatoryStudyBundle` or ANY of the 4 components MUST return non-throwing
+    #     Row-1 HOLD (`authorize_gpu_expansion=False`, never escape `LookupError`)!
+    class _UnrFieldKey55(str):
+        __hash__ = str.__hash__
+        def __eq__(self, other):
+            raise LookupError("field key unreadable")
+        def __ne__(self, other):
+            raise LookupError("field key unreadable")
+    for _loc55, _key55 in (
+        ("bundle", "regime_b_best_fixed"),
+        ("regime_b_best_fixed", "timing_provenance"),
+        ("regime_b_utility", "timing_provenance"),
+        ("hypothesis_H", "timing_provenance"),
+        ("hypothesis_X", "timing_provenance"),
+    ):
+        _b55 = ConfirmatoryStudyBundle(
+            integrity_invariance_passed=True, dev_separation_and_proxy_passed=True,
+            regime_b_best_fixed=_cp30a.copy(bf), regime_b_utility=_cp30a.copy(ut_ok),
+            hypothesis_H=_cp30a.copy(hh_ok), hypothesis_X=_cp30a.copy(xx),
+            dev_screen_manifest_sha256="a" * 64, committed_regime_b_margin=Fr(1, 100),
+            required_fixed_menu=frozenset({"fixed_lazy_row", "fixed_atomic_cell", "fixed_full_no_proxy"}),
+        )
+        _ch55 = _b55 if _loc55 == "bundle" else getattr(_b55, _loc55)
+        _fd55 = dict(vars(_ch55))
+        _sv55 = _fd55.pop(_key55)
+        _fd55[_UnrFieldKey55(_key55)] = _sv55
+        object.__setattr__(_ch55, "__dict__", _fd55)
+        _dec55 = evaluate_confirmatory_preregistered_decision(_b55)
+        assert _dec55.precedence_row == 1 and _dec55.authorize_gpu_expansion is False

@@ -2535,3 +2535,58 @@ def test_m3_3_m3_4_m3_7_parallel_isolation_timeout_error_accounting_and_transcri
                 _os47.environ.pop("PYTHONPATH", None)
             else:
                 _os47.environ["PYTHONPATH"] = _prev_pp54
+
+        # S1-R55 M3 closure regressions:
+        #   a) `KeyboardInterrupt` raised during `_WorkerSlot.spawn()` right after child sends `ready` MUST
+        #      terminate & reap the spawned child process (0 live leaked children after constructor unwinds!);
+        #   b) Module-global `_TrackedSQLiteConnection` with raising-`__eq__` `str`-subclass key or custom
+        #      `__bool__` flag in `conn.__dict__` incurs ZERO dispatches and downgrades to `local_sqlite_db_only_v2`!
+        import multiprocessing.queues as _mq55
+        _pre55_pids = {p.pid for p in _mp53.active_children()}
+        _orig_qget55 = _mq55.Queue.get
+        def _ki_qget55(self, *a, **kw):
+            _res55 = _orig_qget55(self, *a, **kw)
+            if isinstance(_res55, dict) and _res55.get("type") == "boot_warmup":
+                return _res55
+            raise KeyboardInterrupt("injected boot KeyboardInterrupt")
+        _mq55.Queue.get = _ki_qget55
+        try:
+            with pytest.raises(KeyboardInterrupt, match="injected boot KeyboardInterrupt"):
+                IsolatedAppWorldPool(num_workers=1, backend="local_sqlite")
+        finally:
+            _mq55.Queue.get = _orig_qget55
+        assert [p.pid for p in _mp53.active_children() if p.pid not in _pre55_pids and p.is_alive()] == []
+        _obs55_hits = []
+        class _KeyEq55(str):
+            __hash__ = str.__hash__
+            def __eq__(self, other):
+                _obs55_hits.append("key-eq")
+                return str.__eq__(self, other)
+        class _BoolFlag55:
+            def __bool__(self):
+                _obs55_hits.append("truth")
+                return False
+        for _tag55 in ("key_eq", "bool_flag"):
+            _gc55 = _sq49.connect(":memory:", factory=_TSC49)
+            if _tag55 == "key_eq":
+                _d55 = dict(object.__getattribute__(_gc55, "__dict__"))
+                _v55 = _d55.pop("_custom_hooks_registered")
+                _d55[_KeyEq55("_custom_hooks_registered")] = _v55
+                object.__setattr__(_gc55, "__dict__", _d55)
+            else:
+                object.__setattr__(_gc55, "_custom_hooks_registered", _BoolFlag55())
+            _gm55 = _types50.ModuleType(f"gateaudit_r55_global_sql_{_tag55}")
+            _gm55.conn = _gc55
+            _sys45.modules[_gm55.__name__] = _gm55
+            _w55 = None
+            try:
+                _obs55_hits.clear()
+                _w55 = LocalSQLiteWorld("dev_fam_000_1", f"r55_{_tag55}", pathlib.Path(_td48) / "fix55", pathlib.Path(_td48) / "wrk55")
+                _d55_1, _k55_1 = _w55.state_digest_with_kind()
+                _d55_2, _k55_2 = _w55.state_digest_with_kind()
+                assert _k55_1 == _k55_2 == LOCAL_DB_ONLY_DIGEST_VERSION and _d55_1 == _d55_2 and _obs55_hits == []
+            finally:
+                if _w55 is not None:
+                    _w55.close()
+                _sys45.modules.pop(_gm55.__name__, None)
+                _sq49.Connection.close(_gc55)

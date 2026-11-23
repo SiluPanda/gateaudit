@@ -427,6 +427,7 @@ def _revalidate_exact_dataclass(obj: Any, expected_cls: type) -> None:
     exp_fnames = tuple(f.name for f in dataclass_fields(expected_cls))
     if (
         type(obj_d) is not dict
+        or not all(type(k) is str for k in dict.keys(obj_d))
         or dict.__contains__(obj_d, "__post_init__")
         or any(not dict.__contains__(obj_d, fn) for fn in exp_fnames)
     ):

@@ -465,7 +465,7 @@ def test_m2_4_evaluate_fixed_budget_curve_immutable_and_validates():
     # Positive large-warmup witness (w=90000, 3 warm waves + 2 post waves of 60000, counts (150000, 150000)):
     ok_large = FixedBudgetResult(
         method="Native-PULSE-adapted", winner=0, requested_budget_cells=300000, effective_budget_cells=300000,
-        paid_cells=300000, paid_tasks=150000, paid_waves=5, max_executed_batch=60000,
+        paid_cells=300000, paid_tasks=187306, paid_waves=5, max_executed_batch=60000,
         estimated_scores=(1.0, 0.0), zero_denom_fallbacks=4, is_external_adaptation=False, seed=1, n_tasks=200000,
     )
     assert ok_large.zero_denom_fallbacks == 4
@@ -1300,10 +1300,44 @@ def test_m2_4_evaluate_fixed_budget_curve_immutable_and_validates():
         with pytest.raises(ValueError, match="shuffle occupancy"):
             FixedBudgetResult(_m54_pre, 0, 2, 1, 2, 1, 2, 2, _sc54_pre, _ext54, _fb54, 0, 57)
     for _n54_d2, _t54_d2 in ((2, 2), (3, 3), (57, 5), ((1 << 53) + 1, 5)):
-        with pytest.raises(ValueError, match="n_c in \\{1, 2\\}"):
+        with pytest.raises(ValueError, match="n_c in \\{1, 2"):
             FixedBudgetResult("PULSE-ext", 1, 5, _t54_d2, 5, 1, 5, 5, (0.2, 1.0, 0.0, 0.0), True, 5, 0, _n54_d2)
     with pytest.raises(ValueError, match="n_c in \\{1, 2\\}"):
         FixedBudgetResult("PULSE-ext", 1, 6, 6, 6, 1, 6, 6, (0.2, 0.2, 0.0, 0.0), True, 6, 0, 57)
+
+    # S1-R55 M2 closure regressions:
+    #   a) Pairwise extra-cost collision filter + colliding-task run compression rejects `N=70_000, M=6, C=55,
+    #      seed=7, T=54` (both cross-arm overlaps need 56/87 pulls > 55!) without DFS abort;
+    #   b) Exact 2-wave single-arm spillover rejects `N=5, M=7, C=9, B=7, W=2, seed=1, T=5` AND `N=1000, M=513,
+    #      C=1541, B=1539, W=2, seed=0, T=789` while accepting genuine `T=4` / `T=787, 788`;
+    #   c) Filtered wave-reachable M<=6 solver removes the C<=256 cliff: rejects `N=67, M=4, C=258, B=4, T=66`;
+    #   d) Zero-cutoff forced-arm early-exit + 1M cap rejects `M=250_003` forced/eligible `T=1`;
+    #   e) Isolated N=3 PULSE-ext rejects `0.2`, warmup-only Native-PULSE rejects `(-0.5, -0.5)`, and same-seed
+    #      PULSE-ext post-first-round continuation rejects `(0,0,0)->(1,1,1)` from C=4 to C=5 at N=2, M=3!
+    for _m55, _ext55, _fb55 in (("UCB-E", False, 0), ("PULSE-ext", True, 55)):
+        with pytest.raises(ValueError, match="shuffle occupancy"):
+            FixedBudgetResult(_m55, 0, 55, 54, 55, 1, 55, 55, (0.0,) * 6, _ext55, _fb55, 7, 70_000)
+    with pytest.raises(ValueError, match="shuffle occupancy"):
+        FixedBudgetResult("PULSE-ext", 0, 9, 5, 2, 7, 9, 9, (0.0,) * 7, True, 9, 1, 5)
+    assert FixedBudgetResult("PULSE-ext", 0, 9, 4, 2, 7, 9, 9, (0.0,) * 7, True, 9, 1, 5).paid_tasks == 4
+    with pytest.raises(ValueError, match="shuffle occupancy"):
+        FixedBudgetResult("UCB-E", 0, 1541, 789, 2, 1539, 1541, 1541, (1.0,) * 7 + (1 / 3,) * 506, False, 0, 0, 1000)
+    assert FixedBudgetResult("UCB-E", 0, 1541, 788, 2, 1539, 1541, 1541, (1.0,) * 7 + (1 / 3,) * 506, False, 0, 0, 1000).paid_tasks == 788
+    with pytest.raises(ValueError, match="shuffle occupancy"):
+        FixedBudgetResult("UCB-E", 0, 258, 66, 65, 4, 258, 258, (0.0,) * 4, False, 0, 0, 67)
+    assert FixedBudgetResult("UCB-E", 0, 258, 67, 65, 4, 258, 258, (0.0,) * 4, False, 0, 0, 67).paid_tasks == 67
+    with pytest.raises(ValueError, match="shuffle occupancy"):
+        FixedBudgetResult("UCB-E", 0, 250_001, 1, 250_001, 1, 250_001, 250_001, (1.0,) * 250_001 + (0.0, 0.0), False, 0, 0, 1 << 54)
+    with pytest.raises(ValueError, match="shuffle occupancy"):
+        FixedBudgetResult("PULSE-ext", 0, 2, 1, 2, 1, 2, 2, (0.0,) * 250_001 + (1.0 / (1 << 54),) * 2, True, 2, 0, 1 << 54)
+    with pytest.raises(ValueError, match="N=3"):
+        FixedBudgetResult("PULSE-ext", 1, 5, 3, 5, 1, 5, 5, (0.2, 1.0), True, 5, 0, 3)
+    with pytest.raises(ValueError, match="warmup-only"):
+        FixedBudgetResult("Native-PULSE-adapted", 0, 2, 2, 1, 2, 2, 2, (-0.5, -0.5), False, 0, 1, 3)
+    _p55_4 = FixedBudgetResult("PULSE-ext", 0, 4, 2, 4, 1, 4, 4, (0.0, 0.0, 0.0), True, 4, 0, 2)
+    _p55_5 = FixedBudgetResult("PULSE-ext", 0, 5, 2, 5, 1, 5, 5, (1.0, 1.0, 1.0), True, 5, 0, 2)
+    with pytest.raises(ValueError, match="PULSE-ext"):
+        evaluate_fixed_budget_curve([4, 5], [0], 0, lambda C, s: _p55_4 if C == 4 else _p55_5)
 
 
 def test_tie_broken_argmax_max_first_and_production_pulse_prefix_unbiasedness():

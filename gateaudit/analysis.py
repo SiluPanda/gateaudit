@@ -2760,7 +2760,12 @@ def evaluate_hypothesis_X_from_interventions(
             raise ValueError(f"Expected {expected_arm} ResidencyInterventionResult instance.")
         iv_d = object.__getattribute__(iv, "__dict__")
         iv_fnames = tuple(f.name for f in fields(ResidencyInterventionResult))
-        if type(iv_d) is not dict or len(iv_d) != len(iv_fnames) or any(not dict.__contains__(iv_d, fn) for fn in iv_fnames):
+        if (
+            type(iv_d) is not dict
+            or not all(type(k) is str for k in dict.keys(iv_d))
+            or len(iv_d) != len(iv_fnames)
+            or any(not dict.__contains__(iv_d, fn) for fn in iv_fnames)
+        ):
             raise ValueError(f"Damaged or shadowed ResidencyInterventionResult field store for {expected_arm}.")
         ResidencyInterventionResult.__post_init__(iv)
         if iv.policy_arm != expected_arm:
@@ -3353,8 +3358,24 @@ def evaluate_confirmatory_preregistered_decision(bundle: ConfirmatoryStudyBundle
 
     _MISSING = object()
 
+    def _has_exact_str_dict(obj: Any) -> bool:
+        try:
+            d = object.__getattribute__(obj, "__dict__")
+        except Exception:
+            return False
+        return type(d) is dict and all(type(k) is str for k in dict.keys(d))
+
     def _ga(obj: Any, attr: str) -> Any:
-        return getattr(obj, attr, _MISSING)
+        if not _has_exact_str_dict(obj):
+            return _MISSING
+        d = object.__getattribute__(obj, "__dict__")
+        return dict.__getitem__(d, attr) if dict.__contains__(d, attr) else _MISSING
+
+    if not _has_exact_str_dict(bundle):
+        return _evaluate_decision_precedence_internal(
+            extra_hold_reasons=["corrupt_bundle_field_store"],
+            confirmatory_eligible=False,
+        )
 
     bf = _ga(bundle, "regime_b_best_fixed")
     ut = _ga(bundle, "regime_b_utility")
@@ -3374,8 +3395,8 @@ def evaluate_confirmatory_preregistered_decision(bundle: ConfirmatoryStudyBundle
         return _evaluate_decision_precedence_internal(extra_hold_reasons=reasons, confirmatory_eligible=False)
 
     # 0. Re-verify internal self-consistency of ALL FOUR receipts upfront (never throwing on post-init
-    #    corrupted, deleted, or instance-shadowed attributes), invoking exact-class `__post_init__`
-    #    directly so an injected `obj.__dict__["__post_init__"]` can NEVER bypass revalidation!
+    #    corrupted, deleted, non-plain-str-keyed, or instance-shadowed attributes), invoking exact-class
+    #    `__post_init__` directly so an injected `obj.__dict__["__post_init__"]` can NEVER bypass revalidation!
     for lbl, obj in (("best_fixed", bf), ("utility", ut), ("H", hh), ("X", xx)):
         try:
             cls_obj = type(obj)
@@ -3383,6 +3404,7 @@ def evaluate_confirmatory_preregistered_decision(bundle: ConfirmatoryStudyBundle
             cls_fnames = tuple(f.name for f in fields(cls_obj))
             if (
                 type(obj_d) is not dict
+                or not all(type(k) is str for k in dict.keys(obj_d))
                 or len(obj_d) != len(cls_fnames)
                 or any(not dict.__contains__(obj_d, fn) for fn in cls_fnames)
             ):

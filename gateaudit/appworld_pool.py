@@ -936,12 +936,30 @@ def _deep_process_globals_digest(
                         _c_dict = object.__getattribute__(obj, "__dict__")
                     except AttributeError:
                         _c_dict = None
+                    _c_dict_has_unsafe_attr = False
+                    if _c_dict is not None:
+                        if type(_c_dict) is not dict:
+                            _c_dict_has_unsafe_attr = True
+                        else:
+                            for _ck_g, _cv_g in dict.items(_c_dict):
+                                if type(_ck_g) is not str:
+                                    _c_dict_has_unsafe_attr = True
+                                    break
+                                if _ck_g in ("_custom_hooks_registered", "_ga_hooks_touched"):
+                                    if _cv_g is not False:
+                                        _c_dict_has_unsafe_attr = True
+                                        break
+                                elif _ck_g == "_last_sql_error":
+                                    if _cv_g is not None:
+                                        _c_dict_has_unsafe_attr = True
+                                        break
+                                else:
+                                    _c_dict_has_unsafe_attr = True
+                                    break
                     _c_exp_refs = _CLEAN_SQLITE_CONN_REFERENT_COUNT + (1 if type(_c_dict) is dict else 0)
                     _c_limits_restricted = _sqlite_limits_restrict_observer(obj)
                     _c_has_hooks = (
-                        (type(_c_dict) is dict and bool(dict.get(_c_dict, "_custom_hooks_registered", False)))
-                        or (type(_c_dict) is dict and bool(dict.get(_c_dict, "_ga_hooks_touched", False)))
-                        or (type(_c_dict) is dict and dict.get(_c_dict, "_last_sql_error") is not None)
+                        _c_dict_has_unsafe_attr
                         or (_c_native_err is not None and _c_native_err != (0, 0))
                         or (_has_custom_sqlite_collation_zero_dispatch(obj) is True)
                         or _c_limits_restricted
@@ -4513,7 +4531,7 @@ class _WorkerSlot:
                 raise RuntimeError(msg.get("error", f"Worker slot {self.slot_id} bad boot reply: {msg!r}"))
             self.pid = int(msg["pid"])
             self.startup_ms = (time.perf_counter() - t0) * 1000.0
-        except Exception:
+        except BaseException:
             self.kill()
             raise
 

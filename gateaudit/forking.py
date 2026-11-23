@@ -1528,14 +1528,15 @@ def _safe_val_repr(val: Any) -> str:
 def _missing_dataclass_fields(obj: Any) -> Tuple[str, ...]:
     """
     Detect dataclass fields deleted via `object.__delattr__` (or corrupted non-exact `__dict__`
-    stores) without ever dispatching user code on custom `dict` subclasses!
+    stores / non-plain-`str` field keys) without ever dispatching user code on custom `dict`
+    or `str` subclasses!
     """
     cls = type(obj)
     try:
         d = object.__getattribute__(obj, "__dict__")
     except Exception:
         return ("__corrupt_dict__",)
-    if type(d) is not dict:
+    if type(d) is not dict or not all(type(k) is str for k in dict.keys(d)):
         return ("__corrupt_dict__",)
     return tuple(f.name for f in dataclass_fields(cls) if not dict.__contains__(d, f.name))
 
@@ -1577,7 +1578,7 @@ def verify_fork_equivalence(
             return _MISSING_HDR
         try:
             d = object.__getattribute__(obj, "__dict__")
-            if issubclass(type(d), dict) and dict.__contains__(d, attr):
+            if type(d) is dict and all(type(k) is str for k in dict.keys(d)) and dict.__contains__(d, attr):
                 return dict.__getitem__(d, attr)
         except Exception:
             pass
@@ -1595,7 +1596,8 @@ def verify_fork_equivalence(
         if _has_subclass_dict_descriptor(obj):
             return False
         try:
-            return type(object.__getattribute__(obj, "__dict__")) is dict
+            d = object.__getattribute__(obj, "__dict__")
+            return type(d) is dict and all(type(k) is str for k in dict.keys(d))
         except Exception:
             return False
 
@@ -1697,7 +1699,12 @@ def verify_fork_equivalence(
     for h_cfg in (*ind_rcfgs, *frk_rcfgs):
         try:
             hc_d = object.__getattribute__(h_cfg, "__dict__")
-            if type(hc_d) is not dict or len(hc_d) != len(_hcfg_fnames) or any(not dict.__contains__(hc_d, fn) for fn in _hcfg_fnames):
+            if (
+                type(hc_d) is not dict
+                or not all(type(k) is str for k in dict.keys(hc_d))
+                or len(hc_d) != len(_hcfg_fnames)
+                or any(not dict.__contains__(hc_d, fn) for fn in _hcfg_fnames)
+            ):
                 raise ValueError("corrupt HarnessConfig field store")
             HarnessConfig.__post_init__(h_cfg)
         except Exception as exc:
@@ -1755,7 +1762,7 @@ def verify_fork_equivalence(
             d = object.__getattribute__(obj, "__dict__")
         except Exception:
             return _MISSING_TOP
-        if type(d) is not dict or not dict.__contains__(d, attr):
+        if type(d) is not dict or not all(type(k) is str for k in dict.keys(d)) or not dict.__contains__(d, attr):
             return _MISSING_TOP
         return dict.__getitem__(d, attr)
 

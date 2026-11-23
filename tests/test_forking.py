@@ -2157,3 +2157,32 @@ def test_s1_r9_roster_hash_step_status_replay_completion_tokens_and_late_branch_
         )
         _rep54_tr = verify_fork_equivalence(ind38, _f54_tr, expected_roster=ro_2step38)
         assert _rep54_tr.verdict == "inconclusive" and _rep54_tr.mismatches == ()
+
+        # S1-R55 M5 closure regression: exact `__dict__` containing a raising-`__eq__` `str`-subclass
+        # field-name key on summary (`roster_names`, `schedule_mode`), branch (`actions`), or nested
+        # `eval_result` (`status`) MUST return clean `verdict == "inconclusive"` (never leak `LookupError`)!
+        class _UnrKey55(str):
+            __hash__ = str.__hash__
+            def __eq__(self, other):
+                raise LookupError("field key unreadable")
+            def __ne__(self, other):
+                raise LookupError("field key unreadable")
+        for _k55, _part55 in (
+            ("roster_names", "summary"),
+            ("schedule_mode", "summary"),
+            ("actions", "trace"),
+            ("status", "eval"),
+        ):
+            _i55 = _cp49f.deepcopy(ind38)
+            _f55 = _cp49f.deepcopy(frk38)
+            _tgt55 = (
+                _f55
+                if _part55 == "summary"
+                else (_f55.traces[ro_2step38[0].name] if _part55 == "trace" else _f55.traces[ro_2step38[0].name].eval_result)
+            )
+            _td55 = dict(vars(_tgt55))
+            _tv55 = _td55.pop(_k55)
+            _td55[_UnrKey55(_k55)] = _tv55
+            object.__setattr__(_tgt55, "__dict__", _td55)
+            _rep55 = verify_fork_equivalence(_i55, _f55, expected_roster=ro_2step38)
+            assert _rep55.verdict == "inconclusive" and _rep55.mismatches == ()
