@@ -379,7 +379,7 @@ class Phase2ReleaseAuthorization:
             val = getattr(self, fname)
             if type(val) is not str or not _SHA256_RE.match(val):
                 raise ProtectedSplitComplianceError(f"Phase2ReleaseAuthorization requires a valid 64-hex {fname}.")
-        expected = self.compute_manifest_sha256(
+        expected = Phase2ReleaseAuthorization.compute_manifest_sha256(
             approved_split=self.approved_split,
             phase1_dev_gate_passed=self.phase1_dev_gate_passed,
             export_trajectories=self.export_trajectories,
@@ -428,6 +428,7 @@ def _revalidate_exact_dataclass(obj: Any, expected_cls: type) -> None:
     if (
         type(obj_d) is not dict
         or not all(type(k) is str for k in dict.keys(obj_d))
+        or (expected_cls is not SealedCohortRecord and len(obj_d) != len(exp_fnames))
         or dict.__contains__(obj_d, "__post_init__")
         or any(not dict.__contains__(obj_d, fn) for fn in exp_fnames)
     ):

@@ -12,6 +12,7 @@ Competitive statistical comparators for GateAudit:
 """
 from __future__ import annotations
 
+import bisect
 import collections
 from dataclasses import dataclass, fields as dataclass_fields
 from fractions import Fraction as Fr
@@ -2559,6 +2560,33 @@ def _seed_task_occupancy_feasible(
                 lb_arms[c] = lb_c
             if sum(lb_arms) > paid_cells:
                 return False
+    elif method == "PULSE-ext" and scores_f is not None:
+        # In PULSE-ext with paid_cells >= M, every arm with n_c == 1 has beta_1 = 0 -> score in {0.0, 1.0},
+        # and (for exact IEEE-754 integers 2 <= N <= 2^53) every arm with n_c == 2 has beta_1 = beta_2 = 0 ->
+        # score in the exact 4-value draw-2 set. Any arm outside these sets forces n_c >= 2 (or >= 3).
+        d2_set_p: Optional[frozenset[float]] = None
+        if 2 <= N <= (1 << 53):
+            if N == 2:
+                d2_set_p = frozenset({0.0, 0.5, 1.0})
+            else:
+                vals_p2: Set[float] = set()
+                for y1_d in (0, 1):
+                    for y2_d in (0, 1):
+                        z1_d = (0 + N * float(y1_d)) / N
+                        z2_d = (y1_d + (N - 1) * float(y2_d)) / N
+                        mu_d = (z1_d + z2_d) / 2
+                        vals_p2.add((0 + N * mu_d) / N)
+                d2_set_p = frozenset(vals_p2)
+        for c in range(M):
+            sc = scores_f[c]
+            if sc not in (0.0, 1.0):
+                req_lb_p = 3 if (d2_set_p is not None and sc not in d2_set_p) else 2
+                if req_lb_p > ub_arm_global:
+                    return False
+                if req_lb_p > lb_arms[c]:
+                    lb_arms[c] = req_lb_p
+        if sum(lb_arms) > paid_cells:
+            return False
 
     sum_lb = sum(lb_arms)
     extra = paid_cells - sum_lb
@@ -2660,6 +2688,37 @@ def _seed_task_occupancy_feasible(
         base_sz_ub = len(base_union_ub)
         if paid_tasks < base_sz_ub or paid_tasks > min(N, base_sz_ub + extra):
             return False
+        # Exact IFF single-wave pigeonhole check across ARBITRARY M (handles mixed forced/free arms!):
+        # When `paid_waves == 1`, `method != "Native-PULSE-adapted"`, `q_base < N`, and `r1 > 0`,
+        # Wave 1 is strictly round-robin in arbitrary `tie_rank` order, so EVERY arm has `n_c in {q_base, q_base+1}`,
+        # forced arms already have `lb_arms[c] == q_base + 1`, and ANY `extra` subset of `unused_arms` is realizable.
+        # By discrete IVT on single-element swaps, achievable occupancies form the exact interval [min_u, max_u]!
+        if paid_waves == 1 and method != "Native-PULSE-adapted" and q_base < N and r1 > 0:
+            unused_w1 = [
+                c for c in range(M) if lb_arms[c] == q_base and ub_arms[c] >= q_base + 1
+            ]
+            if len(unused_w1) < extra:
+                return False
+            n_free_w1 = 0
+            fresh_w1: List[int] = []
+            for c in unused_w1:
+                tid_next = draws_ub[c][q_base]
+                if tid_next in base_union_ub:
+                    n_free_w1 += 1
+                else:
+                    fresh_w1.append(tid_next)
+            max_new_w1 = min(extra, len(set(fresh_w1)))
+            need_fresh_w1 = max(0, extra - n_free_w1)
+            min_new_w1 = 0
+            if need_fresh_w1 > 0:
+                freqs_w1 = sorted(collections.Counter(fresh_w1).values(), reverse=True)
+                rem_fw1 = need_fresh_w1
+                for fc_w1 in freqs_w1:
+                    if rem_fw1 <= 0:
+                        break
+                    rem_fw1 -= fc_w1
+                    min_new_w1 += 1
+            return (base_sz_ub + min_new_w1) <= paid_tasks <= (base_sz_ub + max_new_w1)
         extra_costs: Dict[int, List[int]] = {}
         for c in range(M):
             lb_c_i = lb_arms[c]
@@ -2809,48 +2868,50 @@ def _seed_task_occupancy_feasible(
             for c in range(M - 1, -1, -1):
                 rsuf_min[c] = rsuf_min[c + 1] + runs_per_arm[c][0][1]
                 rsuf_max[c] = rsuf_max[c + 1] + runs_per_arm[c][-1][2]
-            run_nodes = [0]
-            run_aborted = [False]
-            chosen_runs: List[Tuple[int, int, int, int]] = [(0, 0, 0, 1)] * M
+            if max(len(r) for r in runs_per_arm) <= 12:
+                run_nodes = [0]
+                run_aborted = [False]
+                chosen_runs: List[Tuple[int, int, int, int]] = [(0, 0, 0, 1)] * M
 
-            def _dfs_runs(c_idx: int, min_sum: int, max_sum: int, u_mask: int, sum_bits: int) -> bool:
-                if min_sum + rsuf_min[c_idx] > paid_cells or max_sum + rsuf_max[c_idx] < paid_cells:
-                    return False
-                if c_idx == M:
-                    if paid_cells - sum_bits + u_mask.bit_count() != paid_tasks:
+                def _dfs_runs(c_idx: int, min_sum: int, max_sum: int, u_mask: int, sum_bits: int) -> bool:
+                    if min_sum + rsuf_min[c_idx] > paid_cells or max_sum + rsuf_max[c_idx] < paid_cells:
                         return False
-                    rem_target = paid_cells - min_sum
-                    if rem_target == 0:
-                        return True
-                    non_unit = [(0, hi - lo, st) for _, lo, hi, st in chosen_runs if st > 1 and hi > lo]
-                    unit_slack = sum(hi - lo for _, lo, hi, st in chosen_runs if st == 1)
-                    if not non_unit:
-                        return 0 <= rem_target <= unit_slack
-                    return _mult_sum_feasible(non_unit, 1 if unit_slack > 0 else 0, 0, unit_slack, rem_target)
-                run_nodes[0] += 1
-                if run_nodes[0] > 65_536:
-                    run_aborted[0] = True
+                    if c_idx == M:
+                        if paid_cells - sum_bits + u_mask.bit_count() != paid_tasks:
+                            return False
+                        rem_target = paid_cells - min_sum
+                        if rem_target == 0:
+                            return True
+                        non_unit = [(0, hi - lo, st) for _, lo, hi, st in chosen_runs if st > 1 and hi > lo]
+                        unit_slack = sum(hi - lo for _, lo, hi, st in chosen_runs if st == 1)
+                        if not non_unit:
+                            return 0 <= rem_target <= unit_slack
+                        return _mult_sum_feasible(non_unit, 1 if unit_slack > 0 else 0, 0, unit_slack, rem_target)
+                    run_nodes[0] += 1
+                    if run_nodes[0] > 65_536:
+                        run_aborted[0] = True
+                        return False
+                    for r_tup in runs_per_arm[c_idx]:
+                        r_msk, r_lo, r_hi, _ = r_tup
+                        chosen_runs[c_idx] = r_tup
+                        if _dfs_runs(
+                            c_idx + 1,
+                            min_sum + r_lo,
+                            max_sum + r_hi,
+                            u_mask | r_msk,
+                            sum_bits + r_msk.bit_count(),
+                        ):
+                            return True
                     return False
-                for r_tup in runs_per_arm[c_idx]:
-                    r_msk, r_lo, r_hi, _ = r_tup
-                    chosen_runs[c_idx] = r_tup
-                    if _dfs_runs(
-                        c_idx + 1,
-                        min_sum + r_lo,
-                        max_sum + r_hi,
-                        u_mask | r_msk,
-                        sum_bits + r_msk.bit_count(),
-                    ):
-                        return True
-                return False
 
-            found_runs = _dfs_runs(0, 0, 0, 0, 0)
-            if not run_aborted[0]:
-                return found_runs
+                found_runs = _dfs_runs(0, 0, 0, 0, 0)
+                if not run_aborted[0]:
+                    return found_runs
 
-        # Coordinate-compress drawn task IDs so bitmasks stay tiny even at N = 2^53+1!
+        # Coordinate-compress drawn task IDs so bitmasks stay tiny even at N = 2^53+1,
+        # and order arms by fewest candidates first (MRV heuristic; `reach_m` is permutation-invariant).
         tid_to_bit: Dict[int, int] = {}
-        pmasks: List[List[int]] = []
+        raw_pmasks: List[List[int]] = []
         for c in range(M):
             dc = draws_m[c]
             pm = [0] * (len(dc) + 1)
@@ -2860,53 +2921,113 @@ def _seed_task_occupancy_feasible(
                     bit_idx = len(tid_to_bit)
                     tid_to_bit[tid] = bit_idx
                 pm[k] = pm[k - 1] | (1 << bit_idx)
-            pmasks.append(pm)
+            raw_pmasks.append(pm)
+        arm_ord = sorted(range(M), key=lambda c: len(cands_per_arm[c]))
+        ord_cands = [cands_per_arm[c] for c in arm_ord]
+        ord_pmasks = [raw_pmasks[c] for c in arm_ord]
+        ord_last_set = frozenset(ord_cands[M - 1])
+        base_mand_mask = 0
+        for j in range(M):
+            base_mand_mask |= ord_pmasks[j][ord_cands[j][0]]
+        if base_mand_mask.bit_count() > paid_tasks:
+            return False
         suf_min = [0] * (M + 1)
-        suf_max = [0] * (M + 1)
-        for c in range(M - 1, -1, -1):
-            suf_min[c] = suf_min[c + 1] + cands_per_arm[c][0]
-            suf_max[c] = suf_max[c + 1] + cands_per_arm[c][-1]
+        for j in range(M - 1, -1, -1):
+            suf_min[j] = suf_min[j + 1] + ord_cands[j][0]
+        if base_mand_mask.bit_count() + (paid_cells - suf_min[0]) < paid_tasks:
+            return False
+
+        def _max_fit_idx(j: int, cm: int) -> int:
+            cj = ord_cands[j]
+            pmj = ord_pmasks[j]
+            if (cm | pmj[cj[-1]]).bit_count() <= paid_tasks:
+                return len(cj) - 1
+            if (cm | pmj[cj[0]]).bit_count() > paid_tasks:
+                return -1
+            lo_b = 0
+            hi_b = len(cj) - 1
+            while lo_b < hi_b:
+                mid_b = (lo_b + hi_b + 1) >> 1
+                if (cm | pmj[cj[mid_b]]).bit_count() <= paid_tasks:
+                    lo_b = mid_b
+                else:
+                    hi_b = mid_b - 1
+            return lo_b
+
         dfs_nodes = [0]
         dfs_aborted = [False]
         cur_counts = [0] * M
+        a_idx = M - 2
+        b_idx = M - 1
+        cands_a = ord_cands[a_idx]
+        cands_b = ord_cands[b_idx]
+        pm_a = ord_pmasks[a_idx]
+        pm_b = ord_pmasks[b_idx]
+        min_a = cands_a[0]
+        min_b = cands_b[0]
 
         def _dfs_occ(c_idx: int, rem_c: int, cur_mask: int) -> bool:
             cur_bits = cur_mask.bit_count()
-            if cur_bits > paid_tasks or cur_bits + rem_c < paid_tasks:
+            if cur_bits > paid_tasks or cur_bits + (rem_c - suf_min[c_idx]) < paid_tasks:
                 return False
-            if c_idx == M - 1:
-                if rem_c < lb_arms[c_idx] or rem_c > ub_arms[c_idx]:
+            if c_idx == a_idx:
+                fa_i = _max_fit_idx(a_idx, cur_mask)
+                if fa_i < 0:
                     return False
-                if method == "UCB-E" and (rem_c % d_arms[c_idx] != 0):
+                fb_i = _max_fit_idx(b_idx, cur_mask)
+                if fb_i < 0:
                     return False
-                if allowed_vals_set is not None and rem_c not in allowed_vals_set:
+                lo_a = max(min_a, rem_c - cands_b[fb_i])
+                hi_a = min(cands_a[fa_i], rem_c - min_b)
+                if lo_a > hi_a:
                     return False
-                if (cur_mask | pmasks[c_idx][rem_c]).bit_count() != paid_tasks:
-                    return False
-                if reach_m is not None:
-                    cur_counts[c_idx] = rem_c
-                    return tuple(sorted(cur_counts)) in reach_m
-                return True
+                i_lo_a = bisect.bisect_left(cands_a, lo_a)
+                i_hi_a = bisect.bisect_right(cands_a, hi_a)
+                for idx_a in range(i_hi_a - 1, i_lo_a - 1, -1):
+                    na = cands_a[idx_a]
+                    nb = rem_c - na
+                    if nb not in ord_last_set:
+                        continue
+                    if (cur_mask | pm_a[na] | pm_b[nb]).bit_count() == paid_tasks:
+                        if reach_m is not None:
+                            cur_counts[a_idx] = na
+                            cur_counts[b_idx] = nb
+                            if tuple(sorted(cur_counts)) not in reach_m:
+                                continue
+                        return True
+                return False
             dfs_nodes[0] += 1
-            if dfs_nodes[0] > 65_536:
+            if dfs_nodes[0] > 2_500_000:
                 dfs_aborted[0] = True
                 return True
-            lo_need = max(cands_per_arm[c_idx][0], rem_c - suf_max[c_idx + 1])
-            hi_need = min(cands_per_arm[c_idx][-1], rem_c - suf_min[c_idx + 1])
+            fc_i = _max_fit_idx(c_idx, cur_mask)
+            if fc_i < 0:
+                return False
+            cands_c = ord_cands[c_idx]
+            fit_c = cands_c[fc_i]
+            rest_fit = 0
+            for j in range(c_idx + 1, M):
+                fj_i = _max_fit_idx(j, cur_mask)
+                if fj_i < 0:
+                    return False
+                rest_fit += ord_cands[j][fj_i]
+            if fit_c + rest_fit < rem_c:
+                return False
+            lo_need = max(cands_c[0], rem_c - rest_fit)
+            hi_need = min(fit_c, rem_c - suf_min[c_idx + 1])
             if lo_need > hi_need:
                 return False
-            pm_c = pmasks[c_idx]
-            for nc in cands_per_arm[c_idx]:
-                if nc < lo_need:
-                    continue
-                if nc > hi_need:
-                    break
+            i_lo = bisect.bisect_left(cands_c, lo_need)
+            i_hi = bisect.bisect_right(cands_c, hi_need)
+            pm_c = ord_pmasks[c_idx]
+            for idx_c in range(i_hi - 1, i_lo - 1, -1):
+                nc = cands_c[idx_c]
                 cur_counts[c_idx] = nc
                 if _dfs_occ(c_idx + 1, rem_c - nc, cur_mask | pm_c[nc]):
                     return True
             return False
 
-        found_occ = _dfs_occ(0, paid_cells, 0)
+        found_occ = _dfs_occ(0, paid_cells, base_mand_mask)
         if not dfs_aborted[0]:
             return found_occ
 

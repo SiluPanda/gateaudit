@@ -723,8 +723,8 @@ def _run_subgroup_tree(
             # `LLMResponse.__post_init__` so post-init mutations (such as `completion_token_ids=(True,)`,
             # NaN/subclass timings, deleted fields, or concurrent `vars(resp).update(...)`) fail closed!
             resp_dict = object.__getattribute__(resp_raw, "__dict__")
-            if type(resp_dict) is not dict:
-                raise ValueError("LLMResponse __dict__ must be exact dict.")
+            if type(resp_dict) is not dict or not all(type(k) is str for k in dict.keys(resp_dict)):
+                raise ValueError("LLMResponse __dict__ must be exact dict with exact str keys.")
             resp_copy = dict.copy(resp_dict)
             missing_rf = [f.name for f in dataclass_fields(LLMResponse) if f.name not in resp_copy]
             if missing_rf:
@@ -1506,23 +1506,33 @@ def _is_valid_nonneg_ms(val: Any) -> bool:
 
 
 def _safe_val_repr(val: Any) -> str:
-    """Safe repr for arbitrary/corrupted fields without raising ValueError on >4300-digit ints."""
-    if type(val) is int and val.bit_length() > 1024:
-        return f"<int {val.bit_length()}b>"
-    if type(val) is tuple:
+    """Safe repr for arbitrary/corrupted fields without ever invoking user `__repr__` or huge-int conversion."""
+    t_v = type(val)
+    if t_v is int:
+        return f"<int {val.bit_length()}b>" if val.bit_length() > 1024 else int.__repr__(val)
+    if t_v is str:
+        s = str.__repr__(val)
+        return s if len(s) <= 160 else s[:157] + "..."
+    if t_v is float:
+        return float.__repr__(val)
+    if t_v is bool:
+        return "True" if val else "False"
+    if val is None:
+        return "None"
+    if t_v is tuple:
         if len(val) > 8:
             return f"<tuple len={len(val)}>"
         inner = ", ".join(_safe_val_repr(x) for x in val)
         return f"({inner},)" if len(val) == 1 else f"({inner})"
-    if type(val) is list:
+    if t_v is list:
         if len(val) > 8:
             return f"<list len={len(val)}>"
         return "[" + ", ".join(_safe_val_repr(x) for x in val) + "]"
     try:
-        s = repr(val)
-        return s if len(s) <= 160 else s[:157] + "..."
-    except Exception:
-        return f"<{type(val).__name__}>"
+        tname = type.__getattribute__(t_v, "__name__")
+        return f"<{tname}>" if type(tname) is str else "<unreadable>"
+    except BaseException:
+        return "<unreadable>"
 
 
 def _missing_dataclass_fields(obj: Any) -> Tuple[str, ...]:
@@ -2972,7 +2982,7 @@ def verify_fork_equivalence(
             if th_i is None and th_f is None:
                 pass
             elif _is_valid_sha256_tok(th_i) and _is_valid_sha256_tok(th_f):
-                if th_i != th_f:
+                if term_reason_valid_by_side["indep"] and term_reason_valid_by_side["forked"] and th_i != th_f:
                     mismatches.append(f"{name}: terminal_prompt_token_hash differs")
             else:
                 inconclusive.append(
@@ -2983,14 +2993,19 @@ def verify_fork_equivalence(
             tc_f = getattr(tf, "terminal_prompt_token_count", _MISSING_HASH_ATTR)
             tso_i = getattr(ti, "terminal_summarizer_overflow_input_tokens", _MISSING_HASH_ATTR)
             tso_f = getattr(tf, "terminal_summarizer_overflow_input_tokens", _MISSING_HASH_ATTR)
-            if _terminal_counts_valid(ti, cfg_cur) and _terminal_counts_valid(tf, cfg_cur):
+            if (
+                term_reason_valid_by_side["indep"]
+                and term_reason_valid_by_side["forked"]
+                and _terminal_counts_valid(ti, cfg_cur)
+                and _terminal_counts_valid(tf, cfg_cur)
+            ):
                 if tc_i != tc_f:
                     mismatches.append(f"{name}: terminal_prompt_token_count {_safe_val_repr(tc_i)} != {_safe_val_repr(tc_f)}")
                 if tso_i != tso_f:
                     mismatches.append(
                         f"{name}: terminal_summarizer_overflow_input_tokens {_safe_val_repr(tso_i)} != {_safe_val_repr(tso_f)}"
                     )
-            else:
+            elif not (_terminal_counts_valid(ti, cfg_cur) and _terminal_counts_valid(tf, cfg_cur)):
                 inconclusive.append(
                     f"{name}: missing or malformed terminal overflow counts "
                     f"(indep=({_safe_val_repr(tc_i)}, {_safe_val_repr(tso_i)}), forked=({_safe_val_repr(tc_f)}, {_safe_val_repr(tso_f)}))"

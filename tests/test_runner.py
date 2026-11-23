@@ -1873,3 +1873,32 @@ def test_s1_r9_runner_entropy_protected_challenge_phase2_auth_hex_and_full_censu
             replace(_rec54_lr, p1_cpps_max_rival_pos_units=_k54)
         with pytest.raises(ValueError, match="p1_lazy_row_w2_excess=0"):
             replace(_rec54_lr, p1_cpps_max_rival_pos_units=_n54 - 1, p1_lazy_row_w2_excess=0)
+
+    # S1-R56 M7 closure regression: shadowing `compute_manifest_sha256` on an unsealed
+    # `Phase2ReleaseAuthorization` instance MUST NOT bypass manifest_sha256 verification or pass
+    # `_revalidate_exact_dataclass` (rejects extra shadowed attributes before spending any compute)!
+    _auth56 = Phase2ReleaseAuthorization.create_verified(
+        dev_screen_manifest_sha256="c" * 64,
+        harness_roster_sha256=ROSTER_SHA,
+        selector_model_sha256="e" * 64,
+    )
+    _bad_auth56 = object.__new__(Phase2ReleaseAuthorization)
+    for _k56, _v56 in _auth56.__dict__.items():
+        object.__setattr__(_bad_auth56, _k56, _v56)
+    object.__setattr__(_bad_auth56, "dev_screen_manifest_sha256", "d" * 64)
+    object.__setattr__(
+        _bad_auth56,
+        "compute_manifest_sha256",
+        lambda *a, **kw: _auth56.manifest_sha256,
+    )
+    _be56 = SimulatedServingBackend([(1, 0)] * 3, [(1, 0)] * 3, cm)
+    with pytest.raises(ValueError, match="Damaged or shadowed Phase2ReleaseAuthorization"):
+        run_sealed_cohort_policy(
+            "tn_shadow56", make_synthetic_appworld_split("test_normal")[:3], 2, [0, 1],
+            "A_same_oracle_deterministic", "fixed_full_no_proxy",
+            _be56, harness_roster_sha256=ROSTER_SHA, blind_release_mode=False,
+            evaluate_reference=True, release_authorization=_bad_auth56,
+        )
+    assert len(_be56.logged_batches) == 0
+    with pytest.raises(ProtectedSplitComplianceError, match="manifest_sha256 mismatch"):
+        Phase2ReleaseAuthorization.__post_init__(_bad_auth56)

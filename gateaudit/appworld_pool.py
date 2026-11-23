@@ -1208,10 +1208,15 @@ def _deep_process_globals_digest(
             elif t is types.MappingProxyType:
                 h.update(b"MP")
                 _mp_refs = gc.get_referents(obj)
-                if len(_mp_refs) == 1 and type(_mp_refs[0]) is dict:
+                if len(_mp_refs) == 1 and (type(_mp_refs[0]) is dict or type(_mp_refs[0]) is collections.OrderedDict):
                     _mp_bk = _mp_refs[0]
                     h.update(dict.__len__(_mp_bk).to_bytes(4, "little"))
-                    for k, v in dict.items(_mp_bk):
+                    _mp_it = (
+                        dict.items(_mp_bk)
+                        if type(_mp_bk) is dict
+                        else collections.OrderedDict.items(_mp_bk)
+                    )
+                    for k, v in _mp_it:
                         stack.append(v)
                         stack.append(k)
                 else:
@@ -1304,7 +1309,7 @@ def _deep_process_globals_digest(
             elif issubclass(t, _LRU_CACHE_WRAPPER_TYPE):
                 h.update(b"LRU")
                 try:
-                    ci_lru = obj.cache_info()
+                    ci_lru = _LRU_CACHE_WRAPPER_TYPE.cache_info(obj)
                     h.update(
                         f"{ci_lru.misses}:{ci_lru.maxsize}:{ci_lru.currsize}".encode("ascii")
                     )
@@ -3112,7 +3117,7 @@ class LocalSQLiteWorld:
             self._expected_self_attrs: frozenset[str] = LocalSQLiteWorld._CLASS_EXPECTED_SELF_ATTRS
             t2 = time.perf_counter()
             self.db_clone_reset_ms = (t2 - t1) * 1000.0
-        except Exception:
+        except BaseException:
             if self.conn is not None:
                 try:
                     self.conn.close()
@@ -3864,6 +3869,7 @@ class LocalSQLiteWorld:
         try:
             if (
                 type(self.namespace) is not dict
+                or not all(type(k) is str for k in dict.keys(self.namespace))
                 or self.conn is not self._init_conn
                 or sqlite3.Connection.row_factory.__get__(self.conn) is not None
                 or sqlite3.Connection.text_factory.__get__(self.conn) is not str
@@ -5052,6 +5058,13 @@ class IsolatedAppWorldPool:
                                 timing=WorldTimingBreakdown(None, None, None, None, None, err_wall_ms),
                                 worker_pid=bad_pid,
                             )
+                        except BaseException:
+                            try:
+                                self._safe_respawn_slot(slot)
+                            finally:
+                                self._release_slot_and_key(slot_idx, (exp, tid))
+                                lease_held = False
+                            raise
                         else:
                             in_flight[slot_idx] = (next_ep, rid, gen, tid, exp, t_sent, t_sent + timeout_s, t_sent_perf)
                             lease_held = False

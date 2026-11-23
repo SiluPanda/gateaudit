@@ -1339,6 +1339,29 @@ def test_m2_4_evaluate_fixed_budget_curve_immutable_and_validates():
     with pytest.raises(ValueError, match="PULSE-ext"):
         evaluate_fixed_budget_curve([4, 5], [0], 0, lambda C, s: _p55_4 if C == 4 else _p55_5)
 
+    # S1-R56 M2 closure regressions:
+    #   a) `PULSE-ext` `scores_f` lower bound forces `lb_arms[c] >= 2` for non-binary scores (and >= 3 outside
+    #      draw-2 set), rejecting forged `N=3..57, M=2, C=3` seed-infeasible occupancy while accepting genuine;
+    #   b) Exact IFF single-wave pigeonhole rejects mixed forced/free `paid_waves == 1` occupancy across
+    #      arbitrary `M` (`M=7, N=3, C=13, T=2` and `M=129, N=57, C=257, T=56`);
+    #   c) Dense `M=6` `max_fit` binary-search branch-and-bound rejects forged `N=40, M=6, C=60, T=27`
+    #      and accepts exact minimum `T=28` without DFS abort!
+    with pytest.raises(ValueError, match="shuffle occupancy"):
+        FixedBudgetResult("PULSE-ext", 0, 3, 2, 2, 2, 3, 3, (1 / 3, 0.0), True, 3, 1, 3)
+    assert FixedBudgetResult("PULSE-ext", 0, 3, 3, 2, 2, 3, 3, (1 / 3, 0.0), True, 3, 1, 3).paid_tasks == 3
+    with pytest.raises(ValueError, match="shuffle occupancy"):
+        FixedBudgetResult("PULSE-ext", 0, 3, 3, 2, 2, 3, 3, (28 / 57, 0.0), True, 3, 17, 57)
+    assert FixedBudgetResult("PULSE-ext", 0, 3, 2, 2, 2, 3, 3, (28 / 57, 0.0), True, 3, 17, 57).paid_tasks == 2
+    with pytest.raises(ValueError, match="shuffle occupancy"):
+        FixedBudgetResult("UCB-E", 0, 13, 2, 1, 13, 13, 13, (0.5,) + (0.0,) * 6, False, 0, 15, 3)
+    assert FixedBudgetResult("UCB-E", 0, 13, 3, 1, 13, 13, 13, (0.5,) + (0.0,) * 6, False, 0, 15, 3).paid_tasks == 3
+    with pytest.raises(ValueError, match="shuffle occupancy"):
+        FixedBudgetResult("UCB-E", 0, 257, 56, 1, 257, 257, 257, (0.5,) + (0.0,) * 128, False, 0, 0, 57)
+    assert FixedBudgetResult("UCB-E", 0, 257, 57, 1, 257, 257, 257, (0.5,) + (0.0,) * 128, False, 0, 0, 57).paid_tasks == 57
+    with pytest.raises(ValueError, match="shuffle occupancy"):
+        FixedBudgetResult("UCB-E", 0, 60, 27, 60, 1, 60, 60, (0.0,) * 6, False, 0, 0, 40)
+    assert FixedBudgetResult("UCB-E", 0, 60, 28, 60, 1, 60, 60, (0.0,) * 6, False, 0, 0, 40).paid_tasks == 28
+
 
 def test_tie_broken_argmax_max_first_and_production_pulse_prefix_unbiasedness():
     # S1-R2 polish: [1.5e-12, 0.75e-12, 0.0] with ranks (2, 1, 0) must NOT pick candidate 2 (> eps below max!)

@@ -2590,3 +2590,86 @@ def test_m3_3_m3_4_m3_7_parallel_isolation_timeout_error_accounting_and_transcri
                     _w55.close()
                 _sys45.modules.pop(_gm55.__name__, None)
                 _sq49.Connection.close(_gc55)
+
+        # S1-R56 M3 closure regressions:
+        #   a) `MappingProxyType(OrderedDict(...))` (e.g. `inspect.Signature.parameters`) stays canonical
+        #      (`local_sqlite_state_v2`) without false fallback;
+        #   b) Shadowed `lru_cache.cache_info` AND non-plain `str`-subclass keys in `LocalSQLiteWorld.namespace`
+        #      never trigger custom Python dispatch during `state_digest_with_kind()` and fall back cleanly;
+        #   c) `BaseException` (`KeyboardInterrupt`) during `LocalSQLiteWorld.__init__` closes its SQLite handle;
+        #   d) `KeyboardInterrupt` inside `run_episodes_parallel` callback rotates the worker cleanly so a
+        #      subsequent batch succeeds on a fresh worker with 0 leaked leases!
+        import collections as _col56
+        import functools as _ft56
+        import inspect as _ins56
+        import unittest.mock as _um56
+
+        _gm56_ord = _types50.ModuleType("gateaudit_r56_ord_proxy_mod")
+        _gm56_ord.sig_params = _ins56.signature(lambda x, y=1: x + y).parameters
+        _gm56_ord.ord_proxy = _types50.MappingProxyType(_col56.OrderedDict([("a", 1), ("b", 2)]))
+        _sys45.modules[_gm56_ord.__name__] = _gm56_ord
+        _w56 = None
+        try:
+            _w56 = LocalSQLiteWorld("dev_fam_000_1", "r56_ord", pathlib.Path(_td48) / "fix56", pathlib.Path(_td48) / "wrk56")
+            _d56_o1, _k56_o1 = _w56.state_digest_with_kind()
+            _d56_o2, _k56_o2 = _w56.state_digest_with_kind()
+            assert _k56_o1 == _k56_o2 == LOCAL_STATE_DIGEST_VERSION and _d56_o1 == _d56_o2
+
+            _hits56: list[str] = []
+
+            @_ft56.lru_cache(maxsize=4)
+            def _fn56(x):
+                return x + 1
+
+            _fn56(1)
+            _fn56.cache_info = lambda: (_hits56.append("lru"), None)[1]
+            _gm56_ord.shadow_lru = _fn56
+            _w56.namespace["shadow_lru"] = _fn56
+            _, _k56_lru = _w56.state_digest_with_kind()
+            assert _k56_lru == LOCAL_DB_ONLY_DIGEST_VERSION and _hits56 == []
+            del _gm56_ord.shadow_lru
+            del _w56.namespace["shadow_lru"]
+
+            class _NsKey56(str):
+                __hash__ = str.__hash__
+                def __eq__(self, other):
+                    _hits56.append("ns_key")
+                    return str.__eq__(self, other)
+
+            del _w56.namespace["__builtins__"]
+            _w56.namespace[_NsKey56("__builtins__")] = {}
+            _, _k56_ns = _w56.state_digest_with_kind()
+            assert _k56_ns == LOCAL_DB_ONLY_DIGEST_VERSION and _hits56 == []
+        finally:
+            if _w56 is not None:
+                _w56.close()
+            _sys45.modules.pop(_gm56_ord.__name__, None)
+
+        _opened56: list[_sq49.Connection] = []
+        _orig_conn56 = _sq49.connect
+        def _rec_conn56(*a, **kw):
+            c = _orig_conn56(*a, **kw)
+            _opened56.append(c)
+            return c
+        with _um56.patch("gateaudit.appworld_pool.sqlite3.connect", side_effect=_rec_conn56), \
+             _um56.patch("gateaudit.appworld_pool._capture_process_globals_baseline", side_effect=KeyboardInterrupt("init abort")):
+            with pytest.raises(KeyboardInterrupt, match="init abort"):
+                LocalSQLiteWorld("dev_fam_000_1", "r56_ki_init", pathlib.Path(_td48) / "fix56", pathlib.Path(_td48) / "wrk56")
+        assert len(_opened56) == 1
+        with pytest.raises(_sq49.ProgrammingError, match="closed"):
+            _opened56[0].execute("SELECT 1")
+
+        with IsolatedAppWorldPool(1, work_root=pathlib.Path(_td48) / "pool56") as _p56:
+            _ok56, _ = _p56.run_episodes_parallel([("dev_fam_000_1", "r56_pre", ("api_set('status', 'done:dev_fam_000_1')",))])
+            _pids56_before = list(_p56.worker_pids)
+            assert _ok56[0].status == "ok" and _ok56[0].tgc_pass == 1
+            _orig_send56 = _p56._send_if_no_outstanding_callbacks
+            def _send_ki56(slot, msg):
+                _orig_send56(slot, msg)
+                raise KeyboardInterrupt("post_enqueue_ki")
+            with _um56.patch.object(_p56, "_send_if_no_outstanding_callbacks", _send_ki56):
+                with pytest.raises(KeyboardInterrupt, match="post_enqueue_ki"):
+                    _p56.run_episodes_parallel([("dev_fam_000_1", "r56_ki", ("api_set('status', 'done:dev_fam_000_1')",))])
+            assert _p56.worker_pids != _pids56_before and not _p56._leased_slots and not _p56._active_keys
+            _after56, _ = _p56.run_episodes_parallel([("dev_fam_000_1", "r56_post", ("api_set('status', 'done:dev_fam_000_1')",))])
+            assert _after56[0].status == "ok" and _after56[0].tgc_pass == 1

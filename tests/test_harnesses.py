@@ -616,3 +616,29 @@ def test_m4_7_divergence_step_alignment_and_censoring_distinction():
         SummarizerOutput("ok sum", 2000, 1, _FakeWall52(), True, (65,))
     with pytest.raises(ValueError, match="exact tuple, list, or None"):
         SummarizerOutput("ok sum", 2000, 1, 1.0, True, _FakeToks52())
+
+    # S1-R56 M4 closure regression: a SummarizerOutput whose __dict__ contains a non-plain `str`-subclass
+    # key with custom `__eq__` MUST fail closed at the consumer boundary with ZERO key-`__eq__` dispatches!
+    _key56_hits: list[str] = []
+
+    class _Key56(str):
+        __hash__ = str.__hash__
+        def __eq__(self, other):
+            _key56_hits.append("eq")
+            raise LookupError("key eq should never run")
+
+    _so56_np = object.__new__(SummarizerOutput)
+    object.__setattr__(_so56_np, "__dict__", {
+        _Key56("summary_text"): "ok sum",
+        "prompt_tokens": 2000,
+        "completion_tokens": 1,
+        "wall_ms": 1.0,
+        "reported_wall_ms_valid": True,
+        "completion_token_ids": (65,),
+    })
+    b_r56_np = HarnessContextBuilder(cfg_r30, "dev_fam_000_1", "inst", tok_r30, summarizer=lambda *a: _so56_np)
+    b_r56_np.record_turn(1, "a1", "o1 " * 20)
+    b_r56_np.record_turn(2, "a2", "o2 " * 20)
+    with pytest.raises(ValueError, match="exact dict with exact str keys"):
+        b_r56_np.build_next_prompt()
+    assert _key56_hits == [] and b_r56_np.summarizer_usage_snapshot()["failed"] == 1

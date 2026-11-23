@@ -2186,3 +2186,60 @@ def test_s1_r9_roster_hash_step_status_replay_completion_tokens_and_late_branch_
             object.__setattr__(_tgt55, "__dict__", _td55)
             _rep55 = verify_fork_equivalence(_i55, _f55, expected_roster=ro_2step38)
             assert _rep55.verdict == "inconclusive" and _rep55.mismatches == ()
+
+        # S1-R56 M5 closure regressions:
+        #   a) `LLMResponse` with a non-plain `str`-subclass key in `__dict__` fails closed with 0 `__eq__` dispatches;
+        #   b) `_safe_val_repr` never executes custom `__repr__` (even one raising `KeyboardInterrupt`);
+        #   c) One-sided impossible `terminal_reason` returns `inconclusive` with `mismatches == ()` (not `mismatch`)!
+        _llm56_hits: list[str] = []
+
+        class _LlmKey56(str):
+            __hash__ = str.__hash__
+            def __eq__(self, other):
+                _llm56_hits.append("eq")
+                raise LookupError("llm key eq should never run")
+
+        _bad_llm56 = object.__new__(LLMResponse)
+        object.__setattr__(_bad_llm56, "__dict__", {
+            _LlmKey56("text"): "x=1\ncomplete_task(status='success')",
+            "prompt_tokens": 10,
+            "completion_tokens": 5,
+            "wall_ms": 0.1,
+            "completion_token_ids": (1, 2, 3, 4, 5),
+            "reported_wall_ms_valid": True,
+        })
+        class _BadLLM56:
+            def generate_from_token_ids(self, *a, **kw):
+                return _bad_llm56
+
+        with IsolatedAppWorldPool(1, work_root=tmp_path / "r56_llm_np") as _p56f:
+            with pytest.raises(ForkExecutionError, match="exact dict with exact str keys"):
+                run_forked_full_task(
+                    _p56f, TaskDescriptor("dev_fam_000_1", "dev_fam_000", "dev", 1, "R56 nonplain key"),
+                    ro_2step38, MockTestTokenizer(),
+                    _BadLLM56(), experiment_prefix="r56_npk",
+                )
+            assert _llm56_hits == [] and not _p56f._leased_slots and not _p56f._active_keys
+
+        class _AbortRepr56:
+            def __repr__(self):
+                raise KeyboardInterrupt("repr must never run")
+
+        _f56_repr = _cp49f.deepcopy(frk38)
+        object.__setattr__(_f56_repr, "schedule_mode", _AbortRepr56())
+        _rep56_repr = verify_fork_equivalence(ind38, _f56_repr, expected_roster=ro_2step38)
+        assert _rep56_repr.verdict == "inconclusive" and _rep56_repr.mismatches == ()
+
+        _f56_term = _cp49f.deepcopy(frk38)
+        _t56_0 = _f56_term.traces[ro_2step38[0].name]
+        _f56_term_trs = dict(_f56_term.traces)
+        _f56_term_trs[ro_2step38[0].name] = dataclasses.replace(
+            _t56_0,
+            terminal_reason="step_limit_reached",
+            terminal_prompt_token_count=0,
+            terminal_prompt_token_hash=_hash_tokens(()),
+        )
+        _rep56_term = verify_fork_equivalence(
+            ind38, dataclasses.replace(_f56_term, traces=_f56_term_trs), expected_roster=ro_2step38
+        )
+        assert _rep56_term.verdict == "inconclusive" and _rep56_term.mismatches == ()
