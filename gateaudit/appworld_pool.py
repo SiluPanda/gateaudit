@@ -58,6 +58,15 @@ import signal
 import socket
 import _sqlite3
 import sqlite3
+
+# Pin original stdlib C primitives at import time so observation paths (`state_digest_with_kind`,
+# `_deep_process_globals_digest`, `_snapshot_stdio_and_sqlite_process_state`) NEVER dispatch
+# rebound module attributes (e.g. `sqlite3.connect`, `gc.get_referents`, `hashlib.sha256`).
+_ORIG_SQLITE_CONNECT = sqlite3.connect
+_ORIG_GC_GET_REFERENTS = gc.get_referents
+_ORIG_HASHLIB_SHA256 = hashlib.sha256
+_ORIG_HASHLIB_BLAKE2B = hashlib.blake2b
+_ORIG_JSON_DUMPS = json.dumps
 import stat
 import struct
 import sys
@@ -830,14 +839,14 @@ def _has_user_sqlite_udf(fn_list_raw: Sequence[Tuple[Any, ...]]) -> bool:
 
 def _sqlite_conn_cache_info(conn: sqlite3.Connection) -> Optional[Any]:
     """Read a sqlite3.Connection's internal statement-cache CacheInfo via pure C without executing SQL."""
-    for _ref in gc.get_referents(conn):
+    for _ref in _ORIG_GC_GET_REFERENTS(conn):
         if type(_ref) is _LRU_CACHE_WRAPPER_TYPE:
             return _LRU_CACHE_WRAPPER_TYPE.cache_info(_ref)
     return None
 
 
 def _capture_static_sqlite_init_lists() -> Tuple[List[Any], List[Any], List[Any]]:
-    _tmp_c = sqlite3.connect(":memory:", cached_statements=0)
+    _tmp_c = _ORIG_SQLITE_CONNECT(":memory:", cached_statements=0)
     try:
         fns = sorted(r for r in _tmp_c.execute("PRAGMA function_list").fetchall() if r[0] != "like")
         colls = sorted(_tmp_c.execute("PRAGMA collation_list").fetchall())
@@ -867,7 +876,7 @@ def _deep_process_globals_digest(
     classes, function/method/property/descriptor metadata, closures, detached function __globals__,
     functools.partial, and custom instance __dict__ / __slots__ with exact type-name tags.
     """
-    h = hashlib.blake2b(digest_size=24)
+    h = _ORIG_HASHLIB_BLAKE2B(digest_size=24)
     seen: Dict[int, int] = {}
     keepalive: List[Any] = []
     instance_dict_ids: Set[int] = set()
@@ -1183,7 +1192,7 @@ def _deep_process_globals_digest(
                         or _c_limits_restricted
                         or _c_saved_rf is not None
                         or _c_saved_tf is not str
-                        or len(gc.get_referents(obj)) != _c_exp_refs
+                        or len(_ORIG_GC_GET_REFERENTS(obj)) != _c_exp_refs
                     )
                     _c_ci = _sqlite_conn_cache_info(obj)
                     if _c_ci is not None:
@@ -1206,7 +1215,7 @@ def _deep_process_globals_digest(
                         if not _c_in_tx:
                             _tmp_bk: Optional[sqlite3.Connection] = None
                             try:
-                                _tmp_bk = sqlite3.connect(":memory:", cached_statements=0)
+                                _tmp_bk = _ORIG_SQLITE_CONNECT(":memory:", cached_statements=0)
                                 sqlite3.Connection.backup(obj, _tmp_bk)
                                 _pc_bk = _tmp_bk.execute("PRAGMA main.page_count").fetchone()
                                 if _pc_bk and int(_pc_bk[0]) > 0:
@@ -1215,7 +1224,7 @@ def _deep_process_globals_digest(
                                         _sb = _c_ser_fn(_tmp_bk, name="main")
                                         if _sb:
                                             h.update(b"SB")
-                                            h.update(hashlib.sha256(_sb).digest())
+                                            h.update(_ORIG_HASHLIB_SHA256(_sb).digest())
                             except Exception:
                                 pass
                             finally:
@@ -1392,7 +1401,7 @@ def _deep_process_globals_digest(
                     _push_instance_state(obj, t, stack)
             elif t is types.MappingProxyType:
                 h.update(b"MP")
-                _mp_refs = gc.get_referents(obj)
+                _mp_refs = _ORIG_GC_GET_REFERENTS(obj)
                 if len(_mp_refs) == 1 and type(_mp_refs[0]) is dict:
                     _mp_bk = _mp_refs[0]
                     h.update(dict.__len__(_mp_bk).to_bytes(4, "little"))
@@ -1513,7 +1522,7 @@ def _deep_process_globals_digest(
                     pass
                 # Walk C-internal cached keys & values exposed via tp_traverse (gc.get_referents)
                 # so poisoning even a pre-populated lru_cache (same misses/currsize!) is detected.
-                for lru_ref in gc.get_referents(obj):
+                for lru_ref in _ORIG_GC_GET_REFERENTS(obj):
                     if lru_ref is not t:
                         stack.append(lru_ref)
                 stack.append(getattr(obj, "__wrapped__", None))
@@ -1836,7 +1845,7 @@ def _deep_process_globals_digest(
                     with memoryview(obj) as _mv_b:
                         _raw_b = _mv_b.tobytes()
                         h.update(len(_raw_b).to_bytes(8, "little"))
-                        h.update(hashlib.sha256(_raw_b).digest())
+                        h.update(_ORIG_HASHLIB_SHA256(_raw_b).digest())
                     _buf_tell = getattr(t, "tell", None)
                     if type(_buf_tell) is types.MethodDescriptorType:
                         h.update(int(_buf_tell(obj)).to_bytes(8, "little", signed=True))
@@ -1852,7 +1861,7 @@ def _deep_process_globals_digest(
                 if gf is not None:
                     h.update(int(gf.f_lasti).to_bytes(8, "little", signed=True))
                     stack.append(gf.f_locals)
-                for _gref in gc.get_referents(obj):
+                for _gref in _ORIG_GC_GET_REFERENTS(obj):
                     if (
                         _gref is not obj
                         and not issubclass(type(_gref), (types.ModuleType, type, types.FrameType))
@@ -1869,7 +1878,7 @@ def _deep_process_globals_digest(
                 if cf is not None:
                     h.update(int(cf.f_lasti).to_bytes(8, "little", signed=True))
                     stack.append(cf.f_locals)
-                for _cref in gc.get_referents(obj):
+                for _cref in _ORIG_GC_GET_REFERENTS(obj):
                     if (
                         _cref is not obj
                         and not issubclass(type(_cref), (types.ModuleType, type, types.FrameType))
@@ -1886,7 +1895,7 @@ def _deep_process_globals_digest(
                 if af is not None:
                     h.update(int(af.f_lasti).to_bytes(8, "little", signed=True))
                     stack.append(af.f_locals)
-                for _aref in gc.get_referents(obj):
+                for _aref in _ORIG_GC_GET_REFERENTS(obj):
                     if (
                         _aref is not obj
                         and not issubclass(type(_aref), (types.ModuleType, type, types.FrameType))
@@ -1969,7 +1978,7 @@ def _snapshot_stdio_and_sqlite_process_state() -> Tuple[Any, ...]:
         )
         for s in (sys.stdin, sys.stdout, sys.stderr)
     )
-    mem_c = sqlite3.connect(":memory:", cached_statements=0)
+    mem_c = _ORIG_SQLITE_CONNECT(":memory:", cached_statements=0)
     try:
         soft_hl = int(mem_c.execute("PRAGMA soft_heap_limit").fetchone()[0])
         hard_hl = int(mem_c.execute("PRAGMA hard_heap_limit").fetchone()[0])
@@ -2154,7 +2163,7 @@ def _snapshot_stdio_and_sqlite_process_state() -> Tuple[Any, ...]:
                     _st_np = _np_gs()
                     _np_rng_s = (
                         _st_np[0],
-                        hashlib.sha256(_st_np[1].tobytes()).hexdigest(),
+                        _ORIG_HASHLIB_SHA256(_st_np[1].tobytes()).hexdigest(),
                         int(_st_np[2]),
                         int(_st_np[3]),
                         float(_st_np[4]),
@@ -2939,7 +2948,7 @@ def _canonicalize_value(
         ref_ids[oid] = rid
         if keepalive is not None:
             keepalive.append(val)
-        return ["bytes", rid, hashlib.sha256(val).hexdigest()]
+        return ["bytes", rid, _ORIG_HASHLIB_SHA256(val).hexdigest()]
     if type(val) is float:
         rid = len(ref_ids)
         ref_ids[oid] = rid
@@ -3957,7 +3966,7 @@ class LocalSQLiteWorld:
             or (native_coll_custom is True)
             or (native_func_custom is True)
             or limits_restricted
-            or len(gc.get_referents(self.conn)) != self._init_conn_referent_count
+            or len(_ORIG_GC_GET_REFERENTS(self.conn)) != self._init_conn_referent_count
             or saved_rf is not None
             or saved_tf is not str
         )
@@ -3977,7 +3986,7 @@ class LocalSQLiteWorld:
         _ro_obs_conn: Optional[sqlite3.Connection] = None
         if _conn_clean_ro:
             try:
-                _ro_obs_conn = sqlite3.connect(f"file:{self.db_path}?mode=ro", uri=True, cached_statements=0)
+                _ro_obs_conn = _ORIG_SQLITE_CONNECT(f"file:{self.db_path}?mode=ro", uri=True, cached_statements=0)
             except sqlite3.Error:
                 _ro_obs_conn = None
         if _has_sqlite_hook or _ro_obs_conn is None:
@@ -3988,13 +3997,13 @@ class LocalSQLiteWorld:
             # and honestly downgrade scope to `LOCAL_DB_ONLY_DIGEST_VERSION`!
             disk_sha: Optional[str] = None
             try:
-                disk_sha = hashlib.sha256(self.db_path.read_bytes()).hexdigest()
+                disk_sha = _ORIG_HASHLIB_SHA256(self.db_path.read_bytes()).hexdigest()
             except OSError:
                 disk_sha = None
             ro_tables_hook: List[Any] = []
             ro_conn_h: Optional[sqlite3.Connection] = None
             try:
-                ro_conn_h = sqlite3.connect(f"file:{self.db_path}?mode=ro", uri=True, timeout=0.05)
+                ro_conn_h = _ORIG_SQLITE_CONNECT(f"file:{self.db_path}?mode=ro", uri=True, timeout=0.05)
                 ro_schema_h = ro_conn_h.execute(
                     "SELECT rowid, rootpage, type, name, tbl_name, sql FROM sqlite_master ORDER BY rowid"
                 ).fetchall()
@@ -4054,8 +4063,8 @@ class LocalSQLiteWorld:
                 "hook_ro_tables": ro_tables_hook,
             }
             return (
-                hashlib.sha256(
-                    json.dumps(payload_hook, sort_keys=True, separators=(",", ":")).encode("utf-8")
+                _ORIG_HASHLIB_SHA256(
+                    _ORIG_JSON_DUMPS(payload_hook, sort_keys=True, separators=(",", ":")).encode("utf-8")
                 ).hexdigest(),
                 LOCAL_DB_ONLY_DIGEST_VERSION,
             )
@@ -4216,7 +4225,7 @@ class LocalSQLiteWorld:
                 or _has_custom_sql_ext
                 or saved_rf is not None
                 or saved_tf is not str
-                or len(gc.get_referents(self.conn)) != self._init_conn_referent_count
+                or len(_ORIG_GC_GET_REFERENTS(self.conn)) != self._init_conn_referent_count
             ):
                 sql_complete = False
             extra_tables = []
@@ -4244,7 +4253,7 @@ class LocalSQLiteWorld:
                 sql_complete = False
                 ro_conn: Optional[sqlite3.Connection] = None
                 try:
-                    ro_conn = sqlite3.connect(f"file:{self.db_path}?mode=ro", uri=True, timeout=0.05)
+                    ro_conn = _ORIG_SQLITE_CONNECT(f"file:{self.db_path}?mode=ro", uri=True, timeout=0.05)
                     ro_schema = ro_conn.execute(
                         "SELECT rowid, rootpage, type, name, tbl_name, sql FROM sqlite_master ORDER BY rowid"
                     ).fetchall()
@@ -4429,7 +4438,7 @@ class LocalSQLiteWorld:
                     _canonicalize_value(k, ref_ids, active, self.namespace, keepalive, reserved_val_ids, detached_init_b),
                     _canonicalize_value(self.namespace[k], ref_ids, active, self.namespace, keepalive, reserved_val_ids, detached_init_b),
                 ))
-            payload = json.dumps(
+            payload = _ORIG_JSON_DUMPS(
                 {
                     "version": LOCAL_STATE_DIGEST_VERSION,
                     "task_id": self.task_id,
@@ -4455,9 +4464,9 @@ class LocalSQLiteWorld:
                 },
                 sort_keys=True,
             )
-            return hashlib.sha256(payload.encode("utf-8")).hexdigest(), LOCAL_STATE_DIGEST_VERSION
+            return _ORIG_HASHLIB_SHA256(payload.encode("utf-8")).hexdigest(), LOCAL_STATE_DIGEST_VERSION
         except TypeError:
-            payload = json.dumps(
+            payload = _ORIG_JSON_DUMPS(
                 {
                     "version": LOCAL_DB_ONLY_DIGEST_VERSION,
                     "task_id": self.task_id,
@@ -4475,7 +4484,7 @@ class LocalSQLiteWorld:
                 },
                 sort_keys=True,
             )
-            return hashlib.sha256(payload.encode("utf-8")).hexdigest(), LOCAL_DB_ONLY_DIGEST_VERSION
+            return _ORIG_HASHLIB_SHA256(payload.encode("utf-8")).hexdigest(), LOCAL_DB_ONLY_DIGEST_VERSION
 
     def state_digest(self) -> str:
         digest, _ = self.state_digest_with_kind()
@@ -4498,12 +4507,16 @@ class LocalSQLiteWorld:
     def close(self) -> None:
         global _PROCESS_ACTIVE_WORLD
         if not self.closed:
-            self.closed = True
             if self.conn is not None:
                 try:
                     self.conn.close()
-                finally:
-                    self.conn = None
+                except BaseException:
+                    # Keep `self.closed = False` and `self.conn` intact (e.g. if cross-thread close
+                    # raises `sqlite3.ProgrammingError`) so the owning thread can retry `close()`
+                    # cleanly without leaking an uncloseable SQLite handle!
+                    raise
+                self.conn = None
+            self.closed = True
             if _PROCESS_ACTIVE_WORLD is self:
                 _PROCESS_ACTIVE_WORLD = None
 

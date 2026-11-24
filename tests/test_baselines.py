@@ -1414,6 +1414,23 @@ def test_m2_4_evaluate_fixed_budget_curve_immutable_and_validates():
     _c57_huge = evaluate_fixed_budget_curve([2 * _N57_huge], [0], 1, lambda _b, _s: _r57_huge)
     assert _c57_huge[0]["accuracy"] == Fr(1, 1) and _c57_huge[0]["mean_paid_tasks"] == Fr(_N57_huge, 1)
 
+    # S1-R58a M2 regressions:
+    #   a) Huge-N zero-beta PULSE-ext & Native-PULSE continuous AP interval rejects (0.51, 0.51) at N=10^10 and N=2^2000;
+    #   b) Native-PULSE 3-wave spillover occupancy (N=11, M=7, B=7, C=21, fb=14) rejects paid_tasks=9 (min=10);
+    #   c) Cross-seed 3-subset GF(2) parity contradiction (x0+x1=1, x1+x2=1, x0+x2=1) rejected!
+    for _n58_h in (10**10, 1 << 2000):
+        with pytest.raises(ValueError, match="cannot realize scores"):
+            FixedBudgetResult("PULSE-ext", 0, 6, 6, 1, 6, 6, 6, (0.51, 0.51), True, 6, 0, _n58_h)
+        with pytest.raises(ValueError, match="cannot be realized"):
+            FixedBudgetResult("Native-PULSE-adapted", 0, 3, 3, 2, 2, 3, 3, (0.51, 0.51), False, 1, 0, _n58_h)
+    with pytest.raises(ValueError, match="shuffle occupancy"):
+        FixedBudgetResult("Native-PULSE-adapted", 2, 21, 9, 3, 7, 21, 21, (0.0, 0.0, 0.3, 0.3, 0.3, 0.3, 0.3), False, 14, 58, 11)
+    _r58_s0 = run_ucbe_fixed_budget(3, 2, lambda cells: {(i, j): int(j == 1 or i == 0) for i, j in cells}, (1, 0), 4, b_cells=4, seed=0)
+    _r58_s1 = run_ucbe_fixed_budget(3, 2, lambda cells: {(i, j): int(j == 1 or i == 0) for i, j in cells}, (1, 0), 4, b_cells=4, seed=1)
+    _r58_s3 = run_ucbe_fixed_budget(3, 2, lambda cells: {(i, j): int(j == 1 or i == 1) for i, j in cells}, (1, 0), 4, b_cells=4, seed=3)
+    with pytest.raises(ValueError, match="GF\\(2\\) parity contradiction|no common binary"):
+        evaluate_fixed_budget_curve([4], [0, 1, 3], 1, lambda _b, s: {0: _r58_s0, 1: _r58_s1, 3: _r58_s3}[s])
+
 
 def test_tie_broken_argmax_max_first_and_production_pulse_prefix_unbiasedness():
     # S1-R2 polish: [1.5e-12, 0.75e-12, 0.0] with ranks (2, 1, 0) must NOT pick candidate 2 (> eps below max!)

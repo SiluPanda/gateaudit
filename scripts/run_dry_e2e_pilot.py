@@ -162,6 +162,22 @@ def main() -> int:
         f"Rendered C3 summarizer system message drifted from frozen specification (got {rendered_sum_probe[:1]!r})",
     )
     tok = MockTestTokenizer()
+    _orig_render_and_tok = tok.render_and_tokenize
+
+    def _checked_render_and_tokenize(messages, enable_thinking=True):
+        if (
+            not enable_thinking
+            and isinstance(messages, (tuple, list))
+            and len(messages) >= 2
+            and messages[-1] == ("user", "Produce a concise factual working-memory summary of the steps above.")
+        ):
+            _require(
+                messages[0] == ("system", FROZEN_SUMMARIZER_PROMPT),
+                f"Outgoing rendered C3 summarizer system message drifted on wire (got {messages[:1]!r})",
+            )
+        return _orig_render_and_tok(messages, enable_thinking=enable_thinking)
+
+    tok.render_and_tokenize = _checked_render_and_tokenize  # type: ignore[method-assign]
 
     def _make_checked_mock_summarizer(base_fn):
         def _checked(sys_prompt, task_instruction, turns):

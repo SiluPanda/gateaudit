@@ -1217,6 +1217,37 @@ def _ap_step2_achievable(K: int, n: int, a: int, b: int) -> bool:
     return (K - k_lo) % 2 == 0
 
 
+def _ap_step2_interval_feasible(lo_k: int, hi_k: int, n: int, a: int, b: int) -> bool:
+    """
+    Exact O(1) continuous-interval feasibility check: does there exist `k in [0, n]` whose
+    achievable AP sum range `[L(k), U(k)]` intersects `[lo_k, hi_k]`?
+    """
+    if n < 0 or hi_k < 0 or lo_k > n * (a + b) // 2 or lo_k > hi_k:
+        return False
+    if n == 0:
+        return lo_k <= 0 <= hi_k
+    max_sum = n * (a + b) // 2
+    hi_clamped = min(hi_k, max_sum)
+    lo_clamped = max(lo_k, 0)
+    disc1 = (a - 1) * (a - 1) + 4 * hi_clamped
+    s1 = math.isqrt(disc1)
+    k_hi = min(n, (-(a - 1) + s1) // 2)
+    while k_hi < n and (k_hi + 1) * a + (k_hi + 1) * k_hi <= hi_clamped:
+        k_hi += 1
+    while k_hi >= 0 and k_hi * a + k_hi * (k_hi - 1) > hi_clamped:
+        k_hi -= 1
+    disc2 = (b + 1) * (b + 1) - 4 * lo_clamped
+    if disc2 < 0:
+        return False
+    s2 = math.isqrt(disc2)
+    k_lo = max(0, ((b + 1) - s2) // 2)
+    while k_lo * (b + 1) - k_lo * k_lo < lo_clamped:
+        k_lo += 1
+    while k_lo > 0 and (k_lo - 1) * (b + 1) - (k_lo - 1) * (k_lo - 1) >= lo_clamped:
+        k_lo -= 1
+    return k_lo <= k_hi
+
+
 def _is_valid_pulse_zero_beta_score(score_f: float, n_c: int, N: int) -> bool:
     """
     Exact feasibility check for a PULSE-ext arm score with `n_c` pulls (`1 <= n_c <= N`) when every
@@ -1224,7 +1255,8 @@ def _is_valid_pulse_zero_beta_score(score_f: float, n_c: int, N: int) -> bool:
       - `n_c == N` (full census): exact binary mean `k / N`.
       - `n_c == 1`: `{0.0, 1.0}`.
       - `2 <= n_c < N`: `score_f = (sum_{t=1}^{n_c} (N + n_c + 1 - 2*t) * y_t) / (n_c * N)` within
-        strict IEEE-754 sequential accumulation error bound.
+        strict IEEE-754 sequential accumulation error bound (using exact O(1) continuous-interval AP
+        bands even at astronomical scales like `N = 10^10` or `N = 2^2000`!).
     """
     if not (0.0 <= score_f <= 1.0) or n_c < 1 or n_c > N:
         return False
@@ -1235,17 +1267,19 @@ def _is_valid_pulse_zero_beta_score(score_f: float, n_c: int, N: int) -> bool:
     if n_c == N:
         return _is_exact_binary_mean(score_f, N)
     denom = n_c * N
-    # Strict IEEE-754 sequential accumulation bound: if `eps_K >= 0.25`, binary64 spacing already
-    # exceeds 1/denom, so every float in [0, 1] is within rounding of some integer K.
-    eps_rel = max(1e-11, (2 * n_c + 8) * math.ldexp(1.0, -52))
+    eps_rel = (2 * n_c + 8) * math.ldexp(1.0, -52)
     eps_k_fr = Fr(eps_rel) * denom
-    if eps_k_fr >= Fr(1, 4):
-        return True
     scaled = Fr(score_f) * denom
+    a = N - n_c + 1
+    b = N + n_c - 1
+    if eps_k_fr >= Fr(1, 4):
+        lo_k = math.ceil(scaled - eps_k_fr)
+        hi_k = math.floor(scaled + eps_k_fr)
+        return _ap_step2_interval_feasible(lo_k, hi_k, n_c, a, b)
     k_near = round(scaled)
     if abs(scaled - k_near) > eps_k_fr:
         return False
-    return _ap_step2_achievable(k_near, n_c, N - n_c + 1, N + n_c - 1)
+    return _ap_step2_achievable(k_near, n_c, a, b)
 
 
 def _is_valid_native_pulse_zero_beta_score(score_f: float, N: int, w_cand: int, m_c: int) -> bool:
@@ -1254,7 +1288,8 @@ def _is_valid_native_pulse_zero_beta_score(score_f: float, N: int, w_cand: int, 
     and `m_c >= 1` post-warmup pulls (`w_cand + m_c <= N`) when every post-warmup pull had `beta_t == 0`:
       - `w_cand + m_c == N` (full census): exact binary mean `k / N`.
       - `1 <= m_c < N - w_cand`: `est = (m_c * w_sum + K_post) / (m_c * N)` with `w_sum in [0, w_cand]`
-        and `K_post` an achievable AP subset sum on `r_tot = N - w_cand` remaining items.
+        and `K_post` an achievable AP subset sum on `r_tot = N - w_cand` remaining items (with exact
+        O(1) interval check even at `N = 10^11` or `N = 2^2000`!).
     """
     r_tot = N - w_cand
     if not (0.0 <= score_f <= 1.0) or w_cand < 1 or m_c < 1 or m_c > r_tot:
@@ -1264,16 +1299,21 @@ def _is_valid_native_pulse_zero_beta_score(score_f: float, N: int, w_cand: int, 
     if m_c == r_tot:
         return _is_exact_binary_mean(score_f, N)
     denom = m_c * N
-    eps_rel = max(1e-11, (2 * m_c + 10) * math.ldexp(1.0, -52))
+    eps_rel = (2 * m_c + 10) * math.ldexp(1.0, -52)
     eps_k_fr = Fr(eps_rel) * denom
-    if eps_k_fr >= Fr(1, 4):
-        return True
     scaled = Fr(score_f) * denom
+    a_p = r_tot - m_c + 1
+    b_p = r_tot + m_c - 1
+    if eps_k_fr >= Fr(1, 4):
+        # Since `m_c * w_sum` ranges over `[0, m_c * w_cand]`, `K_post = K_tot - m_c * w_sum` must
+        # intersect `[L(k), U(k)]` for some `k in [0, m_c]`, i.e., `[L(k), U(k)]` must intersect
+        # `[ceil(scaled - eps_k_fr) - m_c * w_cand, floor(scaled + eps_k_fr)]`!
+        lo_kp = math.ceil(scaled - eps_k_fr) - m_c * w_cand
+        hi_kp = math.floor(scaled + eps_k_fr)
+        return _ap_step2_interval_feasible(lo_kp, hi_kp, m_c, a_p, b_p)
     k_tot = round(scaled)
     if abs(scaled - k_tot) > eps_k_fr:
         return False
-    a_p = r_tot - m_c + 1
-    b_p = r_tot + m_c - 1
     max_kp = m_c * r_tot
     w_lo = max(0, (k_tot - max_kp + m_c - 1) // m_c)
     w_hi = min(w_cand, k_tot // m_c)
@@ -2816,20 +2856,27 @@ def _seed_task_occupancy_feasible(
         return paid_tasks in possible_w
 
     def _check_two_post_waves(q_b: int, w2_sz: int, w3_sz: int, enforce_scores: bool) -> Optional[bool]:
-        if not (1 <= w3_sz <= w2_sz <= max_executed_batch and q_b + w2_sz + w3_sz <= N):
+        if not (1 <= w3_sz <= w2_sz <= max_executed_batch and q_b + w2_sz <= N and q_b + w3_sz <= N):
             return None
         n_same = q_b + w2_sz + w3_sz
         n_w2 = q_b + w2_sz
         n_w3 = q_b + w3_sz
+        same_spills = n_same > N
         if enforce_scores:
             forced_gt = [c for c in range(M) if lb_arms[c] > q_b]
             if len(forced_gt) > 2:
                 return False
-            same_cands = forced_gt if len(forced_gt) == 1 else ([] if len(forced_gt) == 2 else list(range(M)))
-            elig_same = [
-                c for c in same_cands
-                if n_same <= ub_arm_global and n_same >= lb_arms[c] and (method != "UCB-E" or n_same % d_arms[c] == 0)
-            ]
+            if same_spills:
+                # Any same-arm spillover saturates arm i to ALL N tasks, forcing paid_tasks == N!
+                if paid_tasks == N and N <= ub_arm_global:
+                    return True
+                elig_same = []
+            else:
+                same_cands = forced_gt if len(forced_gt) == 1 else ([] if len(forced_gt) == 2 else list(range(M)))
+                elig_same = [
+                    c for c in same_cands
+                    if n_same <= ub_arm_global and n_same >= lb_arms[c] and (method != "UCB-E" or n_same % d_arms[c] == 0)
+                ]
             elig_w2 = [
                 c for c in range(M)
                 if n_w2 <= ub_arm_global and n_w2 >= lb_arms[c] and (method != "UCB-E" or n_w2 % d_arms[c] == 0)
@@ -2840,7 +2887,13 @@ def _seed_task_occupancy_feasible(
             ]
         else:
             forced_gt = []
-            elig_same = list(range(M)) if n_same <= ub_arm_global else []
+            if same_spills:
+                # Same-arm spillover fills all N rows of arm i -> paid_tasks == N identically!
+                if paid_tasks == N and N <= ub_arm_global:
+                    return True
+                elig_same = []
+            else:
+                elig_same = list(range(M)) if n_same <= ub_arm_global else []
             elig_w2 = list(range(M)) if n_w2 <= ub_arm_global else []
             elig_w3 = list(range(M)) if n_w3 <= ub_arm_global else []
         if not elig_same and (not elig_w2 or not elig_w3):
@@ -3063,7 +3116,7 @@ def _seed_task_occupancy_feasible(
                 elif w_post == 2 and wc + min(max_executed_batch, rem_p) <= N:
                     w2_np = min(max_executed_batch, rem_p)
                     w3_np = rem_p - w2_np
-                    res_np2 = _check_two_post_waves(wc, w2_np, w3_np, False) if (wc + rem_p <= N) else None
+                    res_np2 = _check_two_post_waves(wc, w2_np, w3_np, False)
                     if res_np2 is True:
                         any_wc_possible = True
                         break
@@ -6664,6 +6717,73 @@ def evaluate_fixed_budget_curve(
                                     f"Contradictory cross-seed {expected_method} curve overlapping subsets on arm {c_cs}: "
                                     f"sum({sorted(r_a)})={s_a} ({d_a}) incompatible with sum({sorted(r_b)})={s_b} ({d_b})."
                                 )
+                # Exact global GF(2) parity feasibility (catches odd-cycle contradictions like
+                # x0+x1=1, x1+x2=1, x0+x2=1 across ANY subset count!) + exact {0,1} feasibility for <=24 vars:
+                if len(dedup_list) >= 3:
+                    u_rows = sorted({r_id for rs_d, _, _ in dedup_list for r_id in rs_d})
+                    n_uv = len(u_rows)
+                    if n_uv <= 2048:
+                        row_to_idx = {r_id: idx_r for idx_r, r_id in enumerate(u_rows)}
+                        basis_gf2: Dict[int, int] = {}
+                        for rs_d, sv_d, _ in dedup_list:
+                            m_row = 0
+                            for r_id in rs_d:
+                                m_row |= (1 << row_to_idx[r_id])
+                            rhs_bit = sv_d & 1
+                            while m_row:
+                                piv = m_row.bit_length() - 1
+                                b_val = basis_gf2.get(piv)
+                                if b_val is None:
+                                    basis_gf2[piv] = (m_row << 1) | rhs_bit
+                                    break
+                                m_row ^= (b_val >> 1)
+                                rhs_bit ^= (b_val & 1)
+                            else:
+                                if rhs_bit != 0:
+                                    raise ValueError(
+                                        f"Contradictory cross-seed {expected_method} curve on arm {c_cs}: "
+                                        f"subset-sum system has no binary solution (GF(2) parity contradiction)."
+                                    )
+                    if n_uv <= 24:
+                        row_to_idx2 = {r_id: idx_r for idx_r, r_id in enumerate(u_rows)}
+                        cons_idx = [
+                            (tuple(row_to_idx2[r_id] for r_id in rs_d), sv_d)
+                            for rs_d, sv_d, _ in dedup_list
+                        ]
+                        var_to_cons: List[List[int]] = [[] for _ in range(n_uv)]
+                        for ci_k, (v_tup, _) in enumerate(cons_idx):
+                            for vi_k in v_tup:
+                                var_to_cons[vi_k].append(ci_k)
+                        rem_cnt = [len(v_tup) for v_tup, _ in cons_idx]
+                        rem_need = [sv_d for _, sv_d in cons_idx]
+                        assign_v = [-1] * n_uv
+                        var_order = sorted(range(n_uv), key=lambda vi: -len(var_to_cons[vi]))
+
+                        def _sat_binary(pos_o: int) -> bool:
+                            if pos_o == n_uv:
+                                return True
+                            v_cur = var_order[pos_o]
+                            for bit_v in (0, 1):
+                                ok_b = True
+                                for ci_k in var_to_cons[v_cur]:
+                                    rem_cnt[ci_k] -= 1
+                                    rem_need[ci_k] -= bit_v
+                                    if rem_need[ci_k] < 0 or rem_need[ci_k] > rem_cnt[ci_k]:
+                                        ok_b = False
+                                assign_v[v_cur] = bit_v
+                                if ok_b and _sat_binary(pos_o + 1):
+                                    return True
+                                for ci_k in var_to_cons[v_cur]:
+                                    rem_cnt[ci_k] += 1
+                                    rem_need[ci_k] += bit_v
+                            assign_v[v_cur] = -1
+                            return False
+
+                        if not _sat_binary(0):
+                            raise ValueError(
+                                f"Contradictory cross-seed {expected_method} curve on arm {c_cs}: "
+                                f"subset-sum constraints admit no common binary vector in {{0,1}}^{n_uv}."
+                            )
             if census_scores is not None:
                 for c_cs in range(expected_M):
                     sc_cen = census_scores[c_cs]

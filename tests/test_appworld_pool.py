@@ -2905,3 +2905,34 @@ def test_m3_3_m3_4_m3_7_parallel_isolation_timeout_error_accounting_and_transcri
                 assert _d57_1 == _d57_2 and _ci57_0 == _ci57_1 == _ci57_2
             finally:
                 _w57_sq.close()
+
+        # S1-R58a M3 regressions:
+        #   a) Rebound sqlite3.connect / gc.get_referents / hashlib.sha256 invoke ZERO callbacks during digest;
+        #   b) Cross-thread close() rejection preserves old.closed=False & old.conn so owning thread cleanly closes!
+        import gc as _gc58, hashlib as _hl58, threading as _th58
+        for _mod58, _attr58 in ((_sq49, "connect"), (_gc58, "get_referents"), (_hl58, "sha256")):
+            _w58_rb = LocalSQLiteWorld("dev_fam_000_1", f"r58_rb_{_attr58}", pathlib.Path(_td48) / "fix58", pathlib.Path(_td48) / "wrk58")
+            _orig58 = getattr(_mod58, _attr58)
+            _hits58: list[int] = []
+            try:
+                setattr(_mod58, _attr58, lambda *a, _o=_orig58, _h=_hits58, **kw: (_h.append(1), _o(*a, **kw))[1])
+                _, _k58_rb = _w58_rb.state_digest_with_kind()
+                assert _k58_rb == LOCAL_DB_ONLY_DIGEST_VERSION and _hits58 == []
+            finally:
+                setattr(_mod58, _attr58, _orig58)
+                _w58_rb.close()
+        _w58_t = LocalSQLiteWorld("dev_fam_000_1", "r58_th1", pathlib.Path(_td48) / "fix58", pathlib.Path(_td48) / "wrk58")
+        _old58_c = _w58_t.conn
+        _th58_err: list[str] = []
+        def _bg58():
+            try:
+                _w58_t.close()
+            except _sq49.ProgrammingError as e:
+                _th58_err.append(type(e).__name__)
+        _t58 = _th58.Thread(target=_bg58)
+        _t58.start(); _t58.join(5.0)
+        assert _th58_err == ["ProgrammingError"] and _w58_t.closed is False and _w58_t.conn is _old58_c
+        _w58_t.close()
+        assert _w58_t.closed is True and _w58_t.conn is None
+        with pytest.raises(_sq49.ProgrammingError, match="closed"):
+            _sq49.Connection.execute(_old58_c, "SELECT 1")
