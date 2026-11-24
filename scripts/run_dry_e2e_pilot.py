@@ -246,7 +246,20 @@ def main() -> int:
         if h.strategy == "working_memory"
     }
 
+    checked_llm_dispatch_calls = [0]
+
     def det_policy(ids, prompt, seed):
+        _require(
+            type(prompt) is str and prompt.startswith(EXPECTED_RENDERED_POLICY_PREFIX),
+            "Main policy rendered prompt arriving at LLM client drifted from frozen system prompt",
+        )
+        _require(
+            type(ids) is tuple
+            and len(ids) >= len(EXPECTED_RENDERED_POLICY_PREFIX_IDS)
+            and ids[: len(EXPECTED_RENDERED_POLICY_PREFIX_IDS)] == EXPECTED_RENDERED_POLICY_PREFIX_IDS,
+            "Main policy token_ids arriving at LLM client drifted from frozen system prompt",
+        )
+        checked_llm_dispatch_calls[0] += 1
         step_markers = prompt.count("STEP_DONE_")
         if step_markers < 13 and "[OBSERVATION_MASKED" not in prompt and "[WORKING_MEMORY_SUMMARY]" not in prompt:
             # ~1,360 mock tokens per turn: C2 masks after turn 6, C1 slides after turn 12,
@@ -281,7 +294,8 @@ def main() -> int:
             c3_h != c0_h
             and frk.traces["C3_working_memory"].summarizer_calls >= 1
             and checked_sum_render_calls[0] >= ind.total_summarizer_calls + frk.total_summarizer_calls
-            and checked_policy_render_calls[0] >= ind.total_llm_calls + frk.total_llm_calls,
+            and checked_policy_render_calls[0] >= ind.total_llm_calls + frk.total_llm_calls
+            and checked_llm_dispatch_calls[0] == ind.total_llm_calls + frk.total_llm_calls,
             "C3_working_memory did not activate compaction/diverge from C0_full_history or bypassed post-render verification",
         )
         _require(

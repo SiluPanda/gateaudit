@@ -903,12 +903,15 @@ def _deep_process_globals_digest(
             return False
 
     _std_io_ids: Set[int] = set()
-    for _st_s in (sys.stdin, sys.stdout, sys.stderr, sys.__stdin__, sys.__stdout__, sys.__stderr__):
-        _cur_st: Any = _st_s
+    _stdin_io_ids: Set[int] = set()
+    _orig_out_io_ids: Set[int] = set()
+
+    def _collect_io_chain_ids(root_s: Any, target_set: Set[int]) -> None:
+        _cur_st: Any = root_s
         for _ in range(4):
-            if _cur_st is None or id(_cur_st) in _std_io_ids:
+            if _cur_st is None or id(_cur_st) in target_set:
                 break
-            _std_io_ids.add(id(_cur_st))
+            target_set.add(id(_cur_st))
             _t_st = type(_cur_st)
             if issubclass(_t_st, _io.TextIOWrapper):
                 try:
@@ -922,6 +925,13 @@ def _deep_process_globals_digest(
                     break
             else:
                 break
+
+    for _st_s in (sys.stdin, sys.__stdin__):
+        _collect_io_chain_ids(_st_s, _stdin_io_ids)
+    for _st_s in (sys.__stdout__, sys.__stderr__):
+        _collect_io_chain_ids(_st_s, _orig_out_io_ids)
+    for _st_s in (sys.stdin, sys.stdout, sys.stderr, sys.__stdin__, sys.__stdout__, sys.__stderr__):
+        _collect_io_chain_ids(_st_s, _std_io_ids)
     all_module_dict_ids: Dict[int, str] = {}
     all_sys_mod_ids: Set[int] = set()
     for _mn, _mv in list(sys.modules.items()):
@@ -1662,12 +1672,56 @@ def _deep_process_globals_digest(
                 _push_instance_state(obj, t, stack)
             elif issubclass(t, _io._IOBase):
                 if oid in _std_io_ids and _readonly_native_reg_fileio(obj, _devnull_dev_ino) is None:
-                    if _stdio_has_pure_native_backing(obj):
-                        h.update(b"STDIO")
-                    else:
+                    if not _stdio_has_pure_native_backing(obj):
                         h.update(b"STDIO_CUSTOM")
                         if out_opaque is not None:
                             out_opaque.append("opaque_custom_stdio_stream")
+                    else:
+                        # Check for writable/read-write regular files installed on stdio (e.g. `r+b`/`wb`
+                        # on `sys.stdin`, or a read-write / replaced writable regular file on `stdout`/`stderr`).
+                        # Never flush pending writes; honestly downgrade to DB-only while preserving clean
+                        # shell output redirects (`sys.stdout is sys.__stdout__`, write-only `wb`) and pytest capture!
+                        _raw_st_f: Any = None
+                        _cur_st_f: Any = obj
+                        for _ in range(4):
+                            _tf_st = type(_cur_st_f)
+                            if _tf_st is _io.FileIO:
+                                _raw_st_f = _cur_st_f
+                                break
+                            if issubclass(_tf_st, _io.TextIOWrapper):
+                                try:
+                                    _cur_st_f = _io.TextIOWrapper.buffer.__get__(_cur_st_f)
+                                except ValueError:
+                                    break
+                            elif _tf_st in (_io.BufferedReader, _io.BufferedWriter, _io.BufferedRandom):
+                                try:
+                                    _cur_st_f = _tf_st.raw.__get__(_cur_st_f)
+                                except ValueError:
+                                    break
+                            else:
+                                break
+                        _is_unobs_reg_stdio = False
+                        if _raw_st_f is not None and not bool(_io.FileIO.closed.__get__(_raw_st_f)) and not _is_devnull_fileio(_raw_st_f):
+                            _is_pytest_ef = (
+                                issubclass(t, _io.TextIOWrapper)
+                                and type.__getattribute__(t, "__module__") == "_pytest.capture"
+                                and type.__getattribute__(t, "__name__") == "EncodedFile"
+                            )
+                            if not _is_pytest_ef:
+                                try:
+                                    _st_reg = os.fstat(int(_io.FileIO.fileno(_raw_st_f)))
+                                    if stat.S_ISREG(_st_reg.st_mode):
+                                        _rmode = _io.FileIO.mode.__get__(_raw_st_f)
+                                        if (oid in _stdin_io_ids and _rmode != "rb") or ("+" in _rmode) or (oid not in _orig_out_io_ids and _rmode != "rb"):
+                                            _is_unobs_reg_stdio = True
+                                except Exception:
+                                    pass
+                        if _is_unobs_reg_stdio:
+                            h.update(b"STDIO_WRREG")
+                            if out_opaque is not None:
+                                out_opaque.append("writable_regular_file_stdio")
+                        else:
+                            h.update(b"STDIO")
                 elif t in (
                     _io.FileIO,
                     _io.BufferedReader,

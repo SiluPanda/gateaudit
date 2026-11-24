@@ -3091,5 +3091,17 @@ def test_m3_3_m3_4_m3_7_parallel_isolation_timeout_error_accounting_and_transcri
             "            assert hits == [] and kd == ap.LOCAL_DB_ONLY_DIGEST_VERSION\n"
             "        finally: w.close()\n"
             "finally: sys.stdin = old; codecs.unregister(lkp)\n"
+            "# writable regular-file stdin (r+b / wb) honestly downgrades to DB-only without flush\n"
+            "for _m60, _b60 in (('r+b', 0), ('r+b', 512), ('wb', 0)):\n"
+            "    p_rw = root / f'rw_{_m60}_{_b60}.bin'; p_rw.write_bytes(b'0123456789')\n"
+            "    with p_rw.open(_m60, buffering=_b60) as f_rw:\n"
+            "        sys.stdin = f_rw\n"
+            "        try:\n"
+            "            w_rw = ap.LocalSQLiteWorld('dev_fam_000_1', f'rw_{_b60}', root/'frw', root/'wrw')\n"
+            "            try:\n"
+            "                _, k_rw = w_rw.state_digest_with_kind()\n"
+            "                assert k_rw == ap.LOCAL_DB_ONLY_DIGEST_VERSION\n"
+            "            finally: w_rw.close()\n"
+            "        finally: sys.stdin = old\n"
         )
         _sp58.run([_sys45.executable, "-c", _sub60_code], check=True, timeout=30)

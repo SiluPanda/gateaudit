@@ -7045,14 +7045,17 @@ def evaluate_fixed_budget_curve(
                 for c_cs in range(expected_M):
                     sc_cen = census_scores[c_cs]
                     if sc_cen == 0.0:
-                        k_lo_c = k_hi_c = 0
+                        k_lo_c = 0
+                        k_hi_c = min(expected_N, math.floor(Fr(math.nextafter(0.0, math.inf)) / 2 * expected_N))
                     elif sc_cen == 1.0:
-                        k_lo_c = k_hi_c = expected_N
+                        k_lo_c = max(0, math.ceil((Fr(1) + Fr(math.nextafter(1.0, -math.inf))) / 2 * expected_N))
+                        k_hi_c = expected_N
                     else:
                         sc_fr = Fr(sc_cen)
-                        half_ulp_fr = Fr(math.ulp(sc_cen)) / 2
-                        k_lo_c = max(0, math.ceil((sc_fr - half_ulp_fr) * expected_N))
-                        k_hi_c = min(expected_N, math.floor((sc_fr + half_ulp_fr) * expected_N))
+                        lo_edge_fr = (sc_fr + Fr(math.nextafter(sc_cen, -math.inf))) / 2
+                        hi_edge_fr = (sc_fr + Fr(math.nextafter(sc_cen, math.inf))) / 2
+                        k_lo_c = max(0, math.ceil(lo_edge_fr * expected_N))
+                        k_hi_c = min(expected_N, math.floor(hi_edge_fr * expected_N))
                     if col_ones[c_cs] > k_hi_c or col_zeros[c_cs] > expected_N - k_lo_c:
                         raise ValueError(
                             f"Contradictory cross-seed {expected_method} curve outcomes on arm {c_cs}: "

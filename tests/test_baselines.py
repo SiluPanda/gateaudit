@@ -1473,6 +1473,14 @@ def test_m2_4_evaluate_fixed_budget_curve_immutable_and_validates():
         FixedBudgetResult("Native-PULSE-adapted", 0, 260, 259, 260, 1, 260, 260, (0.123456789, 0.123456789), False, 258, None, 1000)
     with pytest.raises(ValueError, match="cannot be realized"):
         FixedBudgetResult("Native-PULSE-adapted", 0, 261, 261, 261, 1, 261, 261, (0.5, 0.5), False, 259, 3, 1 << 2000)
+    # S1-R60 M2 regression: at N=2^2000, a genuine matrix with a single 0 on arm 0 (true mean (N-1)/N -> float 1.0)
+    # MUST be accepted when partial budget draws that 0 (score=0.0) alongside full census (score=1.0)!
+    from gateaudit.baselines import _lazy_first_draw as _lfd60
+    _n60 = 1 << 2000
+    _f60 = _lfd60(_n60, 19, 0)
+    _p60_u = run_ucbe_fixed_budget(_n60, 2, lambda r: {(i, c): int(c == 0 and i != _f60) for i, c in r}, (0, 1), 2, b_cells=2, seed=19)
+    _c60_u = FixedBudgetResult("UCB-E", 0, 2 * _n60, _n60, 1, 2 * _n60, 2 * _n60, 2 * _n60, (1.0, 0.0), False, 0, 19, _n60)
+    assert len(evaluate_fixed_budget_curve([2, 2 * _n60], [19], 0, lambda b, _s: _p60_u if b == 2 else _c60_u)) == 2
 
 
 def test_tie_broken_argmax_max_first_and_production_pulse_prefix_unbiasedness():
