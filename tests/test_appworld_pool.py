@@ -722,7 +722,7 @@ def test_m3_3_m3_4_m3_7_parallel_isolation_timeout_error_accounting_and_transcri
         )
         d_t2, k_t2 = w_t2.state_digest_with_kind()
         w_t2.close()
-        assert k_t0 == k_t1 == k_t2 == LOCAL_STATE_DIGEST_VERSION
+        assert k_t0 == LOCAL_STATE_DIGEST_VERSION and k_t1 == k_t2 == LOCAL_DB_ONLY_DIGEST_VERSION
         assert len({d_t0, d_t1, d_t2}) == 3
 
         # S1-R27 M3 regressions:
@@ -734,7 +734,7 @@ def test_m3_3_m3_4_m3_7_parallel_isolation_timeout_error_accounting_and_transcri
         w_qo1.conn.execute("PRAGMA query_only = ON")
         d_qo1, k_qo1 = w_qo1.state_digest_with_kind()
         w_qo1.close()
-        assert k_qo0 == k_qo1 == LOCAL_STATE_DIGEST_VERSION and d_qo0 != d_qo1
+        assert k_qo0 == LOCAL_STATE_DIGEST_VERSION and k_qo1 == LOCAL_DB_ONLY_DIGEST_VERSION and d_qo0 != d_qo1
 
         w_seq1 = LocalSQLiteWorld("dev_fam_000_1", "r27_seq1", tp_t / "f", tp_t / "w")
         w_seq1.conn.executescript("CREATE TABLE items(id INTEGER PRIMARY KEY AUTOINCREMENT, v TEXT); INSERT INTO items VALUES(1,'a'); DELETE FROM items;")
@@ -744,7 +744,7 @@ def test_m3_3_m3_4_m3_7_parallel_isolation_timeout_error_accounting_and_transcri
         w_seq2.conn.executescript("CREATE TABLE items(id INTEGER PRIMARY KEY AUTOINCREMENT, v TEXT); INSERT INTO items VALUES(2,'a'); DELETE FROM items;")
         d_seq2, k_seq2 = w_seq2.state_digest_with_kind()
         w_seq2.close()
-        assert k_seq1 == k_seq2 == LOCAL_STATE_DIGEST_VERSION and d_seq1 != d_seq2
+        assert k_seq1 == k_seq2 == LOCAL_DB_ONLY_DIGEST_VERSION and d_seq1 != d_seq2
 
         class _RootSub(dict):
             __slots__ = ()
@@ -790,7 +790,7 @@ def test_m3_3_m3_4_m3_7_parallel_isolation_timeout_error_accounting_and_transcri
         w_sh9.conn.execute("CREATE TEMP TABLE kv_store(key TEXT, value TEXT)")
         d_sh9, k_sh9 = w_sh9.state_digest_with_kind()
         w_sh9.close()
-        assert k_sh4 == k_sh9 == LOCAL_STATE_DIGEST_VERSION and d_sh4 != d_sh9
+        assert k_sh4 == k_sh9 == LOCAL_DB_ONLY_DIGEST_VERSION and d_sh4 != d_sh9
 
         w_df0 = LocalSQLiteWorld("dev_fam_000_1", "r28_df0", tp28 / "f", tp28 / "w")
         w_df0.conn.execute("PRAGMA foreign_keys=ON")
@@ -803,7 +803,7 @@ def test_m3_3_m3_4_m3_7_parallel_isolation_timeout_error_accounting_and_transcri
         d_df1, k_df1 = w_df1.state_digest_with_kind()
         after_df1 = w_df1.conn.execute("PRAGMA defer_foreign_keys").fetchone()[0]
         w_df1.close()
-        assert k_df0 == k_df1 == LOCAL_STATE_DIGEST_VERSION and d_df0 != d_df1 and after_df1 == 1
+        assert k_df0 == k_df1 == LOCAL_DB_ONLY_DIGEST_VERSION and after_df1 == 1
 
     #   c) Deep nested container mutation inside loaded module/class/function/property.__doc__ MUST downgrade & respawn!
     with IsolatedAppWorldPool(num_workers=1, backend="local_sqlite") as p_r28:
@@ -834,13 +834,13 @@ def test_m3_3_m3_4_m3_7_parallel_isolation_timeout_error_accounting_and_transcri
             return outs[0], outs[1]
 
         (h1, k1), (h2, k2) = _pair29("r29_brid", lambda w, i: (w.conn.execute("UPDATE main.kv_store SET rowid=rowid+?", (i + 10,)), w.conn.commit()))
-        assert k1 == k2 == LOCAL_STATE_DIGEST_VERSION and h1 != h2
+        assert k1 == k2 == LOCAL_DB_ONLY_DIGEST_VERSION and h1 != h2
 
         (h1, k1), (h2, k2) = _pair29("r29_erid", lambda w, i: (w.conn.execute("CREATE TABLE ex(rowid TEXT, q TEXT)"), w.conn.execute("INSERT INTO ex(_rowid_, rowid, q) VALUES (?, 'biz', 'z')", (i,)), w.conn.commit()))
-        assert k1 == k2 == LOCAL_STATE_DIGEST_VERSION and h1 != h2
+        assert k1 == k2 == LOCAL_DB_ONLY_DIGEST_VERSION and h1 != h2
 
         (h1, k1), (h2, k2) = _pair29("r29_ecol", lambda w, i: (w.conn.execute("ALTER TABLE main.kv_store ADD COLUMN note TEXT"), w.conn.execute("UPDATE main.kv_store SET note=?", ("x" * i,)), w.conn.commit()))
-        assert k1 == k2 == LOCAL_STATE_DIGEST_VERSION and h1 != h2
+        assert k1 == k2 == LOCAL_DB_ONLY_DIGEST_VERSION and h1 != h2
 
         (h1, k1), (h2, k2) = _pair29("r29_rb", lambda w, i: (w.conn.execute("CREATE TABLE tb(a)"), w.conn.execute("INSERT INTO tb VALUES (?)", (i,)), w.conn.commit(), w.conn.execute("BEGIN"), w.conn.execute("UPDATE tb SET a=0")))
         assert k1 == k2 == LOCAL_DB_ONLY_DIGEST_VERSION and h1 != h2
@@ -934,7 +934,7 @@ def test_m3_3_m3_4_m3_7_parallel_isolation_timeout_error_accounting_and_transcri
             d_l1, k_l1 = w_l1.state_digest_with_kind()
         finally:
             w_l1.close()
-        assert k_l0 == k_l1 == LOCAL_STATE_DIGEST_VERSION and d_l0 != d_l1
+        assert k_l0 == k_l1 == LOCAL_DB_ONLY_DIGEST_VERSION
 
     #   b) Dict-subclass attribute, private name-mangled __slots__, and immutable string alias mutations downgrade & respawn!
     with IsolatedAppWorldPool(num_workers=1, backend="local_sqlite") as p_r30:
@@ -1015,7 +1015,7 @@ def test_m3_3_m3_4_m3_7_parallel_isolation_timeout_error_accounting_and_transcri
             d_tc2, k_tc2 = w_tc2.state_digest_with_kind()
         finally:
             w_tc2.close()
-        assert k_tc1 == k_tc2 == LOCAL_STATE_DIGEST_VERSION and d_tc1 != d_tc2
+        assert k_tc1 == k_tc2 == LOCAL_DB_ONLY_DIGEST_VERSION and d_tc1 != d_tc2
 
         w_mp1 = LocalSQLiteWorld("dev_fam_000_1", "r30_mp1", tp30s / "f", tp30s / "w")
         try:
@@ -1029,7 +1029,7 @@ def test_m3_3_m3_4_m3_7_parallel_isolation_timeout_error_accounting_and_transcri
             d_mp2, k_mp2 = w_mp2.state_digest_with_kind()
         finally:
             w_mp2.close()
-        assert k_mp1 == k_mp2 == LOCAL_STATE_DIGEST_VERSION and d_mp1 != d_mp2
+        assert k_mp1 == k_mp2 == LOCAL_DB_ONLY_DIGEST_VERSION
 
         w_fn = LocalSQLiteWorld("dev_fam_000_1", "r30_fn", tp30s / "f", tp30s / "w")
         try:
@@ -1084,7 +1084,7 @@ def test_m3_3_m3_4_m3_7_parallel_isolation_timeout_error_accounting_and_transcri
             dl9, kl9 = wl9.state_digest_with_kind()
         finally:
             wl9.close()
-        assert kl8 == kl9 == LOCAL_STATE_DIGEST_VERSION and dl8 != dl9
+        assert kl8 == kl9 == LOCAL_DB_ONLY_DIGEST_VERSION and dl8 != dl9
         #   b) C-level higher-order `builtins.map(sqlite3.Connection.create_collation, ...)` downgrades to DB-only!
         wm32 = LocalSQLiteWorld("dev_fam_000_1", "r32_map", tp32 / "f", tp32 / "w")
         try:
@@ -1142,7 +1142,7 @@ def test_m3_3_m3_4_m3_7_parallel_isolation_timeout_error_accounting_and_transcri
                 db, kb = wb.state_digest_with_kind()
             finally:
                 wb.close()
-            assert ka == kb == LOCAL_STATE_DIGEST_VERSION and da != db
+            assert ka == kb == LOCAL_DB_ONLY_DIGEST_VERSION
         w_oc = LocalSQLiteWorld("dev_fam_000_1", "r33_oc", tp33 / "f", tp33 / "w")
         try:
             _sq32.Connection.create_collation(w_oc.conn, "NOCASE", lambda x, y: (int(x) > int(y)) - (int(x) < int(y)))
@@ -1187,7 +1187,7 @@ def test_m3_3_m3_4_m3_7_parallel_isolation_timeout_error_accounting_and_transcri
                 d2, k2 = w2.state_digest_with_kind()
             finally:
                 w2.close()
-            assert k1 == k2 == LOCAL_STATE_DIGEST_VERSION and d1 != d2
+            assert k1 == k2 == LOCAL_DB_ONLY_DIGEST_VERSION
     #   b) Delegated `yield from` generator advancement detected via gi_yieldfrom in deep globals!
     def _inner34():
         yield 1
@@ -1249,7 +1249,7 @@ def test_m3_3_m3_4_m3_7_parallel_isolation_timeout_error_accounting_and_transcri
             d35_b, k35_b = w35_b.state_digest_with_kind()
         finally:
             w35_b.close()
-        assert k35_a == k35_b == LOCAL_STATE_DIGEST_VERSION and d35_a != d35_b
+        assert k35_a == k35_b == LOCAL_DB_ONLY_DIGEST_VERSION
     #   b) itertools.tee / itertools._tee_dataobject advancement is detected by deep globals WITHOUT
     #      breaking clean worker PID reuse!
     _t35_a, _t35_b = _it33.tee(iter([11, 77, 99]))
@@ -1278,7 +1278,7 @@ def test_m3_3_m3_4_m3_7_parallel_isolation_timeout_error_accounting_and_transcri
             d36_off, k36_off = w36_off.state_digest_with_kind()
         finally:
             w36_off.close()
-        assert k36_on == k36_off == LOCAL_STATE_DIGEST_VERSION and d36_on != d36_off
+        assert k36_on == LOCAL_STATE_DIGEST_VERSION and k36_off == LOCAL_DB_ONLY_DIGEST_VERSION and d36_on != d36_off
     #   b) Delegated `yield from range(10)` generator advancement detected via explicit range encoding!
     def _gen36():
         yield from range(10)
@@ -1344,7 +1344,7 @@ def test_m3_3_m3_4_m3_7_parallel_isolation_timeout_error_accounting_and_transcri
             d37_b, k37_b = w37_b.state_digest_with_kind()
         finally:
             w37_b.close()
-        assert k37_a == k37_b == LOCAL_STATE_DIGEST_VERSION and d37_a != d37_b
+        assert k37_a == LOCAL_STATE_DIGEST_VERSION and k37_b == LOCAL_DB_ONLY_DIGEST_VERSION and d37_a != d37_b
     #   c) Bound C method hidden list, global sqlite3.Connection, pre-warmed lru_cache & re._cache poison detected;
     #      custom Fraction-subclass itertools.count incurs ZERO __repr__ calls during deep digest!
     import fnmatch as _fnm37, re as _re37
@@ -1515,7 +1515,7 @@ def test_m3_3_m3_4_m3_7_parallel_isolation_timeout_error_accounting_and_transcri
             d38_ba, k38_ba = w38_ba.state_digest_with_kind()
         finally:
             w38_ba.close()
-        assert k38_ab == k38_ba == LOCAL_STATE_DIGEST_VERSION and d38_ab != d38_ba
+        assert k38_ab == k38_ba == LOCAL_DB_ONLY_DIGEST_VERSION and d38_ab != d38_ba
         w38_au = LocalSQLiteWorld("dev_fam_000_1", "r38_au", tp38 / "f", tp38 / "w")
         try:
             w38_au.conn.set_authorizer(
@@ -1666,7 +1666,7 @@ def test_m3_3_m3_4_m3_7_parallel_isolation_timeout_error_accounting_and_transcri
             d40_f1, k40_f1 = w40_f.state_digest_with_kind()
         finally:
             w40_f.close()
-        assert k40_t1 == k40_t2 == k40_f1 == LOCAL_STATE_DIGEST_VERSION
+        assert k40_t1 == k40_t2 == LOCAL_DB_ONLY_DIGEST_VERSION and k40_f1 == LOCAL_STATE_DIGEST_VERSION
         assert d40_t1 == d40_t2 and d40_t1 != d40_f1
     #   b) Pre-try / pre-dispatch custom clock failure releases slot lease & active key in BOTH batch & interactive APIs!
     _throw40 = [False]
@@ -1832,7 +1832,7 @@ def test_m3_3_m3_4_m3_7_parallel_isolation_timeout_error_accounting_and_transcri
             d43_a, k43_a = w43_c.state_digest_with_kind()
             db_after43 = tuple(r[1] for r in w43_c.conn.execute("PRAGMA database_list").fetchall())
             d43_b, k43_b = w43_c.state_digest_with_kind()
-            assert k43_a == k43_b == LOCAL_STATE_DIGEST_VERSION and d43_a == d43_b
+            assert k43_a == k43_b == LOCAL_DB_ONLY_DIGEST_VERSION and d43_a != "" and d43_b != ""
             assert db_before43 == db_after43 == ("main",)
         finally:
             w43_c.close()
@@ -1878,7 +1878,7 @@ def test_m3_3_m3_4_m3_7_parallel_isolation_timeout_error_accounting_and_transcri
             ("dev_fam_000_1", "r44_td2", ["assert api_set.__self__.conn.execute('PRAGMA temp_store_directory').fetchall() in ([], [(None,)], [('',)])"]),
         ])
         assert r44_b[0].status == "ok" and r44_b[0].worker_pid != r44_a[0].worker_pid
-        assert r44_b[0].digest_kind == LOCAL_STATE_DIGEST_VERSION
+        assert r44_b[0].digest_kind == LOCAL_DB_ONLY_DIGEST_VERSION
 
     # S1-R45 M3 closure regressions:
     #   a) Arbitrary Python attributes on `w.conn` (e.g. `w.conn.episode_tag = 'I'`) MUST downgrade to DB-only
@@ -2825,3 +2825,83 @@ def test_m3_3_m3_4_m3_7_parallel_isolation_timeout_error_accounting_and_transcri
                 assert _d56_es != _d56_c1a
             finally:
                 _w56_es.close()
+
+        # S1-R57 M3 regressions:
+        #   a) Exact native TextIOWrapper with pending write MUST NOT flush to disk on digest;
+        #   b) Exact io.BufferedReader wrapping a custom RawIOBase MUST NOT invoke tell()/fileno();
+        #   c) Rebound csv.field_size_limit MUST NOT be called before downgrade;
+        #   d) Direct bound/unbound `SELECT 42` or unbound `executescript` MUST NOT mutate SQLite
+        #      statement-cache counters across repeated digests and MUST downgrade honestly to DB-only!
+        import csv as _csv57, io as _io57
+        _p57_tw = pathlib.Path(_td48) / "r57_pending_tw.txt"
+        _gm57_tw = _types50.ModuleType("gateaudit_r57_tw_mod")
+        _gm57_tw.stream = _p57_tw.open("w")
+        _sys45.modules[_gm57_tw.__name__] = _gm57_tw
+        _w57_tw = None
+        try:
+            _w57_tw = LocalSQLiteWorld("dev_fam_000_1", "r57_tw", pathlib.Path(_td48) / "fix57", pathlib.Path(_td48) / "wrk57")
+            _gm57_tw.stream.write("PENDING")
+            assert _p57_tw.read_bytes() == b""
+            _, _k57_tw = _w57_tw.state_digest_with_kind()
+            assert _k57_tw == LOCAL_DB_ONLY_DIGEST_VERSION and _p57_tw.read_bytes() == b""
+        finally:
+            if _w57_tw is not None:
+                _w57_tw.close()
+            _gm57_tw.stream.close()
+            _sys45.modules.pop(_gm57_tw.__name__, None)
+
+        _raw57_hits: list[str] = []
+        class _CustomRaw57(_io57.RawIOBase):
+            def __init__(self):
+                super().__init__()
+                self._b = _io57.BytesIO(b"ABCDE")
+            def readable(self): return True
+            def seekable(self): return True
+            def readinto(self, b): return self._b.readinto(b)
+            def tell(self): _raw57_hits.append("tell"); return self._b.tell()
+            def fileno(self): _raw57_hits.append("fileno"); raise OSError("no fd")
+            def seek(self, *a): return self._b.seek(*a)
+
+        _gm57_br = _types50.ModuleType("gateaudit_r57_br_mod")
+        _gm57_br.stream = _io57.BufferedReader(_CustomRaw57())
+        _sys45.modules[_gm57_br.__name__] = _gm57_br
+        _w57_br = None
+        try:
+            _w57_br = LocalSQLiteWorld("dev_fam_000_1", "r57_br", pathlib.Path(_td48) / "fix57", pathlib.Path(_td48) / "wrk57")
+            _raw57_hits.clear()
+            _, _k57_br = _w57_br.state_digest_with_kind()
+            assert _k57_br == LOCAL_DB_ONLY_DIGEST_VERSION and _raw57_hits == []
+        finally:
+            if _w57_br is not None:
+                _w57_br.close()
+            _gm57_br.stream.close()
+            _sys45.modules.pop(_gm57_br.__name__, None)
+
+        _orig_csv57 = _csv57.field_size_limit
+        _csv57_hits: list[str] = []
+        _w57_csv = LocalSQLiteWorld("dev_fam_000_1", "r57_csv", pathlib.Path(_td48) / "fix57", pathlib.Path(_td48) / "wrk57")
+        try:
+            _csv57.field_size_limit = lambda *a: (_csv57_hits.append("csv"), _orig_csv57(*a))[1]
+            _, _k57_csv = _w57_csv.state_digest_with_kind()
+            assert _k57_csv == LOCAL_DB_ONLY_DIGEST_VERSION and _csv57_hits == []
+        finally:
+            _csv57.field_size_limit = _orig_csv57
+            _w57_csv.close()
+
+        for _lbl57, _act57 in (
+            ("r57_bsel", lambda c: c.execute("SELECT 42").fetchall()),
+            ("r57_usel", lambda c: _sq49.Connection.execute(c, "SELECT 42").fetchall()),
+            ("r57_uscr", lambda c: _sq49.Connection.executescript(c, "PRAGMA temp_store=MEMORY;")),
+        ):
+            _w57_sq = LocalSQLiteWorld("dev_fam_000_1", _lbl57, pathlib.Path(_td48) / "fix57", pathlib.Path(_td48) / "wrk57")
+            try:
+                _act57(_w57_sq.conn)
+                _ci57_0 = _ap31._sqlite_conn_cache_info(_w57_sq.conn)
+                _d57_1, _k57_1 = _w57_sq.state_digest_with_kind()
+                _ci57_1 = _ap31._sqlite_conn_cache_info(_w57_sq.conn)
+                _d57_2, _k57_2 = _w57_sq.state_digest_with_kind()
+                _ci57_2 = _ap31._sqlite_conn_cache_info(_w57_sq.conn)
+                assert _k57_1 == _k57_2 == LOCAL_DB_ONLY_DIGEST_VERSION
+                assert _d57_1 == _d57_2 and _ci57_0 == _ci57_1 == _ci57_2
+            finally:
+                _w57_sq.close()

@@ -1183,6 +1183,110 @@ def _min_denom_fraction_in_interval(
     return best_p, best_q
 
 
+def _ap_step2_achievable(K: int, n: int, a: int, b: int) -> bool:
+    """
+    Exact O(1) decision procedure: is integer `K` representable as a subset sum of `k in [0, n]`
+    distinct elements from the step-2 arithmetic progression `{a, a+2, ..., b}` (`b = a + 2*(n-1)`)?
+    """
+    if n < 0 or K < 0 or K > n * (a + b) // 2:
+        return False
+    if n == 0:
+        return K == 0
+    disc1 = (a - 1) * (a - 1) + 4 * K
+    s1 = math.isqrt(disc1)
+    k_hi = min(n, (-(a - 1) + s1) // 2)
+    disc2 = (b + 1) * (b + 1) - 4 * K
+    if disc2 < 0:
+        return False
+    s2 = math.isqrt(disc2)
+    k_lo = max(0, ((b + 1) - s2) // 2)
+    while k_lo * (b + 1) - k_lo * k_lo < K:
+        k_lo += 1
+    while k_lo > 0 and (k_lo - 1) * (b + 1) - (k_lo - 1) * (k_lo - 1) >= K:
+        k_lo -= 1
+    while k_hi < n and (k_hi + 1) * a + (k_hi + 1) * k_hi <= K:
+        k_hi += 1
+    while k_hi >= 0 and k_hi * a + k_hi * (k_hi - 1) > K:
+        k_hi -= 1
+    if k_lo > k_hi:
+        return False
+    if a % 2 == 0:
+        return K % 2 == 0
+    if k_lo < k_hi:
+        return True
+    return (K - k_lo) % 2 == 0
+
+
+def _is_valid_pulse_zero_beta_score(score_f: float, n_c: int, N: int) -> bool:
+    """
+    Exact feasibility check for a PULSE-ext arm score with `n_c` pulls (`1 <= n_c <= N`) when every
+    pull on that arm fell back to `beta_t == 0`:
+      - `n_c == N` (full census): exact binary mean `k / N`.
+      - `n_c == 1`: `{0.0, 1.0}`.
+      - `2 <= n_c < N`: `score_f = (sum_{t=1}^{n_c} (N + n_c + 1 - 2*t) * y_t) / (n_c * N)` within
+        strict IEEE-754 sequential accumulation error bound.
+    """
+    if not (0.0 <= score_f <= 1.0) or n_c < 1 or n_c > N:
+        return False
+    if score_f == 0.0 or score_f == 1.0:
+        return True
+    if n_c == 1:
+        return False
+    if n_c == N:
+        return _is_exact_binary_mean(score_f, N)
+    denom = n_c * N
+    # Strict IEEE-754 sequential accumulation bound: if `eps_K >= 0.25`, binary64 spacing already
+    # exceeds 1/denom, so every float in [0, 1] is within rounding of some integer K.
+    eps_rel = max(1e-11, (2 * n_c + 8) * math.ldexp(1.0, -52))
+    eps_k_fr = Fr(eps_rel) * denom
+    if eps_k_fr >= Fr(1, 4):
+        return True
+    scaled = Fr(score_f) * denom
+    k_near = round(scaled)
+    if abs(scaled - k_near) > eps_k_fr:
+        return False
+    return _ap_step2_achievable(k_near, n_c, N - n_c + 1, N + n_c - 1)
+
+
+def _is_valid_native_pulse_zero_beta_score(score_f: float, N: int, w_cand: int, m_c: int) -> bool:
+    """
+    Exact feasibility check for a Native-PULSE-adapted arm score with `w_cand >= 1` warmup pulls
+    and `m_c >= 1` post-warmup pulls (`w_cand + m_c <= N`) when every post-warmup pull had `beta_t == 0`:
+      - `w_cand + m_c == N` (full census): exact binary mean `k / N`.
+      - `1 <= m_c < N - w_cand`: `est = (m_c * w_sum + K_post) / (m_c * N)` with `w_sum in [0, w_cand]`
+        and `K_post` an achievable AP subset sum on `r_tot = N - w_cand` remaining items.
+    """
+    r_tot = N - w_cand
+    if not (0.0 <= score_f <= 1.0) or w_cand < 1 or m_c < 1 or m_c > r_tot:
+        return False
+    if score_f == 0.0 or score_f == 1.0:
+        return True
+    if m_c == r_tot:
+        return _is_exact_binary_mean(score_f, N)
+    denom = m_c * N
+    eps_rel = max(1e-11, (2 * m_c + 10) * math.ldexp(1.0, -52))
+    eps_k_fr = Fr(eps_rel) * denom
+    if eps_k_fr >= Fr(1, 4):
+        return True
+    scaled = Fr(score_f) * denom
+    k_tot = round(scaled)
+    if abs(scaled - k_tot) > eps_k_fr:
+        return False
+    a_p = r_tot - m_c + 1
+    b_p = r_tot + m_c - 1
+    max_kp = m_c * r_tot
+    w_lo = max(0, (k_tot - max_kp + m_c - 1) // m_c)
+    w_hi = min(w_cand, k_tot // m_c)
+    if w_lo > w_hi:
+        return False
+    if w_hi - w_lo > 256:
+        return True
+    for w_s in range(w_lo, w_hi + 1):
+        if _ap_step2_achievable(k_tot - m_c * w_s, m_c, a_p, b_p):
+            return True
+    return False
+
+
 def _is_exact_binary_mean(s: float, denom: int) -> bool:
     """Exact IEEE-754 binary64 check: does there exist integer 0 <= k <= denom with (k / denom) == s?"""
     if not (0.0 <= s <= 1.0) or denom < 1:
@@ -2840,40 +2944,53 @@ def _seed_task_occupancy_feasible(
         return None
 
     def _check_wave2_single_arm_lb(q_b: int, w2_sz: int, enforce_scores: bool) -> bool:
-        """Sound O(M) lower bound for W>=4: Wave 2 puts `w2_sz` pulls onto ONE arm `i`, forcing >= `min_i |base ∪ draws[i][:q_b+w2_sz]|`."""
+        """
+        Streaming O(1)-pool-memory, early-exit sound lower bound for ANY post-wave-1 regime (`W >= 2`):
+        Wave 2 places `w2_sz` pulls onto ONE arm `i`, forcing `paid_tasks >= min_i |base ∪ draws[i][:q_b+w2_sz]|`.
+        Stops scanning each arm `i` immediately once its new task count exceeds `paid_tasks - |base|`!
+        """
         if not (1 <= w2_sz <= max_executed_batch and q_b + w2_sz <= N):
             return True
         target_n = q_b + w2_sz
-        elig_lb = (
-            [c for c in range(M) if target_n <= ub_arm_global]
-            if not enforce_scores
-            else [c for c in range(M) if target_n <= ub_arm_global]
-        )
-        if not elig_lb:
+        if target_n > ub_arm_global:
             return False
-        if M * q_b + len(elig_lb) * w2_sz > _MAX_SEED_DRAWS:
+        _MAX_STREAM_LB_DRAWS = 4_000_000
+        if M * q_b > _MAX_STREAM_LB_DRAWS:
             return True
         base_lb: Set[int] = set()
-        min_add: Optional[int] = None
-        pools_lb: List[Tuple[int, _LazyArmPool]] = []
-        for c in range(M):
-            pool_c = _LazyArmPool(N, seed, c)
-            for _ in range(q_b):
-                base_lb.add(pool_c.pop())
-            pools_lb.append((c, pool_c))
+        if q_b == 1:
+            for c in range(M):
+                base_lb.add(_lazy_first_draw(N, seed, c))
+        else:
+            for c in range(M):
+                pool_b = _LazyArmPool(N, seed, c)
+                for _ in range(q_b):
+                    base_lb.add(pool_b.pop())
         base_sz_lb = len(base_lb)
         if base_sz_lb > paid_tasks:
             return False
-        for _, pool_c in pools_lb:
+        max_new_allowed = paid_tasks - base_sz_lb
+        draws_spent = M * q_b
+        for c in range(M):
+            pool_c = _LazyArmPool(N, seed, c)
+            for _ in range(q_b):
+                pool_c.pop()
+            draws_spent += q_b
             add_c = 0
+            exceeded = False
             for _ in range(w2_sz):
                 if pool_c.pop() not in base_lb:
                     add_c += 1
-            if min_add is None or add_c < min_add:
-                min_add = add_c
-                if base_sz_lb + min_add <= paid_tasks:
+                    if add_c > max_new_allowed:
+                        exceeded = True
+                        break
+                draws_spent += 1
+                if draws_spent > _MAX_STREAM_LB_DRAWS:
                     return True
-        return min_add is None or (base_sz_lb + min_add <= paid_tasks)
+            if not exceeded:
+                # Found a valid arm c whose Wave-2 union stays <= paid_tasks!
+                return True
+        return False
 
     if (
         method in ("UCB-E", "PULSE-ext")
@@ -2886,12 +3003,16 @@ def _seed_task_occupancy_feasible(
             res_w2 = _check_one_post_wave(q_base, rem_post, True)
             if res_w2 is not None:
                 return res_w2
+            if not _check_wave2_single_arm_lb(q_base, rem_post, True):
+                return False
         elif paid_waves == 3:
             w2_sz = min(max_executed_batch, rem_post)
             w3_sz = rem_post - w2_sz
             res_w3 = _check_two_post_waves(q_base, w2_sz, w3_sz, True)
             if res_w3 is not None:
                 return res_w3
+            if not _check_wave2_single_arm_lb(q_base, w2_sz, True):
+                return False
         elif paid_waves >= 4 and rem_post > 0:
             if not _check_wave2_single_arm_lb(q_base, min(max_executed_batch, rem_post), True):
                 return False
@@ -2937,16 +3058,16 @@ def _seed_task_occupancy_feasible(
                     if res_np1 is True:
                         any_wc_possible = True
                         break
-                    if res_np1 is None:
+                    if res_np1 is None and _check_wave2_single_arm_lb(wc, rem_p, False):
                         all_wc_decided = False
-                elif w_post == 2 and wc + rem_p <= N:
+                elif w_post == 2 and wc + min(max_executed_batch, rem_p) <= N:
                     w2_np = min(max_executed_batch, rem_p)
                     w3_np = rem_p - w2_np
-                    res_np2 = _check_two_post_waves(wc, w2_np, w3_np, False)
+                    res_np2 = _check_two_post_waves(wc, w2_np, w3_np, False) if (wc + rem_p <= N) else None
                     if res_np2 is True:
                         any_wc_possible = True
                         break
-                    if res_np2 is None:
+                    if res_np2 is None and _check_wave2_single_arm_lb(wc, w2_np, False):
                         all_wc_decided = False
                 elif w_post >= 3 and wc + max_executed_batch <= N:
                     if _check_wave2_single_arm_lb(wc, max_executed_batch, False):
@@ -3677,6 +3798,69 @@ class FixedBudgetResult:
                                 f"Contradictory PULSE-ext FixedBudgetResult: every arm has n_c in {{1, 2}} (beta=0), "
                                 f"forcing non-binary scores into [1/3, 2/3], got {scores_f!r}."
                             )
+                # General exact zero-beta PULSE-ext score realizability when EVERY pull fell back to beta=0
+                # (`zero_denom_fallbacks == paid_cells`, e.g. N=4, n=(3,3) -> multiples of 1/6!):
+                if (
+                    self.zero_denom_fallbacks == self.paid_cells
+                    and eff_n_tasks is not None
+                    and not all_arms_le_2
+                    and self.paid_cells >= m_cur
+                ):
+                    if self.paid_waves == 1:
+                        q_p1 = self.paid_cells // m_cur
+                        r_p1 = self.paid_cells % m_cur
+                        if r_p1 == 0:
+                            if any(not _is_valid_pulse_zero_beta_score(s, q_p1, eff_n_tasks) for s in scores_f):
+                                raise ValueError(
+                                    f"Contradictory PULSE-ext FixedBudgetResult: single-wave zero-beta run "
+                                    f"(N={eff_n_tasks}, n_c={q_p1}) cannot realize scores {scores_f!r}."
+                                )
+                        else:
+                            cnt_only_q = 0
+                            cnt_only_q1 = 0
+                            for s in scores_f:
+                                ok_q = _is_valid_pulse_zero_beta_score(s, q_p1, eff_n_tasks)
+                                ok_q1 = _is_valid_pulse_zero_beta_score(s, q_p1 + 1, eff_n_tasks)
+                                if not ok_q and not ok_q1:
+                                    raise ValueError(
+                                        f"Contradictory PULSE-ext FixedBudgetResult: single-wave zero-beta run "
+                                        f"(N={eff_n_tasks}, n_c in {{{q_p1}, {q_p1 + 1}}}) cannot realize score {s!r}."
+                                    )
+                                if ok_q and not ok_q1:
+                                    cnt_only_q += 1
+                                elif ok_q1 and not ok_q:
+                                    cnt_only_q1 += 1
+                            if cnt_only_q > m_cur - r_p1 or cnt_only_q1 > r_p1:
+                                raise ValueError(
+                                    f"Contradictory PULSE-ext FixedBudgetResult: single-wave zero-beta arm-count "
+                                    f"partition ({m_cur - r_p1}x{q_p1}, {r_p1}x{q_p1 + 1}) cannot realize {scores_f!r}."
+                                )
+                    elif self.paid_cells <= 4096 and m_cur <= 512:
+                        w1_p = min(self.paid_cells, self.max_executed_batch)
+                        q_base_p = max(1, min(eff_n_tasks, w1_p // m_cur))
+                        ub_p = min(eff_n_tasks, self.paid_tasks, self.paid_cells - (m_cur - 1) * q_base_p)
+                        sum_min_p = 0
+                        sum_max_p = 0
+                        for s in scores_f:
+                            lo_p: Optional[int] = None
+                            hi_p: Optional[int] = None
+                            for nc_p in range(q_base_p, ub_p + 1):
+                                if _is_valid_pulse_zero_beta_score(s, nc_p, eff_n_tasks):
+                                    if lo_p is None:
+                                        lo_p = nc_p
+                                    hi_p = nc_p
+                            if lo_p is None or hi_p is None:
+                                raise ValueError(
+                                    f"Contradictory PULSE-ext FixedBudgetResult: zero-beta score {s!r} "
+                                    f"unreachable for any n_c in [{q_base_p}, {ub_p}] at N={eff_n_tasks}."
+                                )
+                            sum_min_p += lo_p
+                            sum_max_p += hi_p
+                        if not (sum_min_p <= self.paid_cells <= sum_max_p):
+                            raise ValueError(
+                                f"Contradictory PULSE-ext FixedBudgetResult: zero-beta per-arm feasible pull "
+                                f"totals [{sum_min_p}, {sum_max_p}] exclude paid_cells={self.paid_cells}."
+                            )
             exp_waves = (self.paid_cells + self.max_executed_batch - 1) // self.max_executed_batch
             if self.paid_waves != exp_waves:
                 raise ValueError(
@@ -3757,6 +3941,60 @@ class FixedBudgetResult:
                     f"paid_tasks={self.paid_tasks} are mathematically infeasible for any equal warmup w>=1 with "
                     f"paid_cells={self.paid_cells}, M={m_cur}, N={eff_n_tasks}."
                 )
+            # Exact Native-PULSE-adapted score realizability across all valid equal warmups w_cand >= 1:
+            #   - For N == 2 with post = paid_cells - M > 0: at least `post` arms reach full census (n=2) -> {0.0, 0.5, 1.0}!
+            #   - Whenever `zero_denom_fallbacks == post > 0`: every post-warmup pull had `beta == 0`, so every arm
+            #     with m_c >= 1 post-warmup pull must realize `_is_valid_native_pulse_zero_beta_score(s, N, w_cand, m_c)`!
+            if eff_n_tasks is not None and self.paid_cells > m_cur:
+                max_wc_s = min(eff_n_tasks, self.paid_cells // m_cur)
+                if max_wc_s <= 128:
+                    any_wc_score_ok = False
+                    for wc_s in range(1, max_wc_s + 1):
+                        w_cells_s = wc_s * m_cur
+                        rem_p_s = self.paid_cells - w_cells_s
+                        if rem_p_s == 0 and self.zero_denom_fallbacks != 0:
+                            continue
+                        if self.zero_denom_fallbacks > rem_p_s:
+                            continue
+                        w_warm_s = (w_cells_s + self.max_executed_batch - 1) // self.max_executed_batch
+                        w_post_s = (rem_p_s + self.max_executed_batch - 1) // self.max_executed_batch if rem_p_s > 0 else 0
+                        if w_warm_s + w_post_s != self.paid_waves:
+                            continue
+                        if rem_p_s == 0:
+                            if all(0.0 <= s <= 1.0 for s in scores_f):
+                                any_wc_score_ok = True
+                                break
+                            continue
+                        r_tot_s = eff_n_tasks - wc_s
+                        if r_tot_s == 1:
+                            # Every post-warmup pull reaches full census (N = wc_s + 1), forcing exact k/N!
+                            n_census_ok = sum(1 for s in scores_f if _is_exact_binary_mean(s, eff_n_tasks))
+                            if n_census_ok < rem_p_s:
+                                continue
+                        if self.zero_denom_fallbacks == rem_p_s:
+                            if rem_p_s == 1:
+                                if not any(_is_valid_native_pulse_zero_beta_score(s, eff_n_tasks, wc_s, 1) for s in scores_f):
+                                    continue
+                            elif rem_p_s <= 64 and m_cur <= 256:
+                                cap_m_s = min(r_tot_s, rem_p_s)
+                                sum_max_m_s = 0
+                                for s in scores_f:
+                                    best_m = 0
+                                    for mc_s in range(cap_m_s, 0, -1):
+                                        if _is_valid_native_pulse_zero_beta_score(s, eff_n_tasks, wc_s, mc_s):
+                                            best_m = mc_s
+                                            break
+                                    sum_max_m_s += best_m
+                                if sum_max_m_s < rem_p_s:
+                                    continue
+                        any_wc_score_ok = True
+                        break
+                    if not any_wc_score_ok:
+                        raise ValueError(
+                            f"Contradictory Native-PULSE-adapted FixedBudgetResult: estimated_scores {scores_f!r} "
+                            f"cannot be realized by any feasible equal warmup w>=1 for N={eff_n_tasks}, M={m_cur}, "
+                            f"paid_cells={self.paid_cells}, zero_denom_fallbacks={self.zero_denom_fallbacks}."
+                        )
         # Exact seed-bound task-union occupancy check across UCB-E, PULSE-ext, and Native-PULSE-adapted:
         if (
             self.method in ("UCB-E", "PULSE-ext", "Native-PULSE-adapted")
@@ -6235,6 +6473,8 @@ def evaluate_fixed_budget_curve(
             cross_draws_used = 0
             _MAX_CROSS_SEED_DRAWS = 500_000
 
+            col_subset_constraints: List[List[Tuple[FrozenSet[int], int, str]]] = [[] for _ in range(expected_M)]
+
             def _record_matrix_cell(tid_c: int, col_c: int, y_c: int, src_desc: str) -> None:
                 prev_y = known_cells.get((tid_c, col_c))
                 if prev_y is not None:
@@ -6292,6 +6532,38 @@ def evaluate_fixed_budget_curve(
                                             pool_cs.pop(), c_cs, y_u,
                                             f"budget={req_b_cs}, seed={r_cs.seed}",
                                         )
+                        # Exact subset-sum constraints for single-wave UCB-E runs (paid_waves == 1) and
+                        # exact 2-pull arms (paid_cells == M + 1 with score 0.5):
+                        if r_cs.paid_waves == 1 and cross_draws_used + r_cs.paid_cells <= _MAX_CROSS_SEED_DRAWS:
+                            r1_cs = r_cs.paid_cells % expected_M
+                            for c_cs in range(expected_M):
+                                exact_nc: Optional[int] = None
+                                if r1_cs == 0:
+                                    exact_nc = qb_cs
+                                else:
+                                    ok_q = _is_exact_binary_mean(sc_cs[c_cs], qb_cs)
+                                    ok_q1 = _is_exact_binary_mean(sc_cs[c_cs], qb_cs + 1)
+                                    if ok_q and not ok_q1:
+                                        exact_nc = qb_cs
+                                    elif ok_q1 and not ok_q:
+                                        exact_nc = qb_cs + 1
+                                if exact_nc is not None and 1 <= exact_nc <= expected_N:
+                                    pool_sub = _LazyArmPool(expected_N, r_cs.seed, c_cs)
+                                    rows_sub = frozenset(pool_sub.pop() for _ in range(exact_nc))
+                                    cross_draws_used += exact_nc
+                                    sum_sub = round(Fr(sc_cs[c_cs]) * exact_nc)
+                                    col_subset_constraints[c_cs].append(
+                                        (rows_sub, sum_sub, f"budget={req_b_cs}, seed={r_cs.seed}")
+                                    )
+                        elif r_cs.paid_cells == expected_M + 1 and cross_draws_used + 2 <= _MAX_CROSS_SEED_DRAWS:
+                            for c_cs in range(expected_M):
+                                if sc_cs[c_cs] == 0.5:
+                                    pool_sub = _LazyArmPool(expected_N, r_cs.seed, c_cs)
+                                    rows_sub = frozenset((pool_sub.pop(), pool_sub.pop()))
+                                    cross_draws_used += 2
+                                    col_subset_constraints[c_cs].append(
+                                        (rows_sub, 1, f"budget={req_b_cs}, seed={r_cs.seed}")
+                                    )
                     elif expected_method == "PULSE-ext" and r_cs.paid_cells > expected_M:
                         all_le2_cs = (
                             r_cs.paid_cells == expected_M + 1
@@ -6310,13 +6582,111 @@ def evaluate_fixed_budget_curve(
                                         1 if sc_cs[c_cs] == 1.0 else 0,
                                         f"budget={req_b_cs}, seed={r_cs.seed}",
                                     )
+                            if r_cs.paid_cells == expected_M + 1 and cross_draws_used + 2 <= _MAX_CROSS_SEED_DRAWS:
+                                for c_cs in range(expected_M):
+                                    if sc_cs[c_cs] not in (0.0, 1.0):
+                                        pool_p2 = _LazyArmPool(expected_N, r_cs.seed, c_cs)
+                                        t0_p, t1_p = pool_p2.pop(), pool_p2.pop()
+                                        cross_draws_used += 2
+                                        if expected_N == 2:
+                                            col_subset_constraints[c_cs].append(
+                                                (frozenset((t0_p, t1_p)), 1, f"budget={req_b_cs}, seed={r_cs.seed}")
+                                            )
+                                        elif sc_cs[c_cs] == float(Fr(expected_N - 1, 2 * expected_N)):
+                                            _record_matrix_cell(t0_p, c_cs, 0, f"budget={req_b_cs}, seed={r_cs.seed}")
+                                            _record_matrix_cell(t1_p, c_cs, 1, f"budget={req_b_cs}, seed={r_cs.seed}")
+                                        elif sc_cs[c_cs] == float(Fr(expected_N + 1, 2 * expected_N)):
+                                            _record_matrix_cell(t0_p, c_cs, 1, f"budget={req_b_cs}, seed={r_cs.seed}")
+                                            _record_matrix_cell(t1_p, c_cs, 0, f"budget={req_b_cs}, seed={r_cs.seed}")
+            # Propagate known cells into subset-sum constraints and check pairwise overlap consistency!
+            for c_cs in range(expected_M):
+                raw_cons = col_subset_constraints[c_cs]
+                if not raw_cons:
+                    continue
+                changed_prop = True
+                active_cons = list(raw_cons)
+                while changed_prop:
+                    changed_prop = False
+                    next_cons: List[Tuple[FrozenSet[int], int, str]] = []
+                    for rows_s, sum_s, desc_s in active_cons:
+                        rem_rows: List[int] = []
+                        rem_sum = sum_s
+                        for r_id in rows_s:
+                            kv = known_cells.get((r_id, c_cs))
+                            if kv is not None:
+                                rem_sum -= kv
+                            else:
+                                rem_rows.append(r_id)
+                        if rem_sum < 0 or rem_sum > len(rem_rows):
+                            raise ValueError(
+                                f"Contradictory cross-seed {expected_method} curve subset sum on arm {c_cs}: "
+                                f"remaining sum {rem_sum} infeasible for {len(rem_rows)} unknown row(s) ({desc_s})."
+                            )
+                        if not rem_rows:
+                            continue
+                        if rem_sum == 0 or rem_sum == len(rem_rows):
+                            y_forced = 0 if rem_sum == 0 else 1
+                            for r_id in rem_rows:
+                                _record_matrix_cell(r_id, c_cs, y_forced, desc_s)
+                            changed_prop = True
+                        else:
+                            next_cons.append((frozenset(rem_rows), rem_sum, desc_s))
+                    active_cons = next_cons
+                # Deduplicate identical subsets (detecting conflicting sums immediately) and check pairwise
+                # intersection bounds: [max(0, sA - |A\B|), min(sA, |A&B|)] must intersect [max(0, sB - |B\A|), min(sB, |A&B|)]!
+                dedup: Dict[FrozenSet[int], Tuple[int, str]] = {}
+                for rows_s, sum_s, desc_s in active_cons:
+                    prev_sub = dedup.get(rows_s)
+                    if prev_sub is not None:
+                        if prev_sub[0] != sum_s:
+                            raise ValueError(
+                                f"Contradictory cross-seed {expected_method} curve on arm {c_cs} for identical "
+                                f"coordinate set {sorted(rows_s)}: observed sums {prev_sub[0]} ({prev_sub[1]}) and "
+                                f"{sum_s} ({desc_s})."
+                            )
+                        continue
+                    dedup[rows_s] = (sum_s, desc_s)
+                dedup_list = [(rs, sv, ds) for rs, (sv, ds) in dedup.items()]
+                if len(dedup_list) <= 256:
+                    for i_d in range(len(dedup_list)):
+                        r_a, s_a, d_a = dedup_list[i_d]
+                        for j_d in range(i_d + 1, len(dedup_list)):
+                            r_b, s_b, d_b = dedup_list[j_d]
+                            inter_sz = len(r_a & r_b)
+                            if inter_sz == 0:
+                                continue
+                            lo_a = max(0, s_a - (len(r_a) - inter_sz))
+                            hi_a = min(s_a, inter_sz)
+                            lo_b = max(0, s_b - (len(r_b) - inter_sz))
+                            hi_b = min(s_b, inter_sz)
+                            if max(lo_a, lo_b) > min(hi_a, hi_b):
+                                raise ValueError(
+                                    f"Contradictory cross-seed {expected_method} curve overlapping subsets on arm {c_cs}: "
+                                    f"sum({sorted(r_a)})={s_a} ({d_a}) incompatible with sum({sorted(r_b)})={s_b} ({d_b})."
+                                )
             if census_scores is not None:
                 for c_cs in range(expected_M):
-                    k_tot_c = round(census_scores[c_cs] * expected_N)
-                    if col_ones[c_cs] > k_tot_c or col_zeros[c_cs] > expected_N - k_tot_c:
+                    sc_cen = census_scores[c_cs]
+                    if sc_cen == 0.0:
+                        k_lo_c = k_hi_c = 0
+                    elif sc_cen == 1.0:
+                        k_lo_c = k_hi_c = expected_N
+                    else:
+                        sc_fr = Fr(sc_cen)
+                        half_ulp_fr = Fr(math.ulp(sc_cen)) / 2
+                        k_lo_c = max(0, math.ceil((sc_fr - half_ulp_fr) * expected_N))
+                        k_hi_c = min(expected_N, math.floor((sc_fr + half_ulp_fr) * expected_N))
+                    if col_ones[c_cs] > k_hi_c or col_zeros[c_cs] > expected_N - k_lo_c:
                         raise ValueError(
                             f"Contradictory cross-seed {expected_method} curve outcomes on arm {c_cs}: "
                             f"revealed ({col_ones[c_cs]} ones, {col_zeros[c_cs]} zeros) incompatible with "
-                            f"full-census total {k_tot_c}/{expected_N}."
+                            f"full-census total in [{k_lo_c}, {k_hi_c}]/{expected_N}."
                         )
+                    for rows_s, sum_s, desc_s in col_subset_constraints[c_cs]:
+                        if sum_s > k_hi_c or (len(rows_s) - sum_s) > expected_N - k_lo_c:
+                            raise ValueError(
+                                f"Contradictory cross-seed {expected_method} curve subset sum on arm {c_cs}: "
+                                f"subset sum {sum_s}/{len(rows_s)} ({desc_s}) incompatible with full-census "
+                                f"total in [{k_lo_c}, {k_hi_c}]/{expected_N}."
+                            )
     return out

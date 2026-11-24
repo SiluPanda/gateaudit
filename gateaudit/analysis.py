@@ -602,6 +602,7 @@ class BestFixedComparisonResult:
     per_arm_point_ratio_exact: Optional[Mapping[str, Fr]] = None
     per_arm_simultaneous_ci_exact: Optional[Mapping[str, Tuple[Fr, Fr]]] = None
     locked_menu_oracle_min_sha256: Optional[str] = None
+    locked_menu_oracle_mixture_cost_exact: Optional[Fr] = None
 
     def __post_init__(self) -> None:
         if type(self) is not BestFixedComparisonResult:
@@ -893,6 +894,22 @@ class BestFixedComparisonResult:
                 f"Contradictory BestFixedComparisonResult: non-degenerate simultaneous CI requires "
                 f"simultaneous_critical_value > 0, got {self.simultaneous_critical_value!r}."
             )
+        # Exact converse: whenever exact per-arm simultaneous CIs are attached and EVERY arm is
+        # degenerate (lo == hi), no variable arm exists (`variable_arms == []`), forcing crit == 0.0!
+        if (
+            self.per_arm_simultaneous_ci_exact is not None
+            and isinstance(self.per_arm_simultaneous_ci_exact, Mapping)
+            and len(self.per_arm_simultaneous_ci_exact) > 0
+            and float(self.simultaneous_critical_value) > 0.0
+            and all(
+                type(v) is tuple and len(v) == 2 and _is_intact_fr(v[0]) and _is_intact_fr(v[1]) and v[0] == v[1]
+                for v in self.per_arm_simultaneous_ci_exact.values()
+            )
+        ):
+            raise ValueError(
+                f"Contradictory BestFixedComparisonResult: all exact per-arm simultaneous CIs are "
+                f"degenerate, requiring simultaneous_critical_value == 0.0, got {self.simultaneous_critical_value!r}."
+            )
 
         # Exact rational reconciliation whenever exact mixture/arm fields are attached!
         exact_fields = (
@@ -953,6 +970,21 @@ class BestFixedComparisonResult:
                 or self.ci_high_exact != max(hi for _, hi in self.per_arm_simultaneous_ci_exact.values())
             ):
                 raise ValueError("Contradictory BestFixedComparisonResult exact aggregate vs per-arm identities.")
+        if self.locked_menu_oracle_mixture_cost_exact is not None:
+            om_ex = self.locked_menu_oracle_mixture_cost_exact
+            if not _is_intact_fr(om_ex) or om_ex <= Fr(0):
+                raise ValueError(
+                    f"BestFixedComparisonResult.locked_menu_oracle_mixture_cost_exact must be positive Fraction, got {om_ex!r}."
+                )
+            if self.locked_menu_oracle_min_sha256 is None:
+                raise ValueError(
+                    "Contradictory BestFixedComparisonResult: locked_menu_oracle_mixture_cost_exact requires locked_menu_oracle_min_sha256."
+                )
+            if self.best_fixed_mixture_cost_exact is not None and om_ex > self.best_fixed_mixture_cost_exact:
+                raise ValueError(
+                    f"Contradictory BestFixedComparisonResult: oracle mixture cost {om_ex} exceeds "
+                    f"best-fixed mixture cost {self.best_fixed_mixture_cost_exact}."
+                )
 
 
 def evaluate_policy_vs_best_fixed(
@@ -1033,6 +1065,9 @@ def evaluate_policy_vs_best_fixed(
 
     w_tot_fr = sum(w_frs, Fr(0))
     prosp_mix_fr = sum((w_frs[i] * prosp_frs[i] for i in range(G)), Fr(0)) / w_tot_fr
+    menu_oracle_mix_fr = (
+        sum((w_frs[i] * min(arm_frs[arm][i] for arm in arm_names) for i in range(G)), Fr(0)) / w_tot_fr
+    )
     arm_mix_fr = {arm: sum((w_frs[i] * arm_frs[arm][i] for i in range(G)), Fr(0)) / w_tot_fr for arm in arm_names}
     best_arm = min(arm_names, key=lambda a: (arm_mix_fr[a], a))
     best_mix_fr = arm_mix_fr[best_arm]
@@ -1357,6 +1392,7 @@ def evaluate_policy_vs_best_fixed(
         per_arm_point_ratio_exact=MappingProxyType(dict(point_ratios_fr)),
         per_arm_simultaneous_ci_exact=MappingProxyType(dict(per_arm_ci_fr)),
         locked_menu_oracle_min_sha256=menu_oracle_min_sha,
+        locked_menu_oracle_mixture_cost_exact=menu_oracle_mix_fr,
     )
 
 
@@ -3728,6 +3764,25 @@ def evaluate_confirmatory_preregistered_decision(bundle: ConfirmatoryStudyBundle
         or bf_lmo != hh_ocs
     ):
         reasons.append("H_oracle_costs_mismatch_locked_menu_minima")
+    # Exact cross-component numerical reconciliation between BestFixed (prospective & locked-menu oracle
+    # mixture costs) and Hypothesis H (prospective regret = E_w[P_c - O_c]):
+    #   - Implied oracle mixture cost E_w[O_c] = E_w[P_c] - E_w[P_c - O_c] MUST be strictly positive;
+    #   - By Jensen / min-of-mean vs mean-of-min, E_w[O_c] <= min_a E_w[F_{c,a}] = best_fixed_mixture_cost;
+    #   - And E_w[O_c] MUST equal `bf.locked_menu_oracle_mixture_cost_exact` identically!
+    bf_p_ex = _ga(bf, "prospective_mixture_cost_exact")
+    bf_b_ex = _ga(bf, "best_fixed_mixture_cost_exact")
+    bf_om_ex = _ga(bf, "locked_menu_oracle_mixture_cost_exact")
+    hh_pr_ex = _ga(hh, "prospective_regret_exact")
+    if not _is_intact_fr(bf_om_ex) or bf_om_ex <= Fr(0):
+        reasons.append("best_fixed_missing_locked_menu_oracle_mixture_cost_exact")
+    if _is_intact_fr(bf_p_ex) and _is_intact_fr(bf_b_ex) and _is_intact_fr(hh_pr_ex):
+        implied_oracle_ex = bf_p_ex - hh_pr_ex
+        if implied_oracle_ex <= Fr(0):
+            reasons.append("H_implied_oracle_mixture_cost_nonpositive")
+        elif implied_oracle_ex > bf_b_ex:
+            reasons.append("H_implied_oracle_mixture_cost_exceeds_best_fixed")
+        elif _is_intact_fr(bf_om_ex) and implied_oracle_ex != bf_om_ex:
+            reasons.append("H_implied_oracle_mixture_cost_mismatch_vs_locked_menu")
     xx_pmsha = _ga(xx, "prespecified_manifest_sha256")
     if _ga(xx, "prespecified_signs_committed") is not True or type(xx_pmsha) is not str:
         reasons.append("X_signs_not_precommitted")

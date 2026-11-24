@@ -872,6 +872,24 @@ def _deep_process_globals_digest(
     keepalive: List[Any] = []
     instance_dict_ids: Set[int] = set()
     lsw_cls = globals().get("LocalSQLiteWorld")
+    _devnull_dev_ino: Optional[Tuple[int, int]] = None
+    try:
+        _dn_st = os.stat(os.devnull)
+        _devnull_dev_ino = (int(_dn_st.st_dev), int(_dn_st.st_ino))
+    except OSError:
+        _devnull_dev_ino = None
+
+    def _is_devnull_fileio(raw_f: Any) -> bool:
+        if _devnull_dev_ino is None or type(raw_f) is not _io.FileIO:
+            return False
+        try:
+            if bool(_io._IOBase.closed.__get__(raw_f)):
+                return False
+            _st_dn = os.fstat(int(_io.FileIO.fileno(raw_f)))
+            return (int(_st_dn.st_dev), int(_st_dn.st_ino)) == _devnull_dev_ino
+        except Exception:
+            return False
+
     _std_io_ids: Set[int] = set()
     for _st_s in (sys.stdin, sys.stdout, sys.stderr, sys.__stdin__, sys.__stdout__, sys.__stderr__):
         _cur_st: Any = _st_s
@@ -1646,41 +1664,93 @@ def _deep_process_globals_digest(
                     _io_closed = bool(_io._IOBase.closed.__get__(obj))
                     h.update(b"1" if _io_closed else b"0")
                     if not _io_closed:
-                        if t is _io.BufferedRWPair:
-                            if out_opaque is not None:
-                                out_opaque.append("unseekable_io_stream:BufferedRWPair")
-                        else:
+                        # Inspect the ENTIRE backing chain FIRST before invoking ANY `tell()` or `fileno()`:
+                        #   - `TextIOWrapper.tell()` / `BufferedWriter.tell()` / `BufferedRandom.tell()` flush
+                        #     pending write buffers to disk (mutating observed state!).
+                        #   - `BufferedReader(CustomRaw).tell()` / `.fileno()` dispatches user Python methods!
+                        # Only exact read-only native chains (`FileIO`, `BufferedReader(FileIO)`,
+                        # `TextIOWrapper(BufferedReader(FileIO))`) are queried via C `tell()`/`fileno()`/`lseek()`;
+                        # writable buffered/text streams and custom-backed wrappers downgrade immediately with
+                        # ZERO flush and ZERO callback dispatch!
+                        if t is _io.FileIO:
                             try:
-                                _io_pos = int(t.tell(obj))
-                                h.update(_io_pos.to_bytes(16, "little", signed=True))
+                                _io_fd = int(_io.FileIO.fileno(obj))
+                                h.update(_io_fd.to_bytes(8, "little", signed=True))
+                                _io_st = os.fstat(_io_fd)
+                                if stat.S_ISREG(_io_st.st_mode):
+                                    stack.append((int(_io_st.st_dev), int(_io_st.st_ino), int(_io_st.st_mode), int(_io_st.st_size), int(_io_st.st_mtime_ns)))
+                                else:
+                                    stack.append((int(_io_st.st_dev), int(_io_st.st_ino), int(_io_st.st_mode)))
+                                try:
+                                    _fd_off = os.lseek(_io_fd, 0, os.SEEK_CUR)
+                                    h.update(int(_fd_off).to_bytes(16, "little", signed=True))
+                                except OSError:
+                                    h.update(b"NSK")
+                                    if out_opaque is not None:
+                                        out_opaque.append("unseekable_io_stream:FileIO")
                             except Exception:
                                 if out_opaque is not None:
-                                    out_opaque.append(f"unseekable_io_stream:{t.__name__}")
-                        try:
-                            _io_fd = int(t.fileno(obj))
-                            h.update(_io_fd.to_bytes(8, "little", signed=True))
-                            _io_st = os.fstat(_io_fd)
-                            if stat.S_ISREG(_io_st.st_mode):
-                                stack.append((int(_io_st.st_dev), int(_io_st.st_ino), int(_io_st.st_mode), int(_io_st.st_size), int(_io_st.st_mtime_ns)))
+                                    out_opaque.append("unreadable_io_stream:FileIO")
+                        elif t is _io.BufferedReader:
+                            try:
+                                _raw_br = _io.BufferedReader.raw.__get__(obj)
+                            except Exception:
+                                _raw_br = None
+                            if type(_raw_br) is _io.FileIO:
+                                try:
+                                    _io_pos = int(_io.BufferedReader.tell(obj))
+                                    h.update(_io_pos.to_bytes(16, "little", signed=True))
+                                except Exception:
+                                    if out_opaque is not None:
+                                        out_opaque.append("unseekable_io_stream:BufferedReader")
+                                stack.append(_raw_br)
                             else:
-                                stack.append((int(_io_st.st_dev), int(_io_st.st_ino), int(_io_st.st_mode)))
+                                if out_opaque is not None:
+                                    out_opaque.append("opaque_io_backing:BufferedReader")
+                                if _raw_br is not None:
+                                    stack.append(_raw_br)
+                        elif t is _io.TextIOWrapper:
                             try:
-                                _fd_off = os.lseek(_io_fd, 0, os.SEEK_CUR)
-                                h.update(int(_fd_off).to_bytes(16, "little", signed=True))
-                            except OSError:
-                                h.update(b"NSK")
-                        except Exception:
-                            pass
-                        if t is _io.TextIOWrapper:
-                            try:
-                                stack.append(_io.TextIOWrapper.buffer.__get__(obj))
+                                _buf_tw = _io.TextIOWrapper.buffer.__get__(obj)
                             except Exception:
-                                pass
-                        elif t in (_io.BufferedReader, _io.BufferedWriter, _io.BufferedRandom):
-                            try:
-                                stack.append(t.raw.__get__(obj))
-                            except Exception:
-                                pass
+                                _buf_tw = None
+                            _raw_tw = None
+                            if type(_buf_tw) is _io.BufferedReader:
+                                try:
+                                    _raw_tw = _io.BufferedReader.raw.__get__(_buf_tw)
+                                except Exception:
+                                    _raw_tw = None
+                            if type(_buf_tw) is _io.BufferedReader and type(_raw_tw) is _io.FileIO:
+                                try:
+                                    _io_pos = int(_io.TextIOWrapper.tell(obj))
+                                    h.update(_io_pos.to_bytes(16, "little", signed=True))
+                                except Exception:
+                                    if out_opaque is not None:
+                                        out_opaque.append("unseekable_io_stream:TextIOWrapper")
+                                stack.append(_buf_tw)
+                            elif type(_buf_tw) is _io.BufferedWriter and _is_devnull_fileio(_io.BufferedWriter.raw.__get__(_buf_tw)):
+                                # Stateless `/dev/null` sink (e.g. pytest's logging._FileHandler): zero tell/flush!
+                                h.update(b"DEVNULL")
+                            else:
+                                if out_opaque is not None:
+                                    out_opaque.append("writable_or_custom_text_io")
+                                if _buf_tw is not None:
+                                    stack.append(_buf_tw)
+                        else:
+                            # BufferedWriter, BufferedRandom, BufferedRWPair: NEVER call `.tell()` (flushes writes!)
+                            _raw_bw = None
+                            if t in (_io.BufferedWriter, _io.BufferedRandom):
+                                try:
+                                    _raw_bw = t.raw.__get__(obj)
+                                except Exception:
+                                    _raw_bw = None
+                            if t is _io.BufferedWriter and _is_devnull_fileio(_raw_bw):
+                                h.update(b"DEVNULL")
+                            else:
+                                if out_opaque is not None:
+                                    out_opaque.append(f"writable_buffered_io_stream:{t.__name__}")
+                                if type(_raw_bw) is _io.FileIO:
+                                    stack.append(_raw_bw)
                     _push_instance_state(obj, t, stack)
                 else:
                     h.update(b"IOSUB")
@@ -2042,44 +2112,74 @@ def _snapshot_stdio_and_sqlite_process_state() -> Tuple[Any, ...]:
         getattr(time, "altzone", None),
         getattr(time, "daylight", None),
     )
+    def _safe_mod_builtin(mod_obj: Any, attr_nm: str, expected_mods: FrozenSet[str]) -> Tuple[Optional[Any], Any]:
+        if type(mod_obj) is not types.ModuleType:
+            return None, None
+        try:
+            md_o = types.ModuleType.__getattribute__(mod_obj, "__dict__")
+        except Exception:
+            return None, ("__mod_dict_err__",)
+        if type(md_o) is not dict:
+            return None, ("__mod_dict_nonplain__",)
+        fn_o = dict.get(md_o, attr_nm)
+        if fn_o is None:
+            return None, None
+        if type(fn_o) is types.BuiltinFunctionType and getattr(fn_o, "__module__", None) in expected_mods:
+            return fn_o, None
+        return None, ("__rebound__", id(fn_o))
+
     fh_mod = sys.modules.get("faulthandler")
-    fh_snap = bool(fh_mod.is_enabled()) if (fh_mod is not None and callable(getattr(fh_mod, "is_enabled", None))) else None
+    _fh_fn, _fh_rb = _safe_mod_builtin(fh_mod, "is_enabled", frozenset({"faulthandler"}))
+    fh_snap: Any = (bool(_fh_fn()) if _fh_fn is not None else _fh_rb)
     tm_mod = sys.modules.get("tracemalloc")
-    tm_snap = (
-        (bool(tm_mod.is_tracing()), int(tm_mod.get_traceback_limit()))
-        if (tm_mod is not None and callable(getattr(tm_mod, "is_tracing", None)))
-        else None
-    )
+    _tm_is_fn, _tm_rb1 = _safe_mod_builtin(tm_mod, "is_tracing", frozenset({"_tracemalloc", "tracemalloc"}))
+    _tm_lim_fn, _tm_rb2 = _safe_mod_builtin(tm_mod, "get_traceback_limit", frozenset({"_tracemalloc", "tracemalloc"}))
+    if _tm_is_fn is not None and _tm_lim_fn is not None:
+        tm_snap: Any = (bool(_tm_is_fn()), int(_tm_lim_fn()))
+    elif _tm_rb1 is not None or _tm_rb2 is not None:
+        tm_snap = (_tm_rb1, _tm_rb2)
+    else:
+        tm_snap = None
     np_mod = sys.modules.get("numpy")
     np_snap: Any = None
-    if np_mod is not None:
+    if type(np_mod) is types.ModuleType:
         try:
-            _np_rnd = getattr(np_mod, "random", None)
-            _np_rng_s = None
-            if _np_rnd is not None and callable(getattr(_np_rnd, "get_state", None)):
-                _st_np = _np_rnd.get_state()
-                _np_rng_s = (
-                    _st_np[0],
-                    hashlib.sha256(_st_np[1].tobytes()).hexdigest(),
-                    int(_st_np[2]),
-                    int(_st_np[3]),
-                    float(_st_np[4]),
-                )
-            _np_err_s = (
-                tuple(sorted(np_mod.geterr().items()))
-                if callable(getattr(np_mod, "geterr", None))
-                else None
-            )
+            _np_dict = types.ModuleType.__getattribute__(np_mod, "__dict__")
+            _np_rnd = dict.get(_np_dict, "random") if type(_np_dict) is dict else None
+            _np_rng_s: Any = None
+            if type(_np_rnd) is types.ModuleType:
+                _np_rnd_dict = types.ModuleType.__getattribute__(_np_rnd, "__dict__")
+                _np_gs = dict.get(_np_rnd_dict, "get_state") if type(_np_rnd_dict) is dict else None
+                if type(_np_gs) is types.BuiltinFunctionType or type(_np_gs) is types.BuiltinMethodType:
+                    _st_np = _np_gs()
+                    _np_rng_s = (
+                        _st_np[0],
+                        hashlib.sha256(_st_np[1].tobytes()).hexdigest(),
+                        int(_st_np[2]),
+                        int(_st_np[3]),
+                        float(_st_np[4]),
+                    )
+                elif _np_gs is not None:
+                    _np_rng_s = ("__rebound__", id(_np_gs))
+            _np_ge = dict.get(_np_dict, "geterr") if type(_np_dict) is dict else None
+            if type(_np_ge) is types.FunctionType and getattr(_np_ge, "__module__", "").startswith("numpy"):
+                _np_err_s: Any = tuple(sorted(_np_ge().items()))
+            elif _np_ge is not None:
+                _np_err_s = ("__rebound__", id(_np_ge))
+            else:
+                _np_err_s = None
             np_snap = (_np_rng_s, _np_err_s)
         except Exception:
             np_snap = "__numpy_err__"
     csv_mod = sys.modules.get("csv")
-    csv_fsl_snap: Any = None
-    if csv_mod is not None and callable(getattr(csv_mod, "field_size_limit", None)):
+    _csv_fn, _csv_rb = _safe_mod_builtin(csv_mod, "field_size_limit", frozenset({"_csv", "csv"}))
+    if _csv_fn is not None:
         try:
-            csv_fsl_snap = int(csv_mod.field_size_limit())
+            csv_fsl_snap: Any = int(_csv_fn())
         except Exception:
             csv_fsl_snap = "__csv_err__"
+    else:
+        csv_fsl_snap = _csv_rb
     hooks_snap = (
         id(sys.gettrace()),
         id(sys.getprofile()),
@@ -2261,30 +2361,10 @@ def _process_globals_drifted(
         return True
     if _dict_items_drifted(sys.modules, sm_bl):
         return True
-    if tuple(os.environ.items()) != env_bl:
-        return True
-    try:
-        cur_cwd = os.getcwd()
-    except OSError:
-        cur_cwd = ""
-    if cur_cwd != cwd_bl:
-        return True
-    if (
-        tuple(sys.path) != path_bl
-        or len(sys.meta_path) != len(meta_path_bl)
-        or any(a is not b for a, b in zip(sys.meta_path, meta_path_bl))
-        or len(sys.path_hooks) != len(path_hooks_bl)
-        or any(a is not b for a, b in zip(sys.path_hooks, path_hooks_bl))
-        or tuple(sys.argv) != argv_bl
-        or tuple(sqlite3.converters.items()) != sql_conv_bl
-        or tuple(sqlite3.adapters.items()) != sql_adap_bl
-        or tuple(warnings.filters) != warn_bl
-        or random.getstate() != rng_bl
-        or (sys.getrecursionlimit(), sys.get_int_max_str_digits(), sys.getswitchinterval()) != sys_limits_bl
-        or _snapshot_stdio_and_sqlite_process_state() != stdio_sql_bl
-    ):
-        return True
-    # Check EVERY monitored module's __dict__ for attribute additions, deletions, or rebindings!
+    # Check EVERY monitored module, class, and function identity FIRST (pure dict/descriptor
+    # identity scans with ZERO Python calls!) BEFORE calling any stdlib runtime accessors
+    # (`_snapshot_stdio_and_sqlite_process_state`, `random.getstate`, `os.getcwd`, etc.) so
+    # rebound module callables (e.g. `csv.field_size_limit`) are NEVER invoked before downgrade!
     for mname, orig_mod, orig_mtype, orig_items in mod_snaps:
         cur_mod = sys.modules.get(mname)
         if orig_items is None or cur_mod is not orig_mod or type(cur_mod) is not orig_mtype or not _module_has_safe_native_dict(cur_mod):
@@ -2357,6 +2437,29 @@ def _process_globals_drifted(
                 ck is not bk or cv is not bv for (ck, cv), (bk, bv) in zip(cur_ann, orig_ann)
             ):
                 return True
+    if tuple(os.environ.items()) != env_bl:
+        return True
+    try:
+        cur_cwd = os.getcwd()
+    except OSError:
+        cur_cwd = ""
+    if cur_cwd != cwd_bl:
+        return True
+    if (
+        tuple(sys.path) != path_bl
+        or len(sys.meta_path) != len(meta_path_bl)
+        or any(a is not b for a, b in zip(sys.meta_path, meta_path_bl))
+        or len(sys.path_hooks) != len(path_hooks_bl)
+        or any(a is not b for a, b in zip(sys.path_hooks, path_hooks_bl))
+        or tuple(sys.argv) != argv_bl
+        or tuple(sqlite3.converters.items()) != sql_conv_bl
+        or tuple(sqlite3.adapters.items()) != sql_adap_bl
+        or tuple(warnings.filters) != warn_bl
+        or random.getstate() != rng_bl
+        or (sys.getrecursionlimit(), sys.get_int_max_str_digits(), sys.getswitchinterval()) != sys_limits_bl
+        or _snapshot_stdio_and_sqlite_process_state() != stdio_sql_bl
+    ):
+        return True
     # Deep structural object-graph check catches arbitrarily nested mutations inside modules/classes/functions/closures/properties/ContextVars!
     # Fail closed if any uninspectable process-global object (e.g. a live C sqlite3.Cursor) is present!
     opaque_found: List[str] = []
@@ -3843,7 +3946,9 @@ class LocalSQLiteWorld:
         )
         native_coll_custom = _has_custom_sqlite_collation_zero_dispatch(self.conn)
         native_func_custom = _has_custom_sqlite_function_zero_dispatch(self.conn)
-        if (
+        _ci_w_now = _sqlite_conn_cache_info(self.conn)
+        _db_struct_now = _snapshot_native_sqlite_db_prefix(self.conn)
+        _has_sqlite_hook = (
             self._sqlite_hook_registered
             or conn_attr_drifted
             or (conn_hooks_flag is True)
@@ -3855,13 +3960,32 @@ class LocalSQLiteWorld:
             or len(gc.get_referents(self.conn)) != self._init_conn_referent_count
             or saved_rf is not None
             or saved_tf is not str
-        ):
-            # Non-mutating DB-only fast path: NEVER execute SQL or `serialize()` on `self.conn`
-            # when a user trace callback / authorizer / progress handler / custom factory / extra
-            # Python connection attribute / pending native SQLite last-error state / restrictive
-            # SQLITE_LIMIT_* is present (running SQL would invoke hooks, fail with DataError, or
-            # clobber native `sqlite3_errcode`!). Read ONLY pure C getters on `self.conn` + on-disk
-            # DB bytes / separate read-only connection!
+        )
+        _conn_clean_ro = (
+            not _has_sqlite_hook
+            and not in_tx
+            and self.conn is self._init_conn
+            and sqlite3.Connection.isolation_level.__get__(self.conn) == self._init_isolation_level
+            and conn_direct_sql_flag is False
+            and native_func_custom is False
+            and self._expected_db_struct_bytes is not None
+            and _db_struct_now == self._expected_db_struct_bytes
+            and _ci_w_now is not None
+            and _ci_w_now.hits == 0
+            and _ci_w_now.misses == self._expected_conn_cache_misses
+        )
+        _ro_obs_conn: Optional[sqlite3.Connection] = None
+        if _conn_clean_ro:
+            try:
+                _ro_obs_conn = sqlite3.connect(f"file:{self.db_path}?mode=ro", uri=True, cached_statements=0)
+            except sqlite3.Error:
+                _ro_obs_conn = None
+        if _has_sqlite_hook or _ro_obs_conn is None:
+            # Non-mutating, zero-SQL, zero-serialize DB-only fast path: NEVER execute ANY SQL or
+            # `serialize()` on `self.conn`! (`serialize()` internally runs `PRAGMA page_count`, which
+            # resets `PRAGMA defer_foreign_keys=1` to 0 and fires trace/authorizer/progress hooks.)
+            # Observe ONLY via pure C getters on `self.conn` + on-disk DB bytes / private RO connection,
+            # and honestly downgrade scope to `LOCAL_DB_ONLY_DIGEST_VERSION`!
             disk_sha: Optional[str] = None
             try:
                 disk_sha = hashlib.sha256(self.db_path.read_bytes()).hexdigest()
@@ -3907,15 +4031,21 @@ class LocalSQLiteWorld:
             else:
                 # Pure-C tag: NEVER invoke untrusted `__str__` / `__repr__` / `__iter__` / metaclass `__getattribute__` during observation!
                 _hook_last_err_val = ["corrupted_attr", type.__getattribute__(type(conn_last_sql_error), "__qualname__")]
+            try:
+                _iso_val_h = sqlite3.Connection.isolation_level.__get__(self.conn)
+            except Exception:
+                _iso_val_h = "__err__"
             payload_hook = {
                 "digest_version": LOCAL_DB_ONLY_DIGEST_VERSION,
                 "task_id": self.task_id,
                 "step_count": self.step_count,
                 "frozen_clock": self.frozen_clock,
                 "in_transaction": in_tx,
+                "conn_isolation_level": _iso_val_h if (_iso_val_h is None or type(_iso_val_h) is str) else "__non_str__",
                 "conn_total_changes": conn_total_changes,
                 "conn_limits": conn_limits,
                 "conn_dbconfigs": conn_dbconfig_vals,
+                "conn_cache_info": list(_ci_w_now) if _ci_w_now is not None else None,
                 "conn_native_errcode": list(native_errcode) if native_errcode is not None else None,
                 "conn_limits_restricted": bool(limits_restricted),
                 "conn_last_sql_error": _hook_last_err_val,
@@ -3940,36 +4070,8 @@ class LocalSQLiteWorld:
         temp_schema_rows: List[Any] = []
         sqlite_pragmas: List[Any] = []
         extra_tables: List[Any] = []
-        # Non-mutating read-only fast path for clean worlds: when `self.conn` has only executed
-        # controlled LocalSQLiteWorld API statements (zero direct SQL/executescript, exact statement-cache
-        # miss count, no open transaction, no hooks/errors), read ALL tables and PRAGMAs through a private
-        # read-only connection on `self.db_path` so observing `state_digest_with_kind()` causes ZERO
-        # mutation to `self.conn`'s internal statement cache (hits/misses/currsize remain invariant!).
-        _ci_w_now = _sqlite_conn_cache_info(self.conn)
-        _db_struct_now = _snapshot_native_sqlite_db_prefix(self.conn)
-        _conn_clean_ro = (
-            not in_tx
-            and self.conn is self._init_conn
-            and self.conn.isolation_level == self._init_isolation_level
-            and conn_direct_sql_flag is False
-            and native_func_custom is False
-            and self._expected_db_struct_bytes is not None
-            and _db_struct_now == self._expected_db_struct_bytes
-            and _ci_w_now is not None
-            and _ci_w_now.hits == 0
-            and _ci_w_now.misses == self._expected_conn_cache_misses
-        )
-        _ro_obs_conn: Optional[sqlite3.Connection] = None
         try:
-            if _conn_clean_ro:
-                try:
-                    _ro_obs_conn = sqlite3.connect(f"file:{self.db_path}?mode=ro", uri=True, cached_statements=0)
-                except sqlite3.Error:
-                    _ro_obs_conn = None
-            obs_c: sqlite3.Connection = _ro_obs_conn if _ro_obs_conn is not None else self.conn
-            if _ro_obs_conn is None:
-                sqlite3.Connection.row_factory.__set__(self.conn, None)
-                sqlite3.Connection.text_factory.__set__(self.conn, str)
+            obs_c: sqlite3.Connection = _ro_obs_conn
             # Inspect PRAGMA function_list / collation_list / module_list FIRST (pure C table scan)
             # BEFORE executing ANY SQL function (`changes()`, `last_insert_rowid()`, `LIKE`, or table dumps)!
             # Builtin SQLite `PRAGMA case_sensitive_like` registers non-builtin `like` rows with

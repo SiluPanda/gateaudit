@@ -1904,3 +1904,52 @@ def test_s1_r9_mixture_binding_cross_arm_intervention_pairing_and_sub_ulp_ni():
             regret_diff_ci_low_exact=_ci56_bad, regret_diff_ci_high_exact=_ci56_bad,
             regret_diff_ci_low_ms=float(_ci56_bad), regret_diff_ci_high_ms=float(_ci56_bad),
         )
+
+    # S1-R57 M8 regressions:
+    #   a) Scaling H's absolute regret & CI fields (e.g. 10x implying negative oracle cost, OR even 11/10x
+    #      leaving positive implied oracle cost) MUST be caught by exact cross-component oracle reconciliation
+    #      and return Row-1 HOLD (authorize_gpu_expansion=False) without throwing!
+    #   b) Positive simultaneous_critical_value (e.g. 10^30) when every exact per-arm CI is degenerate MUST
+    #      raise ValueError in BestFixedComparisonResult.__post_init__ AND return Row-1 HOLD if injected directly!
+    _abs57_pairs = (
+        ("prospective_regret_ms", "prospective_regret_exact"),
+        ("naive_cell_only_regret_ms", "naive_cell_only_regret_exact"),
+        ("regret_diff_ms", "regret_diff_exact"),
+        ("regret_diff_ci_low_ms", "regret_diff_ci_low_exact"),
+        ("regret_diff_ci_high_ms", "regret_diff_ci_high_exact"),
+    )
+    for _scale57 in (Fr(10), Fr(11, 10)):
+        _kw57: dict[str, object] = {}
+        for _fk57, _ek57 in _abs57_pairs:
+            _ev57 = getattr(hh_ok, _ek57) * _scale57
+            _kw57[_ek57] = _ev57
+            _kw57[_fk57] = float(_ev57)
+        _hh57_scaled = _rep56(hh_ok, **_kw57)
+        _b57_h = ConfirmatoryStudyBundle(
+            integrity_invariance_passed=True, dev_separation_and_proxy_passed=True,
+            regime_b_best_fixed=_cp30a.copy(bf), regime_b_utility=_cp30a.copy(ut_ok),
+            hypothesis_H=_hh57_scaled, hypothesis_X=_cp30a.copy(xx),
+            dev_screen_manifest_sha256="a" * 64, committed_regime_b_margin=Fr(1, 100),
+            required_fixed_menu=frozenset({"fixed_lazy_row", "fixed_atomic_cell", "fixed_full_no_proxy"}),
+        )
+        _dec57_h = evaluate_confirmatory_preregistered_decision(_b57_h)
+        assert _dec57_h.precedence_row == 1 and _dec57_h.authorize_gpu_expansion is False
+    _bf57_deg = evaluate_policy_vs_best_fixed(
+        ("c0", "c1"), {"c0": 70, "c1": 70},
+        {"fixed_lazy_row": {"c0": 80, "c1": 80}, "fixed_atomic_cell": {"c0": 90, "c1": 90}, "fixed_full_no_proxy": {"c0": 100, "c1": 100}},
+        {"c0": Fr(1, 2), "c1": Fr(1, 2)}, n_bootstrap=100,
+    )
+    assert _bf57_deg.simultaneous_critical_value == 0.0
+    with pytest.raises(ValueError, match="simultaneous_critical_value == 0.0"):
+        _rep56(_bf57_deg, simultaneous_critical_value=10**30)
+    _bf57_mut = _cp30a.copy(_bf57_deg)
+    object.__setattr__(_bf57_mut, "simultaneous_critical_value", 10**30)
+    _b57_c = ConfirmatoryStudyBundle(
+        integrity_invariance_passed=True, dev_separation_and_proxy_passed=True,
+        regime_b_best_fixed=_bf57_mut, regime_b_utility=_cp30a.copy(ut_ok),
+        hypothesis_H=_cp30a.copy(hh_ok), hypothesis_X=_cp30a.copy(xx),
+        dev_screen_manifest_sha256="a" * 64, committed_regime_b_margin=Fr(1, 100),
+        required_fixed_menu=frozenset({"fixed_lazy_row", "fixed_atomic_cell", "fixed_full_no_proxy"}),
+    )
+    _dec57_c = evaluate_confirmatory_preregistered_decision(_b57_c)
+    assert _dec57_c.precedence_row == 1 and _dec57_c.authorize_gpu_expansion is False

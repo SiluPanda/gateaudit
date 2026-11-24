@@ -1569,11 +1569,13 @@ def verify_fork_equivalence(
 ) -> ForkEquivalenceReport:
     """
     3-way equivalence verifier (`"equivalent" | "mismatch" | "inconclusive"`):
-      - Enforces indep.mode == "independent", forked.mode == "forked", matching task_id, and
-        cryptographic binding of `roster_sha256` to `roster_configs` (and `expected_roster` if given).
-      - Rejects contradictory timeout/status flags (`status="ok"` with `timed_out=True` or `error`),
-        negative/non-finite replay or wall timings, over-cap completions against the committed roster,
-        and downgraded DB-only/transcript digests when `require_full_state_digest=True`.
+      - Raises `ValueError` for explicit call/header preconditions (`require_full_state_digest` not bool,
+        mismatched/missing/malformed summary headers `task_id`, `mode`, `roster_names`, `roster_sha256`,
+        or `expected_roster` mismatch).
+      - Returns `"inconclusive"` (never throws) for non-exact summary subclasses, corrupted trace/payload
+        fields (including cyclic containers or unreadable mappings), contradictory timeout/status flags,
+        negative/non-finite timings, over-cap completions, and downgraded digest scopes when
+        `require_full_state_digest=True`.
     """
     if type(require_full_state_digest) is not bool:
         raise ValueError(

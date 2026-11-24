@@ -1391,6 +1391,29 @@ def test_m2_4_evaluate_fixed_budget_curve_immutable_and_validates():
         with pytest.raises(ValueError, match="Contradictory cross-seed"):
             evaluate_fixed_budget_curve([2], [0, 3], 0, lambda _b, s: _r56_s0 if s == 0 else _r56_s3)
 
+    # S1-R57 M2 regressions:
+    #   a) Cross-seed single-wave UCB-E subset-sum contradiction (seeds 0 & 2 pull identical arm-0 rows {0,2} with means 0.5 vs 1.0);
+    #   b) Wide-arm N=2052, M=1025, B=1025, C=3075 streaming wave-2 occupancy lower bound (>=1400 > 1026) across all 3 methods;
+    #   c) Exact zero-beta score realizability for PULSE-ext (N=4, n=(3,3) -> multiples of 1/6) and Native-PULSE-adapted (N=2..5, C=3);
+    #   d) Huge abstract census N=2^2000 curve reconciliation without OverflowError!
+    _r57_a = run_ucbe_fixed_budget(3, 2, lambda cells: {(i, j): int(j == 1 or i == 0) for i, j in cells}, (1, 0), 4, b_cells=4, seed=0)
+    _r57_b = run_ucbe_fixed_budget(3, 2, lambda cells: {(i, j): 1 for i, j in cells}, (1, 0), 4, b_cells=4, seed=2)
+    with pytest.raises(ValueError, match="Contradictory cross-seed"):
+        evaluate_fixed_budget_curve([4], [0, 2], 1, lambda _b, s: _r57_a if s == 0 else _r57_b)
+    for _m57_w in ("UCB-E", "PULSE-ext", "Native-PULSE-adapted"):
+        _fb57_w = 0 if _m57_w == "UCB-E" else (3075 if _m57_w == "PULSE-ext" else 2050)
+        with pytest.raises(ValueError, match="shuffle occupancy"):
+            FixedBudgetResult(_m57_w, 0, 3075, 1026, 3, 1025, 3075, 3075, (0.0,) * 1025, _m57_w == "PULSE-ext", _fb57_w, 0, 2052)
+    with pytest.raises(ValueError, match="cannot realize scores"):
+        FixedBudgetResult("PULSE-ext", 0, 6, 4, 1, 6, 6, 6, (0.51, 0.51), True, 6, 0, 4)
+    for _n57_np in (2, 3, 4, 5):
+        with pytest.raises(ValueError, match="cannot be realized"):
+            FixedBudgetResult("Native-PULSE-adapted", 0, 3, 2, 2, 2, 3, 3, (0.51, 0.51), False, 1, 0, _n57_np)
+    _N57_huge = 1 << 2000
+    _r57_huge = FixedBudgetResult("UCB-E", 1, 2 * _N57_huge, _N57_huge, 1, 2 * _N57_huge, 2 * _N57_huge, 2 * _N57_huge, (0.5, 0.75), False, 0, 0, _N57_huge)
+    _c57_huge = evaluate_fixed_budget_curve([2 * _N57_huge], [0], 1, lambda _b, _s: _r57_huge)
+    assert _c57_huge[0]["accuracy"] == Fr(1, 1) and _c57_huge[0]["mean_paid_tasks"] == Fr(_N57_huge, 1)
+
 
 def test_tie_broken_argmax_max_first_and_production_pulse_prefix_unbiasedness():
     # S1-R2 polish: [1.5e-12, 0.75e-12, 0.0] with ranks (2, 1, 0) must NOT pick candidate 2 (> eps below max!)

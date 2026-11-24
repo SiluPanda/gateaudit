@@ -154,8 +154,33 @@ def main() -> int:
         live_sum_prompt == FROZEN_SUMMARIZER_PROMPT and live_sum_sha == FROZEN_SUMMARIZER_PROMPT_SHA256,
         f"Pinned C3 summarizer instruction drifted from frozen specification (sha256={live_sum_sha})",
     )
+    rendered_sum_probe = _harnesses_mod.format_summarizer_messages(live_sum_prompt, "smoke_probe_task", ())
+    _require(
+        type(rendered_sum_probe) is tuple
+        and len(rendered_sum_probe) >= 2
+        and rendered_sum_probe[0] == ("system", FROZEN_SUMMARIZER_PROMPT),
+        f"Rendered C3 summarizer system message drifted from frozen specification (got {rendered_sum_probe[:1]!r})",
+    )
     tok = MockTestTokenizer()
-    summ_map = {h.name: make_mock_test_summarizer(tok) for h in roster if h.strategy == "working_memory"}
+
+    def _make_checked_mock_summarizer(base_fn):
+        def _checked(sys_prompt, task_instruction, turns):
+            fmt_msgs = _harnesses_mod.format_summarizer_messages(sys_prompt, task_instruction, turns)
+            _require(
+                type(fmt_msgs) is tuple
+                and len(fmt_msgs) >= 2
+                and fmt_msgs[0] == ("system", FROZEN_SUMMARIZER_PROMPT),
+                f"Outgoing C3 summarizer system message drifted at runtime (got {fmt_msgs[:1]!r})",
+            )
+            return base_fn(sys_prompt, task_instruction, turns)
+
+        return _checked
+
+    summ_map = {
+        h.name: _make_checked_mock_summarizer(make_mock_test_summarizer(tok))
+        for h in roster
+        if h.strategy == "working_memory"
+    }
 
     def det_policy(ids, prompt, seed):
         step_markers = prompt.count("STEP_DONE_")
