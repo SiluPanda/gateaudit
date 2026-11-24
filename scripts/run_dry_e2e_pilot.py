@@ -154,6 +154,12 @@ def main() -> int:
         live_sum_prompt == FROZEN_SUMMARIZER_PROMPT and live_sum_sha == FROZEN_SUMMARIZER_PROMPT_SHA256,
         f"Pinned C3 summarizer instruction drifted from frozen specification (sha256={live_sum_sha})",
     )
+    FROZEN_POLICY_SYSTEM_PROMPT = (
+        "You are an autonomous Python tool-use agent operating in an isolated AppWorld environment. "
+        "Solve the task completely using available APIs without modifying unrelated user records."
+    )
+    EXPECTED_RENDERED_POLICY_PREFIX = f"<|im_start|>system\n{FROZEN_POLICY_SYSTEM_PROMPT}<|im_end|>\n"
+    EXPECTED_RENDERED_POLICY_PREFIX_IDS = tuple(int(b) for b in EXPECTED_RENDERED_POLICY_PREFIX.encode("utf-8"))
     EXPECTED_RENDERED_SUM_PREFIX = f"<|im_start|>system\n{FROZEN_SUMMARIZER_PROMPT}<|im_end|>\n"
     rendered_sum_probe = _harnesses_mod.format_summarizer_messages(live_sum_prompt, "smoke_probe_task", ())
     _require(
@@ -171,6 +177,7 @@ def main() -> int:
     EXPECTED_RENDERED_SUM_PREFIX_IDS = tuple(int(b) for b in EXPECTED_RENDERED_SUM_PREFIX.encode("utf-8"))
     _orig_render_and_tok = tok.render_and_tokenize
     checked_sum_render_calls = [0]
+    checked_policy_render_calls = [0]
 
     def _checked_render_and_tokenize(messages, enable_thinking=True):
         is_sum_call = (
@@ -183,6 +190,13 @@ def main() -> int:
             _require(
                 messages[0] == ("system", FROZEN_SUMMARIZER_PROMPT),
                 f"Outgoing rendered C3 summarizer system message drifted on wire (got {messages[:1]!r})",
+            )
+        else:
+            _require(
+                isinstance(messages, (tuple, list))
+                and len(messages) >= 2
+                and messages[0] == ("system", FROZEN_POLICY_SYSTEM_PROMPT),
+                f"Outgoing main policy system message drifted on wire (got {messages[:1]!r})",
             )
         res_txt, res_ids = _orig_render_and_tok(messages, enable_thinking=enable_thinking)
         if is_sum_call:
@@ -197,6 +211,18 @@ def main() -> int:
                 "Post-render C3 summarizer token prefix drifted from frozen system instruction on wire",
             )
             checked_sum_render_calls[0] += 1
+        else:
+            _require(
+                type(res_txt) is str and res_txt.startswith(EXPECTED_RENDERED_POLICY_PREFIX),
+                "Post-render main policy chat text drifted from frozen system prompt on wire",
+            )
+            _require(
+                type(res_ids) is tuple
+                and len(res_ids) >= len(EXPECTED_RENDERED_POLICY_PREFIX_IDS)
+                and res_ids[: len(EXPECTED_RENDERED_POLICY_PREFIX_IDS)] == EXPECTED_RENDERED_POLICY_PREFIX_IDS,
+                "Post-render main policy token prefix drifted from frozen system prompt on wire",
+            )
+            checked_policy_render_calls[0] += 1
         return res_txt, res_ids
 
     tok.render_and_tokenize = _checked_render_and_tokenize  # type: ignore[method-assign]
@@ -254,7 +280,8 @@ def main() -> int:
         _require(
             c3_h != c0_h
             and frk.traces["C3_working_memory"].summarizer_calls >= 1
-            and checked_sum_render_calls[0] >= ind.total_summarizer_calls + frk.total_summarizer_calls,
+            and checked_sum_render_calls[0] >= ind.total_summarizer_calls + frk.total_summarizer_calls
+            and checked_policy_render_calls[0] >= ind.total_llm_calls + frk.total_llm_calls,
             "C3_working_memory did not activate compaction/diverge from C0_full_history or bypassed post-render verification",
         )
         _require(

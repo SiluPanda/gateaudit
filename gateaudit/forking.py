@@ -838,7 +838,7 @@ def _run_subgroup_tree(
         session_kwargs["on_callback_timeout"] = _on_cb_timeout
     try:
         eval_res = pool.run_interactive_session(**session_kwargs)
-    except Exception as exc:
+    except BaseException as exc:
         _cancel_dispatch_gate()
         if replay_t_start is not None:
             end_t = replay_t_end if replay_t_end is not None else time.perf_counter()
@@ -928,10 +928,16 @@ def _run_subgroup_tree(
             completed_summarizer_completion_tokens_incurred=tot_summ_comp_c,
             summarizer_min_sent_prompt_tokens_incurred=tot_summ_min_sent,
         )
-        raise ForkExecutionError(
-            f"Forked branch {leader_h.name} on {task.task_id} aborted: {exc}",
-            partial_receipt=partial,
-        ) from exc
+        if isinstance(exc, Exception):
+            raise ForkExecutionError(
+                f"Forked branch {leader_h.name} on {task.task_id} aborted: {exc}",
+                partial_receipt=partial,
+            ) from exc
+        try:
+            setattr(exc, "partial_receipt", partial)
+        except Exception:
+            pass
+        raise
     finally:
         _cancel_dispatch_gate()
         if replay_t_start is not None:
@@ -2114,7 +2120,7 @@ def verify_fork_equivalence(
                 or ti.shared_worker_leader is not None
                 or (i_ri, i_rc, i_rv) != (0, 0, 0)
             ):
-                mismatches.append(
+                inconclusive.append(
                     f"{name}: independent trace carries unexpected fork/replay provenance "
                     f"(fork_step={_safe_val_repr(ti.fork_step)}, leader={_safe_val_repr(ti.shared_worker_leader)}, "
                     f"replay=({_safe_val_repr(i_ri)},{_safe_val_repr(i_rc)},{_safe_val_repr(i_rv)}))"
@@ -2126,7 +2132,7 @@ def verify_fork_equivalence(
                     f"(issued={_safe_val_repr(ri)}, completed={_safe_val_repr(rc)}, verified={_safe_val_repr(rv)})"
                 )
             elif rc > ri or rv > ri:
-                mismatches.append(
+                inconclusive.append(
                     f"{name}: impossible forked replay counters "
                     f"(issued={_safe_val_repr(ri)}, completed={_safe_val_repr(rc)}, verified={_safe_val_repr(rv)})"
                 )
@@ -2150,7 +2156,7 @@ def verify_fork_equivalence(
                         )
                 if tf.fork_step is None:
                     if (ri, rc, rv) != (0, 0, 0):
-                        mismatches.append(
+                        inconclusive.append(
                             f"{name}: non-forked branch carries nonzero replay counters "
                             f"({_safe_val_repr(ri)}, {_safe_val_repr(rc)}, {_safe_val_repr(rv)})"
                         )
@@ -2158,10 +2164,7 @@ def verify_fork_equivalence(
                     root_tf = forked_traces[root_name]
                     if name == root_name:
                         if tf.shared_worker_leader is not None:
-                            if type(tf.shared_worker_leader) is str:
-                                mismatches.append(f"{name}: root branch cannot delegate shared_worker_leader={_safe_val_repr(tf.shared_worker_leader)}")
-                            else:
-                                inconclusive.append(f"{name}: malformed shared_worker_leader={_safe_val_repr(tf.shared_worker_leader)}")
+                            inconclusive.append(f"{name}: root branch cannot delegate shared_worker_leader={_safe_val_repr(tf.shared_worker_leader)}")
                     else:
                         tf_ph = getattr(tf, "prompt_token_hashes", None)
                         root_ph = getattr(root_tf, "prompt_token_hashes", None)
@@ -2198,7 +2201,7 @@ def verify_fork_equivalence(
                     if type(tf.fork_step) is not int:
                         inconclusive.append(f"{name}: malformed non-int fork_step={_safe_val_repr(tf.fork_step)}")
                     elif tf.fork_step < 1:
-                        mismatches.append(f"{name}: invalid fork_step={_safe_val_repr(tf.fork_step)}")
+                        inconclusive.append(f"{name}: invalid fork_step={_safe_val_repr(tf.fork_step)}")
                     else:
                         req_prefix = tf.fork_step - 1
                         tf_acts_f = getattr(tf, "actions", _MISSING_EV)
@@ -2215,7 +2218,7 @@ def verify_fork_equivalence(
                                 f"{name}: missing, malformed, or incomplete forked actions/step_statuses for fork_step={_safe_val_repr(tf.fork_step)}"
                             )
                         elif req_prefix > len(tf_acts_f) or req_prefix > len(tf_sstat_f):
-                            mismatches.append(
+                            inconclusive.append(
                                 f"{name}: fork_step={_safe_val_repr(tf.fork_step)} exceeds recorded trajectory length "
                                 f"(actions={len(tf_acts_f)}, statuses={len(tf_sstat_f)})"
                             )

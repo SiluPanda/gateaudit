@@ -1266,8 +1266,12 @@ def _is_valid_pulse_zero_beta_score(score_f: float, n_c: int, N: int) -> bool:
         return False
     if n_c == N:
         return _is_exact_binary_mean(score_f, N)
-    denom = n_c * N
     eps_rel = (2 * n_c + 8) * math.ldexp(1.0, -52)
+    if N >= (1 << 60) and n_c <= (N >> 55) and n_c <= 1_000_000:
+        _sc_f = score_f * n_c
+        if abs(_sc_f - round(_sc_f)) > n_c * (eps_rel + 1e-14) + 1e-12:
+            return False
+    denom = n_c * N
     eps_k_fr = Fr(eps_rel) * denom
     scaled = Fr(score_f) * denom
     a = N - n_c + 1
@@ -1298,8 +1302,12 @@ def _is_valid_native_pulse_zero_beta_score(score_f: float, N: int, w_cand: int, 
         return True
     if m_c == r_tot:
         return _is_exact_binary_mean(score_f, N)
-    denom = m_c * N
     eps_rel = (2 * m_c + 10) * math.ldexp(1.0, -52)
+    if N >= (1 << 60) and (w_cand + m_c) <= (N >> 55) and m_c <= 1_000_000:
+        _sc_f = score_f * m_c
+        if abs(_sc_f - round(_sc_f)) > m_c * (eps_rel + 1e-14) + 1e-12:
+            return False
+    denom = m_c * N
     eps_k_fr = Fr(eps_rel) * denom
     scaled = Fr(score_f) * denom
     a_p = r_tot - m_c + 1
@@ -1319,12 +1327,71 @@ def _is_valid_native_pulse_zero_beta_score(score_f: float, N: int, w_cand: int, 
     w_hi = min(w_cand, k_tot // m_c)
     if w_lo > w_hi:
         return False
-    if w_hi - w_lo > 256:
-        return True
-    for w_s in range(w_lo, w_hi + 1):
-        if _ap_step2_achievable(k_tot - m_c * w_s, m_c, a_p, b_p):
+    # Exact O(1) parity obstruction: when both `a_p` and `m_c` are even, EVERY achievable
+    # `k_tot = m_c * w_s + K_post` is even, so any odd `k_tot` is strictly impossible!
+    if (a_p & 1) == 0 and (m_c & 1) == 0 and (k_tot & 1) != 0:
+        return False
+    if w_hi - w_lo <= 256:
+        for w_s in range(w_lo, w_hi + 1):
+            if _ap_step2_achievable(k_tot - m_c * w_s, m_c, a_p, b_p):
+                return True
+        return False
+
+    def _k_hits_w_range(k_val: int) -> bool:
+        if not (0 <= k_val <= m_c):
+            return False
+        lk = k_val * a_p + k_val * (k_val - 1)
+        uk = k_val * (b_p + 1) - k_val * k_val
+        wl = max(w_lo, (k_tot - uk + m_c - 1) // m_c)
+        wh = min(w_hi, (k_tot - lk) // m_c)
+        if wl > wh:
+            return False
+        need_par = (k_val * a_p) & 1
+        if (m_c & 1) == 0:
+            return (k_tot & 1) == need_par
+        want_w_par = (k_tot ^ need_par) & 1
+        if (wl & 1) != want_w_par:
+            wl += 1
+        return wl <= wh
+
+    k_lo_lim = k_tot - m_c * w_hi
+    k_hi_lim = k_tot - m_c * w_lo
+    max_sum_p = m_c * (a_p + b_p) // 2
+    if k_hi_lim < 0 or k_lo_lim > max_sum_p:
+        return False
+    hi_cl = min(k_hi_lim, max_sum_p)
+    lo_cl = max(k_lo_lim, 0)
+    disc1 = (a_p - 1) * (a_p - 1) + 4 * hi_cl
+    s1 = math.isqrt(disc1)
+    k_hi_i = min(m_c, (-(a_p - 1) + s1) // 2)
+    while k_hi_i < m_c and (k_hi_i + 1) * a_p + (k_hi_i + 1) * k_hi_i <= hi_cl:
+        k_hi_i += 1
+    while k_hi_i >= 0 and k_hi_i * a_p + k_hi_i * (k_hi_i - 1) > hi_cl:
+        k_hi_i -= 1
+    disc2 = (b_p + 1) * (b_p + 1) - 4 * lo_cl
+    if disc2 < 0:
+        return False
+    s2 = math.isqrt(disc2)
+    k_lo_i = max(0, ((b_p + 1) - s2) // 2)
+    while k_lo_i * (b_p + 1) - k_lo_i * k_lo_i < lo_cl:
+        k_lo_i += 1
+    while k_lo_i > 0 and (k_lo_i - 1) * (b_p + 1) - (k_lo_i - 1) * (k_lo_i - 1) >= lo_cl:
+        k_lo_i -= 1
+    if k_lo_i > k_hi_i:
+        return False
+    if k_hi_i - k_lo_i <= 64:
+        return any(_k_hits_w_range(kv) for kv in range(k_lo_i, k_hi_i + 1))
+    # For >64 intersecting cardinalities (m_c >= 64), check endpoint w_s values plus boundary & midpoint k's:
+    for w_end in (w_lo, w_lo + 1, w_hi - 1, w_hi):
+        if w_lo <= w_end <= w_hi and _ap_step2_achievable(k_tot - m_c * w_end, m_c, a_p, b_p):
             return True
-    return False
+    k_mid_i = (k_lo_i + k_hi_i) // 2
+    cand_ks = (
+        k_lo_i, k_lo_i + 1, k_lo_i + 2, k_lo_i + 3,
+        k_mid_i, k_mid_i + 1,
+        k_hi_i - 3, k_hi_i - 2, k_hi_i - 1, k_hi_i,
+    )
+    return any(_k_hits_w_range(kv) for kv in cand_ks)
 
 
 def _is_exact_binary_mean(s: float, denom: int) -> bool:
@@ -3900,55 +3967,95 @@ class FixedBudgetResult:
                         for s in scores_f:
                             score_counts_p[s] = score_counts_p.get(s, 0) + 1
                         width_p = ub_p - q_base_p + 1
-                        if width_p >= 1 and len(score_counts_p) * width_p <= 250_000:
-                            valid_ncs_p: Dict[float, Tuple[int, ...]] = {}
+                        if width_p >= 1:
+                            # Stage 1: Exact per-arm minimum feasible pull count (stops at FIRST valid nc_p per
+                            # distinct score, so wide runs reject any individually impossible score immediately
+                            # without a coarse `distinct_scores * width <= 250k` skip!).
+                            lo_nc_map_p: Dict[float, int] = {}
                             sum_min_p = 0
-                            sum_max_p = 0
+                            probes_p = 0
+                            _MAX_STAGE1_PROBES_P = 2_000_000
+                            stage1_complete_p = True
                             for s_val, cnt_s in score_counts_p.items():
-                                v_nc = tuple(
-                                    nc_p
-                                    for nc_p in range(q_base_p, ub_p + 1)
-                                    if _is_valid_pulse_zero_beta_score(s_val, nc_p, eff_n_tasks)
-                                )
-                                if not v_nc:
+                                lo_found_p: Optional[int] = None
+                                if s_val == 0.0 or s_val == 1.0:
+                                    lo_found_p = q_base_p
+                                else:
+                                    for nc_p in range(q_base_p, ub_p + 1):
+                                        probes_p += 1
+                                        if _is_valid_pulse_zero_beta_score(s_val, nc_p, eff_n_tasks):
+                                            lo_found_p = nc_p
+                                            break
+                                        if probes_p >= _MAX_STAGE1_PROBES_P:
+                                            stage1_complete_p = False
+                                            break
+                                if not stage1_complete_p:
+                                    break
+                                if lo_found_p is None:
                                     raise ValueError(
                                         f"Contradictory PULSE-ext FixedBudgetResult: zero-beta score {s_val!r} "
                                         f"unreachable for any n_c in [{q_base_p}, {ub_p}] at N={eff_n_tasks}."
                                     )
-                                valid_ncs_p[s_val] = v_nc
-                                sum_min_p += v_nc[0] * cnt_s
-                                sum_max_p += v_nc[-1] * cnt_s
-                            if not (sum_min_p <= self.paid_cells <= sum_max_p):
-                                raise ValueError(
-                                    f"Contradictory PULSE-ext FixedBudgetResult: zero-beta per-arm feasible pull "
-                                    f"totals [{sum_min_p}, {sum_max_p}] exclude paid_cells={self.paid_cells}."
-                                )
-                            slack_p = self.paid_cells - sum_min_p
-                            if 0 < slack_p <= 8192:
-                                dp_p = 1
-                                full_mask_p = (1 << (slack_p + 1)) - 1
-                                for s_val, cnt_s in score_counts_p.items():
-                                    v_nc = valid_ncs_p[s_val]
-                                    if len(v_nc) <= 1:
-                                        continue
-                                    lo_v = v_nc[0]
-                                    deltas_p = tuple(nc_v - lo_v for nc_v in v_nc if nc_v - lo_v <= slack_p)
-                                    if len(deltas_p) <= 1:
-                                        continue
-                                    for _ in range(cnt_s):
-                                        ndp_p = 0
-                                        for d_p in deltas_p:
-                                            ndp_p |= dp_p << d_p
-                                        dp_p = ndp_p & full_mask_p
-                                        if dp_p == full_mask_p:
-                                            break
-                                    if dp_p == full_mask_p:
-                                        break
-                                if not ((dp_p >> slack_p) & 1):
+                                lo_nc_map_p[s_val] = lo_found_p
+                                sum_min_p += lo_found_p * cnt_s
+                                if sum_min_p > self.paid_cells:
                                     raise ValueError(
-                                        f"Contradictory PULSE-ext FixedBudgetResult: zero-beta per-arm feasible pull "
-                                        f"counts cannot sum to paid_cells={self.paid_cells} at N={eff_n_tasks}."
+                                        f"Contradictory PULSE-ext FixedBudgetResult: zero-beta minimum feasible "
+                                        f"pull total {sum_min_p} exceeds paid_cells={self.paid_cells}."
                                     )
+                            if stage1_complete_p:
+                                slack_p = self.paid_cells - sum_min_p
+                                if slack_p > 0:
+                                    stage2_work_p = sum(
+                                        min(ub_p, lo_nc_map_p[s_val] + slack_p) - lo_nc_map_p[s_val] + 1
+                                        for s_val in score_counts_p
+                                    )
+                                    if stage2_work_p <= 250_000:
+                                        valid_ncs_p: Dict[float, Tuple[int, ...]] = {}
+                                        sum_max_p = 0
+                                        for s_val, cnt_s in score_counts_p.items():
+                                            lo_v = lo_nc_map_p[s_val]
+                                            hi_cap = min(ub_p, lo_v + slack_p)
+                                            if s_val == 0.0 or s_val == 1.0:
+                                                v_nc = tuple(range(lo_v, hi_cap + 1))
+                                            else:
+                                                v_nc = (lo_v,) + tuple(
+                                                    nc_p
+                                                    for nc_p in range(lo_v + 1, hi_cap + 1)
+                                                    if _is_valid_pulse_zero_beta_score(s_val, nc_p, eff_n_tasks)
+                                                )
+                                            valid_ncs_p[s_val] = v_nc
+                                            sum_max_p += v_nc[-1] * cnt_s
+                                        if self.paid_cells > sum_max_p:
+                                            raise ValueError(
+                                                f"Contradictory PULSE-ext FixedBudgetResult: zero-beta per-arm feasible pull "
+                                                f"totals [{sum_min_p}, {sum_max_p}] exclude paid_cells={self.paid_cells}."
+                                            )
+                                        if slack_p <= 8192:
+                                            dp_p = 1
+                                            full_mask_p = (1 << (slack_p + 1)) - 1
+                                            for s_val, cnt_s in score_counts_p.items():
+                                                v_nc = valid_ncs_p[s_val]
+                                                if len(v_nc) <= 1:
+                                                    continue
+                                                lo_v = v_nc[0]
+                                                deltas_p = tuple(nc_v - lo_v for nc_v in v_nc if nc_v - lo_v <= slack_p)
+                                                if len(deltas_p) <= 1:
+                                                    continue
+                                                for _ in range(cnt_s):
+                                                    ndp_p = 0
+                                                    for d_p in deltas_p:
+                                                        ndp_p |= dp_p << d_p
+                                                    dp_p = ndp_p & full_mask_p
+                                                    if dp_p == full_mask_p:
+                                                        break
+                                                if dp_p == full_mask_p:
+                                                    break
+                                            if not ((dp_p >> slack_p) & 1):
+                                                raise ValueError(
+                                                    f"Contradictory PULSE-ext FixedBudgetResult: zero-beta per-arm feasible pull "
+                                                    f"counts cannot sum to paid_cells={self.paid_cells} at N={eff_n_tasks}."
+                                                )
             exp_waves = (self.paid_cells + self.max_executed_batch - 1) // self.max_executed_batch
             if self.paid_waves != exp_waves:
                 raise ValueError(
@@ -4034,8 +4141,10 @@ class FixedBudgetResult:
             #   - Whenever `zero_denom_fallbacks == post > 0`: every post-warmup pull had `beta == 0`, so every arm
             #     with m_c >= 1 post-warmup pull must realize `_is_valid_native_pulse_zero_beta_score(s, N, w_cand, m_c)`!
             if eff_n_tasks is not None and self.paid_cells > m_cur:
-                max_wc_s = min(eff_n_tasks, self.paid_cells // m_cur)
-                if max_wc_s <= 128:
+                # Since zero_denom_fallbacks <= rem_p_s = paid_cells - wc_s * m_cur, any feasible warmup satisfies
+                # wc_s <= (paid_cells - zero_denom_fallbacks) // m_cur (e.g., = 1 whenever all post pulls fell back!).
+                max_wc_s = min(eff_n_tasks, (self.paid_cells - self.zero_denom_fallbacks) // m_cur, self.paid_tasks)
+                if 1 <= max_wc_s <= 2048:
                     any_wc_score_ok = False
                     for wc_s in range(1, max_wc_s + 1):
                         w_cells_s = wc_s * m_cur
@@ -4064,16 +4173,19 @@ class FixedBudgetResult:
                             score_counts_n: Dict[float, int] = {}
                             for s in scores_f:
                                 score_counts_n[s] = score_counts_n.get(s, 0) + 1
-                            if cap_m_s >= 1 and len(score_counts_n) * cap_m_s <= 250_000:
+                            if cap_m_s >= 1 and len(score_counts_n) * cap_m_s <= 2_000_000:
                                 valid_mcs_n: Dict[float, Tuple[int, ...]] = {}
                                 sum_min_m = 0
                                 sum_max_m = 0
                                 any_empty_n = False
                                 for s_val, cnt_s in score_counts_n.items():
                                     v_mc_list: List[int] = [0] if (0.0 <= s_val <= 1.0) else []
-                                    for mc_s in range(1, cap_m_s + 1):
-                                        if _is_valid_native_pulse_zero_beta_score(s_val, eff_n_tasks, wc_s, mc_s):
-                                            v_mc_list.append(mc_s)
+                                    if s_val == 0.0 or s_val == 1.0:
+                                        v_mc_list.extend(range(1, cap_m_s + 1))
+                                    else:
+                                        for mc_s in range(1, cap_m_s + 1):
+                                            if _is_valid_native_pulse_zero_beta_score(s_val, eff_n_tasks, wc_s, mc_s):
+                                                v_mc_list.append(mc_s)
                                     if not v_mc_list:
                                         any_empty_n = True
                                         break
@@ -4084,7 +4196,7 @@ class FixedBudgetResult:
                                 if any_empty_n or not (sum_min_m <= rem_p_s <= sum_max_m):
                                     continue
                                 slack_n = rem_p_s - sum_min_m
-                                if 0 < slack_n <= 4096:
+                                if 0 < slack_n <= 8192:
                                     dp_n = 1
                                     full_mask_n = (1 << (slack_n + 1)) - 1
                                     for s_val, cnt_s in score_counts_n.items():
@@ -6628,7 +6740,7 @@ def evaluate_fixed_budget_curve(
                         w_forced_np: Optional[int] = None
                         if r_cs.paid_cells == expected_M:
                             w_forced_np = 1
-                        elif r_cs.paid_waves == 1 and r_cs.paid_cells % expected_M == 0:
+                        elif (r_cs.paid_waves == 1 or r_cs.zero_denom_fallbacks == 0) and r_cs.paid_cells % expected_M == 0:
                             w_forced_np = r_cs.paid_cells // expected_M
                         elif r_cs.paid_cells == expected_M + 1:
                             w_forced_np = 1
@@ -6734,6 +6846,35 @@ def evaluate_fixed_budget_curve(
                                         (rows_sub, 1, f"budget={req_b_cs}, seed={r_cs.seed}")
                                     )
                     elif expected_method == "PULSE-ext" and r_cs.paid_cells > expected_M:
+                        # Whenever EVERY pull had beta==0 (`zero_denom_fallbacks == paid_cells`), every arm's
+                        # zero-beta score is a strictly positive-weight convex combination of its observed bits,
+                        # so `sc == 0.0` (resp. `1.0`) unconditionally forces ALL Wave-1 pulls `qb_p_cs` on that
+                        # arm to equal 0 (resp. 1)!
+                        if r_cs.zero_denom_fallbacks == r_cs.paid_cells:
+                            w1_p_cs = min(r_cs.paid_cells, r_cs.max_executed_batch)
+                            qb_p_cs = max(1, min(expected_N, w1_p_cs // expected_M))
+                            unanimous_p = [c_cs for c_cs in range(expected_M) if sc_cs[c_cs] in (0.0, 1.0)]
+                            if unanimous_p and cross_draws_used + len(unanimous_p) * qb_p_cs <= _MAX_CROSS_SEED_DRAWS:
+                                for c_cs in unanimous_p:
+                                    y_pu = 1 if sc_cs[c_cs] == 1.0 else 0
+                                    if qb_p_cs == 1:
+                                        cross_draws_used += 1
+                                        _record_matrix_cell(
+                                            _lazy_first_draw(expected_N, r_cs.seed, c_cs),
+                                            c_cs,
+                                            y_pu,
+                                            f"budget={req_b_cs}, seed={r_cs.seed}",
+                                        )
+                                    else:
+                                        pool_pu = _LazyArmPool(expected_N, r_cs.seed, c_cs)
+                                        for _ in range(qb_p_cs):
+                                            cross_draws_used += 1
+                                            _record_matrix_cell(
+                                                pool_pu.pop(),
+                                                c_cs,
+                                                y_pu,
+                                                f"budget={req_b_cs}, seed={r_cs.seed}",
+                                            )
                         all_le2_cs = (
                             r_cs.paid_cells == expected_M + 1
                             or r_cs.paid_tasks <= 2

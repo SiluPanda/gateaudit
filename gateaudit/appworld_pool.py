@@ -912,9 +912,9 @@ def _deep_process_globals_digest(
                     _cur_st = _io.TextIOWrapper.buffer.__get__(_cur_st)
                 except Exception:
                     break
-            elif issubclass(_t_st, (_io.BufferedReader, _io.BufferedWriter, _io.BufferedRandom)):
+            elif _t_st in (_io.BufferedReader, _io.BufferedWriter, _io.BufferedRandom):
                 try:
-                    _cur_st = _io._BufferedIOBase.raw.__get__(_cur_st)
+                    _cur_st = _t_st.raw.__get__(_cur_st)
                 except Exception:
                     break
             else:
@@ -1658,8 +1658,13 @@ def _deep_process_globals_digest(
                     stack.append(io.BytesIO.getvalue(obj))
                 _push_instance_state(obj, t, stack)
             elif issubclass(t, _io._IOBase):
-                if oid in _std_io_ids:
-                    h.update(b"STDIO")
+                if oid in _std_io_ids and _readonly_native_reg_fileio(obj, _devnull_dev_ino) is None:
+                    if _stdio_has_pure_native_backing(obj):
+                        h.update(b"STDIO")
+                    else:
+                        h.update(b"STDIO_CUSTOM")
+                        if out_opaque is not None:
+                            out_opaque.append("opaque_custom_stdio_stream")
                 elif t in (
                     _io.FileIO,
                     _io.BufferedReader,
@@ -1964,10 +1969,95 @@ def _deep_process_globals_digest(
     return h.hexdigest()
 
 
+def _stdio_has_pure_native_backing(s: Any) -> bool:
+    """
+    True iff `s` is a pure C native IO chain terminating in `_io.FileIO`, `io.BytesIO`,
+    `io.StringIO`, or a detached native wrapper — guaranteeing zero Python property/method
+    dispatch when inspecting C descriptors like `.closed` / `.encoding` / `.newlines`.
+    """
+    ts = type(s)
+    if ts is _io.FileIO or ts is io.BytesIO or ts is io.StringIO:
+        return True
+    if ts in (_io.BufferedReader, _io.BufferedWriter, _io.BufferedRandom):
+        try:
+            raw_s = ts.raw.__get__(s)
+        except ValueError:
+            return True
+        return type(raw_s) in (_io.FileIO, io.BytesIO)
+    if issubclass(ts, _io.TextIOWrapper):
+        try:
+            buf_s = _io.TextIOWrapper.buffer.__get__(s)
+        except ValueError:
+            return True
+        tb = type(buf_s)
+        if tb in (_io.FileIO, io.BytesIO):
+            return True
+        if tb in (_io.BufferedReader, _io.BufferedWriter, _io.BufferedRandom):
+            try:
+                raw_s = tb.raw.__get__(buf_s)
+            except ValueError:
+                return True
+            return type(raw_s) in (_io.FileIO, io.BytesIO)
+        return False
+    return False
+
+
+def _readonly_native_reg_fileio(s: Any, devnull_dev_ino: Optional[Tuple[int, int]]) -> Optional[Any]:
+    """
+    Return the underlying native `_io.FileIO` iff `s` is an open read-only (`mode == 'rb'`)
+    regular-file native stream (not `/dev/null`), safe for non-mutating cursor inspection via
+    C `tell()` + `fstat()` + `lseek()` with zero flush and zero Python callbacks.
+    """
+    ts = type(s)
+    raw_f: Any = None
+    if ts is _io.FileIO:
+        raw_f = s
+    elif ts is _io.BufferedReader:
+        try:
+            cand = _io.BufferedReader.raw.__get__(s)
+        except ValueError:
+            return None
+        if type(cand) is _io.FileIO:
+            raw_f = cand
+    elif ts is _io.TextIOWrapper:
+        try:
+            buf_s = _io.TextIOWrapper.buffer.__get__(s)
+        except ValueError:
+            return None
+        if type(buf_s) is _io.BufferedReader:
+            try:
+                cand = _io.BufferedReader.raw.__get__(buf_s)
+            except ValueError:
+                return None
+            if type(cand) is _io.FileIO:
+                raw_f = cand
+    if raw_f is None:
+        return None
+    if bool(_io.FileIO.closed.__get__(raw_f)):
+        return None
+    if _io.FileIO.mode.__get__(raw_f) != "rb":
+        return None
+    try:
+        st_f = os.fstat(int(_io.FileIO.fileno(raw_f)))
+    except Exception:
+        return None
+    if devnull_dev_ino is not None and (int(st_f.st_dev), int(st_f.st_ino)) == devnull_dev_ino:
+        return None
+    if not stat.S_ISREG(st_f.st_mode):
+        return None
+    return raw_f
+
+
 def _snapshot_stdio_and_sqlite_process_state() -> Tuple[Any, ...]:
     def _snap_stdio_stream(s: Any) -> Tuple[Any, ...]:
         ts = type(s)
         try:
+            if issubclass(ts, io.StringIO):
+                return (id(s), id(ts), io.StringIO.closed.__get__(s))
+            if issubclass(ts, io.BytesIO):
+                return (id(s), id(ts), io.BytesIO.closed.__get__(s))
+            if not _stdio_has_pure_native_backing(s):
+                return (id(s), id(ts))
             if ts is _io.TextIOWrapper or issubclass(ts, _io.TextIOWrapper):
                 return (
                     id(s),
@@ -1979,17 +2069,13 @@ def _snapshot_stdio_and_sqlite_process_state() -> Tuple[Any, ...]:
                     _io.TextIOWrapper.line_buffering.__get__(s),
                     _io.TextIOWrapper.write_through.__get__(s),
                 )
-            if issubclass(ts, io.StringIO):
-                return (id(s), id(ts), io.StringIO.closed.__get__(s))
-            if issubclass(ts, io.BytesIO):
-                return (id(s), id(ts), io.BytesIO.closed.__get__(s))
-            if issubclass(ts, _io.BufferedWriter):
+            if ts is _io.BufferedWriter:
                 return (id(s), id(ts), _io.BufferedWriter.closed.__get__(s))
-            if issubclass(ts, _io.BufferedReader):
+            if ts is _io.BufferedReader:
                 return (id(s), id(ts), _io.BufferedReader.closed.__get__(s))
-            if issubclass(ts, _io.BufferedRandom):
+            if ts is _io.BufferedRandom:
                 return (id(s), id(ts), _io.BufferedRandom.closed.__get__(s))
-            if issubclass(ts, _io.FileIO):
+            if ts is _io.FileIO:
                 return (id(s), id(ts), _io.FileIO.closed.__get__(s))
         except ValueError:
             return (id(s), id(ts), "__detached__")

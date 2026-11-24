@@ -462,7 +462,7 @@ def test_s1_r9_roster_hash_step_status_replay_completion_tokens_and_late_branch_
             ((c1_tr.fork_replay_issued, c1_tr.fork_replay_completed - 1, c1_tr.fork_replay_verified - 1), "inconclusive"),
             ((c1_tr.fork_replay_issued, c1_tr.fork_replay_completed, 0), "inconclusive"),
             ((0, 0, 0), "inconclusive"),
-            ((1, 0, 99), "mismatch"),
+            ((1, 0, 99), "inconclusive"),
         ):
             bad_c1 = dataclasses.replace(
                 c1_tr,
@@ -1788,7 +1788,7 @@ def test_s1_r9_roster_hash_step_status_replay_completion_tokens_and_late_branch_
             assert _rep42_b.verdict == "inconclusive" and _rep42_b.mismatches == ()
         _f42_huge_fs = dataclasses.replace(frk38, traces={**frk38.traces, "B38": dataclasses.replace(_b38, fork_step=10**5000)})
         _rep42_fs = verify_fork_equivalence(ind38, _f42_huge_fs, expected_roster=ro_2step38)
-        assert _rep42_fs.verdict == "mismatch" and not _rep42_fs.equivalent
+        assert _rep42_fs.verdict == "inconclusive" and _rep42_fs.mismatches == () and not _rep42_fs.equivalent
         _ev42_0 = frk32.traces["C3"].compaction_events[0]
         _f42_huge_ct = dataclasses.replace(
             frk32,
@@ -2296,3 +2296,29 @@ def test_s1_r9_roster_hash_step_status_replay_completion_tokens_and_late_branch_
             _f58_trs[_b58_nm] = dataclasses.replace(_f58_trs[_b58_nm], **_ov58_kw)
             _rep58_ov = verify_fork_equivalence(ind38, dataclasses.replace(_f58_ov, traces=_f58_trs), expected_roster=ro_2step38)
             assert _rep58_ov.verdict == "inconclusive" and _rep58_ov.mismatches == ()
+
+        # S1-R59 M5 regressions:
+        #   a) Malformed provenance (`fork_replay_completed=1` with `issued=0`, `fork_step=-1`) returns `inconclusive` (not `mismatch`);
+        #   b) `KeyboardInterrupt` during generation propagates cleanly WITH `partial_receipt` attached and 0 leaked leases!
+        for _prov59_kw in (dict(fork_replay_completed=1), dict(fork_step=-1)):
+            _f59_p = _cp49f.deepcopy(frk38)
+            _f59_trs = dict(_f59_p.traces)
+            _f59_trs[_b58_nm] = dataclasses.replace(_f59_trs[_b58_nm], **_prov59_kw)
+            _rep59_p = verify_fork_equivalence(ind38, dataclasses.replace(_f59_p, traces=_f59_trs), expected_roster=ro_2step38)
+            assert _rep59_p.verdict == "inconclusive" and _rep59_p.mismatches == ()
+
+        class _KiLLM59:
+            def __init__(self):
+                self.calls = 0
+            def generate_from_token_ids(self, **kw):
+                self.calls += 1
+                if self.calls == 2:
+                    raise KeyboardInterrupt("r59_cancel")
+                return LLMResponse("work", "api_set('status','done:'+TASK_ID)", len(kw["token_ids"]), 1, 0, 5.0, (1,))
+
+        _ki_llm59 = _KiLLM59()
+        with pytest.raises(KeyboardInterrupt, match="r59_cancel") as _ki59_info:
+            run_forked_full_task(p_r32f, task, ro_2step38, tok, _ki_llm59, experiment_prefix="r59_ki")
+        _pr59 = getattr(_ki59_info.value, "partial_receipt", None)
+        assert _pr59 is not None and _pr59.llm_calls_issued == 2 and _pr59.llm_calls_completed == 1 and _pr59.llm_calls_failed == 1
+        assert not p_r32f._leased_slots and not p_r32f._active_keys

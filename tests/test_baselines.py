@@ -1452,6 +1452,28 @@ def test_m2_4_evaluate_fixed_budget_curve_immutable_and_validates():
     with pytest.raises(ValueError, match="Contradictory cross-seed Native-PULSE-adapted"):
         evaluate_fixed_budget_curve([2], [1, 2], 0, lambda _b, s: _np58_s1 if s == 1 else _np58_s2)
 
+    # S1-R59 M2 regressions:
+    #   a) Exact O(1) parity obstruction in `_is_valid_native_pulse_zero_beta_score` (no w_hi-w_lo>256 shortcut!);
+    #   b) Dev-sized N=57, M=4, C=12 balanced zero-beta PULSE-ext cross-seed & cross-budget (8 vs 12) conflicts rejected;
+    #   c) Wide M=513 in-range impossible zero-beta PULSE-ext (N=5000 & N=2^2000) and Native-PULSE (C=260, fb=258 & C=261 odd pull-sum) rejected!
+    from gateaudit.baselines import _is_valid_native_pulse_zero_beta_score as _ivnp59
+    assert _ivnp59(float(Fr(1001, 2 * 2001)), 2001, 1000, 2) is False
+    _px59 = [[0] * 4 for _ in range(57)]
+    _p59_s0 = run_pulse_ext(_px59, lambda cs: dict.fromkeys(cs, 0), (0, 1, 2, 3), 12, b_cells=12, seed=0)
+    _p59_s2 = run_pulse_ext(_px59, lambda cs: dict.fromkeys(cs, 1), (0, 1, 2, 3), 12, b_cells=12, seed=2)
+    with pytest.raises(ValueError, match="Contradictory cross-seed PULSE-ext"):
+        evaluate_fixed_budget_curve([12], [0, 2], 0, lambda _b, s: _p59_s0 if s == 0 else _p59_s2)
+    _p59_b8 = run_pulse_ext(_px59, lambda cs: dict.fromkeys(cs, 0), (0, 1, 2, 3), 8, b_cells=12, seed=2)
+    with pytest.raises(ValueError, match="Contradictory cross-seed PULSE-ext"):
+        evaluate_fixed_budget_curve([8, 12], [2], 0, lambda b_req, _s: _p59_b8 if b_req == 8 else _p59_s2)
+    _wsc59 = tuple(0.123456789 - i / 1_000_000_000 for i in range(513))
+    with pytest.raises(ValueError, match="zero-beta score"):
+        FixedBudgetResult("PULSE-ext", 0, 2000, 1676, 2000, 1, 2000, 2000, _wsc59, True, 2000, None, 5000)
+    with pytest.raises(ValueError, match="cannot be realized"):
+        FixedBudgetResult("Native-PULSE-adapted", 0, 260, 259, 260, 1, 260, 260, (0.123456789, 0.123456789), False, 258, None, 1000)
+    with pytest.raises(ValueError, match="cannot be realized"):
+        FixedBudgetResult("Native-PULSE-adapted", 0, 261, 261, 261, 1, 261, 261, (0.5, 0.5), False, 259, 3, 1 << 2000)
+
 
 def test_tie_broken_argmax_max_first_and_production_pulse_prefix_unbiasedness():
     # S1-R2 polish: [1.5e-12, 0.75e-12, 0.0] with ranks (2, 1, 0) must NOT pick candidate 2 (> eps below max!)

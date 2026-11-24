@@ -2982,3 +2982,49 @@ def test_m3_3_m3_4_m3_7_parallel_isolation_timeout_error_accounting_and_transcri
             "assert hits == [] and d1 == d2 and k1 == k2 == ap.LOCAL_STATE_DIGEST_VERSION, (hits, k1, k2)\n"
         )
         _sp58.run([_sys45.executable, "-c", _sub58_code], check=True, timeout=30)
+
+        # S1-R59 M3 regressions:
+        #   a) Native read-only UTF-8 file installed as sys.stdin detects cursor advance 0->1 (digest changes & downgrades);
+        #   b) TextIOWrapper(BufferedReader(CustomRaw)) installed as sys.stdin triggers 0 `raw.closed` callbacks
+        #      in both _snapshot_stdio_and_sqlite_process_state() and state_digest_with_kind(), honestly downgrading to DB-only!
+        _sub59_code = (
+            "import io, sys, pathlib; import gateaudit.appworld_pool as ap\n"
+            f"root = pathlib.Path({str(pathlib.Path(_td48) / 'r59_sub_stdio')!r})\n"
+            "root.mkdir(parents=True, exist_ok=True)\n"
+            "p = root / 'in.txt'; p.write_text('ABCD', encoding='utf-8')\n"
+            "with p.open('r', encoding='utf-8') as f:\n"
+            "    old = sys.stdin; sys.stdin = f\n"
+            "    try:\n"
+            "        w = ap.LocalSQLiteWorld('dev_fam_000_1', 'c', root/'f1', root/'w1')\n"
+            "        try:\n"
+            "            d1, k1 = w.state_digest_with_kind()\n"
+            "            assert f.read(1) == 'A'\n"
+            "            d2, k2 = w.state_digest_with_kind()\n"
+            "            assert k1 == ap.LOCAL_STATE_DIGEST_VERSION and k2 == ap.LOCAL_DB_ONLY_DIGEST_VERSION and d1 != d2\n"
+            "        finally:\n"
+            "            w.close()\n"
+            "    finally:\n"
+            "        sys.stdin = old\n"
+            "hits = []\n"
+            "class Raw(io.RawIOBase):\n"
+            "    def readable(self): return True\n"
+            "    def writable(self): return False\n"
+            "    def seekable(self): return True\n"
+            "    def readinto(self, b): return 0\n"
+            "    def tell(self): return 0\n"
+            "    @property\n"
+            "    def closed(self): hits.append('closed'); return io.RawIOBase.closed.__get__(self)\n"
+            "txt = io.TextIOWrapper(io.BufferedReader(Raw()))\n"
+            "old = sys.stdin; sys.stdin = txt\n"
+            "try:\n"
+            "    hits.clear(); ap._snapshot_stdio_and_sqlite_process_state(); assert hits == []\n"
+            "    w2 = ap.LocalSQLiteWorld('dev_fam_000_1', 'r', root/'f2', root/'w2')\n"
+            "    try:\n"
+            "        hits.clear(); _, kr = w2.state_digest_with_kind()\n"
+            "        assert hits == [] and kr == ap.LOCAL_DB_ONLY_DIGEST_VERSION\n"
+            "    finally:\n"
+            "        w2.close()\n"
+            "finally:\n"
+            "    sys.stdin = old; txt.close()\n"
+        )
+        _sp58.run([_sys45.executable, "-c", _sub59_code], check=True, timeout=30)
