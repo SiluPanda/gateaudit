@@ -1431,6 +1431,27 @@ def test_m2_4_evaluate_fixed_budget_curve_immutable_and_validates():
     with pytest.raises(ValueError, match="GF\\(2\\) parity contradiction|no common binary"):
         evaluate_fixed_budget_curve([4], [0, 1, 3], 1, lambda _b, s: {0: _r58_s0, 1: _r58_s1, 3: _r58_s3}[s])
 
+    # S1-R58b M2 regressions:
+    #   a) Exact subset-sum DP rejects zero-beta PULSE-ext N=5, C=5, scores=(0.4, 0.4) (each arm needs n_c in {2,4,5});
+    #   b) No M=512/256 width cutoffs: impossible zero-beta scores (0.1,)*M rejected at M=513 (PULSE-ext) and M=257 (Native-PULSE);
+    #   c) Genuine UCB-E at N=2^2000 budget=3 succeeds without OverflowError;
+    #   d) Cross-seed Native-PULSE-adapted contradiction rejected for both synthetic N=5 and genuine N=2 runs!
+    from gateaudit.baselines import FrozenItemEmbeddings as _FIE58, run_native_pulse as _rnp58
+    for _t58_p in (3, 4, 5):
+        with pytest.raises(ValueError, match="zero-beta per-arm feasible pull"):
+            FixedBudgetResult("PULSE-ext", 0, 5, _t58_p, 3, 2, 5, 5, (0.4, 0.4), True, 5, 0, 5)
+    with pytest.raises(ValueError, match="zero-beta score 0.1 unreachable"):
+        FixedBudgetResult("PULSE-ext", 0, 1539, 4, 3, 513, 1539, 1539, (0.1,) * 513, True, 1539, 0, 4)
+    with pytest.raises(ValueError, match="cannot be realized"):
+        FixedBudgetResult("Native-PULSE-adapted", 0, 259, 4, 2, 257, 259, 259, (0.1,) * 257, False, 2, 0, 4)
+    _r58_bigu = run_ucbe_fixed_budget(1 << 2000, 2, lambda q: {k: 0 for k in q}, (0, 1), 3, b_cells=1, seed=0)
+    assert _r58_bigu.paid_cells == 3 and _r58_bigu.paid_tasks == 3
+    _emb58 = _FIE58(("x", "y"), 1, ((0.0,), (0.0,)), (0.0, 0.0), 2)
+    _np58_s1 = _rnp58(("x", "y"), 2, lambda q: {k: 0 for k in q}, (0, 1), _emb58, 2, warmup_per_candidate=1, b_cells=2, seed=1)
+    _np58_s2 = _rnp58(("x", "y"), 2, lambda q: {k: (1 if k[1] == 0 else 0) for k in q}, (0, 1), _emb58, 2, warmup_per_candidate=1, b_cells=2, seed=2)
+    with pytest.raises(ValueError, match="Contradictory cross-seed Native-PULSE-adapted"):
+        evaluate_fixed_budget_curve([2], [1, 2], 0, lambda _b, s: _np58_s1 if s == 1 else _np58_s2)
+
 
 def test_tie_broken_argmax_max_first_and_production_pulse_prefix_unbiasedness():
     # S1-R2 polish: [1.5e-12, 0.75e-12, 0.0] with ranks (2, 1, 0) must NOT pick candidate 2 (> eps below max!)

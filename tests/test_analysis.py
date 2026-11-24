@@ -1953,7 +1953,13 @@ def test_s1_r9_mixture_binding_cross_arm_intervention_pairing_and_sub_ulp_ni():
     )
     _dec57_c = evaluate_confirmatory_preregistered_decision(_b57_c)
     assert _dec57_c.precedence_row == 1 and _dec57_c.authorize_gpu_expansion is False
-    # Non-bundle top-level inputs return Row-1 HOLD cleanly (never throw TypeError)!
-    for _nb58 in (None, {}, [], 0):
+    # Non-bundle top-level inputs (incl. metaclass with unreadable __name__) return Row-1 HOLD cleanly!
+    class _UnnamedMeta58(type):
+        @property
+        def __name__(cls):
+            raise AttributeError("name metadata unavailable")
+    class _ForeignRec58(metaclass=_UnnamedMeta58):
+        pass
+    for _nb58 in (None, {}, [], 0, _ForeignRec58()):
         _dec58_nb = evaluate_confirmatory_preregistered_decision(_nb58)  # type: ignore[arg-type]
         assert _dec58_nb.precedence_row == 1 and _dec58_nb.authorize_gpu_expansion is False

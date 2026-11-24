@@ -2936,3 +2936,49 @@ def test_m3_3_m3_4_m3_7_parallel_isolation_timeout_error_accounting_and_transcri
         assert _w58_t.closed is True and _w58_t.conn is None
         with pytest.raises(_sq49.ProgrammingError, match="closed"):
             _sq49.Connection.execute(_old58_c, "SELECT 1")
+
+        # S1-R58b M3 regression: custom StringIO sys.stdout with @property encoding triggers ZERO getter
+        # callbacks during _snapshot_stdio_and_sqlite_process_state() and state_digest_with_kind(),
+        # preserves local_sqlite_state_v2 & clean worker PID reuse when preinstalled, and detached
+        # TextIOWrapper never throws ValueError!
+        _stdio58_hits: list[str] = []
+        class _CustomStdout58(_io57.StringIO):
+            @property
+            def encoding(self):
+                _stdio58_hits.append("encoding")
+                return "utf-8"
+        _orig_stdout58 = _sys45.stdout
+        _sys45.stdout = _CustomStdout58()
+        _w58_io = None
+        try:
+            _ap31._snapshot_stdio_and_sqlite_process_state()
+            assert _stdio58_hits == []
+            _w58_io = LocalSQLiteWorld("dev_fam_000_1", "r58_stdio", pathlib.Path(_td48) / "fix58", pathlib.Path(_td48) / "wrk58")
+            _stdio58_hits.clear()
+            _d58_io1, _k58_io1 = _w58_io.state_digest_with_kind()
+            _d58_io2, _k58_io2 = _w58_io.state_digest_with_kind()
+            assert _stdio58_hits == [] and _k58_io1 == _k58_io2 and _d58_io1 == _d58_io2
+            _det58 = _io57.TextIOWrapper(_io57.BytesIO())
+            _det58.detach()
+            _sys45.stdout = _det58
+            _ap31._snapshot_stdio_and_sqlite_process_state()
+        finally:
+            _sys45.stdout = _orig_stdout58
+            if _w58_io is not None:
+                _w58_io.close()
+        import subprocess as _sp58
+        _sub58_code = (
+            "import io, sys, pathlib; import gateaudit.appworld_pool as ap\n"
+            "hits = []\n"
+            "class Out(io.StringIO):\n"
+            "    @property\n"
+            "    def encoding(self): hits.append(1); return 'utf-8'\n"
+            "sys.stdout = Out()\n"
+            f"root = pathlib.Path({str(pathlib.Path(_td48) / 'r58_sub_stdio')!r})\n"
+            "w = ap.LocalSQLiteWorld('dev_fam_000_1', 's', root/'f', root/'w')\n"
+            "d1, k1 = w.state_digest_with_kind()\n"
+            "d2, k2 = w.state_digest_with_kind()\n"
+            "w.close()\n"
+            "assert hits == [] and d1 == d2 and k1 == k2 == ap.LOCAL_STATE_DIGEST_VERSION, (hits, k1, k2)\n"
+        )
+        _sp58.run([_sys45.executable, "-c", _sub58_code], check=True, timeout=30)

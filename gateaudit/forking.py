@@ -2281,34 +2281,39 @@ def verify_fork_equivalence(
                                     f"expected issued={_safe_val_repr(req_prefix)}, completed={exp_comp}, verified={_safe_val_repr(req_prefix)})"
                                 )
 
+            cfg_cmp = roster_by_name[name]
             i_tgc = getattr(ti.eval_result, "tgc_pass", _MISSING_EV)
             f_tgc = getattr(tf.eval_result, "tgc_pass", _MISSING_EV)
+            i_coll = getattr(ti.eval_result, "collateral_intact", _MISSING_EV)
+            f_coll = getattr(tf.eval_result, "collateral_intact", _MISSING_EV)
+            i_tgc_coll_contradict = (i_coll is False and type(i_tgc) is int and i_tgc == 1)
+            f_tgc_coll_contradict = (f_coll is False and type(f_tgc) is int and f_tgc == 1)
             if (
                 type(i_tgc) is not int
                 or i_tgc not in (0, 1)
                 or type(f_tgc) is not int
                 or f_tgc not in (0, 1)
+                or i_tgc_coll_contradict
+                or f_tgc_coll_contradict
             ):
                 inconclusive.append(
-                    f"{name}: missing or non-binary tgc_pass verdict (indep={_safe_val_repr(i_tgc)}, forked={_safe_val_repr(f_tgc)})"
+                    f"{name}: missing, contradictory, or non-binary tgc_pass verdict (indep={_safe_val_repr(i_tgc)}, forked={_safe_val_repr(f_tgc)})"
                 )
             elif i_tgc != f_tgc:
                 mismatches.append(f"{name}: tgc_pass {i_tgc} != {f_tgc}")
 
-            i_coll = getattr(ti.eval_result, "collateral_intact", _MISSING_EV)
-            f_coll = getattr(tf.eval_result, "collateral_intact", _MISSING_EV)
             local_digest_present = (
                 (type(i_kind) is str and i_kind in (LOCAL_STATE_DIGEST_VERSION, LOCAL_DB_ONLY_DIGEST_VERSION))
                 or (type(f_kind) is str and f_kind in (LOCAL_STATE_DIGEST_VERSION, LOCAL_DB_ONLY_DIGEST_VERSION))
             )
-            if type(i_coll) is bool and type(f_coll) is bool:
+            if type(i_coll) is bool and type(f_coll) is bool and not (i_tgc_coll_contradict or f_tgc_coll_contradict):
                 if i_coll != f_coll:
                     mismatches.append(f"{name}: collateral_intact {i_coll} != {f_coll}")
             elif i_coll is None and f_coll is None and not (require_full_state_digest or local_digest_present):
                 pass
             else:
                 inconclusive.append(
-                    f"{name}: missing or non-boolean collateral_intact verdict "
+                    f"{name}: missing, contradictory, or non-boolean collateral_intact verdict "
                     f"(require_full_state_digest={require_full_state_digest}, "
                     f"digest_kind=({_safe_val_repr(i_kind)}, {_safe_val_repr(f_kind)}), indep={_safe_val_repr(i_coll)}, forked={_safe_val_repr(f_coll)})"
                 )
@@ -2323,9 +2328,13 @@ def verify_fork_equivalence(
             f_att = getattr(tf.eval_result, "attempted_steps", _MISSING_EV)
             i_cmp = getattr(ti.eval_result, "completed_steps", _MISSING_EV)
             f_cmp = getattr(tf.eval_result, "completed_steps", _MISSING_EV)
-            if any(type(x) is not int or x < 0 for x in (i_att, f_att, i_cmp, f_cmp)):
+            if (
+                any(type(x) is not int or x < 0 or x > cfg_cmp.max_steps for x in (i_att, f_att, i_cmp, f_cmp))
+                or i_cmp > i_att
+                or f_cmp > f_att
+            ):
                 inconclusive.append(
-                    f"{name}: missing or non-int step counts ({_safe_val_repr(i_att)}/{_safe_val_repr(i_cmp)} vs {_safe_val_repr(f_att)}/{_safe_val_repr(f_cmp)})"
+                    f"{name}: missing, out-of-range, or non-int step counts ({_safe_val_repr(i_att)}/{_safe_val_repr(i_cmp)} vs {_safe_val_repr(f_att)}/{_safe_val_repr(f_cmp)})"
                 )
             elif i_att != f_att or i_cmp != f_cmp:
                 mismatches.append(f"{name}: step counts ({_safe_val_repr(i_att)}/{_safe_val_repr(i_cmp)} vs {_safe_val_repr(f_att)}/{_safe_val_repr(f_cmp)})")
@@ -2335,6 +2344,8 @@ def verify_fork_equivalence(
             if (
                 type(i_rerr) is not tuple
                 or type(f_rerr) is not tuple
+                or len(i_rerr) > cfg_cmp.max_steps
+                or len(f_rerr) > cfg_cmp.max_steps
                 or any(type(x) is not str for x in i_rerr)
                 or any(type(x) is not str for x in f_rerr)
             ):
@@ -2350,6 +2361,8 @@ def verify_fork_equivalence(
             aout_valid = (
                 type(i_aout) is tuple
                 and type(f_aout) is tuple
+                and len(i_aout) <= cfg_cmp.max_steps
+                and len(f_aout) <= cfg_cmp.max_steps
                 and all(type(x) is str for x in i_aout)
                 and all(type(x) is str for x in f_aout)
                 and (i_exp_gen is None or len(i_aout) == i_exp_gen)
@@ -2365,13 +2378,15 @@ def verify_fork_equivalence(
             ccnt_valid = (
                 type(i_ccnt) is tuple
                 and type(f_ccnt) is tuple
-                and all(type(c) is int and c >= 1 for c in i_ccnt)
-                and all(type(c) is int and c >= 1 for c in f_ccnt)
+                and len(i_ccnt) <= cfg_cmp.max_steps
+                and len(f_ccnt) <= cfg_cmp.max_steps
+                and all(type(c) is int and 1 <= c <= cfg_cmp.max_generation_tokens for c in i_ccnt)
+                and all(type(c) is int and 1 <= c <= cfg_cmp.max_generation_tokens for c in f_ccnt)
                 and (i_exp_gen is None or len(i_ccnt) == i_exp_gen)
                 and (f_exp_gen is None or len(f_ccnt) == f_exp_gen)
             )
             if not ccnt_valid:
-                inconclusive.append(f"{name}: missing, malformed, or incomplete completion_token_counts")
+                inconclusive.append(f"{name}: missing, malformed, over-cap, or incomplete completion_token_counts")
             elif i_ccnt != f_ccnt:
                 mismatches.append(
                     f"{name}: per-step completion_token_counts differ ({_safe_val_repr(i_ccnt)} vs {_safe_val_repr(f_ccnt)})"
@@ -2411,6 +2426,8 @@ def verify_fork_equivalence(
             acts_valid = (
                 type(i_acts) is tuple
                 and type(f_acts) is tuple
+                and len(i_acts) <= cfg_cmp.max_steps
+                and len(f_acts) <= cfg_cmp.max_steps
                 and all(type(x) is str for x in i_acts)
                 and all(type(x) is str for x in f_acts)
                 and (i_exp_act is None or len(i_acts) == i_exp_act)
@@ -2426,6 +2443,8 @@ def verify_fork_equivalence(
             tout_valid = (
                 type(i_tout) is tuple
                 and type(f_tout) is tuple
+                and len(i_tout) <= cfg_cmp.max_steps
+                and len(f_tout) <= cfg_cmp.max_steps
                 and all(type(x) is str for x in i_tout)
                 and all(type(x) is str for x in f_tout)
                 and (i_exp_act is None or len(i_tout) == i_exp_act)
@@ -2441,6 +2460,8 @@ def verify_fork_equivalence(
             sstat_valid = (
                 type(i_sstat) is tuple
                 and type(f_sstat) is tuple
+                and len(i_sstat) <= cfg_cmp.max_steps
+                and len(f_sstat) <= cfg_cmp.max_steps
                 and all(type(x) is bool for x in i_sstat)
                 and all(type(x) is bool for x in f_sstat)
                 and (i_exp_act is None or len(i_sstat) == i_exp_act)
@@ -2971,11 +2992,12 @@ def verify_fork_equivalence(
                             )
                 cevs_valid_by_side[side_lbl] = len(inconclusive) == _inc_before_cevs
 
+            cfg_cur = roster_by_name[name]
             if (
                 type(ti.max_generation_tokens) is int
                 and type(tf.max_generation_tokens) is int
-                and ti.max_generation_tokens >= 1
-                and tf.max_generation_tokens >= 1
+                and ti.max_generation_tokens == cfg_cur.max_generation_tokens
+                and tf.max_generation_tokens == cfg_cur.max_generation_tokens
                 and ti.max_generation_tokens != tf.max_generation_tokens
             ):
                 mismatches.append(
@@ -3004,7 +3026,6 @@ def verify_fork_equivalence(
                 inconclusive.append(
                     f"{name}: missing or malformed terminal_prompt_token_hash ({_safe_val_repr(th_i)} vs {_safe_val_repr(th_f)})"
                 )
-            cfg_cur = roster_by_name[name]
             tc_i = getattr(ti, "terminal_prompt_token_count", _MISSING_HASH_ATTR)
             tc_f = getattr(tf, "terminal_prompt_token_count", _MISSING_HASH_ATTR)
             tso_i = getattr(ti, "terminal_summarizer_overflow_input_tokens", _MISSING_HASH_ATTR)
@@ -3031,13 +3052,15 @@ def verify_fork_equivalence(
             pc_valid = (
                 type(pc_i) is tuple
                 and type(pc_f) is tuple
-                and all(type(c) is int and c >= 1 for c in pc_i)
-                and all(type(c) is int and c >= 1 for c in pc_f)
+                and len(pc_i) <= cfg_cur.max_steps
+                and len(pc_f) <= cfg_cur.max_steps
+                and all(type(c) is int and 1 <= c <= cfg_cur.admissible_prompt_tokens for c in pc_i)
+                and all(type(c) is int and 1 <= c <= cfg_cur.admissible_prompt_tokens for c in pc_f)
                 and (i_exp_gen is None or len(pc_i) == i_exp_gen)
                 and (f_exp_gen is None or len(pc_f) == f_exp_gen)
             )
             if not pc_valid:
-                inconclusive.append(f"{name}: missing, non-tuple, incomplete, or malformed prompt_token_counts")
+                inconclusive.append(f"{name}: missing, non-tuple, incomplete, over-cap, or malformed prompt_token_counts")
             elif pc_i != pc_f:
                 mismatches.append(f"{name}: prompt_token_counts differ")
             ti_cevs = getattr(ti, "compaction_events", _MISSING_HASH_ATTR)
@@ -3107,12 +3130,17 @@ def verify_fork_equivalence(
                 ti.completed_summarizer_completion_tokens,
                 tf.completed_summarizer_completion_tokens,
             )
-            if all(type(x) is int and x >= 0 for x in sum_usage_fields) and (
-                ti.summarizer_calls != tf.summarizer_calls
-                or ti.summarizer_prompt_tokens != tf.summarizer_prompt_tokens
-                or ti.summarizer_completion_tokens != tf.summarizer_completion_tokens
-                or ti.completed_summarizer_prompt_tokens != tf.completed_summarizer_prompt_tokens
-                or ti.completed_summarizer_completion_tokens != tf.completed_summarizer_completion_tokens
+            if (
+                cevs_valid_by_side["indep"]
+                and cevs_valid_by_side["forked"]
+                and all(type(x) is int and x >= 0 for x in sum_usage_fields)
+                and (
+                    ti.summarizer_calls != tf.summarizer_calls
+                    or ti.summarizer_prompt_tokens != tf.summarizer_prompt_tokens
+                    or ti.summarizer_completion_tokens != tf.summarizer_completion_tokens
+                    or ti.completed_summarizer_prompt_tokens != tf.completed_summarizer_prompt_tokens
+                    or ti.completed_summarizer_completion_tokens != tf.completed_summarizer_completion_tokens
+                )
             ):
                 mismatches.append(f"{name}: summarizer usage differs")
 

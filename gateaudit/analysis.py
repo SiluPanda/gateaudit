@@ -3439,10 +3439,8 @@ def evaluate_confirmatory_preregistered_decision(bundle: ConfirmatoryStudyBundle
       - Exact 95% alpha, >= 5% H/X thresholds, menu-derived H, precommitted X, complete menu!
     """
     if type(bundle) is not ConfirmatoryStudyBundle:
-        t_bname = type.__getattribute__(type(bundle), "__name__")
-        safe_bn = t_bname if type(t_bname) is str else "unknown"
         return _evaluate_decision_precedence_internal(
-            extra_hold_reasons=[f"invalid_bundle_type({safe_bn})"],
+            extra_hold_reasons=["invalid_bundle_type"],
             confirmatory_eligible=False,
         )
 

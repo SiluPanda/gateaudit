@@ -1965,19 +1965,37 @@ def _deep_process_globals_digest(
 
 
 def _snapshot_stdio_and_sqlite_process_state() -> Tuple[Any, ...]:
-    stdio_snap = tuple(
-        (
-            id(s),
-            id(type(s)),
-            getattr(s, "closed", None),
-            getattr(s, "encoding", None),
-            getattr(s, "errors", None),
-            getattr(s, "newlines", None),
-            getattr(s, "line_buffering", None),
-            getattr(s, "write_through", None),
-        )
-        for s in (sys.stdin, sys.stdout, sys.stderr)
-    )
+    def _snap_stdio_stream(s: Any) -> Tuple[Any, ...]:
+        ts = type(s)
+        try:
+            if ts is _io.TextIOWrapper or issubclass(ts, _io.TextIOWrapper):
+                return (
+                    id(s),
+                    id(ts),
+                    _io.TextIOWrapper.closed.__get__(s),
+                    _io.TextIOWrapper.encoding.__get__(s),
+                    _io.TextIOWrapper.errors.__get__(s),
+                    _io.TextIOWrapper.newlines.__get__(s),
+                    _io.TextIOWrapper.line_buffering.__get__(s),
+                    _io.TextIOWrapper.write_through.__get__(s),
+                )
+            if issubclass(ts, io.StringIO):
+                return (id(s), id(ts), io.StringIO.closed.__get__(s))
+            if issubclass(ts, io.BytesIO):
+                return (id(s), id(ts), io.BytesIO.closed.__get__(s))
+            if issubclass(ts, _io.BufferedWriter):
+                return (id(s), id(ts), _io.BufferedWriter.closed.__get__(s))
+            if issubclass(ts, _io.BufferedReader):
+                return (id(s), id(ts), _io.BufferedReader.closed.__get__(s))
+            if issubclass(ts, _io.BufferedRandom):
+                return (id(s), id(ts), _io.BufferedRandom.closed.__get__(s))
+            if issubclass(ts, _io.FileIO):
+                return (id(s), id(ts), _io.FileIO.closed.__get__(s))
+        except ValueError:
+            return (id(s), id(ts), "__detached__")
+        return (id(s), id(ts))
+
+    stdio_snap = tuple(_snap_stdio_stream(s) for s in (sys.stdin, sys.stdout, sys.stderr))
     mem_c = _ORIG_SQLITE_CONNECT(":memory:", cached_statements=0)
     try:
         soft_hl = int(mem_c.execute("PRAGMA soft_heap_limit").fetchone()[0])

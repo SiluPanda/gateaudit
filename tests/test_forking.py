@@ -2280,3 +2280,19 @@ def test_s1_r9_roster_hash_step_status_replay_completion_tokens_and_late_branch_
         _f56_cyc_trs[ro_2step38[0].name] = dataclasses.replace(_f56_cyc_trs[ro_2step38[0].name], terminal_reason=_cyc56)
         _rep56_cyc = verify_fork_equivalence(ind38, dataclasses.replace(_f56_cyc, traces=_f56_cyc_trs), expected_roster=ro_2step38)
         assert _rep56_cyc.verdict == "inconclusive" and _rep56_cyc.mismatches == ()
+
+        # S1-R58 M5 regression: single-sided over-cap completion_token_counts or prompt_token_counts
+        # MUST return verdict='inconclusive' with empty mismatches (malformed evidence, NOT behavioral mismatch)!
+        _b58_nm = ro_2step38[0].name
+        _b58_cap_g = ro_2step38[0].max_generation_tokens
+        _b58_cap_p = ro_2step38[0].admissible_prompt_tokens
+        for _ov58_kw in (
+            dict(completion_token_counts=(_b58_cap_g + 1,) * len(frk38.traces[_b58_nm].completion_token_counts)),
+            dict(prompt_token_counts=(_b58_cap_p + 1,) * len(frk38.traces[_b58_nm].prompt_token_counts)),
+            dict(max_generation_tokens=_b58_cap_g + 1),
+        ):
+            _f58_ov = _cp49f.deepcopy(frk38)
+            _f58_trs = dict(_f58_ov.traces)
+            _f58_trs[_b58_nm] = dataclasses.replace(_f58_trs[_b58_nm], **_ov58_kw)
+            _rep58_ov = verify_fork_equivalence(ind38, dataclasses.replace(_f58_ov, traces=_f58_trs), expected_roster=ro_2step38)
+            assert _rep58_ov.verdict == "inconclusive" and _rep58_ov.mismatches == ()
