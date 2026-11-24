@@ -2457,6 +2457,7 @@ def _seed_task_occupancy_feasible(
     max_executed_batch: int,
     paid_waves: int = 1,
     scores_f: Optional[Tuple[float, ...]] = None,
+    zero_denom_fallbacks: Optional[int] = None,
 ) -> bool:
     """
     Exact seed-bound task-union occupancy check for UCB-E, PULSE-ext, and Native-PULSE-adapted
@@ -2668,48 +2669,292 @@ def _seed_task_occupancy_feasible(
             }
             return paid_tasks in possible_1
 
-    # Exact 2-wave single-arm spillover check across ARBITRARY M (including M=7 and M=513!):
-    # When `paid_waves == 2`, `r1 == 0` (Wave 1 gives every arm `q_base` pulls), and `q_base + w2_sz <= N`,
-    # Wave 2 selects ONE `best_arm` and assigns ALL `w2_sz = paid_cells - wave1_sz` cells to it!
-    if (
-        method in ("UCB-E", "PULSE-ext")
-        and paid_waves == 2
-        and r1 == 0
-        and q_base < N
-        and wave1_sz == M * q_base
-    ):
-        w2_sz = paid_cells - wave1_sz
-        if 1 <= w2_sz <= max_executed_batch and q_base + w2_sz <= N:
-            forced_w2 = [c for c in range(M) if lb_arms[c] > q_base]
-            if len(forced_w2) > 1:
+    # Exact 2-wave & 3-wave spillover checks plus universal W>=4 Wave-2 lower bound across ARBITRARY M
+    # (covering UCB-E, PULSE-ext, AND Native-PULSE-adapted across all feasible equal warmups `w_cand`!).
+    def _check_one_post_wave(q_b: int, w2_sz: int, enforce_scores: bool) -> Optional[bool]:
+        if not (1 <= w2_sz <= max_executed_batch and q_b + w2_sz <= N):
+            return None
+        target_n = q_b + w2_sz
+        if enforce_scores:
+            forced_w = [c for c in range(M) if lb_arms[c] > q_b]
+            if len(forced_w) > 1:
                 return False
-            cand_w2 = forced_w2 if forced_w2 else list(range(M))
-            target_n = q_base + w2_sz
-            elig_w2 = [
+            cand_w = forced_w if forced_w else list(range(M))
+            elig_w = [
                 c
-                for c in cand_w2
+                for c in cand_w
                 if target_n <= ub_arm_global
                 and target_n >= lb_arms[c]
                 and (method != "UCB-E" or target_n % d_arms[c] == 0)
             ]
-            if not elig_w2:
+        else:
+            if target_n > ub_arm_global:
                 return False
-            if M * q_base + len(elig_w2) * w2_sz <= _MAX_SEED_DRAWS:
-                elig_w2_set = set(elig_w2)
-                base_union_w2: Set[int] = set()
-                extra_by_arm_w2: Dict[int, List[int]] = {}
-                for c in range(M):
-                    pool_c = _LazyArmPool(N, seed, c)
-                    for _ in range(q_base):
-                        base_union_w2.add(pool_c.pop())
-                    if c in elig_w2_set:
-                        extra_by_arm_w2[c] = [pool_c.pop() for _ in range(w2_sz)]
-                base_sz_w2 = len(base_union_w2)
-                possible_w2 = {
-                    base_sz_w2 + sum(1 for tid in ex_list if tid not in base_union_w2)
-                    for ex_list in extra_by_arm_w2.values()
-                }
-                return paid_tasks in possible_w2
+            elig_w = list(range(M))
+        if not elig_w:
+            return False
+        if M * q_b + len(elig_w) * w2_sz > _MAX_SEED_DRAWS:
+            return None
+        elig_set = set(elig_w)
+        base_u: Set[int] = set()
+        ex_by_arm: Dict[int, List[int]] = {}
+        for c in range(M):
+            pool_c = _LazyArmPool(N, seed, c)
+            for _ in range(q_b):
+                base_u.add(pool_c.pop())
+            if c in elig_set:
+                ex_by_arm[c] = [pool_c.pop() for _ in range(w2_sz)]
+        base_sz_w = len(base_u)
+        possible_w = {
+            base_sz_w + sum(1 for tid in ex_l if tid not in base_u)
+            for ex_l in ex_by_arm.values()
+        }
+        return paid_tasks in possible_w
+
+    def _check_two_post_waves(q_b: int, w2_sz: int, w3_sz: int, enforce_scores: bool) -> Optional[bool]:
+        if not (1 <= w3_sz <= w2_sz <= max_executed_batch and q_b + w2_sz + w3_sz <= N):
+            return None
+        n_same = q_b + w2_sz + w3_sz
+        n_w2 = q_b + w2_sz
+        n_w3 = q_b + w3_sz
+        if enforce_scores:
+            forced_gt = [c for c in range(M) if lb_arms[c] > q_b]
+            if len(forced_gt) > 2:
+                return False
+            same_cands = forced_gt if len(forced_gt) == 1 else ([] if len(forced_gt) == 2 else list(range(M)))
+            elig_same = [
+                c for c in same_cands
+                if n_same <= ub_arm_global and n_same >= lb_arms[c] and (method != "UCB-E" or n_same % d_arms[c] == 0)
+            ]
+            elig_w2 = [
+                c for c in range(M)
+                if n_w2 <= ub_arm_global and n_w2 >= lb_arms[c] and (method != "UCB-E" or n_w2 % d_arms[c] == 0)
+            ]
+            elig_w3 = [
+                c for c in range(M)
+                if n_w3 <= ub_arm_global and n_w3 >= lb_arms[c] and (method != "UCB-E" or n_w3 % d_arms[c] == 0)
+            ]
+        else:
+            forced_gt = []
+            elig_same = list(range(M)) if n_same <= ub_arm_global else []
+            elig_w2 = list(range(M)) if n_w2 <= ub_arm_global else []
+            elig_w3 = list(range(M)) if n_w3 <= ub_arm_global else []
+        if not elig_same and (not elig_w2 or not elig_w3):
+            return False
+        need_per_arm = [q_b] * M
+        for c in elig_w3:
+            if n_w3 > need_per_arm[c]:
+                need_per_arm[c] = n_w3
+        for c in elig_w2:
+            if n_w2 > need_per_arm[c]:
+                need_per_arm[c] = n_w2
+        for c in elig_same:
+            if n_same > need_per_arm[c]:
+                need_per_arm[c] = n_same
+        if sum(need_per_arm) > _MAX_SEED_DRAWS:
+            return None
+        draws_3 = _build_seed_draws_by_col(N, M, seed, need_per_arm)
+        base_u3: Set[int] = set()
+        for c in range(M):
+            base_u3.update(draws_3[c][:q_b])
+        base_sz3 = len(base_u3)
+        if paid_tasks < base_sz3:
+            return False
+        # Coordinate-compress non-base task IDs into compact bitmasks (works even at N = 2^60!):
+        tid_bit3: Dict[int, int] = {}
+        m_w2: Dict[int, int] = {}
+        m_w3: Dict[int, int] = {}
+        m_same: Dict[int, int] = {}
+        elig_w2_set = set(elig_w2)
+        elig_w3_set = set(elig_w3)
+        elig_same_set = set(elig_same)
+        for c in range(M):
+            if c not in elig_w2_set and c not in elig_w3_set and c not in elig_same_set:
+                continue
+            dc = draws_3[c]
+            lim_c = len(dc)
+            cur_m = 0
+            for k_p in range(q_b, lim_c):
+                tid_p = dc[k_p]
+                if tid_p not in base_u3:
+                    bi = tid_bit3.get(tid_p)
+                    if bi is None:
+                        bi = len(tid_bit3)
+                        tid_bit3[tid_p] = bi
+                    cur_m |= (1 << bi)
+                cnt_p = k_p + 1
+                if cnt_p == n_w3 and c in elig_w3_set:
+                    m_w3[c] = cur_m
+                if cnt_p == n_w2 and c in elig_w2_set:
+                    m_w2[c] = cur_m
+                if cnt_p == n_same and c in elig_same_set:
+                    m_same[c] = cur_m
+        # Check same-arm (i == j) allocations first (O(M)):
+        for c in elig_same:
+            if base_sz3 + m_same[c].bit_count() == paid_tasks:
+                return True
+        if not elig_w2 or not elig_w3:
+            return False
+        # Check distinct-arm (i != j) allocations:
+        if len(forced_gt) == 2:
+            f0, f1 = forced_gt[0], forced_gt[1]
+            for i_a, j_a in ((f0, f1), (f1, f0)):
+                if i_a in m_w2 and j_a in m_w3:
+                    if base_sz3 + (m_w2[i_a] | m_w3[j_a]).bit_count() == paid_tasks:
+                        return True
+            return False
+        if len(forced_gt) == 1:
+            f0 = forced_gt[0]
+            if f0 in m_w2:
+                mf = m_w2[f0]
+                for j_a in elig_w3:
+                    if j_a != f0 and base_sz3 + (mf | m_w3[j_a]).bit_count() == paid_tasks:
+                        return True
+            if f0 in m_w3:
+                mf = m_w3[f0]
+                for i_a in elig_w2:
+                    if i_a != f0 and base_sz3 + (m_w2[i_a] | mf).bit_count() == paid_tasks:
+                        return True
+            return False
+        if M <= 1024:
+            if w2_sz == w3_sz:
+                # Symmetric case: only check unordered pairs i < j (e.g. 131k bit-ORs = 0.017s at M=513!):
+                n_e = len(elig_w2)
+                for idx_i in range(n_e):
+                    ci = elig_w2[idx_i]
+                    mi = m_w2[ci]
+                    for idx_j in range(idx_i + 1, n_e):
+                        if base_sz3 + (mi | m_w2[elig_w2[idx_j]]).bit_count() == paid_tasks:
+                            return True
+            else:
+                for ci in elig_w2:
+                    mi = m_w2[ci]
+                    for cj in elig_w3:
+                        if ci != cj and base_sz3 + (mi | m_w3[cj]).bit_count() == paid_tasks:
+                            return True
+            return False
+        # For M > 1024, O(M) sound lower bound: every distinct pair covers at least `min_i |base ∪ m_w2[i]|`!
+        min_pair_lb = base_sz3 + min(m_w2[ci].bit_count() for ci in elig_w2)
+        if paid_tasks < min_pair_lb:
+            return False
+        return None
+
+    def _check_wave2_single_arm_lb(q_b: int, w2_sz: int, enforce_scores: bool) -> bool:
+        """Sound O(M) lower bound for W>=4: Wave 2 puts `w2_sz` pulls onto ONE arm `i`, forcing >= `min_i |base ∪ draws[i][:q_b+w2_sz]|`."""
+        if not (1 <= w2_sz <= max_executed_batch and q_b + w2_sz <= N):
+            return True
+        target_n = q_b + w2_sz
+        elig_lb = (
+            [c for c in range(M) if target_n <= ub_arm_global]
+            if not enforce_scores
+            else [c for c in range(M) if target_n <= ub_arm_global]
+        )
+        if not elig_lb:
+            return False
+        if M * q_b + len(elig_lb) * w2_sz > _MAX_SEED_DRAWS:
+            return True
+        base_lb: Set[int] = set()
+        min_add: Optional[int] = None
+        pools_lb: List[Tuple[int, _LazyArmPool]] = []
+        for c in range(M):
+            pool_c = _LazyArmPool(N, seed, c)
+            for _ in range(q_b):
+                base_lb.add(pool_c.pop())
+            pools_lb.append((c, pool_c))
+        base_sz_lb = len(base_lb)
+        if base_sz_lb > paid_tasks:
+            return False
+        for _, pool_c in pools_lb:
+            add_c = 0
+            for _ in range(w2_sz):
+                if pool_c.pop() not in base_lb:
+                    add_c += 1
+            if min_add is None or add_c < min_add:
+                min_add = add_c
+                if base_sz_lb + min_add <= paid_tasks:
+                    return True
+        return min_add is None or (base_sz_lb + min_add <= paid_tasks)
+
+    if (
+        method in ("UCB-E", "PULSE-ext")
+        and r1 == 0
+        and q_base < N
+        and wave1_sz == M * q_base
+    ):
+        rem_post = paid_cells - wave1_sz
+        if paid_waves == 2:
+            res_w2 = _check_one_post_wave(q_base, rem_post, True)
+            if res_w2 is not None:
+                return res_w2
+        elif paid_waves == 3:
+            w2_sz = min(max_executed_batch, rem_post)
+            w3_sz = rem_post - w2_sz
+            res_w3 = _check_two_post_waves(q_base, w2_sz, w3_sz, True)
+            if res_w3 is not None:
+                return res_w3
+        elif paid_waves >= 4 and rem_post > 0:
+            if not _check_wave2_single_arm_lb(q_base, min(max_executed_batch, rem_post), True):
+                return False
+    elif method == "Native-PULSE-adapted" and paid_cells >= M:
+        # Native-PULSE runs equal warmup `w_cand >= 1` per arm in its own wave loop (`w_warm` waves),
+        # followed by `rem_post = paid_cells - w_cand * M` post-warmup cells in `w_post` waves!
+        max_wc = min(N, paid_cells // M)
+        if max_wc <= 128 and paid_cells <= _MAX_SEED_DRAWS:
+            valid_wc_list: List[int] = []
+            for wc in range(1, max_wc + 1):
+                w_cells = wc * M
+                rem_p = paid_cells - w_cells
+                if zero_denom_fallbacks is not None:
+                    if rem_p == 0 and zero_denom_fallbacks != 0:
+                        continue
+                    if zero_denom_fallbacks > rem_p:
+                        continue
+                w_warm = (w_cells + max_executed_batch - 1) // max_executed_batch
+                w_post = (rem_p + max_executed_batch - 1) // max_executed_batch if rem_p > 0 else 0
+                if w_warm + w_post != paid_waves:
+                    continue
+                valid_wc_list.append(wc)
+            if not valid_wc_list:
+                return False
+            any_wc_possible = False
+            all_wc_decided = True
+            for wc in valid_wc_list:
+                rem_p = paid_cells - wc * M
+                w_post = (rem_p + max_executed_batch - 1) // max_executed_batch if rem_p > 0 else 0
+                if rem_p == 0:
+                    if wc * M <= _MAX_SEED_DRAWS:
+                        dr_wc = _build_seed_draws_by_col(N, M, seed, [wc] * M)
+                        u_wc: Set[int] = set()
+                        for dt_wc in dr_wc:
+                            u_wc.update(dt_wc)
+                        if paid_tasks == len(u_wc):
+                            any_wc_possible = True
+                            break
+                    else:
+                        all_wc_decided = False
+                elif w_post == 1 and wc + rem_p <= N:
+                    res_np1 = _check_one_post_wave(wc, rem_p, False)
+                    if res_np1 is True:
+                        any_wc_possible = True
+                        break
+                    if res_np1 is None:
+                        all_wc_decided = False
+                elif w_post == 2 and wc + rem_p <= N:
+                    w2_np = min(max_executed_batch, rem_p)
+                    w3_np = rem_p - w2_np
+                    res_np2 = _check_two_post_waves(wc, w2_np, w3_np, False)
+                    if res_np2 is True:
+                        any_wc_possible = True
+                        break
+                    if res_np2 is None:
+                        all_wc_decided = False
+                elif w_post >= 3 and wc + max_executed_batch <= N:
+                    if _check_wave2_single_arm_lb(wc, max_executed_batch, False):
+                        all_wc_decided = False
+                else:
+                    all_wc_decided = False
+            if not any_wc_possible and all_wc_decided:
+                return False
 
     # Universal O(sum(ub_c)) sound pairwise-extra-cost-filtered seed-collision envelope across ALL M, N,
     # paid_cells, and methods (runs BEFORE M<=6 exact solver and catches budget-infeasible collisions!):
@@ -3527,6 +3772,7 @@ class FixedBudgetResult:
                 self.max_executed_batch,
                 paid_waves=self.paid_waves,
                 scores_f=scores_f,
+                zero_denom_fallbacks=self.zero_denom_fallbacks,
             )
         ):
             raise ValueError(
@@ -5974,4 +6220,103 @@ def evaluate_fixed_budget_curve(
                             )
                         if found_or_capped and not dfs_budget_hit:
                             break
+
+        # Cross-seed common-matrix cell consistency across ALL budgets and seeds:
+        # `evaluate_fixed_budget_curve` evaluates ONE fixed deterministic binary matrix `S* in {0, 1}^{N x M}`
+        # across all `(budget, seed)` runs. Whenever two runs on the same or DIFFERENT seeds deterministically
+        # reveal the exact binary outcome of the same coordinate `(task_idx, col)` (e.g., identical first-draw
+        # coordinates under different seeds at `paid_cells == M`, unanimous `0.0`/`1.0` UCB-E Wave-1 pulls, or
+        # `n_c in {1, 2}` PULSE-ext `0.0`/`1.0` pulls), they MUST agree on `S*[task_idx, col]` and stay
+        # consistent with any full-census column sum `K_c = round(census_scores[c] * N)`!
+        if expected_N is not None and expected_method in ("UCB-E", "PULSE-ext"):
+            known_cells: Dict[Tuple[int, int], int] = {}
+            col_ones = [0] * expected_M
+            col_zeros = [0] * expected_M
+            cross_draws_used = 0
+            _MAX_CROSS_SEED_DRAWS = 500_000
+
+            def _record_matrix_cell(tid_c: int, col_c: int, y_c: int, src_desc: str) -> None:
+                prev_y = known_cells.get((tid_c, col_c))
+                if prev_y is not None:
+                    if prev_y != y_c:
+                        raise ValueError(
+                            f"Contradictory cross-seed {expected_method} curve on shared matrix cell "
+                            f"({tid_c}, {col_c}): observed {prev_y} and {y_c} ({src_desc})."
+                        )
+                    return
+                known_cells[(tid_c, col_c)] = y_c
+                if y_c == 1:
+                    col_ones[col_c] += 1
+                else:
+                    col_zeros[col_c] += 1
+
+            for req_b_cs, _, grp_cs in all_curve_points:
+                for r_cs in grp_cs:
+                    if r_cs.seed is None:
+                        continue
+                    sc_cs = r_cs.estimated_scores
+                    if r_cs.paid_cells == expected_M:
+                        if cross_draws_used + expected_M > _MAX_CROSS_SEED_DRAWS:
+                            continue
+                        cross_draws_used += expected_M
+                        for c_cs in range(expected_M):
+                            tid_cs = _lazy_first_draw(expected_N, r_cs.seed, c_cs)
+                            _record_matrix_cell(
+                                tid_cs, c_cs, 1 if sc_cs[c_cs] == 1.0 else 0,
+                                f"budget={req_b_cs}, seed={r_cs.seed}",
+                            )
+                    elif expected_method == "UCB-E" and r_cs.paid_cells < expected_M:
+                        for c_cs in range(expected_M):
+                            if sc_cs[c_cs] == 1.0 and cross_draws_used < _MAX_CROSS_SEED_DRAWS:
+                                cross_draws_used += 1
+                                tid_cs = _lazy_first_draw(expected_N, r_cs.seed, c_cs)
+                                _record_matrix_cell(tid_cs, c_cs, 1, f"budget={req_b_cs}, seed={r_cs.seed}")
+                    elif expected_method == "UCB-E" and r_cs.paid_cells > expected_M:
+                        w1_cs = min(r_cs.paid_cells, r_cs.max_executed_batch)
+                        qb_cs = max(1, min(expected_N, w1_cs // expected_M))
+                        unanimous_arms = [c_cs for c_cs in range(expected_M) if sc_cs[c_cs] in (0.0, 1.0)]
+                        if unanimous_arms and cross_draws_used + len(unanimous_arms) * qb_cs <= _MAX_CROSS_SEED_DRAWS:
+                            for c_cs in unanimous_arms:
+                                y_u = 1 if sc_cs[c_cs] == 1.0 else 0
+                                if qb_cs == 1:
+                                    cross_draws_used += 1
+                                    _record_matrix_cell(
+                                        _lazy_first_draw(expected_N, r_cs.seed, c_cs), c_cs, y_u,
+                                        f"budget={req_b_cs}, seed={r_cs.seed}",
+                                    )
+                                else:
+                                    pool_cs = _LazyArmPool(expected_N, r_cs.seed, c_cs)
+                                    for _ in range(qb_cs):
+                                        cross_draws_used += 1
+                                        _record_matrix_cell(
+                                            pool_cs.pop(), c_cs, y_u,
+                                            f"budget={req_b_cs}, seed={r_cs.seed}",
+                                        )
+                    elif expected_method == "PULSE-ext" and r_cs.paid_cells > expected_M:
+                        all_le2_cs = (
+                            r_cs.paid_cells == expected_M + 1
+                            or r_cs.paid_tasks <= 2
+                            or (r_cs.paid_waves == 1 and r_cs.paid_cells <= 2 * expected_M)
+                            or expected_N == 2
+                        )
+                        if all_le2_cs:
+                            bin_arms = [c_cs for c_cs in range(expected_M) if sc_cs[c_cs] in (0.0, 1.0)]
+                            if bin_arms and cross_draws_used + len(bin_arms) <= _MAX_CROSS_SEED_DRAWS:
+                                for c_cs in bin_arms:
+                                    cross_draws_used += 1
+                                    _record_matrix_cell(
+                                        _lazy_first_draw(expected_N, r_cs.seed, c_cs),
+                                        c_cs,
+                                        1 if sc_cs[c_cs] == 1.0 else 0,
+                                        f"budget={req_b_cs}, seed={r_cs.seed}",
+                                    )
+            if census_scores is not None:
+                for c_cs in range(expected_M):
+                    k_tot_c = round(census_scores[c_cs] * expected_N)
+                    if col_ones[c_cs] > k_tot_c or col_zeros[c_cs] > expected_N - k_tot_c:
+                        raise ValueError(
+                            f"Contradictory cross-seed {expected_method} curve outcomes on arm {c_cs}: "
+                            f"revealed ({col_ones[c_cs]} ones, {col_zeros[c_cs]} zeros) incompatible with "
+                            f"full-census total {k_tot_c}/{expected_N}."
+                        )
     return out

@@ -1509,8 +1509,8 @@ def _is_valid_nonneg_ms(val: Any) -> bool:
     return math.isfinite(fv) and fv >= 0.0
 
 
-def _safe_val_repr(val: Any) -> str:
-    """Safe repr for arbitrary/corrupted fields without ever invoking user `__repr__` or huge-int conversion."""
+def _safe_val_repr(val: Any, _depth: int = 0, _seen: Optional[set] = None) -> str:
+    """Safe repr for arbitrary/corrupted fields without ever invoking user `__repr__`, huge-int str, or cycles."""
     t_v = type(val)
     if t_v is int:
         return f"<int {val.bit_length()}b>" if val.bit_length() > 1024 else int.__repr__(val)
@@ -1523,15 +1523,21 @@ def _safe_val_repr(val: Any) -> str:
         return "True" if val else "False"
     if val is None:
         return "None"
-    if t_v is tuple:
-        if len(val) > 8:
-            return f"<tuple len={len(val)}>"
-        inner = ", ".join(_safe_val_repr(x) for x in val)
-        return f"({inner},)" if len(val) == 1 else f"({inner})"
-    if t_v is list:
-        if len(val) > 8:
-            return f"<list len={len(val)}>"
-        return "[" + ", ".join(_safe_val_repr(x) for x in val) + "]"
+    if t_v is tuple or t_v is list:
+        oid = id(val)
+        if _seen is not None and oid in _seen:
+            return "(...)" if t_v is tuple else "[...]"
+        if _depth >= 3 or len(val) > 8:
+            return f"<{t_v.__name__} len={len(val)}>"
+        seen_set = set() if _seen is None else _seen
+        seen_set.add(oid)
+        try:
+            inner = ", ".join(_safe_val_repr(x, _depth + 1, seen_set) for x in val)
+        finally:
+            seen_set.discard(oid)
+        if t_v is tuple:
+            return f"({inner},)" if len(val) == 1 else f"({inner})"
+        return f"[{inner}]"
     try:
         tname = type.__getattribute__(t_v, "__name__")
         return f"<{tname}>" if type(tname) is str else "<unreadable>"

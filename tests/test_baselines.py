@@ -1369,6 +1369,27 @@ def test_m2_4_evaluate_fixed_budget_curve_immutable_and_validates():
     with pytest.raises(ValueError, match="shuffle occupancy"):
         FixedBudgetResult("UCB-E", 0, 300, 298, 150, 2, 300, 300, (0.0,) * 6, False, 0, 0, 100_000)
     assert FixedBudgetResult("UCB-E", 0, 300, 299, 150, 2, 300, 300, (0.0,) * 6, False, 0, 0, 100_000).paid_tasks == 299
+    # S1-R56c M2 regressions:
+    #   a) Exact 3-wave spillover across arbitrary M (`N=57, M=13, C=39, B=13, W=3, T=14` AND `N=3000, M=513,
+    #      C=1539, B=513, W=3, T=514`) rejected for UCB-E, PULSE-ext, and Native-PULSE-adapted (genuine T=28/1265 accepted);
+    #   b) Cross-seed common-matrix consistency rejects conflicting binary labels on identical first-draw
+    #      coordinates (`N=M=C=B=2`, seeds 0 and 3 both drawing `(1, 0)` with opposite scores `(1,0)` vs `(0,1)`)!
+    for _m56c, _ext56c, _fb56c in (
+        ("UCB-E", False, 0),
+        ("PULSE-ext", True, 39),
+        ("Native-PULSE-adapted", False, 26),
+    ):
+        with pytest.raises(ValueError, match="shuffle occupancy"):
+            FixedBudgetResult(_m56c, 0, 39, 14, 3, 13, 39, 39, (0.0,) * 13, _ext56c, _fb56c, 0, 57)
+        assert FixedBudgetResult(_m56c, 0, 39, 28, 3, 13, 39, 39, (0.0,) * 13, _ext56c, _fb56c, 0, 57).paid_tasks == 28
+    with pytest.raises(ValueError, match="shuffle occupancy"):
+        FixedBudgetResult("UCB-E", 0, 1539, 514, 3, 513, 1539, 1539, (0.0,) * 513, False, 0, 0, 3000)
+    assert FixedBudgetResult("UCB-E", 0, 1539, 1265, 3, 513, 1539, 1539, (0.0,) * 513, False, 0, 0, 3000).paid_tasks == 1265
+    for _m56_cs, _ext56_cs, _fb56_cs in (("UCB-E", False, 0), ("PULSE-ext", True, 2)):
+        _r56_s0 = FixedBudgetResult(_m56_cs, 0, 2, 2, 1, 2, 2, 2, (1.0, 0.0), _ext56_cs, _fb56_cs, 0, 2)
+        _r56_s3 = FixedBudgetResult(_m56_cs, 1, 2, 2, 1, 2, 2, 2, (0.0, 1.0), _ext56_cs, _fb56_cs, 3, 2)
+        with pytest.raises(ValueError, match="Contradictory cross-seed"):
+            evaluate_fixed_budget_curve([2], [0, 3], 0, lambda _b, s: _r56_s0 if s == 0 else _r56_s3)
 
 
 def test_tie_broken_argmax_max_first_and_production_pulse_prefix_unbiasedness():

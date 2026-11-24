@@ -1356,7 +1356,6 @@ def test_m3_3_m3_4_m3_7_parallel_isolation_timeout_error_accounting_and_transcri
             return super().__repr__()
     _ap31._r37_cnt = _it33.count(_SpyFr37(1, 3), _SpyFr37(1, 2))
     _ap31._r37_hidden_append = [].append
-    _ap31._r37_global_sql = _sq32.connect(":memory:")
     try:
         bl37_g = _ap31._capture_process_globals_baseline(include_main=False)
         assert not _ap31._process_globals_drifted(bl37_g)
@@ -1365,11 +1364,16 @@ def test_m3_3_m3_4_m3_7_parallel_isolation_timeout_error_accounting_and_transcri
         assert _ap31._process_globals_drifted(bl37_g)
         _ap31._r37_hidden_append.__self__.clear()
         assert not _ap31._process_globals_drifted(bl37_g)
-        _ap31._r37_global_sql.execute("CREATE TABLE t37(v)")
-        assert _ap31._process_globals_drifted(bl37_g)
+        _ap31._r37_global_sql = _sq32.connect(":memory:")
+        try:
+            bl37_sql = _ap31._capture_process_globals_baseline(include_main=False)
+            # External open sqlite3.Connection fails closed (opaque) without mutating its statement cache!
+            assert _ap31._process_globals_drifted(bl37_sql)
+        finally:
+            _ap31._r37_global_sql.close()
+            del _ap31._r37_global_sql
     finally:
-        _ap31._r37_global_sql.close()
-        del _ap31._r37_cnt, _ap31._r37_hidden_append, _ap31._r37_global_sql
+        del _ap31._r37_cnt, _ap31._r37_hidden_append
     _fnm37.fnmatchcase("a", "R37_PAT")
     _re_snap37 = dict(_re37._cache)
     _re2_snap37 = dict(getattr(_re37, "_cache2", {}))
@@ -1586,7 +1590,6 @@ def test_m3_3_m3_4_m3_7_parallel_isolation_timeout_error_accounting_and_transcri
     _m39.arr = _arr39.array("I", range(100))
     _m39.arr[:] = _arr39.array("I", [1])
     _m39.lck = threading.Lock()
-    _m39.sql = _sq32.connect(":memory:")
     _sys38.modules[_m39.__name__] = _m39
     try:
         _b1 = _ap31._capture_process_globals_baseline(include_main=False)
@@ -1608,16 +1611,15 @@ def test_m3_3_m3_4_m3_7_parallel_isolation_timeout_error_accounting_and_transcri
         _m39.lck.acquire()
         assert _ap31._process_globals_drifted(_b5)
         _m39.lck.release()
-        _b6 = _ap31._capture_process_globals_baseline(include_main=False)
-        _m39.sql.execute("PRAGMA foreign_keys=ON")
-        assert _ap31._process_globals_drifted(_b6)
-        _b7 = _ap31._capture_process_globals_baseline(include_main=False)
-        _m39.sql.execute("PRAGMA temp.user_version=9")
-        assert _ap31._process_globals_drifted(_b7)
+        _m39.sql = _sq32.connect(":memory:")
+        try:
+            _b6 = _ap31._capture_process_globals_baseline(include_main=False)
+            assert _ap31._process_globals_drifted(_b6)
+        finally:
+            _m39.sql.close()
     finally:
         if _m39.lck.locked():
             _m39.lck.release()
-        _m39.sql.close()
         del _sys38.modules[_m39.__name__]
     with tempfile.TemporaryDirectory(dir="/tmp") as td39:
         tp39 = pathlib.Path(td39)
@@ -1690,27 +1692,31 @@ def test_m3_3_m3_4_m3_7_parallel_isolation_timeout_error_accounting_and_transcri
     #   b) Concurrent close() during batch_send / interactive_open_receive MUST NEVER resurrect an orphan child!
     import hashlib as _hl41
     _ap31._r41_hasher = _hl41.sha256(b"clean")
-    _ap31._r41_sql = _sq32.connect(":memory:")
-    _ap31._r41_sql.execute("CREATE TABLE r41_t(v TEXT)")
-    _ap31._r41_sql.execute("INSERT INTO r41_t VALUES ('clean')")
-    _ap31._r41_sql.commit()
     try:
         bl41 = _ap31._capture_process_globals_baseline(include_main=False)
         assert not _ap31._process_globals_drifted(bl41)
         _ap31._r41_hasher.update(b"dirty")
         assert _ap31._process_globals_drifted(bl41)
         _ap31._r41_hasher = _hl41.sha256(b"clean")
-        bl41_s = _ap31._capture_process_globals_baseline(include_main=False)
-        _src41 = _sq32.connect(":memory:")
-        _src41.execute("CREATE TABLE r41_t(v TEXT)")
-        _src41.execute("INSERT INTO r41_t VALUES ('dirty')")
-        _src41.commit()
-        _ap31._r41_sql.deserialize(_src41.serialize())
-        _src41.close()
-        assert _ap31._process_globals_drifted(bl41_s)
+        _ap31._r41_sql = _sq32.connect(":memory:")
+        try:
+            _ap31._r41_sql.execute("CREATE TABLE r41_t(v TEXT)")
+            _ap31._r41_sql.execute("INSERT INTO r41_t VALUES ('clean')")
+            _ap31._r41_sql.commit()
+            _d41_1 = _ap31._deep_process_globals_digest(include_main=False)
+            _src41 = _sq32.connect(":memory:")
+            _src41.execute("CREATE TABLE r41_t(v TEXT)")
+            _src41.execute("INSERT INTO r41_t VALUES ('dirty')")
+            _src41.commit()
+            _ap31._r41_sql.deserialize(_src41.serialize())
+            _src41.close()
+            _d41_2 = _ap31._deep_process_globals_digest(include_main=False)
+            assert _d41_1 != _d41_2
+        finally:
+            _ap31._r41_sql.close()
+            del _ap31._r41_sql
     finally:
-        _ap31._r41_sql.close()
-        del _ap31._r41_hasher, _ap31._r41_sql
+        del _ap31._r41_hasher
     with IsolatedAppWorldPool(num_workers=1, backend="local_sqlite") as p41:
         for tag41, mut41, chk41 in (
             (
@@ -2744,3 +2750,78 @@ def test_m3_3_m3_4_m3_7_parallel_isolation_timeout_error_accounting_and_transcri
                     _c56_r.execute("SELECT 1")
         finally:
             _old56_ret.close()
+
+        # S1-R56c M3 regressions:
+        #   a) Persistent read-only buffered file stream cursor (`_io.BufferedReader`) MUST be hashed via
+        #      `tell()` + `lseek`, so advancing the stream cursor downgrades & rotates (no TGC 1 -> 0 flip!);
+        #   b) Observing `LocalSQLiteWorld` with or without an external module-global `sqlite3.Connection`
+        #      MUST NOT mutate either connection's internal statement cache (`hits`/`misses`/`currsize`),
+        #      and an external open `sqlite3.Connection` honestly downgrades digest scope to DB-only!
+        _fp56 = pathlib.Path(_td48) / "cursor_probe56.txt"
+        _fp56.write_bytes(b"AB")
+        _gm56_io = _types50.ModuleType("gateaudit_r56_io_stream_mod")
+        _gm56_io.stream = _fp56.open("rb")
+        _sys45.modules[_gm56_io.__name__] = _gm56_io
+        _w56_io = None
+        try:
+            _w56_io = LocalSQLiteWorld("dev_fam_000_1", "r56_io", pathlib.Path(_td48) / "fix56", pathlib.Path(_td48) / "wrk56")
+            _, _k56_i0 = _w56_io.state_digest_with_kind()
+            assert _k56_i0 == LOCAL_STATE_DIGEST_VERSION
+            assert _gm56_io.stream.read(1) == b"A"
+            _, _k56_i1 = _w56_io.state_digest_with_kind()
+            assert _k56_i1 == LOCAL_DB_ONLY_DIGEST_VERSION
+        finally:
+            if _w56_io is not None:
+                _w56_io.close()
+            _gm56_io.stream.close()
+            _sys45.modules.pop(_gm56_io.__name__, None)
+
+        _gm56_sql = _types50.ModuleType("gateaudit_r56_sql_obs_mod")
+        _gm56_sql.conn = _sq49.connect(":memory:")
+        _sys45.modules[_gm56_sql.__name__] = _gm56_sql
+        _w56_obs = None
+        try:
+            _ci_ext0 = _ap31._sqlite_conn_cache_info(_gm56_sql.conn)
+            _w56_obs = LocalSQLiteWorld("dev_fam_000_1", "r56_obs", pathlib.Path(_td48) / "fix56", pathlib.Path(_td48) / "wrk56")
+            _ci_w0 = _ap31._sqlite_conn_cache_info(_w56_obs.conn)
+            assert _ap31._sqlite_conn_cache_info(_gm56_sql.conn) == _ci_ext0
+            _d56_obs1, _k56_obs1 = _w56_obs.state_digest_with_kind()
+            _d56_obs2, _k56_obs2 = _w56_obs.state_digest_with_kind()
+            assert _k56_obs1 == _k56_obs2 == LOCAL_DB_ONLY_DIGEST_VERSION and _d56_obs1 == _d56_obs2
+            assert _ap31._sqlite_conn_cache_info(_gm56_sql.conn) == _ci_ext0
+            assert _ap31._sqlite_conn_cache_info(_w56_obs.conn) == _ci_w0
+        finally:
+            if _w56_obs is not None:
+                _w56_obs.close()
+            _gm56_sql.conn.close()
+            _sys45.modules.pop(_gm56_sql.__name__, None)
+
+        #   c) Unbound `sqlite3.Connection.executescript` mutations (`PRAGMA temp_store=MEMORY` /
+        #      `CREATE TEMP TABLE`) MUST be detected even if followed by controlled `api_set`, while a
+        #      clean world after `api_set` + `evaluate` preserves `local_sqlite_state_v2` with zero
+        #      statement-cache mutation during observation!
+        _w56_c1 = LocalSQLiteWorld("dev_fam_000_1", "r56_es_clean", pathlib.Path(_td48) / "fix56", pathlib.Path(_td48) / "wrk56")
+        try:
+            _w56_c1.execute('api_set("status", "done:dev_fam_000_1")')
+            _w56_c1.evaluate()
+            _ci_c1 = _ap31._sqlite_conn_cache_info(_w56_c1.conn)
+            _d56_c1a, _k56_c1a = _w56_c1.state_digest_with_kind()
+            _d56_c1b, _k56_c1b = _w56_c1.state_digest_with_kind()
+            assert _k56_c1a == _k56_c1b == LOCAL_STATE_DIGEST_VERSION and _d56_c1a == _d56_c1b
+            assert _ap31._sqlite_conn_cache_info(_w56_c1.conn) == _ci_c1
+        finally:
+            _w56_c1.close()
+
+        for _es_lbl, _es_sql in (
+            ("r56_es_ts", "PRAGMA temp_store=MEMORY;"),
+            ("r56_es_tt", "CREATE TEMP TABLE r56_tmp(x INT);"),
+        ):
+            _w56_es = LocalSQLiteWorld("dev_fam_000_1", _es_lbl, pathlib.Path(_td48) / "fix56", pathlib.Path(_td48) / "wrk56")
+            try:
+                _sq49.Connection.executescript(_w56_es.conn, _es_sql)
+                _w56_es.execute('api_set("status", "done:dev_fam_000_1")')
+                _w56_es.evaluate()
+                _d56_es, _ = _w56_es.state_digest_with_kind()
+                assert _d56_es != _d56_c1a
+            finally:
+                _w56_es.close()
