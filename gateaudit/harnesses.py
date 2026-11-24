@@ -746,7 +746,12 @@ class HarnessContextBuilder:
                 for tr in base_sum_turns:
                     cand_turns = bounded_turns + [tr]
                     cand_msgs = format_summarizer_messages(PINNED_SUMMARIZER_PROMPT, self.task_instruction, cand_turns)
-                    _, cand_req_ids = self.tokenizer.render_and_tokenize(cand_msgs, enable_thinking=False)
+                    cand_rendered, raw_cand_req_ids = self.tokenizer.render_and_tokenize(cand_msgs, enable_thinking=False)
+                    if type(cand_rendered) is not str:
+                        raise ValueError(
+                            "Tokenizer render_and_tokenize must return str rendered text for C3 compaction preview."
+                        )
+                    cand_req_ids = _validate_token_ids(raw_cand_req_ids, "summarizer_preview_token_ids")
                     if len(cand_req_ids) > self.config.max_summarizer_input_tokens:
                         overflow_sum_req_tokens = len(cand_req_ids)
                         break

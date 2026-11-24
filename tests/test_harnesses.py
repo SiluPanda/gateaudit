@@ -642,3 +642,25 @@ def test_m4_7_divergence_step_alignment_and_censoring_distinction():
     with pytest.raises(ValueError, match="exact dict with exact str keys"):
         b_r56_np.build_next_prompt()
     assert _key56_hits == [] and b_r56_np.summarizer_usage_snapshot()["failed"] == 1
+
+    # S1-R61 M4 polish: malformed C3 compaction preview output `(None, (False,)*1601)` MUST raise
+    # `ValueError` instead of being silently classified as physical `compaction_overflow`!
+    class _BadPreviewTok61(MockTestTokenizer):
+        def render_and_tokenize(self, msgs, enable_thinking=True):
+            if not enable_thinking:
+                return None, (False,) * 1601  # type: ignore[return-value]
+            return super().render_and_tokenize(msgs, enable_thinking)
+
+    import dataclasses as _dc61
+    _tok61_bp = _BadPreviewTok61()
+    _cfg61_bp = _dc61.replace(
+        make_default_full_harnesses()[-1],
+        compaction_trigger_tokens=400,
+        compaction_keep_recent=1,
+        max_summarizer_input_tokens=1600,
+    )
+    _b61_bp = HarnessContextBuilder(_cfg61_bp, "dev_fam_000_1", "task", _tok61_bp, make_mock_test_summarizer(_tok61_bp))
+    _b61_bp.record_turn(1, "x", "a" * 320)
+    _b61_bp.record_turn(2, "y", "b" * 320)
+    with pytest.raises(ValueError, match="C3 compaction preview"):
+        _b61_bp.build_next_prompt()

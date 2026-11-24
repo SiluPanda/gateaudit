@@ -1506,6 +1506,17 @@ def test_m2_4_evaluate_fixed_budget_curve_immutable_and_validates():
             evaluate_fixed_budget_curve((_c60_p,), (44, 51), 0, lambda _b, s: _r60_0 if s == 44 else _r60_1)
         _r60_0b = _rnp58(_ids60, _m60_p, lambda q: dict.fromkeys(q, 0), range(_m60_p), _emb60, _c60_p, warmup_per_candidate=1, b_cells=_n60_p - 1, seed=51)
         assert len(evaluate_fixed_budget_curve((_c60_p,), (44, 51), 0, lambda _b, s: _r60_0 if s == 44 else _r60_0b)) == 1
+    # S1-R61 M2 polish: exact bit-for-bit IEEE-754 zero-beta support covers m_c up to 16 (rejecting off-support
+    # 1-2 ULP mutations at m_c=9 for both PULSE-ext N=10/budget=18 and Native-PULSE N=11/w=1/budget=11)!
+    import dataclasses as _dc61
+    _rp61 = run_pulse_ext([[0, 0]] * 10, lambda q: {(i, c): int(c == 0 and i % 2) for i, c in q}, (0, 1), 18, b_cells=18, seed=21)
+    with pytest.raises(ValueError, match="cannot realize"):
+        _dc61.replace(_rp61, estimated_scores=(_math60.nextafter(_rp61.estimated_scores[0], _math60.inf), _rp61.estimated_scores[1]))
+    _ids61 = tuple(str(i) for i in range(11))
+    _emb61 = _FIE58(_ids61, 1, ((0.0,),) * 11, (0.0,) * 11, 4)
+    _rn61 = _rnp58(_ids61, 2, lambda q: {(i, c): int(c == 0 and i % 2) for i, c in q}, (0, 1), _emb61, 11, warmup_per_candidate=1, b_cells=9, seed=21)
+    with pytest.raises(ValueError, match="cannot be realized"):
+        _dc61.replace(_rn61, estimated_scores=(0.383838383838384, _rn61.estimated_scores[1]))
 
 
 def test_tie_broken_argmax_max_first_and_production_pulse_prefix_unbiasedness():

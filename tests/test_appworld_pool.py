@@ -3138,5 +3138,46 @@ def test_m3_3_m3_4_m3_7_parallel_isolation_timeout_error_accounting_and_transcri
             "        rot_d.append(dr)\n"
             "    finally: w_r.close()\n"
             "assert rot_d[0] != rot_d[1]\n"
+            "# S1-R61 M3 polish: observing a checkpointed WAL-format fixture creates 0 -wal/-shm sidecars\n"
+            "import sqlite3 as _sq61\n"
+            "wal_root = root / 'wal_chk'\n"
+            "wal_fix = wal_root / 'fix'; wal_fix.mkdir(parents=True)\n"
+            "wal_f = ap._ensure_local_fixture_db(wal_fix, 'dev_fam_000_1')\n"
+            "wal_f.chmod(0o600)\n"
+            "with _sq61.connect(wal_f) as _wdb: assert _wdb.execute('PRAGMA journal_mode=wal').fetchone() == ('wal',)\n"
+            "_wdb.close(); wal_f.chmod(0o444)\n"
+            "w_wal = ap.LocalSQLiteWorld('dev_fam_000_1', 'wal_obs', wal_fix, wal_root / 'run')\n"
+            "try:\n"
+            "    before_w = sorted(p.name for p in w_wal.db_path.parent.iterdir())\n"
+            "    _, kw = w_wal.state_digest_with_kind()\n"
+            "    after_w = sorted(p.name for p in w_wal.db_path.parent.iterdir())\n"
+            "    assert before_w == after_w == ['world.sqlite3']\n"
+            "finally: w_wal.close()\n"
         )
         _sp58.run([_sys45.executable, "-c", _sub60_code], check=True, timeout=30)
+
+        # S1-R61 M3 polish: thread-start failure during close() cancellation still reaps worker children in finally!
+        _ev61_in = _th58.Event()
+        _ev61_rel = _th58.Event()
+        _p61 = IsolatedAppWorldPool(1, work_root=pathlib.Path(_td48) / "pool61_cf", callback_drain_timeout_s=0.02)
+        def _cb61(*_):
+            _ev61_in.set()
+            _ev61_rel.wait(2.0)
+        def _sess61():
+            try:
+                _p61.run_interactive_session(0, "dev_fam_000_1", "r61_cf", _cb61, step_timeout_s=3.0, on_callback_timeout=_ev61_rel.set)
+            except Exception:
+                pass
+        _t61 = _th58.Thread(target=_sess61)
+        _t61.start()
+        try:
+            assert _ev61_in.wait(5.0)
+            _proc61 = _p61._slots[0].proc
+            with _um56.patch.object(_th58.Thread, "start", side_effect=RuntimeError("can't start new thread")):
+                with pytest.raises(RuntimeError, match="can't start new thread"):
+                    _p61.close()
+            assert _p61._closed is True and _proc61 is not None and not _proc61.is_alive()
+        finally:
+            _ev61_rel.set()
+            _t61.join(5.0)
+            _p61.close()

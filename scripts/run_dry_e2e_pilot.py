@@ -188,6 +188,9 @@ def main() -> int:
     checked_sum_render_calls = [0]
     checked_policy_render_calls = [0]
 
+    def _is_strict_int_tuple(seq: object) -> bool:
+        return type(seq) is tuple and all(type(tid) is int for tid in seq)
+
     def _checked_render_and_tokenize(messages, enable_thinking=True):
         is_sum_call = (
             not enable_thinking
@@ -216,7 +219,7 @@ def main() -> int:
                 "Post-render C3 summarizer chat text drifted from frozen protected prefix on wire",
             )
             _require(
-                type(res_ids) is tuple
+                _is_strict_int_tuple(res_ids)
                 and len(res_ids) >= len(EXPECTED_RENDERED_SUM_PREFIX_IDS)
                 and res_ids[: len(EXPECTED_RENDERED_SUM_PREFIX_IDS)] == EXPECTED_RENDERED_SUM_PREFIX_IDS,
                 "Post-render C3 summarizer token prefix drifted from frozen protected prefix on wire",
@@ -228,7 +231,7 @@ def main() -> int:
                 "Post-render main policy chat text drifted from frozen protected prefix on wire",
             )
             _require(
-                type(res_ids) is tuple
+                _is_strict_int_tuple(res_ids)
                 and len(res_ids) >= len(EXPECTED_RENDERED_POLICY_PREFIX_IDS)
                 and res_ids[: len(EXPECTED_RENDERED_POLICY_PREFIX_IDS)] == EXPECTED_RENDERED_POLICY_PREFIX_IDS,
                 "Post-render main policy token prefix drifted from frozen protected prefix on wire",
@@ -268,7 +271,7 @@ def main() -> int:
             "Main policy rendered prompt arriving at LLM client drifted from frozen system prompt",
         )
         _require(
-            type(ids) is tuple
+            _is_strict_int_tuple(ids)
             and len(ids) >= len(EXPECTED_RENDERED_POLICY_PREFIX_IDS)
             and ids[: len(EXPECTED_RENDERED_POLICY_PREFIX_IDS)] == EXPECTED_RENDERED_POLICY_PREFIX_IDS,
             "Main policy token_ids arriving at LLM client drifted from frozen system prompt",

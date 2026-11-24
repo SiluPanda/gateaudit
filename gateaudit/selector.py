@@ -483,10 +483,10 @@ class ConditionalBitTransitionModel:
     """
     Deeply immutable, binary-compatible Dirichlet-smoothed conditional transition table
     P_hat(S*_i | S_hat_i) over complete {0, 1}^M bitvector support, optionally retaining validated
-    deeply frozen 3-variant dev family blocks for empirical family-block resampling on exact
-    family cheap-signature matches (with fallback to the Dirichlet-smoothed row table on unseen
-    family signatures). Runtime serving covariates (e.g., task setup, residency, concurrency) are
-    parameterized separately in `ServingCostModel`.
+    deeply frozen 3-variant dev family blocks (and paired exact-rational runtime covariates
+    `(cold_setup_ms, post_p1_residency)` when supplied) for joint family/runtime-coupled
+    resampling on matched family cheap signatures (with fallback to the Dirichlet-smoothed
+    row table on unseen family signatures or extreme runtime mismatch).
     """
     M: int
     n_dev_tasks: int
@@ -497,6 +497,7 @@ class ConditionalBitTransitionModel:
     model_version: str = "cond_bit_v3"
     prior_strength: float = 2.0
     cheap_prior_total_mass: float = 1.0
+    dev_family_runtime_blocks: Tuple[Tuple[Tuple[Optional[Fr], Optional[Fr]], ...], ...] = ()
 
     def __post_init__(self) -> None:
         all_pats = _all_bitvectors(self.M)
@@ -617,15 +618,86 @@ class ConditionalBitTransitionModel:
                 f_row = _validate_bitvector(pair[1], self.M, f"dev_family_blocks[{b_idx}][{r_idx}].full")
                 clean_blk.append((c_row, f_row))
             frozen_blocks.append(tuple(clean_blk))
+        # Validate & deeply freeze optional paired dev_family_runtime_blocks ((setup_ms, residency) per variant)
+        if isinstance(self.dev_family_runtime_blocks, (str, bytes)) or not isinstance(
+            self.dev_family_runtime_blocks, (tuple, list)
+        ):
+            raise ValueError("dev_family_runtime_blocks must be a sequence of 3-variant runtime blocks.")
+        frozen_rt_blocks: List[Tuple[Tuple[Optional[Fr], Optional[Fr]], ...]] = []
+        if self.dev_family_runtime_blocks:
+            if not frozen_blocks:
+                raise ValueError("dev_family_runtime_blocks requires non-empty dev_family_blocks.")
+            if len(self.dev_family_runtime_blocks) != len(frozen_blocks):
+                raise ValueError(
+                    f"dev_family_runtime_blocks length ({len(self.dev_family_runtime_blocks)}) "
+                    f"!= dev_family_blocks length ({len(frozen_blocks)})."
+                )
+            has_setup_flag: Optional[bool] = None
+            has_res_flag: Optional[bool] = None
+            for b_idx, rt_blk in enumerate(self.dev_family_runtime_blocks):
+                if isinstance(rt_blk, (str, bytes)) or not isinstance(rt_blk, (tuple, list)):
+                    raise ValueError(
+                        f"dev_family_runtime_blocks[{b_idx}] must be a sequence of {APPWORLD_FAMILY_SIZE} pairs."
+                    )
+                if len(rt_blk) != APPWORLD_FAMILY_SIZE:
+                    raise ValueError(
+                        f"dev_family_runtime_blocks[{b_idx}] has size {len(rt_blk)}; "
+                        f"expected {APPWORLD_FAMILY_SIZE}."
+                    )
+                clean_rt: List[Tuple[Optional[Fr], Optional[Fr]]] = []
+                for r_idx, pair in enumerate(rt_blk):
+                    if not isinstance(pair, (tuple, list)) or len(pair) != 2:
+                        raise ValueError(
+                            f"dev_family_runtime_blocks[{b_idx}][{r_idx}] must be a (cold_setup_ms, residency) pair."
+                        )
+                    raw_s, raw_r = pair
+                    s_val = None if raw_s is None else _validate_exact_nonneg_fr(
+                        raw_s, f"dev_family_runtime_blocks[{b_idx}][{r_idx}].cold_setup_ms"
+                    )
+                    r_val = None if raw_r is None else _validate_exact_unit_fr(
+                        raw_r, f"dev_family_runtime_blocks[{b_idx}][{r_idx}].post_p1_residency"
+                    )
+                    if s_val is None and r_val is None:
+                        raise ValueError(
+                            f"dev_family_runtime_blocks[{b_idx}][{r_idx}] must supply at least one runtime covariate."
+                        )
+                    if has_setup_flag is None:
+                        has_setup_flag = s_val is not None
+                        has_res_flag = r_val is not None
+                    elif (s_val is not None) != has_setup_flag or (r_val is not None) != has_res_flag:
+                        raise ValueError(
+                            "dev_family_runtime_blocks must provide consistent covariate fields across all tasks."
+                        )
+                    clean_rt.append((s_val, r_val))
+                frozen_rt_blocks.append(tuple(clean_rt))
+
         if frozen_blocks:
             if sum(len(blk) for blk in frozen_blocks) != self.n_dev_tasks:
                 raise ValueError(
                     f"Contradictory dev_family_blocks: {sum(len(blk) for blk in frozen_blocks)} rows "
                     f"disagrees with n_dev_tasks={self.n_dev_tasks}."
                 )
-            # Canonically sort intact family blocks so permuting the block multiset yields IDENTICAL
-            # `dev_family_blocks`, `canonical_law_sha256`, and same-seed RNG replay!
-            frozen_blocks.sort()
+            # Canonically sort intact family blocks (jointly with paired runtime blocks when present)
+            # so permuting the block multiset yields IDENTICAL `dev_family_blocks`,
+            # `dev_family_runtime_blocks`, `canonical_law_sha256`, and same-seed RNG replay!
+            if frozen_rt_blocks:
+                paired_sorted = sorted(
+                    zip(frozen_blocks, frozen_rt_blocks),
+                    key=lambda item: (
+                        item[0],
+                        tuple(
+                            (
+                                (0, Fr(0)) if s is None else (1, s),
+                                (0, Fr(0)) if r is None else (1, r),
+                            )
+                            for s, r in item[1]
+                        ),
+                    ),
+                )
+                frozen_blocks = [p[0] for p in paired_sorted]
+                frozen_rt_blocks = [p[1] for p in paired_sorted]
+            else:
+                frozen_blocks.sort()
             sig_counts: Dict[Tuple[Tuple[int, ...], ...], int] = {}
             for blk in frozen_blocks:
                 c_sig = tuple(c_row for c_row, _ in blk)
@@ -647,6 +719,7 @@ class ConditionalBitTransitionModel:
         object.__setattr__(self, "transitions", MappingProxyType(frozen_trans))
         object.__setattr__(self, "cheap_pattern_probs", norm_cp)
         object.__setattr__(self, "dev_family_blocks", tuple(frozen_blocks))
+        object.__setattr__(self, "dev_family_runtime_blocks", tuple(frozen_rt_blocks))
         object.__setattr__(self, "prior_strength", ps_f)
         object.__setattr__(self, "cheap_prior_total_mass", cm_f)
 
@@ -654,34 +727,61 @@ class ConditionalBitTransitionModel:
     def canonical_law_sha256(self) -> str:
         """
         Lossless cryptographic digest of the ACTUAL frozen probability law (transitions,
-        cheap_pattern_probs, dev_family_blocks, and family-smoothing hyperparameters).
-        Immune to `dataclasses.replace(...)` retaining a stale `dev_fingerprint_sha256`!
+        cheap_pattern_probs, dev_family_blocks, optional dev_family_runtime_blocks, and
+        family-smoothing hyperparameters). Immune to `dataclasses.replace(...)` retaining
+        a stale `dev_fingerprint_sha256`!
         """
         all_pats = _all_bitvectors(self.M)
-        payload = json.dumps(
-            {
-                "version": "canonical_law_v2",
-                "model_version": self.model_version,
-                "M": self.M,
-                "n_dev_tasks": self.n_dev_tasks,
-                "prior_strength": _exact_rational_str(self.prior_strength),
-                "cheap_prior_total_mass": _exact_rational_str(self.cheap_prior_total_mass),
-                "transitions": [
-                    [list(u), [[list(v), _exact_rational_str(p)] for v, p in self.transitions[u]]]
-                    for u in all_pats
-                ],
-                "cheap_pattern_probs": [
-                    [list(u), _exact_rational_str(p)] for u, p in self.cheap_pattern_probs
-                ],
-                "dev_family_blocks": [
-                    [[list(c_row), list(f_row)] for c_row, f_row in blk]
-                    for blk in self.dev_family_blocks
-                ],
-            },
-            sort_keys=True,
-            separators=(",", ":"),
-        )
+        law_obj: Dict[str, Any] = {
+            "version": "canonical_law_v2",
+            "model_version": self.model_version,
+            "M": self.M,
+            "n_dev_tasks": self.n_dev_tasks,
+            "prior_strength": _exact_rational_str(self.prior_strength),
+            "cheap_prior_total_mass": _exact_rational_str(self.cheap_prior_total_mass),
+            "transitions": [
+                [list(u), [[list(v), _exact_rational_str(p)] for v, p in self.transitions[u]]]
+                for u in all_pats
+            ],
+            "cheap_pattern_probs": [
+                [list(u), _exact_rational_str(p)] for u, p in self.cheap_pattern_probs
+            ],
+            "dev_family_blocks": [
+                [[list(c_row), list(f_row)] for c_row, f_row in blk]
+                for blk in self.dev_family_blocks
+            ],
+        }
+        if self.dev_family_runtime_blocks:
+            law_obj["dev_family_runtime_blocks"] = [
+                [
+                    [
+                        None if s is None else _exact_rational_str(s),
+                        None if r is None else _exact_rational_str(r),
+                    ]
+                    for s, r in rt_blk
+                ]
+                for rt_blk in self.dev_family_runtime_blocks
+            ]
+        payload = json.dumps(law_obj, sort_keys=True, separators=(",", ":"))
         return hashlib.sha256(payload.encode("utf-8")).hexdigest()
+
+    @staticmethod
+    def _draw_weighted_index(weights: Sequence[Fr], rng: random.Random) -> int:
+        """Exact-rational half-open CDF draw over strictly positive rational weights."""
+        total = sum(weights, Fr(0))
+        if total <= 0:
+            raise ValueError("Weighted index draw requires strictly positive total weight.")
+        u_fr = Fr(rng.random()) * total
+        acc = Fr(0)
+        last_idx = 0
+        for idx, w in enumerate(weights):
+            if w <= 0:
+                continue
+            last_idx = idx
+            acc += w
+            if u_fr < acc:
+                return idx
+        return last_idx
 
     def _draw_from_dist(
         self, dist: Tuple[Tuple[Tuple[int, ...], float], ...], rng: random.Random
@@ -705,33 +805,75 @@ class ConditionalBitTransitionModel:
         cheap: Sequence[Sequence[int]],
         rng: random.Random,
         family_ids: Optional[Sequence[str]] = None,
+        per_task_cold_setup_ms: Optional[Sequence[Any]] = None,
+        per_task_post_p1_residency: Optional[Sequence[Any]] = None,
     ) -> Tuple[Tuple[int, ...], ...]:
         """
-        Sample a strictly binary N x M full matrix S* ~ P_hat(S* | cheap).
+        Sample a strictly binary N x M full matrix S* ~ P_hat(S* | cheap, runtime_covariates).
         When `family_ids` and `dev_family_blocks` are available, validates intact 3-variant families
-        and draws from a Dirichlet-smoothed family-block mixture: on matched cheap-family signatures
-        with count n_sig, draws an empirical family block with probability n_sig / (n_sig + prior_strength)
-        and otherwise draws from the Dirichlet-smoothed row transition law `self.transitions` (ensuring
-        `prior_strength` continuously smooths BOTH matched and unseen family signatures).
+        and draws from a Dirichlet-smoothed family-block mixture:
+          - Without runtime covariates (or when `dev_family_runtime_blocks` is empty / zero spread),
+            weights matched cheap-family dev blocks uniformly with empirical weight
+            `n_sig / (n_sig + prior_strength)`.
+          - When `dev_family_runtime_blocks` and target runtime covariates are provided with nonzero
+            dev runtime spread, conditions matched cheap-family blocks via an exact-rational,
+            scale-invariant inverse-quadratic runtime kernel `w_b = 1 / (1 + (8 * d_b)^2)` with
+            effective sample size `eff_n = sum_b w_b` and mixture weight `eff_n / (eff_n + prior_strength)`,
+            preserving both positive `{0, 1}^M` support and empirical family/runtime error coupling!
         """
         ch = _materialize_binary_matrix(cheap, "cheap", expected_M=self.M)
         N = len(ch)
+        pt_setup: Optional[Tuple[Fr, ...]] = None
+        if per_task_cold_setup_ms is not None:
+            if isinstance(per_task_cold_setup_ms, (str, bytes)) or len(per_task_cold_setup_ms) != N:
+                raise ValueError(f"per_task_cold_setup_ms must have length N={N}.")
+            pt_setup = tuple(
+                _validate_exact_nonneg_fr(v, f"per_task_cold_setup_ms[{i}]")
+                for i, v in enumerate(per_task_cold_setup_ms)
+            )
+        pt_res: Optional[Tuple[Fr, ...]] = None
+        if per_task_post_p1_residency is not None:
+            if isinstance(per_task_post_p1_residency, (str, bytes)) or len(per_task_post_p1_residency) != N:
+                raise ValueError(f"per_task_post_p1_residency must have length N={N}.")
+            pt_res = tuple(
+                _validate_exact_unit_fr(v, f"per_task_post_p1_residency[{i}]")
+                for i, v in enumerate(per_task_post_p1_residency)
+            )
         if family_ids is not None and self.dev_family_blocks:
             if isinstance(family_ids, (str, bytes)):
                 raise ValueError("family_ids must be a sequence of non-empty strings.")
             fids = tuple(family_ids)
             if len(fids) != N or any(type(f) is not str or not f for f in fids):
                 raise ValueError("family_ids must be a length-N sequence of non-empty strings.")
-            by_cheap_sig: Dict[Tuple[Tuple[int, ...], ...], List[Tuple[Tuple[int, ...], ...]]] = {}
-            for block in self.dev_family_blocks:
+            has_rt = bool(self.dev_family_runtime_blocks)
+            setup_range = Fr(0)
+            res_range = Fr(0)
+            if has_rt:
+                s_vals = [s for blk in self.dev_family_runtime_blocks for s, _ in blk if s is not None]
+                if s_vals:
+                    setup_range = max(s_vals) - min(s_vals)
+                r_vals = [r for blk in self.dev_family_runtime_blocks for _, r in blk if r is not None]
+                if r_vals:
+                    res_range = max(r_vals) - min(r_vals)
+            use_rt_cond = has_rt and (
+                (pt_setup is not None and setup_range > 0)
+                or (pt_res is not None and res_range > 0)
+            )
+            by_cheap_sig: Dict[
+                Tuple[Tuple[int, ...], ...],
+                List[Tuple[Tuple[Tuple[int, ...], ...], Optional[Tuple[Tuple[Optional[Fr], Optional[Fr]], ...]]]],
+            ] = {}
+            for b_idx, block in enumerate(self.dev_family_blocks):
                 c_sig = tuple(c_row for c_row, _ in block)
                 f_sig = tuple(f_row for _, f_row in block)
-                by_cheap_sig.setdefault(c_sig, []).append(f_sig)
+                rt_sig = self.dev_family_runtime_blocks[b_idx] if has_rt else None
+                by_cheap_sig.setdefault(c_sig, []).append((f_sig, rt_sig))
 
             out_rows: List[Optional[Tuple[int, ...]]] = [None] * N
             fam_positions: Dict[str, List[int]] = {}
             for i, fid in enumerate(fids):
                 fam_positions.setdefault(fid, []).append(i)
+            ps_fr = Fr(self.prior_strength)
             for fid, pos_list in fam_positions.items():
                 if len(pos_list) != APPWORLD_FAMILY_SIZE:
                     raise ValueError(
@@ -740,21 +882,120 @@ class ConditionalBitTransitionModel:
                 c_sig = tuple(ch[i] for i in pos_list)
                 matched = by_cheap_sig.get(c_sig)
                 if matched:
-                    n_matched = len(matched)
-                    p_emp = n_matched / (n_matched + self.prior_strength)
-                    if rng.random() < p_emp:
-                        chosen_block = matched[rng.randrange(n_matched)]
-                        for idx_in_blk, row_idx in enumerate(pos_list):
-                            out_rows[row_idx] = chosen_block[idx_in_blk]
+                    if not use_rt_cond:
+                        n_matched = len(matched)
+                        p_emp = n_matched / (n_matched + self.prior_strength)
+                        if rng.random() < p_emp:
+                            chosen_block = matched[rng.randrange(n_matched)][0]
+                            for idx_in_blk, row_idx in enumerate(pos_list):
+                                out_rows[row_idx] = chosen_block[idx_in_blk]
+                        else:
+                            for row_idx in pos_list:
+                                out_rows[row_idx] = self._draw_from_dist(self.transitions[ch[row_idx]], rng)
                     else:
-                        for row_idx in pos_list:
-                            out_rows[row_idx] = self._draw_from_dist(self.transitions[ch[row_idx]], rng)
+                        weights: List[Fr] = []
+                        for _f_sig, rt_sig in matched:
+                            assert rt_sig is not None
+                            d_parts: List[Fr] = []
+                            if pt_setup is not None and setup_range > 0 and rt_sig[0][0] is not None:
+                                d_s = sum(
+                                    (abs(pt_setup[row_idx] - rt_sig[k][0]) for k, row_idx in enumerate(pos_list)),  # type: ignore[operator]
+                                    Fr(0),
+                                ) / (APPWORLD_FAMILY_SIZE * setup_range)
+                                d_parts.append(d_s)
+                            if pt_res is not None and res_range > 0 and rt_sig[0][1] is not None:
+                                d_r = sum(
+                                    (abs(pt_res[row_idx] - rt_sig[k][1]) for k, row_idx in enumerate(pos_list)),  # type: ignore[operator]
+                                    Fr(0),
+                                ) / (APPWORLD_FAMILY_SIZE * res_range)
+                                d_parts.append(d_r)
+                            d_b = sum(d_parts, Fr(0)) / len(d_parts) if d_parts else Fr(0)
+                            scaled_d = Fr(8, 1) * d_b
+                            weights.append(Fr(1, 1) / (Fr(1, 1) + scaled_d * scaled_d))
+                        eff_n = sum(weights, Fr(0))
+                        p_emp_rt = float(eff_n / (eff_n + ps_fr))
+                        if rng.random() < p_emp_rt:
+                            chosen_idx = self._draw_weighted_index(weights, rng)
+                            chosen_block = matched[chosen_idx][0]
+                            for idx_in_blk, row_idx in enumerate(pos_list):
+                                out_rows[row_idx] = chosen_block[idx_in_blk]
+                        else:
+                            for row_idx in pos_list:
+                                out_rows[row_idx] = self._draw_from_dist(self.transitions[ch[row_idx]], rng)
                 else:
                     for row_idx in pos_list:
                         out_rows[row_idx] = self._draw_from_dist(self.transitions[ch[row_idx]], rng)
             return tuple(r for r in out_rows if r is not None)
 
         return tuple(self._draw_from_dist(self.transitions[row], rng) for row in ch)
+
+    def sample_cheap_matrix_with_runtime(
+        self, N: int, rng: random.Random, use_family_blocks: bool = False
+    ) -> Tuple[
+        Tuple[Tuple[int, ...], ...],
+        Optional[Tuple[str, ...]],
+        Optional[Tuple[Fr, ...]],
+        Optional[Tuple[Fr, ...]],
+    ]:
+        """
+        Jointly sample an N x M synthetic cheap matrix alongside paired family-block runtime
+        covariates `(per_task_cold_setup_ms, per_task_post_p1_residency)` when `use_family_blocks=True`
+        and `dev_family_runtime_blocks` is populated (otherwise returns `(rows, fids, None, None)`
+        consuming the exact same RNG sequence as `sample_cheap_matrix`).
+        """
+        if not _is_strict_int(N) or N < 1:
+            raise ValueError(f"N must be positive strict int, got {N!r}.")
+        if type(use_family_blocks) is not bool:
+            raise ValueError("use_family_blocks must be strict bool.")
+        if use_family_blocks and self.dev_family_blocks and self.dev_family_runtime_blocks:
+            if N % APPWORLD_FAMILY_SIZE != 0:
+                raise ValueError(
+                    f"Family-block sampling requires N to be a multiple of {APPWORLD_FAMILY_SIZE} "
+                    f"(refusing to truncate intact families), got N={N}."
+                )
+            rows: List[Tuple[int, ...]] = []
+            fids: List[str] = []
+            has_setup = self.dev_family_runtime_blocks[0][0][0] is not None
+            has_res = self.dev_family_runtime_blocks[0][0][1] is not None
+            setups: List[Fr] = []
+            resids: List[Fr] = []
+            n_fams = N // APPWORLD_FAMILY_SIZE
+            n_dev_fams = len(self.dev_family_blocks)
+            p_emp_fam = n_dev_fams / (n_dev_fams + self.cheap_prior_total_mass)
+            for fam_idx in range(n_fams):
+                fam_name = f"sim_fam_{fam_idx}"
+                if rng.random() < p_emp_fam:
+                    b_idx = rng.randrange(n_dev_fams)
+                    blk = self.dev_family_blocks[b_idx]
+                    rt_blk = self.dev_family_runtime_blocks[b_idx]
+                    for (c_row, _), (s_v, r_v) in zip(blk, rt_blk):
+                        rows.append(c_row)
+                        fids.append(fam_name)
+                        if has_setup:
+                            assert s_v is not None
+                            setups.append(s_v)
+                        if has_res:
+                            assert r_v is not None
+                            resids.append(r_v)
+                else:
+                    rt_blk = self.dev_family_runtime_blocks[rng.randrange(n_dev_fams)]
+                    for s_v, r_v in rt_blk:
+                        rows.append(self._draw_from_dist(self.cheap_pattern_probs, rng))
+                        fids.append(fam_name)
+                        if has_setup:
+                            assert s_v is not None
+                            setups.append(s_v)
+                        if has_res:
+                            assert r_v is not None
+                            resids.append(r_v)
+            return (
+                tuple(rows),
+                tuple(fids),
+                tuple(setups) if has_setup else None,
+                tuple(resids) if has_res else None,
+            )
+        rows_base, fids_base = self.sample_cheap_matrix(N, rng, use_family_blocks=use_family_blocks)
+        return rows_base, fids_base, None, None
 
     def sample_cheap_matrix(
         self, N: int, rng: random.Random, use_family_blocks: bool = False
@@ -802,13 +1043,16 @@ def fit_transition_model_from_dev(
     prior_strength: float = 2.0,
     dev_family_ids: Optional[Sequence[str]] = None,
     cheap_prior_total_mass: float = 1.0,
+    dev_task_cold_setup_ms: Optional[Sequence[Any]] = None,
+    dev_task_post_p1_residency: Optional[Sequence[Any]] = None,
 ) -> ConditionalBitTransitionModel:
     """
     Fit a deeply immutable, numerically stable binary-compatible Dirichlet-smoothed transition model
     strictly from dev matrices (never reading held-out test data!).
       - For unseen cheap patterns (n_u == 0), uses the normalized prior directly (immune to 5e-324 underflow).
       - Validates exact 3-variant intact families whenever `dev_family_ids` is supplied and commits
-        the exact family block grouping into `dev_fingerprint_sha256`!
+        the exact family block grouping (plus optional per-task runtime covariates `dev_task_cold_setup_ms`
+        and/or `dev_task_post_p1_residency` for joint family/runtime coupling!) into `dev_fingerprint_sha256`!
     """
     ch = _materialize_binary_matrix(dev_cheap, "dev_cheap")
     N = len(ch)
@@ -820,6 +1064,27 @@ def fit_transition_model_from_dev(
     c_mass = _validate_finite_nonneg(cheap_prior_total_mass, "cheap_prior_total_mass")
     if c_mass <= 0.0:
         raise ValueError("cheap_prior_total_mass must be strictly positive.")
+    if (dev_task_cold_setup_ms is not None or dev_task_post_p1_residency is not None) and dev_family_ids is None:
+        raise ValueError(
+            "dev_task_cold_setup_ms and dev_task_post_p1_residency require dev_family_ids "
+            "for intact family-block runtime coupling."
+        )
+    dev_pt_setup: Optional[Tuple[Fr, ...]] = None
+    if dev_task_cold_setup_ms is not None:
+        if isinstance(dev_task_cold_setup_ms, (str, bytes)) or len(dev_task_cold_setup_ms) != N:
+            raise ValueError(f"dev_task_cold_setup_ms must have length N={N}.")
+        dev_pt_setup = tuple(
+            _validate_exact_nonneg_fr(v, f"dev_task_cold_setup_ms[{i}]")
+            for i, v in enumerate(dev_task_cold_setup_ms)
+        )
+    dev_pt_res: Optional[Tuple[Fr, ...]] = None
+    if dev_task_post_p1_residency is not None:
+        if isinstance(dev_task_post_p1_residency, (str, bytes)) or len(dev_task_post_p1_residency) != N:
+            raise ValueError(f"dev_task_post_p1_residency must have length N={N}.")
+        dev_pt_res = tuple(
+            _validate_exact_unit_fr(v, f"dev_task_post_p1_residency[{i}]")
+            for i, v in enumerate(dev_task_post_p1_residency)
+        )
 
     all_pats = _all_bitvectors(M)
 
@@ -910,6 +1175,8 @@ def fit_transition_model_from_dev(
         ) from exc
 
     fam_blocks: List[Tuple[Tuple[Tuple[int, ...], Tuple[int, ...]], ...]] = []
+    fam_rt_blocks: List[Tuple[Tuple[Optional[Fr], Optional[Fr]], ...]] = []
+    has_dev_rt = (dev_pt_setup is not None) or (dev_pt_res is not None)
     if dev_family_ids is not None:
         if isinstance(dev_family_ids, (str, bytes)):
             raise ValueError("dev_family_ids must be a sequence of non-empty strings.")
@@ -917,8 +1184,16 @@ def fit_transition_model_from_dev(
         if len(fids) != N or any(type(f) is not str or not f for f in fids):
             raise ValueError("dev_family_ids must be a length-N sequence of non-empty strings.")
         grouped: Dict[str, List[Tuple[Tuple[int, ...], Tuple[int, ...]]]] = {}
+        grouped_rt: Dict[str, List[Tuple[Optional[Fr], Optional[Fr]]]] = {}
         for i, fid in enumerate(fids):
             grouped.setdefault(fid, []).append((ch[i], fu[i]))
+            if has_dev_rt:
+                grouped_rt.setdefault(fid, []).append(
+                    (
+                        dev_pt_setup[i] if dev_pt_setup is not None else None,
+                        dev_pt_res[i] if dev_pt_res is not None else None,
+                    )
+                )
         for fid in sorted(grouped.keys()):
             blk = tuple(grouped[fid])
             if len(blk) != APPWORLD_FAMILY_SIZE:
@@ -926,19 +1201,30 @@ def fit_transition_model_from_dev(
                     f"Dev family {fid!r} has {len(blk)} variants; expected exact intact family size {APPWORLD_FAMILY_SIZE}."
                 )
             fam_blocks.append(blk)
+            if has_dev_rt:
+                fam_rt_blocks.append(tuple(grouped_rt[fid]))
 
-    # Commit the ACTUAL family block grouping (not a boolean!) into the dev fingerprint!
-    fp_payload = json.dumps(
-        {
-            "version": "cond_bit_v3",
-            "ch": ch,
-            "fu": fu,
-            "alpha": alpha,
-            "c_mass": c_mass,
-            "family_blocks": fam_blocks,
-        },
-        sort_keys=True,
-    )
+    # Commit the ACTUAL family block grouping (and runtime blocks when present) into the dev fingerprint!
+    fp_obj: Dict[str, Any] = {
+        "version": "cond_bit_v3",
+        "ch": ch,
+        "fu": fu,
+        "alpha": alpha,
+        "c_mass": c_mass,
+        "family_blocks": fam_blocks,
+    }
+    if fam_rt_blocks:
+        fp_obj["family_runtime_blocks"] = [
+            [
+                [
+                    None if s is None else _exact_rational_str(s),
+                    None if r is None else _exact_rational_str(r),
+                ]
+                for s, r in rt_blk
+            ]
+            for rt_blk in fam_rt_blocks
+        ]
+    fp_payload = json.dumps(fp_obj, sort_keys=True)
     dev_fp = hashlib.sha256(fp_payload.encode("utf-8")).hexdigest()
 
     return ConditionalBitTransitionModel(
@@ -950,6 +1236,7 @@ def fit_transition_model_from_dev(
         dev_fingerprint_sha256=dev_fp,
         prior_strength=alpha,
         cheap_prior_total_mass=c_mass,
+        dev_family_runtime_blocks=tuple(fam_rt_blocks),
     )
 
 
@@ -1085,7 +1372,13 @@ def _simulate_stage1_draws(
     atm_c = atm_t = atm_w = 0
 
     for _ in range(n_mc):
-        sim_full = model.transition_model.sample_full_matrix(cheap_mat, rng, family_ids=family_ids)
+        sim_full = model.transition_model.sample_full_matrix(
+            cheap_mat,
+            rng,
+            family_ids=family_ids,
+            per_task_cold_setup_ms=per_task_cold_setup_ms,
+            per_task_post_p1_residency=per_task_post_p1_residency,
+        )
         s_row = rng.randrange(1, 2**31 - 1)
         s_atm = rng.randrange(1, 2**31 - 1)
         rc, rt, r_waves, r_tasks = _run_certified_and_track_waves("lazy_row", cheap_mat, sim_full, tie_ranks, delta, b_cells, eta, s_row)
@@ -1225,20 +1518,36 @@ def select_stage0_pre_proxy(
         )
 
     rng = random.Random(selector_seed)
-    full_cont_exact = model.cost_model.predict_full_forked_wall_exact(N, M, b_cells, init_res)
-    full_cont_ms = _fraction_to_finite_float(full_cont_exact, "predicted_full_continuation_ms")
+    use_joint_rt = eff_fam_mode and bool(model.transition_model.dev_family_runtime_blocks)
+    full_cont_exact_static = model.cost_model.predict_full_forked_wall_exact(N, M, b_cells, init_res)
     p1_exact = Fr(N) * Fr(model.cost_model.p1_proxy_ms_per_task)
     future_s1_exact = Fr(model.cost_model.expected_stage1_selector_ms)
 
+    outer_full_exact: List[Fr] = []
     outer_p1_exact: List[Fr] = []
     outer_p1_floats: List[float] = []
 
     for _ in range(n_outer_mc):
-        sim_cheap, sim_fids = model.transition_model.sample_cheap_matrix(N, rng, use_family_blocks=eff_fam_mode)
+        if use_joint_rt:
+            sim_cheap, sim_fids, sim_pt_setup, sim_pt_res_raw = (
+                model.transition_model.sample_cheap_matrix_with_runtime(N, rng, use_family_blocks=True)
+            )
+            sim_pt_res = sim_pt_res_raw if expected_post_p1_residency is None else None
+            cur_full_exact = model.cost_model.predict_full_forked_wall_exact(
+                N, M, b_cells, init_res, per_task_cold_setup_ms=sim_pt_setup
+            )
+        else:
+            sim_cheap, sim_fids = model.transition_model.sample_cheap_matrix(N, rng, use_family_blocks=eff_fam_mode)
+            sim_pt_setup = None
+            sim_pt_res = None
+            cur_full_exact = full_cont_exact_static
+        outer_full_exact.append(cur_full_exact)
         # 1. Inner selection draws: choose blind Stage-1 arm a_hat(sim_cheap) using EXACT rational totals
         sel_samples, _, _, _ = _simulate_stage1_draws(
             sim_cheap, tr, model, d_fr, b_cells, e_fr, eff_post_res,
             n_mc=n_inner_select, rng=rng, family_ids=sim_fids,
+            per_task_cold_setup_ms=sim_pt_setup,
+            per_task_post_p1_residency=sim_pt_res,
         )
         sel_exact_means = {arm: sum(vs, Fr(0)) / len(vs) for arm, vs in sel_samples.items()}
         chosen_arm = min(sel_exact_means.keys(), key=lambda arm: (sel_exact_means[arm], _STAGE1_TIE_PREF[arm]))
@@ -1247,23 +1556,35 @@ def select_stage0_pre_proxy(
         eval_cost_exact = Fr(0)
         for _ in range(n_inner_eval):
             if chosen_arm == "complete_full":
-                eval_cost_exact += model.cost_model.predict_full_forked_wall_exact(N, M, b_cells, eff_post_res)
+                eval_cost_exact += model.cost_model.predict_full_forked_wall_exact(
+                    N, M, b_cells, eff_post_res,
+                    per_task_cold_setup_ms=sim_pt_setup,
+                    per_task_residency=sim_pt_res,
+                )
             else:
-                eval_full = model.transition_model.sample_full_matrix(sim_cheap, rng, family_ids=sim_fids)
+                eval_full = model.transition_model.sample_full_matrix(
+                    sim_cheap, rng, family_ids=sim_fids,
+                    per_task_cold_setup_ms=sim_pt_setup,
+                    per_task_post_p1_residency=sim_pt_res,
+                )
                 s_ev = rng.randrange(1, 2**31 - 1)
                 _, ev_t, ev_waves, ev_tasks = _run_certified_and_track_waves(
                     chosen_arm, sim_cheap, eval_full, tr, d_fr, b_cells, e_fr, s_ev
                 )
                 eval_cost_exact += model.cost_model.predict_wave_sequence_wall_exact(
-                    ev_waves, ev_t, eff_post_res, opened_task_indices=ev_tasks
+                    ev_waves, ev_t, eff_post_res, opened_task_indices=ev_tasks,
+                    per_task_cold_setup_ms=sim_pt_setup,
+                    per_task_residency=sim_pt_res,
                 )
         outer_cost = p1_exact + future_s1_exact + (eval_cost_exact / n_inner_eval)
         outer_p1_exact.append(outer_cost)
         outer_p1_floats.append(_fraction_to_finite_float(outer_cost, "outer_p1_cost"))
 
+    full_cont_exact = sum(outer_full_exact, Fr(0)) / len(outer_full_exact)
+    full_cont_ms = _fraction_to_finite_float(full_cont_exact, "predicted_full_continuation_ms")
     p1_cont_exact = sum(outer_p1_exact, Fr(0)) / len(outer_p1_exact)
     p1_cont_ms = _fraction_to_finite_float(p1_cont_exact, "predicted_p1_continuation_ms")
-    diff_se = _sample_se_exact([full_cont_exact - c for c in outer_p1_exact])
+    diff_se = _sample_se_exact([f - c for f, c in zip(outer_full_exact, outer_p1_exact)])
 
     if full_cont_exact > Fr(0):
         rel_saving_exact = (full_cont_exact - p1_cont_exact) / full_cont_exact

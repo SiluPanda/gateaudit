@@ -511,3 +511,28 @@ def test_s1_r9_exact_fraction_validation_and_pricing():
     _cm53 = ServingCostModel(0, 1, 0, 1, 0)
     _n53_big = 1 << 2000
     assert _cm53.predict_wave_sequence_wall_exact((2 * _n53_big,), _n53_big, 0) == _cm53.predict_full_forked_wall_exact(_n53_big, 2, 2 * _n53_big, 0) == 3 * _n53_big
+
+    # S1-R61 M6 polish: joint family-block runtime/outcome coupling distinguishes hot vs cold families with
+    # identical cheap signatures, is strictly scale-invariant and permutation-invariant, and feeds Stage 0 & Stage 1!
+    import random as _rnd61
+    _ch61 = ((1, 0),) * 6
+    _fu61 = ((0, 1),) * 3 + ((1, 0),) * 3
+    _rt61 = (1000,) * 3 + (0,) * 3
+    _m61 = fit_transition_model_from_dev(_ch61, _fu61, dev_family_ids=("hot",) * 3 + ("cold",) * 3, dev_task_cold_setup_ms=_rt61)
+    _m61_sc = fit_transition_model_from_dev(_ch61, _fu61, dev_family_ids=("hot",) * 3 + ("cold",) * 3, dev_task_cold_setup_ms=tuple(x * 1000 for x in _rt61))
+    _m61_pm = fit_transition_model_from_dev(_ch61, _fu61[3:] + _fu61[:3], dev_family_ids=("cold",) * 3 + ("hot",) * 3, dev_task_cold_setup_ms=_rt61[3:] + _rt61[:3])
+    assert _m61.canonical_law_sha256 == _m61_pm.canonical_law_sha256
+    _hot61 = sum(_m61.sample_full_matrix(_ch61[:3], _rnd61.Random(k), ("f",) * 3, per_task_cold_setup_ms=(1000,) * 3) == ((0, 1),) * 3 for k in range(200))
+    _cold61 = sum(_m61.sample_full_matrix(_ch61[:3], _rnd61.Random(k), ("f",) * 3, per_task_cold_setup_ms=(0,) * 3) == ((0, 1),) * 3 for k in range(200))
+    assert _hot61 > 60 and _cold61 < 30
+    assert all(
+        _m61.sample_full_matrix(_ch61[:3], _rnd61.Random(k), ("f",) * 3, per_task_cold_setup_ms=(1000,) * 3)
+        == _m61_sc.sample_full_matrix(_ch61[:3], _rnd61.Random(k), ("f",) * 3, per_task_cold_setup_ms=(1_000_000,) * 3)
+        for k in range(50)
+    )
+    _pm61 = ProspectiveSelectorModel(_m61, cm)
+    _d61_0 = select_stage0_pre_proxy(6, 2, (0, 1), _pm61, 0.0, n_outer_mc=3, n_inner_select=3, n_inner_eval=2, selector_seed=11, use_family_blocks=True)
+    _d61_1t, _d61_1c = compare_stage1_selectors_paired(_ch61, (0, 1), _pm61, 0.5, 10.0, n_mc=4, selector_seed=12, family_ids=("f0",) * 3 + ("f1",) * 3, per_task_cold_setup_ms=_rt61)
+    assert _d61_0.sampling_mode == "family_block" and _d61_1t.sampling_mode == "family_block" and _d61_1c.objective == "cell_count_only"
+    with pytest.raises(ValueError, match="require dev_family_ids"):
+        fit_transition_model_from_dev(_ch61, _fu61, dev_task_cold_setup_ms=_rt61)

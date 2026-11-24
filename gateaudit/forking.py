@@ -2244,8 +2244,8 @@ def verify_fork_equivalence(
                                     or ldr_acts_f != tf_acts_f
                                     or (ri, rc, rv) != (0, 0, 0)
                                 ):
-                                    mismatches.append(
-                                        f"{name}: invalid shared_worker_leader={_safe_val_repr(ldr_name)} replay delegation"
+                                    inconclusive.append(
+                                        f"{name}: invalid or inconsistent shared_worker_leader={_safe_val_repr(ldr_name)} replay delegation provenance"
                                     )
                                 else:
                                     ldr_ph = getattr(ldr, "prompt_token_hashes", None)
@@ -2254,20 +2254,13 @@ def verify_fork_equivalence(
                                         inconclusive.append(
                                             f"{name}: missing/malformed prompt_token_hashes on shared_worker_leader delegation"
                                         )
-                                    elif any(
-                                        type(a) is str and _sha256_pat.match(a) and type(b) is str and _sha256_pat.match(b) and a != b
-                                        for a, b in zip(ldr_ph, tf_ph_l)
-                                    ):
-                                        mismatches.append(
-                                            f"{name}: invalid shared_worker_leader={_safe_val_repr(ldr_name)} replay delegation"
-                                        )
                                     elif (
                                         any(type(x) is not str for x in ldr_ph)
                                         or any(type(x) is not str for x in tf_ph_l)
                                         or ldr_ph != tf_ph_l
                                     ):
                                         inconclusive.append(
-                                            f"{name}: incomplete/malformed prompt_token_hashes on shared_worker_leader delegation"
+                                            f"{name}: incomplete/inconsistent prompt_token_hashes on shared_worker_leader delegation"
                                         )
                                     elif not _same_eval_provenance(tf.eval_result, ldr.eval_result):
                                         inconclusive.append(

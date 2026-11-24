@@ -2322,3 +2322,12 @@ def test_s1_r9_roster_hash_step_status_replay_completion_tokens_and_late_branch_
         _pr59 = getattr(_ki59_info.value, "partial_receipt", None)
         assert _pr59 is not None and _pr59.llm_calls_issued == 2 and _pr59.llm_calls_completed == 1 and _pr59.llm_calls_failed == 1
         assert not p_r32f._leased_slots and not p_r32f._active_keys
+
+        # S1-R61 M5 polish: corrupting ONLY a forked follower's `shared_worker_leader` to a nonexistent,
+        # self-referential, or wrong-subgroup harness name MUST return `inconclusive` (empty mismatches)!
+        for _bad_ldr61 in ("nonexistent_leader", "B38"):
+            _f61_l = _cp49f.deepcopy(frk38)
+            _f61_trs = dict(_f61_l.traces)
+            _f61_trs["B38"] = dataclasses.replace(_f61_trs["B38"], shared_worker_leader=_bad_ldr61)
+            _rep61_l = verify_fork_equivalence(ind38, dataclasses.replace(_f61_l, traces=_f61_trs), expected_roster=ro_2step38)
+            assert _rep61_l.verdict == "inconclusive" and _rep61_l.mismatches == ()

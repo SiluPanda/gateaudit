@@ -71,6 +71,9 @@ _ORIG_HASHLIB_SHA256 = hashlib.sha256
 _ORIG_HASHLIB_BLAKE2B = hashlib.blake2b
 _ORIG_JSON_DUMPS = json.dumps
 _ORIG_OS_LSTAT = os.lstat
+_ORIG_OS_OPEN = os.open
+_ORIG_OS_READ = os.read
+_ORIG_OS_CLOSE = os.close
 
 
 def _sqlite_ro_uri(db_path: pathlib.Path) -> str:
@@ -78,6 +81,43 @@ def _sqlite_ro_uri(db_path: pathlib.Path) -> str:
     raw = os.fspath(db_path)
     esc = raw.replace("%", "%25").replace("?", "%3F").replace("#", "%23")
     return f"file://{esc}?mode=ro" if raw.startswith("/") else f"file:{esc}?mode=ro"
+
+
+def _sqlite_ro_uri_for_file(db_path: pathlib.Path) -> Tuple[str, Optional[Tuple[int, int]]]:
+    """
+    Build a strictly non-mutating read-only SQLite URI for `db_path` plus its raw 2-byte format
+    header `(write_version, read_version)` read via pinned POSIX syscalls.
+    On a checkpointed WAL-format file (`(2, 2)`) with NO existing `-wal`/`-shm`/`-journal` sidecars,
+    appends `&immutable=1` so read-only observation NEVER creates `-wal` or `-shm` sidecar files.
+    """
+    raw = os.fspath(db_path)
+    hdr_vers: Optional[Tuple[int, int]] = None
+    fd = -1
+    try:
+        fd = _ORIG_OS_OPEN(raw, os.O_RDONLY)
+        hdr = _ORIG_OS_READ(fd, 20)
+        if len(hdr) >= 20:
+            hdr_vers = (hdr[18], hdr[19])
+    except OSError:
+        hdr_vers = None
+    finally:
+        if fd >= 0:
+            try:
+                _ORIG_OS_CLOSE(fd)
+            except OSError:
+                pass
+    has_sidecar = False
+    for suf in ("-wal", "-shm", "-journal"):
+        try:
+            _ORIG_OS_LSTAT(raw + suf)
+            has_sidecar = True
+            break
+        except OSError:
+            pass
+    base_uri = _sqlite_ro_uri(db_path)
+    if hdr_vers == (2, 2) and not has_sidecar:
+        return f"{base_uri}&immutable=1", hdr_vers
+    return base_uri, hdr_vers
 import stat
 import struct
 import sys
@@ -4260,9 +4300,11 @@ class LocalSQLiteWorld:
         except OSError:
             _db_inode_matches = False
         _ro_obs_conn: Optional[sqlite3.Connection] = None
+        _ro_hdr_vers: Optional[Tuple[int, int]] = None
         if _conn_clean_ro and _db_inode_matches:
             try:
-                _ro_obs_conn = _ORIG_SQLITE_CONNECT(_sqlite_ro_uri(self.db_path), uri=True, cached_statements=0)
+                _ro_uri_now, _ro_hdr_vers = _sqlite_ro_uri_for_file(self.db_path)
+                _ro_obs_conn = _ORIG_SQLITE_CONNECT(_ro_uri_now, uri=True, cached_statements=0)
                 _st_db_post = _ORIG_OS_LSTAT(self.db_path)
                 if not (
                     stat.S_ISREG(_st_db_post.st_mode)
@@ -4324,7 +4366,8 @@ class LocalSQLiteWorld:
                     disk_sha = None
                 ro_conn_h: Optional[sqlite3.Connection] = None
                 try:
-                    ro_conn_h = _ORIG_SQLITE_CONNECT(_sqlite_ro_uri(self.db_path), uri=True, timeout=0.05)
+                    _ro_uri_h, _ = _sqlite_ro_uri_for_file(self.db_path)
+                    ro_conn_h = _ORIG_SQLITE_CONNECT(_ro_uri_h, uri=True, timeout=0.05)
                     ro_schema_h = ro_conn_h.execute(
                         "SELECT rowid, rootpage, type, name, tbl_name, sql FROM sqlite_master ORDER BY rowid"
                     ).fetchall()
@@ -4540,6 +4583,7 @@ class LocalSQLiteWorld:
                 self._canon_sql_val(conn_total_changes),
                 self._canon_sql_val(last_rowid),
                 self._canon_sql_val(last_changes),
+                list(_ro_hdr_vers) if _ro_hdr_vers is not None else None,
             ]
             if (
                 self._sqlite_hook_registered
@@ -4575,7 +4619,8 @@ class LocalSQLiteWorld:
                 sql_complete = False
                 ro_conn: Optional[sqlite3.Connection] = None
                 try:
-                    ro_conn = _ORIG_SQLITE_CONNECT(_sqlite_ro_uri(self.db_path), uri=True, timeout=0.05)
+                    _ro_uri_tx, _ = _sqlite_ro_uri_for_file(self.db_path)
+                    ro_conn = _ORIG_SQLITE_CONNECT(_ro_uri_tx, uri=True, timeout=0.05)
                     ro_schema = ro_conn.execute(
                         "SELECT rowid, rootpage, type, name, tbl_name, sql FROM sqlite_master ORDER BY rowid"
                     ).fetchall()
@@ -5571,41 +5616,50 @@ class IsolatedAppWorldPool:
                 for slot in self._slots:
                     slot.shutdown()
             return
-        # Synchronously close every active interactive dispatch gate BEFORE tearing down workers
-        # so paused callbacks cannot enter LLM or summarizer backends after pool.close()!
-        for closer in active_closers:
-            try:
-                closer()
-            except Exception:
-                pass
-        # Invoke bounded cancellation hooks for any still-running callbacks registered above!
-        for cb_t, exp_nm, tid, cb_hook in active_cbs:
-            if cb_t.is_alive():
-                if cb_hook is not None:
-                    def _run_close_cancel(hook: Callable[[], None] = cb_hook) -> None:
-                        try:
-                            hook()
-                        except Exception:
-                            pass
+        try:
+            # Synchronously close every active interactive dispatch gate BEFORE tearing down workers
+            # so paused callbacks cannot enter LLM or summarizer backends after pool.close()!
+            for closer in active_closers:
+                try:
+                    closer()
+                except Exception:
+                    pass
+            # Invoke bounded cancellation hooks for any still-running callbacks registered above!
+            for cb_t, exp_nm, tid, cb_hook in active_cbs:
+                if cb_t.is_alive():
+                    if cb_hook is not None:
+                        def _run_close_cancel(hook: Callable[[], None] = cb_hook) -> None:
+                            try:
+                                hook()
+                            except Exception:
+                                pass
 
-                    c_thr = threading.Thread(target=_run_close_cancel, daemon=True)
-                    c_entry = (c_thr, exp_nm, tid, time.perf_counter())
-                    with self._lock:
-                        with _PROCESS_CB_LOCK:
-                            _PROCESS_OUTSTANDING_CALLBACKS.append(c_entry)
-                            self._outstanding_callbacks.append(c_entry)
-                            c_thr.start()
-                    c_thr.join(timeout=0.01)
-                    if not c_thr.is_alive():
+                        c_thr = threading.Thread(target=_run_close_cancel, daemon=True)
+                        c_entry = (c_thr, exp_nm, tid, time.perf_counter())
                         with self._lock:
                             with _PROCESS_CB_LOCK:
-                                _PROCESS_OUTSTANDING_CALLBACKS[:] = [
-                                    e for e in _PROCESS_OUTSTANDING_CALLBACKS if e[0] is not c_thr
-                                ]
-                                self._outstanding_callbacks[:] = [
-                                    e for e in self._outstanding_callbacks if e[0] is not c_thr
-                                ]
-        try:
+                                _PROCESS_OUTSTANDING_CALLBACKS.append(c_entry)
+                                self._outstanding_callbacks.append(c_entry)
+                                try:
+                                    c_thr.start()
+                                except BaseException:
+                                    _PROCESS_OUTSTANDING_CALLBACKS[:] = [
+                                        e for e in _PROCESS_OUTSTANDING_CALLBACKS if e[0] is not c_thr
+                                    ]
+                                    self._outstanding_callbacks[:] = [
+                                        e for e in self._outstanding_callbacks if e[0] is not c_thr
+                                    ]
+                                    raise
+                        c_thr.join(timeout=0.01)
+                        if not c_thr.is_alive():
+                            with self._lock:
+                                with _PROCESS_CB_LOCK:
+                                    _PROCESS_OUTSTANDING_CALLBACKS[:] = [
+                                        e for e in _PROCESS_OUTSTANDING_CALLBACKS if e[0] is not c_thr
+                                    ]
+                                    self._outstanding_callbacks[:] = [
+                                        e for e in self._outstanding_callbacks if e[0] is not c_thr
+                                    ]
             # Drain for the full callback_drain_timeout_s (not truncated to 0.2s!) so normal
             # timed-out callbacks finish before close() returns; any truly hung callback stays
             # tracked in _PROCESS_OUTSTANDING_CALLBACKS so a reopened pool MUST drain or refuse!

@@ -1258,7 +1258,10 @@ def _ap_step2_interval_feasible(lo_k: int, hi_k: int, n: int, a: int, b: int) ->
     return k_lo <= k_hi
 
 
-@functools.lru_cache(maxsize=2048)
+_EXACT_ZERO_BETA_IEEE_MAX_PULLS = 16
+
+
+@functools.lru_cache(maxsize=512)
 def _pulse_zero_beta_mu_hats(r_tot: int, m_c: int) -> Tuple[float, ...]:
     """
     Exact bit-for-bit IEEE-754 set of `mu_r_hat = z_sum / m_c` values realizable in `_run_pulse_core`
@@ -1285,7 +1288,7 @@ def _pulse_zero_beta_mu_hats(r_tot: int, m_c: int) -> Tuple[float, ...]:
     return tuple(sorted(mu_set))
 
 
-@functools.lru_cache(maxsize=2048)
+@functools.lru_cache(maxsize=512)
 def _pulse_zero_beta_exact_scores(N: int, w_cand: int, m_c: int) -> frozenset[float]:
     """Exact bit-for-bit IEEE-754 score support for `w_cand <= 8` (`w_cand == 0` for PULSE-ext)."""
     r_tot = N - w_cand
@@ -1300,12 +1303,13 @@ def _pulse_zero_beta_exact_scores(N: int, w_cand: int, m_c: int) -> frozenset[fl
 
 def _is_valid_pulse_zero_beta_score(score_f: float, n_c: int, N: int) -> bool:
     """
-    Exact feasibility check for a PULSE-ext arm score with `n_c` pulls (`1 <= n_c <= N`) when every
-    pull on that arm fell back to `beta_t == 0`:
+    Zero-beta feasibility check for a PULSE-ext arm score with `n_c` pulls (`1 <= n_c <= N`) when
+    every pull on that arm fell back to `beta_t == 0`:
       - `n_c == N` (full census): exact binary mean `k / N`.
-      - `n_c == 1`: `{0.0, 1.0}`.
-      - `2 <= n_c <= 8` and `N < 2^1020`: exact bit-for-bit IEEE-754 finite score support matching `_run_pulse_core`.
-      - `n_c > 8` or astronomical `N`: exact O(1) continuous-interval / parity AP subset-sum check.
+      - `n_c == 1`: exact `{0.0, 1.0}`.
+      - `2 <= n_c <= 16` and `N < 2^1020`: exact bit-for-bit IEEE-754 finite score support matching `_run_pulse_core`.
+      - `n_c > 16` or astronomical `N`: sound necessary-condition rational/parity AP band within
+        conservative sequential float64 rounding tolerance (does not exhaustively enumerate all `2^{n_c}` sequences).
     """
     if not (0.0 <= score_f <= 1.0) or n_c < 1 or n_c > N:
         return False
@@ -1315,7 +1319,7 @@ def _is_valid_pulse_zero_beta_score(score_f: float, n_c: int, N: int) -> bool:
         return False
     if n_c == N:
         return _is_exact_binary_mean(score_f, N)
-    if n_c <= 8 and N < (1 << 1020):
+    if n_c <= _EXACT_ZERO_BETA_IEEE_MAX_PULLS and N < (1 << 1020):
         return score_f in _pulse_zero_beta_exact_scores(N, 0, n_c)
     eps_rel = (2 * n_c + 8) * math.ldexp(1.0, -52)
     if N >= (1 << 60) and n_c <= (N >> 55) and n_c <= 1_000_000:
@@ -1339,12 +1343,12 @@ def _is_valid_pulse_zero_beta_score(score_f: float, n_c: int, N: int) -> bool:
 
 def _is_valid_native_pulse_zero_beta_score(score_f: float, N: int, w_cand: int, m_c: int) -> bool:
     """
-    Exact feasibility check for a Native-PULSE-adapted arm score with `w_cand >= 1` warmup pulls
+    Zero-beta feasibility check for a Native-PULSE-adapted arm score with `w_cand >= 1` warmup pulls
     and `m_c >= 1` post-warmup pulls (`w_cand + m_c <= N`) when every post-warmup pull had `beta_t == 0`:
       - `w_cand + m_c == N` (full census): exact binary mean `k / N`.
-      - `1 <= m_c <= 8` and `N < 2^1020`: exact bit-for-bit IEEE-754 finite score support matching `_run_pulse_core`.
-      - `m_c > 8` or astronomical `N`: `est = (m_c * w_sum + K_post) / (m_c * N)` with exact per-`w_s`
-        and O(1) parity/AP feasibility checks.
+      - `1 <= m_c <= 16` and `N < 2^1020`: exact bit-for-bit IEEE-754 finite score support matching `_run_pulse_core`.
+      - `m_c > 16` or astronomical `N`: sound necessary-condition rational/parity AP band within
+        conservative sequential float64 rounding tolerance (does not exhaustively enumerate all `2^{m_c}` sequences).
     """
     r_tot = N - w_cand
     if not (0.0 <= score_f <= 1.0) or w_cand < 1 or m_c < 1 or m_c > r_tot:
@@ -1353,13 +1357,31 @@ def _is_valid_native_pulse_zero_beta_score(score_f: float, N: int, w_cand: int, 
         return True
     if m_c == r_tot:
         return _is_exact_binary_mean(score_f, N)
-    if m_c <= 8 and N < (1 << 1020):
+    if m_c <= _EXACT_ZERO_BETA_IEEE_MAX_PULLS and N < (1 << 1020):
         if w_cand <= 8:
             return score_f in _pulse_zero_beta_exact_scores(N, w_cand, m_c)
-        for mu in _pulse_zero_beta_mu_hats(r_tot, m_c):
-            rm = r_tot * mu
-            if (0 + rm) / N > score_f or (w_cand + rm) / N < score_f:
-                continue
+        mu_hats = _pulse_zero_beta_mu_hats(r_tot, m_c)
+        n_mu = len(mu_hats)
+        # Exact IEEE-754 monotone windowing on sorted `mu_hats`: only indices in `[idx_lo, idx_hi)`
+        # satisfy `(0 + r_tot * mu) / N <= score_f <= (w_cand + r_tot * mu) / N`.
+        lo_i, hi_i = 0, n_mu
+        while lo_i < hi_i:
+            mid_i = (lo_i + hi_i) // 2
+            if (w_cand + r_tot * mu_hats[mid_i]) / N < score_f:
+                lo_i = mid_i + 1
+            else:
+                hi_i = mid_i
+        idx_lo = lo_i
+        lo_i, hi_i = idx_lo, n_mu
+        while lo_i < hi_i:
+            mid_i = (lo_i + hi_i) // 2
+            if (0 + r_tot * mu_hats[mid_i]) / N <= score_f:
+                lo_i = mid_i + 1
+            else:
+                hi_i = mid_i
+        idx_hi = lo_i
+        for idx_m in range(idx_lo, idx_hi):
+            rm = r_tot * mu_hats[idx_m]
             lo_w, hi_w = 0, w_cand
             while lo_w < hi_w:
                 mid_w = (lo_w + hi_w) // 2
