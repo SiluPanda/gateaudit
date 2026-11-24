@@ -32,6 +32,9 @@ import contextvars
 import ctypes
 from dataclasses import dataclass
 import decimal
+import encodings.ascii as _enc_ascii
+import encodings.latin_1 as _enc_latin1
+import encodings.utf_8 as _enc_utf8
 import functools
 import gc
 import hashlib
@@ -1710,7 +1713,7 @@ def _deep_process_globals_digest(
                                 _raw_br = _io.BufferedReader.raw.__get__(obj)
                             except Exception:
                                 _raw_br = None
-                            if type(_raw_br) is _io.FileIO:
+                            if type(_raw_br) is _io.FileIO and _stdio_has_pure_native_backing(obj):
                                 try:
                                     _io_pos = int(_io.BufferedReader.tell(obj))
                                     h.update(_io_pos.to_bytes(16, "little", signed=True))
@@ -1734,7 +1737,15 @@ def _deep_process_globals_digest(
                                     _raw_tw = _io.BufferedReader.raw.__get__(_buf_tw)
                                 except Exception:
                                     _raw_tw = None
-                            if type(_buf_tw) is _io.BufferedReader and type(_raw_tw) is _io.FileIO:
+                            elif type(_buf_tw) is _io.FileIO:
+                                _raw_tw = _buf_tw
+                            if (
+                                _stdio_has_pure_native_backing(obj)
+                                and (
+                                    (type(_buf_tw) is _io.BufferedReader and type(_raw_tw) is _io.FileIO)
+                                    or (type(_buf_tw) is _io.FileIO and _io.FileIO.mode.__get__(_buf_tw) == "rb")
+                                )
+                            ):
                                 try:
                                     _io_pos = int(_io.TextIOWrapper.tell(obj))
                                     h.update(_io_pos.to_bytes(16, "little", signed=True))
@@ -1742,7 +1753,11 @@ def _deep_process_globals_digest(
                                     if out_opaque is not None:
                                         out_opaque.append("unseekable_io_stream:TextIOWrapper")
                                 stack.append(_buf_tw)
-                            elif type(_buf_tw) is _io.BufferedWriter and _is_devnull_fileio(_io.BufferedWriter.raw.__get__(_buf_tw)):
+                            elif (
+                                _stdio_has_pure_native_backing(obj)
+                                and type(_buf_tw) is _io.BufferedWriter
+                                and _is_devnull_fileio(_io.BufferedWriter.raw.__get__(_buf_tw))
+                            ):
                                 # Stateless `/dev/null` sink (e.g. pytest's logging._FileHandler): zero tell/flush!
                                 h.update(b"DEVNULL")
                             else:
@@ -1969,45 +1984,124 @@ def _deep_process_globals_digest(
     return h.hexdigest()
 
 
+_SAFE_STDLIB_TEXT_CODEC_TYPES: FrozenSet[type] = frozenset({
+    _io.IncrementalNewlineDecoder,
+    _enc_utf8.IncrementalDecoder,
+    _enc_utf8.IncrementalEncoder,
+    _enc_ascii.IncrementalDecoder,
+    _enc_ascii.IncrementalEncoder,
+    _enc_latin1.IncrementalDecoder,
+    _enc_latin1.IncrementalEncoder,
+})
+
+
+def _dict_keys_subset(obj: Any, allowed: FrozenSet[str]) -> bool:
+    try:
+        d = object.__getattribute__(obj, "__dict__")
+    except AttributeError:
+        return True
+    if type(d) is not dict:
+        return False
+    for k in dict.keys(d):
+        if type(k) is not str or k not in allowed:
+            return False
+    return True
+
+
+def _textio_codecs_are_unpatched_native(s: Any, allowed_buf_objs: Tuple[Any, ...]) -> bool:
+    """
+    Verify via pinned C `gc.get_referents` (zero Python dispatch!) that a `TextIOWrapper`'s
+    internal decoder/encoder referents are strictly unpatched stdlib C-backed codecs
+    (`utf_8`, `ascii`, `latin_1`, `_io.IncrementalNewlineDecoder`). Rejects custom registered
+    codecs (e.g. `codecs.IncrementalDecoder` subclasses) and monkeypatched decoder instances!
+    """
+    allowed_ids = {id(x) for x in allowed_buf_objs if x is not None}
+    for ref in _ORIG_GC_GET_REFERENTS(s):
+        tr = type(ref)
+        if tr in (type, str, dict, type(None)) or id(ref) in allowed_ids:
+            continue
+        if tr is _io.IncrementalNewlineDecoder:
+            if not _dict_keys_subset(ref, frozenset()):
+                return False
+            for sub in _ORIG_GC_GET_REFERENTS(ref):
+                tsub = type(sub)
+                if tsub in (type, str, dict, type(None)):
+                    continue
+                if tsub not in _SAFE_STDLIB_TEXT_CODEC_TYPES:
+                    return False
+                if not _dict_keys_subset(sub, frozenset({"errors", "buffer"})):
+                    return False
+            continue
+        if tr not in _SAFE_STDLIB_TEXT_CODEC_TYPES:
+            return False
+        if not _dict_keys_subset(ref, frozenset({"errors", "buffer"})):
+            return False
+    return True
+
+
 def _stdio_has_pure_native_backing(s: Any) -> bool:
     """
-    True iff `s` is a pure C native IO chain terminating in `_io.FileIO`, `io.BytesIO`,
-    `io.StringIO`, or a detached native wrapper — guaranteeing zero Python property/method
-    dispatch when inspecting C descriptors like `.closed` / `.encoding` / `.newlines`.
+    True iff `s` is an unpatched pure C native IO chain terminating in `_io.FileIO` (or
+    detached native wrapper, or pytest's `_pytest.capture.EncodedFile` capture wrapper)
+    with strictly unpatched stdlib C-backed codecs — guaranteeing zero Python property/method
+    dispatch when inspecting C descriptors (`.closed`, `.encoding`, `.newlines`, `.tell`).
     """
     ts = type(s)
-    if ts is _io.FileIO or ts is io.BytesIO or ts is io.StringIO:
-        return True
+    if ts is _io.FileIO:
+        return _dict_keys_subset(s, frozenset({"name", "__IOBase_closed"}))
+    if ts is io.BytesIO or ts is io.StringIO:
+        return _dict_keys_subset(s, frozenset({"__IOBase_closed"}))
     if ts in (_io.BufferedReader, _io.BufferedWriter, _io.BufferedRandom):
+        if not _dict_keys_subset(s, frozenset({"__IOBase_closed"})):
+            return False
         try:
             raw_s = ts.raw.__get__(s)
         except ValueError:
             return True
-        return type(raw_s) in (_io.FileIO, io.BytesIO)
-    if issubclass(ts, _io.TextIOWrapper):
+        return type(raw_s) is _io.FileIO and _dict_keys_subset(raw_s, frozenset({"name", "__IOBase_closed"}))
+    is_pytest_enc = (
+        issubclass(ts, _io.TextIOWrapper)
+        and type.__getattribute__(ts, "__module__") == "_pytest.capture"
+        and type.__getattribute__(ts, "__name__") == "EncodedFile"
+    )
+    if ts is _io.TextIOWrapper or is_pytest_enc:
+        if not _dict_keys_subset(s, frozenset({"mode", "__IOBase_closed"})):
+            return False
         try:
             buf_s = _io.TextIOWrapper.buffer.__get__(s)
         except ValueError:
-            return True
+            return _textio_codecs_are_unpatched_native(s, ())
         tb = type(buf_s)
-        if tb in (_io.FileIO, io.BytesIO):
-            return True
-        if tb in (_io.BufferedReader, _io.BufferedWriter, _io.BufferedRandom):
+        raw_s = None
+        if tb is _io.FileIO:
+            if not _dict_keys_subset(buf_s, frozenset({"name", "__IOBase_closed"})):
+                return False
+        elif is_pytest_enc and tb is io.BytesIO:
+            if not _dict_keys_subset(buf_s, frozenset({"__IOBase_closed"})):
+                return False
+        elif tb in (_io.BufferedReader, _io.BufferedWriter, _io.BufferedRandom):
+            if not _dict_keys_subset(buf_s, frozenset({"__IOBase_closed"})):
+                return False
             try:
                 raw_s = tb.raw.__get__(buf_s)
             except ValueError:
-                return True
-            return type(raw_s) in (_io.FileIO, io.BytesIO)
-        return False
+                return _textio_codecs_are_unpatched_native(s, (buf_s,))
+            if type(raw_s) is not _io.FileIO or not _dict_keys_subset(raw_s, frozenset({"name", "__IOBase_closed"})):
+                return False
+        else:
+            return False
+        return _textio_codecs_are_unpatched_native(s, (buf_s, raw_s))
     return False
 
 
 def _readonly_native_reg_fileio(s: Any, devnull_dev_ino: Optional[Tuple[int, int]]) -> Optional[Any]:
     """
-    Return the underlying native `_io.FileIO` iff `s` is an open read-only (`mode == 'rb'`)
-    regular-file native stream (not `/dev/null`), safe for non-mutating cursor inspection via
-    C `tell()` + `fstat()` + `lseek()` with zero flush and zero Python callbacks.
+    Return the underlying native `_io.FileIO` iff `s` is an open, unpatched read-only
+    (`mode == 'rb'`) regular-file native stream (not `/dev/null`), safe for non-mutating
+    cursor inspection via C `tell()` + `fstat()` + `lseek()` with zero flush and zero Python callbacks.
     """
+    if not _stdio_has_pure_native_backing(s):
+        return None
     ts = type(s)
     raw_f: Any = None
     if ts is _io.FileIO:
@@ -2024,7 +2118,9 @@ def _readonly_native_reg_fileio(s: Any, devnull_dev_ino: Optional[Tuple[int, int
             buf_s = _io.TextIOWrapper.buffer.__get__(s)
         except ValueError:
             return None
-        if type(buf_s) is _io.BufferedReader:
+        if type(buf_s) is _io.FileIO:
+            raw_f = buf_s
+        elif type(buf_s) is _io.BufferedReader:
             try:
                 cand = _io.BufferedReader.raw.__get__(buf_s)
             except ValueError:
