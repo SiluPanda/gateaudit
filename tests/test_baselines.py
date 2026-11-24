@@ -1473,14 +1473,39 @@ def test_m2_4_evaluate_fixed_budget_curve_immutable_and_validates():
         FixedBudgetResult("Native-PULSE-adapted", 0, 260, 259, 260, 1, 260, 260, (0.123456789, 0.123456789), False, 258, None, 1000)
     with pytest.raises(ValueError, match="cannot be realized"):
         FixedBudgetResult("Native-PULSE-adapted", 0, 261, 261, 261, 1, 261, 261, (0.5, 0.5), False, 259, 3, 1 << 2000)
-    # S1-R60 M2 regression: at N=2^2000, a genuine matrix with a single 0 on arm 0 (true mean (N-1)/N -> float 1.0)
-    # MUST be accepted when partial budget draws that 0 (score=0.0) alongside full census (score=1.0)!
+    # S1-R60 M2 regressions:
+    #   a) At N=2^2000, a genuine matrix with a single 0 on arm 0 (true mean (N-1)/N -> float 1.0)
+    #      MUST be accepted when partial budget draws that 0 (score=0.0) alongside full census (score=1.0);
+    #   b) Exact IEEE-754 bit-for-bit zero-beta support rejects 1-ULP corruptions (m_c<=8) and parity/w_s-gap
+    #      non-realizable scores (e.g. N=10^14, m=2, sc=(N-1)/(2N));
+    #   c) Native-PULSE single-active-post-arm forced pulls reject contradictory all-0 vs all-1 cross-seed curves
+    #      at N=3, M=2, C=4 and N=57, M=4, C=60 while accepting genuine positive controls!
+    import math as _math60
     from gateaudit.baselines import _lazy_first_draw as _lfd60
     _n60 = 1 << 2000
     _f60 = _lfd60(_n60, 19, 0)
     _p60_u = run_ucbe_fixed_budget(_n60, 2, lambda r: {(i, c): int(c == 0 and i != _f60) for i, c in r}, (0, 1), 2, b_cells=2, seed=19)
     _c60_u = FixedBudgetResult("UCB-E", 0, 2 * _n60, _n60, 1, 2 * _n60, 2 * _n60, 2 * _n60, (1.0, 0.0), False, 0, 19, _n60)
     assert len(evaluate_fixed_budget_curve([2, 2 * _n60], [19], 0, lambda b, _s: _p60_u if b == 2 else _c60_u)) == 2
+    _u60 = _math60.nextafter(0.5, 1.0)
+    for _n60_u in (3, 57, 168):
+        with pytest.raises(ValueError, match="cannot be realized|not an exact binary mean"):
+            FixedBudgetResult("Native-PULSE-adapted", 0, 6, 3, 3, 2, 6, 6, (_u60, _u60), False, 4, None, _n60_u)
+    _n60_big = 100_000_000_000_000
+    _sc60_big = (_n60_big - 1) / (2 * _n60_big)
+    assert _ivnp59(_sc60_big, _n60_big, 1, 2) is False
+    with pytest.raises(ValueError, match="cannot be realized"):
+        FixedBudgetResult("Native-PULSE-adapted", 0, 6, 3, 3, 2, 6, 6, (_sc60_big, _sc60_big), False, 4, None, _n60_big)
+    for _n60_p, _m60_p in ((3, 2), (57, 4)):
+        _ids60 = tuple(str(i) for i in range(_n60_p))
+        _emb60 = _FIE58(_ids60, 1, ((0.0,),) * _n60_p, (0.0,) * _n60_p, 2)
+        _c60_p = _m60_p + _n60_p - 1
+        _r60_0 = _rnp58(_ids60, _m60_p, lambda q: dict.fromkeys(q, 0), range(_m60_p), _emb60, _c60_p, warmup_per_candidate=1, b_cells=_n60_p - 1, seed=44)
+        _r60_1 = _rnp58(_ids60, _m60_p, lambda q: dict.fromkeys(q, 1), range(_m60_p), _emb60, _c60_p, warmup_per_candidate=1, b_cells=_n60_p - 1, seed=51)
+        with pytest.raises(ValueError, match="Contradictory cross-seed Native-PULSE-adapted"):
+            evaluate_fixed_budget_curve((_c60_p,), (44, 51), 0, lambda _b, s: _r60_0 if s == 44 else _r60_1)
+        _r60_0b = _rnp58(_ids60, _m60_p, lambda q: dict.fromkeys(q, 0), range(_m60_p), _emb60, _c60_p, warmup_per_candidate=1, b_cells=_n60_p - 1, seed=51)
+        assert len(evaluate_fixed_budget_curve((_c60_p,), (44, 51), 0, lambda _b, s: _r60_0 if s == 44 else _r60_0b)) == 1
 
 
 def test_tie_broken_argmax_max_first_and_production_pulse_prefix_unbiasedness():

@@ -497,7 +497,23 @@ def make_mock_test_summarizer(tokenizer: ChatTemplateTokenizer) -> SummarizerFn:
     def _summarize(sys_prompt: str, task_instruction: str, turns: Tuple[TurnRecord, ...]) -> SummarizerOutput:
         t0 = time.perf_counter()
         summ_msgs = format_summarizer_messages(sys_prompt, task_instruction, turns)
-        _, rendered_ids = tokenizer.render_and_tokenize(summ_msgs, enable_thinking=False)
+        rendered_txt, raw_rendered_ids = tokenizer.render_and_tokenize(summ_msgs, enable_thinking=False)
+        if type(rendered_txt) is not str:
+            raise ValueError("Tokenizer render_and_tokenize must return str rendered text.")
+        rendered_ids = _validate_token_ids(raw_rendered_ids, "summarizer_rendered_token_ids")
+        if getattr(tokenizer, "is_mock", True) is not False:
+            expected_rendered = render_qwen3_chat_messages(summ_msgs, enable_thinking=False)
+            if rendered_txt != expected_rendered:
+                raise ValueError(
+                    "Mock summarizer received rendered chat text that drifted from canonical Qwen3 chat framing."
+                )
+            expected_ids = _validate_token_ids(
+                tokenizer.encode_text(expected_rendered), "summarizer_expected_token_ids"
+            )
+            if rendered_ids != expected_ids:
+                raise ValueError(
+                    "Mock summarizer received rendered token_ids that drifted from canonical encoded chat prompt."
+                )
         parts = [f"s{t.step_index}:{t.assistant_text[:32]}->{t.tool_output[:32]}" for t in turns]
         summary = "[WORKING_MEMORY_SUMMARY]\n" + "\n".join(parts)
         p_toks = len(rendered_ids)

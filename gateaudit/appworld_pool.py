@@ -70,6 +70,14 @@ _ORIG_GC_GET_REFERENTS = gc.get_referents
 _ORIG_HASHLIB_SHA256 = hashlib.sha256
 _ORIG_HASHLIB_BLAKE2B = hashlib.blake2b
 _ORIG_JSON_DUMPS = json.dumps
+_ORIG_OS_LSTAT = os.lstat
+
+
+def _sqlite_ro_uri(db_path: pathlib.Path) -> str:
+    """Build a percent-encoded SQLite read-only file URI safe for `#`, `?`, and `%` path characters."""
+    raw = os.fspath(db_path)
+    esc = raw.replace("%", "%25").replace("?", "%3F").replace("#", "%23")
+    return f"file://{esc}?mode=ro" if raw.startswith("/") else f"file:{esc}?mode=ro"
 import stat
 import struct
 import sys
@@ -3592,6 +3600,7 @@ class LocalSQLiteWorld:
 
     _CLASS_EXPECTED_SELF_ATTRS: FrozenSet[str] = frozenset({
         "_baseline_set_ids",
+        "_db_dev_ino",
         "_expected_conn_cache_misses",
         "_expected_db_struct_bytes",
         "_expected_last_changes",
@@ -3678,6 +3687,8 @@ class LocalSQLiteWorld:
             shutil.copyfile(base_db, self.db_path)
             os.chmod(self.db_path, 0o600)
             self.conn = sqlite3.connect(str(self.db_path), factory=_TrackedSQLiteConnection, cached_statements=0)
+            _st_db_init = _ORIG_OS_LSTAT(self.db_path)
+            self._db_dev_ino: Tuple[int, int] = (int(_st_db_init.st_dev), int(_st_db_init.st_ino))
             self._init_conn = self.conn
             self._init_isolation_level = self.conn.isolation_level
             self._init_sqlite_functions = list(_STATIC_SQLITE_INIT_FUNCTIONS)
@@ -4237,50 +4248,106 @@ class LocalSQLiteWorld:
             and _ci_w_now.hits == 0
             and _ci_w_now.misses == self._expected_conn_cache_misses
         )
+        _db_inode_matches = False
+        try:
+            _st_db_now = _ORIG_OS_LSTAT(self.db_path)
+            _db_inode_matches = (
+                stat.S_ISREG(_st_db_now.st_mode)
+                and type(self._db_dev_ino) is tuple
+                and len(self._db_dev_ino) == 2
+                and (int(_st_db_now.st_dev), int(_st_db_now.st_ino)) == self._db_dev_ino
+            )
+        except OSError:
+            _db_inode_matches = False
         _ro_obs_conn: Optional[sqlite3.Connection] = None
-        if _conn_clean_ro:
+        if _conn_clean_ro and _db_inode_matches:
             try:
-                _ro_obs_conn = _ORIG_SQLITE_CONNECT(f"file:{self.db_path}?mode=ro", uri=True, cached_statements=0)
-            except sqlite3.Error:
+                _ro_obs_conn = _ORIG_SQLITE_CONNECT(_sqlite_ro_uri(self.db_path), uri=True, cached_statements=0)
+                _st_db_post = _ORIG_OS_LSTAT(self.db_path)
+                if not (
+                    stat.S_ISREG(_st_db_post.st_mode)
+                    and (int(_st_db_post.st_dev), int(_st_db_post.st_ino)) == self._db_dev_ino
+                ):
+                    _ro_obs_conn.close()
+                    _ro_obs_conn = None
+                    _db_inode_matches = False
+            except (sqlite3.Error, OSError):
+                if _ro_obs_conn is not None:
+                    try:
+                        _ro_obs_conn.close()
+                    except Exception:
+                        pass
                 _ro_obs_conn = None
         if _has_sqlite_hook or _ro_obs_conn is None:
             # Non-mutating, zero-SQL, zero-serialize DB-only fast path: NEVER execute ANY SQL or
             # `serialize()` on `self.conn`! (`serialize()` internally runs `PRAGMA page_count`, which
             # resets `PRAGMA defer_foreign_keys=1` to 0 and fires trace/authorizer/progress hooks.)
-            # Observe ONLY via pure C getters on `self.conn` + on-disk DB bytes / private RO connection,
-            # and honestly downgrade scope to `LOCAL_DB_ONLY_DIGEST_VERSION`!
+            # Observe ONLY via pure C getters on `self.conn` + on-disk DB bytes / private RO connection
+            # (or, if `self.db_path` was rotated/unlinked to a different inode while `not in_tx`, a
+            # zero-SQL C page backup of `self.conn` into `:memory:` so the live handle's own tables are
+            # hashed instead of the replacement file!), and honestly downgrade scope to `LOCAL_DB_ONLY_DIGEST_VERSION`!
             disk_sha: Optional[str] = None
-            try:
-                disk_sha = _ORIG_HASHLIB_SHA256(self.db_path.read_bytes()).hexdigest()
-            except OSError:
-                disk_sha = None
             ro_tables_hook: List[Any] = []
-            ro_conn_h: Optional[sqlite3.Connection] = None
-            try:
-                ro_conn_h = _ORIG_SQLITE_CONNECT(f"file:{self.db_path}?mode=ro", uri=True, timeout=0.05)
-                ro_schema_h = ro_conn_h.execute(
-                    "SELECT rowid, rootpage, type, name, tbl_name, sql FROM sqlite_master ORDER BY rowid"
-                ).fetchall()
-                for _rid_h, _rp_h, obj_type_h, obj_name_h, _tbl_h, _sql_h in ro_schema_h:
-                    if (
-                        obj_type_h == "table"
-                        and isinstance(obj_name_h, str)
-                        and (
-                            not obj_name_h.startswith("sqlite_")
-                            or obj_name_h == "sqlite_sequence"
-                            or obj_name_h.startswith("sqlite_stat")
-                        )
-                    ):
-                        r_rows_h, _ = self._dump_sqlite_table_rows(ro_conn_h, "main", obj_name_h)
-                        ro_tables_hook.append([[ord(ch) for ch in obj_name_h], r_rows_h])
-            except sqlite3.Error:
-                ro_tables_hook = []
-            finally:
-                if ro_conn_h is not None:
+            if not _db_inode_matches:
+                if not in_tx and self.conn is self._init_conn:
+                    mem_bak: Optional[sqlite3.Connection] = None
                     try:
-                        ro_conn_h.close()
-                    except Exception:
-                        pass
+                        mem_bak = _ORIG_SQLITE_CONNECT(":memory:", cached_statements=0)
+                        sqlite3.Connection.backup(self.conn, mem_bak)
+                        ro_schema_h = mem_bak.execute(
+                            "SELECT rowid, rootpage, type, name, tbl_name, sql FROM sqlite_master ORDER BY rowid"
+                        ).fetchall()
+                        for _rid_h, _rp_h, obj_type_h, obj_name_h, _tbl_h, _sql_h in ro_schema_h:
+                            if (
+                                obj_type_h == "table"
+                                and isinstance(obj_name_h, str)
+                                and (
+                                    not obj_name_h.startswith("sqlite_")
+                                    or obj_name_h == "sqlite_sequence"
+                                    or obj_name_h.startswith("sqlite_stat")
+                                )
+                            ):
+                                r_rows_h, _ = self._dump_sqlite_table_rows(mem_bak, "main", obj_name_h)
+                                ro_tables_hook.append([[ord(ch) for ch in obj_name_h], r_rows_h])
+                    except sqlite3.Error:
+                        ro_tables_hook = []
+                    finally:
+                        if mem_bak is not None:
+                            try:
+                                mem_bak.close()
+                            except Exception:
+                                pass
+            else:
+                try:
+                    disk_sha = _ORIG_HASHLIB_SHA256(self.db_path.read_bytes()).hexdigest()
+                except OSError:
+                    disk_sha = None
+                ro_conn_h: Optional[sqlite3.Connection] = None
+                try:
+                    ro_conn_h = _ORIG_SQLITE_CONNECT(_sqlite_ro_uri(self.db_path), uri=True, timeout=0.05)
+                    ro_schema_h = ro_conn_h.execute(
+                        "SELECT rowid, rootpage, type, name, tbl_name, sql FROM sqlite_master ORDER BY rowid"
+                    ).fetchall()
+                    for _rid_h, _rp_h, obj_type_h, obj_name_h, _tbl_h, _sql_h in ro_schema_h:
+                        if (
+                            obj_type_h == "table"
+                            and isinstance(obj_name_h, str)
+                            and (
+                                not obj_name_h.startswith("sqlite_")
+                                or obj_name_h == "sqlite_sequence"
+                                or obj_name_h.startswith("sqlite_stat")
+                            )
+                        ):
+                            r_rows_h, _ = self._dump_sqlite_table_rows(ro_conn_h, "main", obj_name_h)
+                            ro_tables_hook.append([[ord(ch) for ch in obj_name_h], r_rows_h])
+                except sqlite3.Error:
+                    ro_tables_hook = []
+                finally:
+                    if ro_conn_h is not None:
+                        try:
+                            ro_conn_h.close()
+                        except Exception:
+                            pass
             if conn_last_sql_error is None:
                 _hook_last_err_val: Any = None
             elif (
@@ -4304,6 +4371,7 @@ class LocalSQLiteWorld:
                 "step_count": self.step_count,
                 "frozen_clock": self.frozen_clock,
                 "in_transaction": in_tx,
+                "db_inode_rotated": not _db_inode_matches,
                 "conn_isolation_level": _iso_val_h if (_iso_val_h is None or type(_iso_val_h) is str) else "__non_str__",
                 "conn_total_changes": conn_total_changes,
                 "conn_limits": conn_limits,
@@ -4507,7 +4575,7 @@ class LocalSQLiteWorld:
                 sql_complete = False
                 ro_conn: Optional[sqlite3.Connection] = None
                 try:
-                    ro_conn = _ORIG_SQLITE_CONNECT(f"file:{self.db_path}?mode=ro", uri=True, timeout=0.05)
+                    ro_conn = _ORIG_SQLITE_CONNECT(_sqlite_ro_uri(self.db_path), uri=True, timeout=0.05)
                     ro_schema = ro_conn.execute(
                         "SELECT rowid, rootpage, type, name, tbl_name, sql FROM sqlite_master ORDER BY rowid"
                     ).fetchall()

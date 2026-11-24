@@ -16,6 +16,7 @@ import bisect
 import collections
 from dataclasses import dataclass, fields as dataclass_fields
 from fractions import Fraction as Fr
+import functools
 import hashlib
 import math
 import random
@@ -1220,7 +1221,7 @@ def _ap_step2_achievable(K: int, n: int, a: int, b: int) -> bool:
 def _ap_step2_interval_feasible(lo_k: int, hi_k: int, n: int, a: int, b: int) -> bool:
     """
     Exact O(1) continuous-interval feasibility check: does there exist `k in [0, n]` whose
-    achievable AP sum range `[L(k), U(k)]` intersects `[lo_k, hi_k]`?
+    achievable AP sum range `[L(k), U(k)]` intersects `[lo_k, hi_k]` with valid parity?
     """
     if n < 0 or hi_k < 0 or lo_k > n * (a + b) // 2 or lo_k > hi_k:
         return False
@@ -1229,6 +1230,15 @@ def _ap_step2_interval_feasible(lo_k: int, hi_k: int, n: int, a: int, b: int) ->
     max_sum = n * (a + b) // 2
     hi_clamped = min(hi_k, max_sum)
     lo_clamped = max(lo_k, 0)
+    if (a & 1) == 0:
+        if lo_clamped & 1:
+            lo_clamped += 1
+        if hi_clamped & 1:
+            hi_clamped -= 1
+    if lo_clamped > hi_clamped:
+        return False
+    if hi_clamped - lo_clamped <= 2:
+        return any(_ap_step2_achievable(kv, n, a, b) for kv in range(lo_clamped, hi_clamped + 1))
     disc1 = (a - 1) * (a - 1) + 4 * hi_clamped
     s1 = math.isqrt(disc1)
     k_hi = min(n, (-(a - 1) + s1) // 2)
@@ -1248,15 +1258,54 @@ def _ap_step2_interval_feasible(lo_k: int, hi_k: int, n: int, a: int, b: int) ->
     return k_lo <= k_hi
 
 
+@functools.lru_cache(maxsize=2048)
+def _pulse_zero_beta_mu_hats(r_tot: int, m_c: int) -> Tuple[float, ...]:
+    """
+    Exact bit-for-bit IEEE-754 set of `mu_r_hat = z_sum / m_c` values realizable in `_run_pulse_core`
+    over all `2^{m_c}` ordered binary post-warmup sequences `(y_0, ..., y_{m_c-1})` when `beta_t == 0`.
+    """
+    states: Dict[int, Set[float]] = {0: {0.0}}
+    for t in range(m_c):
+        k_prev = r_tot - t
+        k_f1 = k_prev * 1.0
+        next_states: Dict[int, Set[float]] = {}
+        for prior, z_set in states.items():
+            zt0 = (prior + 0.0) / r_tot
+            zt1 = (prior + k_f1) / r_tot
+            s0 = next_states.setdefault(prior, set())
+            s1 = next_states.setdefault(prior + 1, set())
+            for zs in z_set:
+                s0.add(zs + zt0)
+                s1.add(zs + zt1)
+        states = next_states
+    mu_set: Set[float] = set()
+    for z_set in states.values():
+        for zs in z_set:
+            mu_set.add(zs / m_c)
+    return tuple(sorted(mu_set))
+
+
+@functools.lru_cache(maxsize=2048)
+def _pulse_zero_beta_exact_scores(N: int, w_cand: int, m_c: int) -> frozenset[float]:
+    """Exact bit-for-bit IEEE-754 score support for `w_cand <= 8` (`w_cand == 0` for PULSE-ext)."""
+    r_tot = N - w_cand
+    mu_hats = _pulse_zero_beta_mu_hats(r_tot, m_c)
+    out: Set[float] = set()
+    for mu in mu_hats:
+        rm = r_tot * mu
+        for w_s in range(w_cand + 1):
+            out.add((w_s + rm) / N)
+    return frozenset(out)
+
+
 def _is_valid_pulse_zero_beta_score(score_f: float, n_c: int, N: int) -> bool:
     """
     Exact feasibility check for a PULSE-ext arm score with `n_c` pulls (`1 <= n_c <= N`) when every
     pull on that arm fell back to `beta_t == 0`:
       - `n_c == N` (full census): exact binary mean `k / N`.
       - `n_c == 1`: `{0.0, 1.0}`.
-      - `2 <= n_c < N`: `score_f = (sum_{t=1}^{n_c} (N + n_c + 1 - 2*t) * y_t) / (n_c * N)` within
-        strict IEEE-754 sequential accumulation error bound (using exact O(1) continuous-interval AP
-        bands even at astronomical scales like `N = 10^10` or `N = 2^2000`!).
+      - `2 <= n_c <= 8` and `N < 2^1020`: exact bit-for-bit IEEE-754 finite score support matching `_run_pulse_core`.
+      - `n_c > 8` or astronomical `N`: exact O(1) continuous-interval / parity AP subset-sum check.
     """
     if not (0.0 <= score_f <= 1.0) or n_c < 1 or n_c > N:
         return False
@@ -1266,6 +1315,8 @@ def _is_valid_pulse_zero_beta_score(score_f: float, n_c: int, N: int) -> bool:
         return False
     if n_c == N:
         return _is_exact_binary_mean(score_f, N)
+    if n_c <= 8 and N < (1 << 1020):
+        return score_f in _pulse_zero_beta_exact_scores(N, 0, n_c)
     eps_rel = (2 * n_c + 8) * math.ldexp(1.0, -52)
     if N >= (1 << 60) and n_c <= (N >> 55) and n_c <= 1_000_000:
         _sc_f = score_f * n_c
@@ -1291,9 +1342,9 @@ def _is_valid_native_pulse_zero_beta_score(score_f: float, N: int, w_cand: int, 
     Exact feasibility check for a Native-PULSE-adapted arm score with `w_cand >= 1` warmup pulls
     and `m_c >= 1` post-warmup pulls (`w_cand + m_c <= N`) when every post-warmup pull had `beta_t == 0`:
       - `w_cand + m_c == N` (full census): exact binary mean `k / N`.
-      - `1 <= m_c < N - w_cand`: `est = (m_c * w_sum + K_post) / (m_c * N)` with `w_sum in [0, w_cand]`
-        and `K_post` an achievable AP subset sum on `r_tot = N - w_cand` remaining items (with exact
-        O(1) interval check even at `N = 10^11` or `N = 2^2000`!).
+      - `1 <= m_c <= 8` and `N < 2^1020`: exact bit-for-bit IEEE-754 finite score support matching `_run_pulse_core`.
+      - `m_c > 8` or astronomical `N`: `est = (m_c * w_sum + K_post) / (m_c * N)` with exact per-`w_s`
+        and O(1) parity/AP feasibility checks.
     """
     r_tot = N - w_cand
     if not (0.0 <= score_f <= 1.0) or w_cand < 1 or m_c < 1 or m_c > r_tot:
@@ -1302,6 +1353,23 @@ def _is_valid_native_pulse_zero_beta_score(score_f: float, N: int, w_cand: int, 
         return True
     if m_c == r_tot:
         return _is_exact_binary_mean(score_f, N)
+    if m_c <= 8 and N < (1 << 1020):
+        if w_cand <= 8:
+            return score_f in _pulse_zero_beta_exact_scores(N, w_cand, m_c)
+        for mu in _pulse_zero_beta_mu_hats(r_tot, m_c):
+            rm = r_tot * mu
+            if (0 + rm) / N > score_f or (w_cand + rm) / N < score_f:
+                continue
+            lo_w, hi_w = 0, w_cand
+            while lo_w < hi_w:
+                mid_w = (lo_w + hi_w) // 2
+                if (mid_w + rm) / N < score_f:
+                    lo_w = mid_w + 1
+                else:
+                    hi_w = mid_w
+            if (lo_w + rm) / N == score_f:
+                return True
+        return False
     eps_rel = (2 * m_c + 10) * math.ldexp(1.0, -52)
     if N >= (1 << 60) and (w_cand + m_c) <= (N >> 55) and m_c <= 1_000_000:
         _sc_f = score_f * m_c
@@ -1313,11 +1381,22 @@ def _is_valid_native_pulse_zero_beta_score(score_f: float, N: int, w_cand: int, 
     a_p = r_tot - m_c + 1
     b_p = r_tot + m_c - 1
     if eps_k_fr >= Fr(1, 4):
-        # Since `m_c * w_sum` ranges over `[0, m_c * w_cand]`, `K_post = K_tot - m_c * w_sum` must
-        # intersect `[L(k), U(k)]` for some `k in [0, m_c]`, i.e., `[L(k), U(k)]` must intersect
-        # `[ceil(scaled - eps_k_fr) - m_c * w_cand, floor(scaled + eps_k_fr)]`!
-        lo_kp = math.ceil(scaled - eps_k_fr) - m_c * w_cand
-        hi_kp = math.floor(scaled + eps_k_fr)
+        lo_tot = math.ceil(scaled - eps_k_fr)
+        hi_tot = math.floor(scaled + eps_k_fr)
+        if lo_tot > hi_tot:
+            return False
+        max_kp_iv = m_c * r_tot
+        w_lo_iv = max(0, (lo_tot - max_kp_iv + m_c - 1) // m_c)
+        w_hi_iv = min(w_cand, hi_tot // m_c)
+        if w_lo_iv > w_hi_iv:
+            return False
+        if w_hi_iv - w_lo_iv <= 256:
+            return any(
+                _ap_step2_interval_feasible(lo_tot - m_c * w_s, hi_tot - m_c * w_s, m_c, a_p, b_p)
+                for w_s in range(w_lo_iv, w_hi_iv + 1)
+            )
+        lo_kp = lo_tot - m_c * w_hi_iv
+        hi_kp = hi_tot - m_c * w_lo_iv
         return _ap_step2_interval_feasible(lo_kp, hi_kp, m_c, a_p, b_p)
     k_tot = round(scaled)
     if abs(scaled - k_tot) > eps_k_fr:
@@ -6775,6 +6854,74 @@ def evaluate_fixed_budget_curve(
                                                 y_f_np,
                                                 f"budget={req_b_cs}, seed={r_cs.seed}",
                                             )
+                        # Single-active-post-arm forced pulls: when w=1 is forced and ALL post-warmup pulls
+                        # had beta==0 (`zero_denom_fallbacks == paid_cells - M > 0`), any arm whose score
+                        # is unrealizable for every `m_c in 1..max_mc_cs` provably had `m_c == 0` post-warmup
+                        # pulls. If ONLY ONE arm `c_only` remains eligible, ALL `rem_p_cs = paid_cells - M`
+                        # post-warmup pulls are mathematically forced onto `c_only` (`1 + rem_p_cs` pulls)!
+                        if (
+                            w_forced_np == 1
+                            and r_cs.paid_cells > expected_M
+                            and r_cs.zero_denom_fallbacks == r_cs.paid_cells - expected_M
+                        ):
+                            rem_p_cs = r_cs.paid_cells - expected_M
+                            max_mc_cs = min(expected_N - 1, rem_p_cs, max(0, r_cs.paid_tasks - 1))
+                            if max_mc_cs >= 1 and expected_M * max_mc_cs <= 200_000:
+                                active_post_arms: List[int] = []
+                                for c_cs in range(expected_M):
+                                    sc_v = sc_cs[c_cs]
+                                    if sc_v == 0.0 or sc_v == 1.0:
+                                        active_post_arms.append(c_cs)
+                                    else:
+                                        for mc_try in range(1, max_mc_cs + 1):
+                                            if _is_valid_native_pulse_zero_beta_score(sc_v, expected_N, 1, mc_try):
+                                                active_post_arms.append(c_cs)
+                                                break
+                                if len(active_post_arms) == 1:
+                                    c_only = active_post_arms[0]
+                                    if rem_p_cs > expected_N - 1:
+                                        raise ValueError(
+                                            f"Contradictory Native-PULSE-adapted curve on arm {c_only}: "
+                                            f"only eligible post-warmup arm cannot absorb {rem_p_cs} pulls at N={expected_N}."
+                                        )
+                                    n_only = 1 + rem_p_cs
+                                    sc_only = sc_cs[c_only]
+                                    if sc_only == 0.0 and expected_N < (1 << 1000):
+                                        if cross_draws_used + n_only <= _MAX_CROSS_SEED_DRAWS:
+                                            pool_only = _LazyArmPool(expected_N, r_cs.seed, c_only)
+                                            for _ in range(n_only):
+                                                cross_draws_used += 1
+                                                _record_matrix_cell(
+                                                    pool_only.pop(),
+                                                    c_only,
+                                                    0,
+                                                    f"budget={req_b_cs}, seed={r_cs.seed}",
+                                                )
+                                    elif sc_only == 1.0:
+                                        r_tot_o = expected_N - 1
+                                        safe_one = (
+                                            expected_N <= (1 << 52)
+                                            if n_only == expected_N
+                                            else (r_tot_o - rem_p_cs + 1) * (1 << 46) > rem_p_cs * expected_N
+                                        )
+                                        if safe_one and cross_draws_used + n_only <= _MAX_CROSS_SEED_DRAWS:
+                                            pool_only = _LazyArmPool(expected_N, r_cs.seed, c_only)
+                                            for _ in range(n_only):
+                                                cross_draws_used += 1
+                                                _record_matrix_cell(
+                                                    pool_only.pop(),
+                                                    c_only,
+                                                    1,
+                                                    f"budget={req_b_cs}, seed={r_cs.seed}",
+                                                )
+                                    elif n_only == expected_N and expected_N <= 4096:
+                                        col_subset_constraints[c_only].append(
+                                            (
+                                                frozenset(range(expected_N)),
+                                                round(Fr(sc_only) * expected_N),
+                                                f"budget={req_b_cs}, seed={r_cs.seed}",
+                                            )
+                                        )
                         continue
                     if r_cs.paid_cells == expected_M:
                         if cross_draws_used + expected_M > _MAX_CROSS_SEED_DRAWS:

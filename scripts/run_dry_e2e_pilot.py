@@ -158,20 +158,29 @@ def main() -> int:
         "You are an autonomous Python tool-use agent operating in an isolated AppWorld environment. "
         "Solve the task completely using available APIs without modifying unrelated user records."
     )
-    EXPECTED_RENDERED_POLICY_PREFIX = f"<|im_start|>system\n{FROZEN_POLICY_SYSTEM_PROMPT}<|im_end|>\n"
+    EXPECTED_TASK_INSTRUCTION = dev_tasks[0].instruction
+    EXPECTED_SUM_TASK_MSG = ("user", f"Task instruction:\n{EXPECTED_TASK_INSTRUCTION}")
+    EXPECTED_RENDERED_POLICY_PREFIX = (
+        f"<|im_start|>system\n{FROZEN_POLICY_SYSTEM_PROMPT}<|im_end|>\n"
+        f"<|im_start|>user\n{EXPECTED_TASK_INSTRUCTION}<|im_end|>\n"
+    )
     EXPECTED_RENDERED_POLICY_PREFIX_IDS = tuple(int(b) for b in EXPECTED_RENDERED_POLICY_PREFIX.encode("utf-8"))
-    EXPECTED_RENDERED_SUM_PREFIX = f"<|im_start|>system\n{FROZEN_SUMMARIZER_PROMPT}<|im_end|>\n"
-    rendered_sum_probe = _harnesses_mod.format_summarizer_messages(live_sum_prompt, "smoke_probe_task", ())
+    EXPECTED_RENDERED_SUM_PREFIX = (
+        f"<|im_start|>system\n{FROZEN_SUMMARIZER_PROMPT}<|im_end|>\n"
+        f"<|im_start|>user\nTask instruction:\n{EXPECTED_TASK_INSTRUCTION}<|im_end|>\n"
+    )
+    rendered_sum_probe = _harnesses_mod.format_summarizer_messages(live_sum_prompt, EXPECTED_TASK_INSTRUCTION, ())
     _require(
         type(rendered_sum_probe) is tuple
         and len(rendered_sum_probe) >= 2
-        and rendered_sum_probe[0] == ("system", FROZEN_SUMMARIZER_PROMPT),
-        f"Rendered C3 summarizer system message drifted from frozen specification (got {rendered_sum_probe[:1]!r})",
+        and rendered_sum_probe[0] == ("system", FROZEN_SUMMARIZER_PROMPT)
+        and rendered_sum_probe[1] == EXPECTED_SUM_TASK_MSG,
+        f"Rendered C3 summarizer protected prefix drifted from frozen specification (got {rendered_sum_probe[:2]!r})",
     )
     rendered_sum_probe_txt = _harnesses_mod.render_qwen3_chat_messages(rendered_sum_probe, enable_thinking=False)
     _require(
         type(rendered_sum_probe_txt) is str and rendered_sum_probe_txt.startswith(EXPECTED_RENDERED_SUM_PREFIX),
-        "Rendered C3 summarizer chat text drifted from frozen system instruction",
+        "Rendered C3 summarizer chat text drifted from frozen protected prefix",
     )
     tok = MockTestTokenizer()
     EXPECTED_RENDERED_SUM_PREFIX_IDS = tuple(int(b) for b in EXPECTED_RENDERED_SUM_PREFIX.encode("utf-8"))
@@ -188,39 +197,41 @@ def main() -> int:
         )
         if is_sum_call:
             _require(
-                messages[0] == ("system", FROZEN_SUMMARIZER_PROMPT),
-                f"Outgoing rendered C3 summarizer system message drifted on wire (got {messages[:1]!r})",
+                messages[0] == ("system", FROZEN_SUMMARIZER_PROMPT)
+                and messages[1] == EXPECTED_SUM_TASK_MSG,
+                f"Outgoing rendered C3 summarizer protected prefix drifted on wire (got {messages[:2]!r})",
             )
         else:
             _require(
                 isinstance(messages, (tuple, list))
                 and len(messages) >= 2
-                and messages[0] == ("system", FROZEN_POLICY_SYSTEM_PROMPT),
-                f"Outgoing main policy system message drifted on wire (got {messages[:1]!r})",
+                and messages[0] == ("system", FROZEN_POLICY_SYSTEM_PROMPT)
+                and messages[1] == ("user", EXPECTED_TASK_INSTRUCTION),
+                f"Outgoing main policy protected prefix drifted on wire (got {messages[:2]!r})",
             )
         res_txt, res_ids = _orig_render_and_tok(messages, enable_thinking=enable_thinking)
         if is_sum_call:
             _require(
                 type(res_txt) is str and res_txt.startswith(EXPECTED_RENDERED_SUM_PREFIX),
-                "Post-render C3 summarizer chat text drifted from frozen system instruction on wire",
+                "Post-render C3 summarizer chat text drifted from frozen protected prefix on wire",
             )
             _require(
                 type(res_ids) is tuple
                 and len(res_ids) >= len(EXPECTED_RENDERED_SUM_PREFIX_IDS)
                 and res_ids[: len(EXPECTED_RENDERED_SUM_PREFIX_IDS)] == EXPECTED_RENDERED_SUM_PREFIX_IDS,
-                "Post-render C3 summarizer token prefix drifted from frozen system instruction on wire",
+                "Post-render C3 summarizer token prefix drifted from frozen protected prefix on wire",
             )
             checked_sum_render_calls[0] += 1
         else:
             _require(
                 type(res_txt) is str and res_txt.startswith(EXPECTED_RENDERED_POLICY_PREFIX),
-                "Post-render main policy chat text drifted from frozen system prompt on wire",
+                "Post-render main policy chat text drifted from frozen protected prefix on wire",
             )
             _require(
                 type(res_ids) is tuple
                 and len(res_ids) >= len(EXPECTED_RENDERED_POLICY_PREFIX_IDS)
                 and res_ids[: len(EXPECTED_RENDERED_POLICY_PREFIX_IDS)] == EXPECTED_RENDERED_POLICY_PREFIX_IDS,
-                "Post-render main policy token prefix drifted from frozen system prompt on wire",
+                "Post-render main policy token prefix drifted from frozen protected prefix on wire",
             )
             checked_policy_render_calls[0] += 1
         return res_txt, res_ids
@@ -231,10 +242,13 @@ def main() -> int:
         def _checked(sys_prompt, task_instruction, turns):
             fmt_msgs = _harnesses_mod.format_summarizer_messages(sys_prompt, task_instruction, turns)
             _require(
-                type(fmt_msgs) is tuple
+                sys_prompt == FROZEN_SUMMARIZER_PROMPT
+                and task_instruction == EXPECTED_TASK_INSTRUCTION
+                and type(fmt_msgs) is tuple
                 and len(fmt_msgs) >= 2
-                and fmt_msgs[0] == ("system", FROZEN_SUMMARIZER_PROMPT),
-                f"Outgoing C3 summarizer system message drifted at runtime (got {fmt_msgs[:1]!r})",
+                and fmt_msgs[0] == ("system", FROZEN_SUMMARIZER_PROMPT)
+                and fmt_msgs[1] == EXPECTED_SUM_TASK_MSG,
+                f"Outgoing C3 summarizer protected prefix drifted at runtime (got {fmt_msgs[:2]!r})",
             )
             return base_fn(sys_prompt, task_instruction, turns)
 
