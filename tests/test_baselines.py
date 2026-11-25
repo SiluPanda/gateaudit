@@ -1574,6 +1574,11 @@ def test_m2_4_evaluate_fixed_budget_curve_immutable_and_validates():
     assert len(evaluate_fixed_budget_curve((2, 3, 4, 10), (0, 2), 1, lambda k, s: run_ucbe_fixed_budget(5, 2, make_matrix_oracle(_m64_cs, 5, 2), (0, 1), k, b_cells=1, ucb_a=0.0, seed=s), tie_ranks=(0, 1))) == 4
     with pytest.raises(ValueError, match="acquisition"):
         evaluate_fixed_budget_curve((2, 3, 4, 10), (0, 2), 1, lambda k, s: run_ucbe_fixed_budget(5, 2, make_matrix_oracle(_m64_cs, 5, 2), (0, 1), k, b_cells=1, ucb_a=(0.0 if s == 0 else 100.0), seed=s), tie_ranks=(0, 1))
+    # S1-R65 M2 regression: wide-arm genuine UCB-E with round-1 spillover (`M=1025, N=7, C=2051, b_cells=16`,
+    # where wave 65 saturates arm 1024 at N=7 and spills 9 cells into post-init arms) is ACCEPTED for all ucb_a!
+    for _a65 in (0.0, 5e-324, 1.0, float(2**1023)):
+        _r65_w = run_ucbe_fixed_budget(7, 1025, lambda q: {(i, c): int((37 * i + 11 * c) % 5 < 2) for i, c in q}, tuple(range(1025)), 2051, b_cells=16, ucb_a=_a65, seed=3)
+        assert _r65_w.paid_cells == 2051 and _r65_w.paid_waves == 129
 
 
 def test_tie_broken_argmax_max_first_and_production_pulse_prefix_unbiasedness():

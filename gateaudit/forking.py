@@ -2627,9 +2627,9 @@ def verify_fork_equivalence(
                                 last_ct_s = ctis_s[-1]
                         if n_act - last_ct_s > cfg_h.compaction_keep_recent:
                             inconclusive.append(
-                                f"{name} ({side_lbl}): working_memory trace with {n_act - last_ct_s} active turns "
-                                f"(> compaction_keep_recent={cfg_h.compaction_keep_recent}) and terminal prompt "
-                                f"{tr_s.terminal_prompt_token_count} > compaction_trigger_tokens={cfg_h.compaction_trigger_tokens} "
+                                f"{name} ({side_lbl}): working_memory trace with {_safe_val_repr(n_act - last_ct_s)} active turns "
+                                f"(> compaction_keep_recent={_safe_val_repr(cfg_h.compaction_keep_recent)}) and terminal prompt "
+                                f"{_safe_val_repr(tr_s.terminal_prompt_token_count)} > compaction_trigger_tokens={_safe_val_repr(cfg_h.compaction_trigger_tokens)} "
                                 f"must enter compaction (cannot emit 'context_overflow')"
                             )
                     if (

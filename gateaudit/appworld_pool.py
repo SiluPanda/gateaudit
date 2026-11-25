@@ -4341,40 +4341,13 @@ class LocalSQLiteWorld:
             ro_tables_hook: List[Any] = []
             wal_active_unobservable = False
             if not _db_inode_matches:
-                _wal_sz_r, _shm_sz_r, _ = _sidecar_sizes
-                _is_wal_rot = (_ro_hdr_vers == (2, 2)) or (_wal_sz_r is not None and _wal_sz_r > 0) or (_shm_sz_r is not None)
-                if not in_tx and not _is_wal_rot and self.conn is self._init_conn:
-                    mem_bak: Optional[sqlite3.Connection] = None
-                    try:
-                        mem_bak = _ORIG_SQLITE_CONNECT(":memory:", cached_statements=0)
-                        sqlite3.Connection.backup(self.conn, mem_bak)
-                        ro_schema_h = mem_bak.execute(
-                            "SELECT rowid, rootpage, type, name, tbl_name, sql FROM sqlite_master ORDER BY rowid"
-                        ).fetchall()
-                        ro_schema_hook = [[self._canon_sql_val(v) for v in row] for row in ro_schema_h]
-                        for _rid_h, _rp_h, obj_type_h, obj_name_h, _tbl_h, _sql_h in ro_schema_h:
-                            if (
-                                obj_type_h == "table"
-                                and isinstance(obj_name_h, str)
-                                and (
-                                    not obj_name_h.startswith("sqlite_")
-                                    or obj_name_h == "sqlite_sequence"
-                                    or obj_name_h.startswith("sqlite_stat")
-                                )
-                            ):
-                                r_rows_h, _ = self._dump_sqlite_table_rows(mem_bak, "main", obj_name_h)
-                                ro_tables_hook.append([[ord(ch) for ch in obj_name_h], r_rows_h])
-                    except sqlite3.Error:
-                        ro_schema_hook = []
-                        ro_tables_hook = []
-                    finally:
-                        if mem_bak is not None:
-                            try:
-                                mem_bak.close()
-                            except Exception:
-                                pass
-                elif _is_wal_rot:
-                    wal_active_unobservable = True
+                # Live inode rotated/replaced out from under `self.conn`: NEVER call `backup()` or SQL on
+                # `self.conn`! If the rotated inode was switched to WAL before rotation, `backup()` would
+                # create `-wal`/`-shm` sidecars at `self.db_path` (mutating the directory and breaking
+                # repeatability); if a peer holds `BEGIN EXCLUSIVE` on the rotated inode, `backup()` would
+                # block for `self.conn`'s full busy timeout. Fail closed honestly as DB-only unobservable
+                # using pure C getters and `lstat` metadata ONLY!
+                wal_active_unobservable = True
             else:
                 _ro_uri_h, _sidecar_sizes = _classify_sqlite_ro_observation(
                     self.db_path, _ro_hdr_vers, allow_immutable_on_delete=True

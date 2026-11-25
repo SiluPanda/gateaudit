@@ -2157,18 +2157,28 @@ def _ucbe_scores_jointly_feasible(
         n_ones = (w_tr - 1) * B
         u_last = m_cur - n_ones
         w_last = min(B, paid_cells - n_ones)
-        qu, ru = divmod(w_last, u_last)
+        # On the final round-1 wave `w_tr`, the `unpulled` round-robin stops as soon as all `u_last`
+        # unpulled arms exhaust `eff_n_tasks` (`init_u_cells <= u_last * eff_n_tasks`); any remaining
+        # `wave_tr_spill = w_last - init_u_cells` slots in wave `w_tr` immediately spill over into the
+        # `best_arm` loop (so up to `w_post + 1` waves run the post-init arm-selection loop!).
+        init_u_cells = min(w_last, u_last * eff_n_tasks)
+        wave_tr_spill = w_last - init_u_cells
+        qu, ru = divmod(init_u_cells, u_last)
         init_counts = tuple([1] * n_ones + [qu] * (u_last - ru) + [qu + 1] * ru)
         max_init = max(init_counts)
-        rem_post = max(0, paid_cells - w_tr * B)
-        n_full, tail = divmod(rem_post, B)
+        rem_post = max(0, paid_cells - (n_ones + init_u_cells))
+        rem_after_tr = max(0, paid_cells - w_tr * B)
+        n_full, tail = divmod(rem_after_tr, B)
         w_post = max(0, paid_waves - w_tr)
+        has_tr_spill = 1 if wave_tr_spill > 0 else 0
+        w_post_eff = w_post + has_tr_spill
 
         # Universal multiplicity-aware Hall partial-arm bound (exact for ALL M, N, B, C — including M > 512!):
-        # Every post-init wave leaves AT MOST ONE arm strictly between its initial count and N when that
-        # wave ends (`|partial| <= w_post`). For every subset S of distinct initial counts (at most 2^3 = 8
+        # Every post-init arm-selection wave (including a wave-`w_tr` spillover when `wave_tr_spill > 0`)
+        # leaves AT MOST ONE arm strictly between its initial count and N when that wave ends
+        # (`|partial| <= w_post_eff`). For every subset S of distinct initial counts (at most 2^3 = 8
         # subsets!), arms that cannot realize N or any init value outside S must either stay at some v in S
-        # (<= sum_{v in S} init_mult[v]) or end partial (<= w_post)!
+        # (<= sum_{v in S} init_mult[v]) or end partial (<= w_post_eff)!
         init_mult: Dict[int, int] = {}
         for _iv in init_counts:
             init_mult[_iv] = init_mult.get(_iv, 0) + 1
@@ -2191,7 +2201,7 @@ def _ucbe_scores_jointly_feasible(
             can_init_mask[c] = mk
         for s_mask in range(1 << n_init_vals):
             comp_mask = all_init_mask ^ s_mask
-            cap_s = w_post
+            cap_s = w_post_eff
             for bit_i, v_i in enumerate(sorted_init_vals):
                 if (s_mask >> bit_i) & 1:
                     cap_s += init_mult[v_i]
@@ -2203,12 +2213,12 @@ def _ucbe_scores_jointly_feasible(
 
         # Exact universal saturation-spillover mod-B congruence bound (O(M log B), exact for ALL M, N, B, C!):
         # Every non-saturating full post-init wave adds +B to a single arm, preserving `n_c == init_c (mod B)`.
-        # Only a wave saturating >= 1 arm (at most `k_sat` waves total) or the final tail wave (`has_tail`)
-        # can shift a non-saturated arm out of its initial congruence class mod B. Hence at most
-        # `k_sat + has_tail` non-saturated arms can escape `{init_c (mod B)}`, and at most `2*k_sat + has_tail`
-        # arms total can escape (saturated or shifted)!
-        has_tail_u = 1 if tail > 0 else 0
-        if B >= 2 and w_post >= 1:
+        # Only a wave saturating >= 1 arm (at most `k_sat` waves total), a partial wave-`w_tr` spillover
+        # (`has_tr_spill`), or the final tail wave (`tail > 0`) can shift a non-saturated arm out of its
+        # initial congruence class mod B. Hence at most `k_sat + has_tail_u` non-saturated arms can escape
+        # `{init_c (mod B)}`, and at most `2*k_sat + has_tail_u` arms total can escape (saturated or shifted)!
+        has_tail_u = (1 if tail > 0 else 0) + has_tr_spill
+        if B >= 2 and w_post_eff >= 1:
             if paid_tasks < eff_n_tasks:
                 max_sat_u = 0
             else:
@@ -2269,7 +2279,7 @@ def _ucbe_scores_jointly_feasible(
         # Exact O(M) uniform-init saturation-wave multiset solver (catches M=513/516/100000 when
         # w_post == 1 or B is divisible by span = N - init_v): every full saturation step consumes
         # exact `span` cells, fixing the exact final count multiset `{N x n_sat, init+rem x 1, init x rest}`!
-        if len(init_set) == 1 and w_post >= 1:
+        if wave_tr_spill == 0 and len(init_set) == 1 and w_post >= 1:
             init_v = init_counts[0]
             span = eff_n_tasks - init_v
             if span >= 1 and (w_post == 1 or B % span == 0):
@@ -2333,7 +2343,7 @@ def _ucbe_scores_jointly_feasible(
             for c in range(m_cur)
         )
         zero_spill_div = all((eff_n_tasks - v) % B == 0 for v in init_set)
-        if max_init <= eff_n_tasks and (
+        if wave_tr_spill == 0 and max_init <= eff_n_tasks and (
             paid_tasks < eff_n_tasks
             or (max_init + rem_post) <= eff_n_tasks
             or not can_saturate

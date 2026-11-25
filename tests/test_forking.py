@@ -2331,3 +2331,11 @@ def test_s1_r9_roster_hash_step_status_replay_completion_tokens_and_late_branch_
             _f61_trs["B38"] = dataclasses.replace(_f61_trs["B38"], shared_worker_leader=_bad_ldr61)
             _rep61_l = verify_fork_equivalence(ind38, dataclasses.replace(_f61_l, traces=_f61_trs), expected_roster=ro_2step38)
             assert _rep61_l.verdict == "inconclusive" and _rep61_l.mismatches == ()
+
+        # S1-R65 M5 regression: huge-int (>4300 digits) `terminal_prompt_token_count` on a working_memory
+        # trace relabeled to `context_overflow` returns clean `verdict == "inconclusive"` (no int_max_str_digits ValueError)!
+        _f65_ht = _cp49f.deepcopy(frk32)
+        _f65_trs = dict(_f65_ht.traces)
+        _f65_trs["C3"] = dataclasses.replace(_f65_trs["C3"], terminal_reason="context_overflow", terminal_prompt_token_count=10**6000)
+        _rep65_ht = verify_fork_equivalence(ind32, dataclasses.replace(_f65_ht, traces=_f65_trs), expected_roster=ro_r32)
+        assert _rep65_ht.verdict == "inconclusive" and _rep65_ht.mismatches == ()
