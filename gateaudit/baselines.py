@@ -5645,8 +5645,29 @@ def evaluate_fixed_budget_curve(
                         for c_t in range(expected_M):
                             if c_t != w_t and sc_t[c_t] == max_t:
                                 tie_adj.setdefault(w_t, set()).add(c_t)
+                elif expected_method == "UCB-E":
+                    # `run_ucbe_fixed_budget` selects winner by exact rational argmax `Fr(y_sum, n_pulls)`
+                    # (strict eps=0.0, NEVER 1e-12 near-tie!). Distinct binary fractions with denominators
+                    # `< 2^26` (~67M) are strictly injective in binary64 (`1/(p*q) > 2^-52`).
+                    if sc_t[w_t] < max_t:
+                        raise ValueError(
+                            f"Contradictory UCB-E winner on curve (budget={_rb_t}, seed={r_t.seed}): "
+                            f"winner={w_t} has score {sc_t[w_t]!r} < max {max_t!r}."
+                        )
+                    max_n_u = min(expected_N, r_t.paid_tasks) if expected_N is not None else r_t.paid_tasks
+                    if max_n_u < (1 << 26):
+                        if tr_curve is not None:
+                            exp_w_t = _tie_broken_argmax_float(sc_t, tr_curve, eps=0.0)
+                            if w_t != exp_w_t:
+                                raise ValueError(
+                                    f"Contradictory UCB-E tie-breaking on curve (budget={_rb_t}, seed={r_t.seed}): "
+                                    f"winner={w_t} != expected {exp_w_t} under fixed tie_ranks."
+                                )
+                        for c_t in range(expected_M):
+                            if c_t != w_t and sc_t[c_t] == max_t:
+                                tie_adj.setdefault(w_t, set()).add(c_t)
                 else:
-                    tie_eps_t = 1e-12 if expected_method in ("UCB-E", "PULSE-ext", "Native-PULSE-adapted") else 0.0
+                    tie_eps_t = 1e-12 if expected_method in ("PULSE-ext", "Native-PULSE-adapted") else 0.0
                     if tr_curve is not None:
                         exp_w_t = _tie_broken_argmax_float(sc_t, tr_curve, eps=tie_eps_t)
                         if w_t != exp_w_t:
@@ -6857,6 +6878,96 @@ def evaluate_fixed_budget_curve(
                             )
                         if found_or_capped and not dfs_budget_hit:
                             break
+
+        # Same-seed Wave-2 & single-wave deterministic acquisition-prefix consistency (UCB-E & PULSE-ext):
+        # 1. Wave-2 after exact Round 1 (`M % B == 0`, `paid_waves == M // B + 1`, `1 <= rem_b <= min(B, N-1)`):
+        #    every arm has `n_pulls == 1` and binary score `sc_a[c] in {0.0, 1.0}`, so ALL `rem_b` pulls of
+        #    that wave go to ONE single arm `c*`:
+        #      - If `sc_a` is all-equal (all 0.0 or all 1.0): `sc_a[c] + sqrt(alpha)` is bit-for-bit identical
+        #        for EVERY finite `alpha >= 0`, so `c* == r_a.winner` unconditionally.
+        #      - If `sc_a` has both 0.0 and 1.0: `c* == r_a.winner` for normal `alpha`, or `c* == rank0` if
+        #        huge `alpha >= 2^106` saturates binary64 addition (`0.0 + sqrt(alpha) == 1.0 + sqrt(alpha)`);
+        #        in ALL cases at most one arm changes, and if `tr_curve` is given, `c* in {r_a.winner, rank0}`.
+        # 2. Single-wave spillover (`paid_waves == 1`, `1 <= rem_b < M`):
+        #    the round-robin over `unpulled` sorted by `tr_snap` pulls ONLY the first `rem_b` arms a 2nd time.
+        if expected_method in ("UCB-E", "PULSE-ext") and (expected_N is None or expected_N >= 2):
+            by_seed_acq: Dict[int, List[Tuple[int, FixedBudgetResult]]] = {}
+            for req_b_aq, _, grp_aq in all_curve_points:
+                for r_aq in grp_aq:
+                    if r_aq.seed is not None:
+                        by_seed_acq.setdefault(r_aq.seed, []).append((req_b_aq, r_aq))
+            ranked_arms_explicit: Optional[Tuple[int, ...]] = (
+                tuple(sorted(range(expected_M), key=lambda c: tr_curve[c])) if tr_curve is not None else None
+            )
+            rank0_explicit: Optional[int] = ranked_arms_explicit[0] if ranked_arms_explicit is not None else None
+            for seed_aq, runs_aq in by_seed_acq.items():
+                r_m_list = [(rb, r) for rb, r in runs_aq if r.paid_cells == expected_M]
+                if not r_m_list:
+                    continue
+                req_a_aq, r_a_aq = r_m_list[0]
+                sc_a_aq = tuple(float(x) for x in r_a_aq.estimated_scores)
+                all_equal_a = len(set(sc_a_aq)) == 1
+                for req_b_aq, r_b_aq in runs_aq:
+                    if r_b_aq.paid_cells <= expected_M:
+                        continue
+                    rem_b_aq = r_b_aq.paid_cells - expected_M
+                    sc_b_aq = tuple(float(x) for x in r_b_aq.estimated_scores)
+                    changed_aq = [c_aq for c_aq in range(expected_M) if sc_b_aq[c_aq] != sc_a_aq[c_aq]]
+                    max_no_spill_aq = (
+                        (expected_N - 1) if expected_N is not None else max(1, r_b_aq.paid_tasks - 1)
+                    )
+                    if (
+                        expected_M % r_b_aq.max_executed_batch == 0
+                        and r_b_aq.paid_waves == (expected_M // r_b_aq.max_executed_batch) + 1
+                        and rem_b_aq <= r_b_aq.max_executed_batch
+                        and rem_b_aq <= max_no_spill_aq
+                    ):
+                        if len(changed_aq) > 1:
+                            raise ValueError(
+                                f"Inconsistent same-seed {expected_method} acquisition prefix on seed={seed_aq}: "
+                                f"after budget={req_a_aq} scores {sc_a_aq!r}, all {rem_b_aq} pull(s) of wave "
+                                f"{r_b_aq.paid_waves} at budget={req_b_aq} go to a single arm, so arms {changed_aq} cannot all change."
+                            )
+                        if len(changed_aq) == 1:
+                            c_ch = changed_aq[0]
+                            if all_equal_a:
+                                if c_ch != r_a_aq.winner:
+                                    raise ValueError(
+                                        f"Inconsistent same-seed {expected_method} acquisition prefix on seed={seed_aq}: "
+                                        f"after budget={req_a_aq} equal scores {sc_a_aq!r} (winner={r_a_aq.winner}), "
+                                        f"the next {rem_b_aq} pull(s) at budget={req_b_aq} are deterministically forced "
+                                        f"onto arm {r_a_aq.winner}, so arm {c_ch} cannot change from {sc_a_aq[c_ch]!r} to {sc_b_aq[c_ch]!r}."
+                                    )
+                            elif rank0_explicit is not None:
+                                allowed_w2 = {r_a_aq.winner, rank0_explicit}
+                                if c_ch not in allowed_w2:
+                                    raise ValueError(
+                                        f"Inconsistent same-seed {expected_method} acquisition prefix on seed={seed_aq}: "
+                                        f"after budget={req_a_aq} scores {sc_a_aq!r} (winner={r_a_aq.winner}), "
+                                        f"wave-{r_b_aq.paid_waves} arm at budget={req_b_aq} must be in {sorted(allowed_w2)}, "
+                                        f"so arm {c_ch} cannot change from {sc_a_aq[c_ch]!r} to {sc_b_aq[c_ch]!r}."
+                                    )
+                            elif sc_a_aq[c_ch] == 1.0 and c_ch != r_a_aq.winner:
+                                raise ValueError(
+                                    f"Inconsistent same-seed {expected_method} acquisition prefix on seed={seed_aq}: "
+                                    f"after budget={req_a_aq} scores {sc_a_aq!r} (winner={r_a_aq.winner}), "
+                                    f"arm {c_ch} (score 1.0) is strictly outranked by winner {r_a_aq.winner} and cannot "
+                                    f"receive wave-{r_b_aq.paid_waves} pulls at budget={req_b_aq}."
+                                )
+                    elif r_b_aq.paid_waves == 1 and rem_b_aq < expected_M:
+                        allowed_rr: Optional[Set[int]] = None
+                        if ranked_arms_explicit is not None:
+                            allowed_rr = set(ranked_arms_explicit[:rem_b_aq])
+                        elif rem_b_aq == 1 and all_equal_a:
+                            allowed_rr = {r_a_aq.winner}
+                        if allowed_rr is not None:
+                            for c_aq in changed_aq:
+                                if c_aq not in allowed_rr:
+                                    raise ValueError(
+                                        f"Inconsistent same-seed {expected_method} single-wave round-robin prefix on seed={seed_aq}: "
+                                        f"at budget={req_b_aq} (rem={rem_b_aq}), only arms {sorted(allowed_rr)} receive a 2nd pull, "
+                                        f"so arm {c_aq} cannot change from {sc_a_aq[c_aq]!r} to {sc_b_aq[c_aq]!r}."
+                                    )
 
         # Cross-seed common-matrix cell consistency across ALL budgets and seeds:
         # `evaluate_fixed_budget_curve` evaluates ONE fixed deterministic binary matrix `S* in {0, 1}^{N x M}`

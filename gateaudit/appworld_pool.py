@@ -106,7 +106,7 @@ def _classify_sqlite_ro_observation(
     db_path: pathlib.Path,
     init_hdr_vers: Optional[Tuple[int, int]],
     *,
-    allow_immutable_on_delete: bool = False,
+    allow_immutable_on_delete: bool = True,
 ) -> Tuple[Optional[str], Tuple[Optional[int], Optional[int], Optional[int]]]:
     """
     Determine a strictly non-mutating, lock-safe SQLite RO URI using ONLY `os.lstat` (NEVER opening
@@ -116,11 +116,11 @@ def _classify_sqlite_ro_observation(
       - If a non-empty `-wal` (`size > 0`) or any `-shm` sidecar exists: returns `None` (fails closed
         without opening a second SQLite handle or calling `backup`, which would either create `-shm`
         or modify WAL read-mark bytes in `-shm`).
-      - If WAL-format (`init_hdr_vers == (2, 2)` or an empty 0-byte `-wal` exists) with NO `-shm` and
-        NO non-empty rollback journal: returns `file://...?mode=ro&immutable=1` (zero `-wal`/`-shm`
-        sidecars created or modified, and SQLite VFS preserves process `fcntl` locks).
-      - On DELETE-mode files: returns `?mode=ro` (or `&immutable=1` in non-clean DB-only paths when
-        no hot rollback journal exists, protecting against post-init DELETE->WAL conversion).
+      - Whenever no non-empty `-wal`, no `-shm`, and no non-empty `-journal` exist: returns
+        `file://...?mode=ro&immutable=1` (immune to post-open DELETE->WAL transitions by peer clients:
+        zero `-wal`/`-shm` sidecars created or modified, and SQLite VFS preserves process `fcntl` locks;
+        live page-1 format bytes `[18:20]` are read safely from the disposable observer's `.serialize()`).
+      - When a non-empty rollback journal exists (uncommitted DELETE-mode write): returns `?mode=ro`.
     """
     raw = os.fspath(db_path)
 
@@ -4336,12 +4336,22 @@ class LocalSQLiteWorld:
             else None
         )
         _ro_uri_clean, _sidecar_sizes = _classify_sqlite_ro_observation(
-            self.db_path, _ro_hdr_vers, allow_immutable_on_delete=False
+            self.db_path, _ro_hdr_vers, allow_immutable_on_delete=True
         )
+        _db_hdr_drifted = False
         if _conn_clean_ro and _db_inode_matches and _ro_uri_clean is not None:
             try:
                 _ro_obs_conn = _ORIG_SQLITE_CONNECT(_ro_uri_clean, uri=True, cached_statements=0, timeout=0.05)
                 _ro_obs_conn.execute("SELECT 1 FROM sqlite_master LIMIT 1").fetchone()
+                try:
+                    _obs_ser = _ro_obs_conn.serialize()
+                    if len(_obs_ser) >= 20:
+                        _live_hdr = (_obs_ser[18], _obs_ser[19])
+                        if _ro_hdr_vers is not None and _live_hdr != _ro_hdr_vers:
+                            _db_hdr_drifted = True
+                        _ro_hdr_vers = _live_hdr
+                except sqlite3.Error:
+                    pass
                 _st_db_post = _ORIG_OS_LSTAT(self.db_path)
                 if not (
                     stat.S_ISREG(_st_db_post.st_mode)
@@ -4412,6 +4422,12 @@ class LocalSQLiteWorld:
                     ro_conn_h: Optional[sqlite3.Connection] = None
                     try:
                         ro_conn_h = _ORIG_SQLITE_CONNECT(_ro_uri_h, uri=True, timeout=0.05)
+                        try:
+                            _obs_ser_h = ro_conn_h.serialize()
+                            if len(_obs_ser_h) >= 20:
+                                _ro_hdr_vers = (_obs_ser_h[18], _obs_ser_h[19])
+                        except sqlite3.Error:
+                            pass
                         ro_schema_h = ro_conn_h.execute(
                             "SELECT rowid, rootpage, type, name, tbl_name, sql FROM sqlite_master ORDER BY rowid"
                         ).fetchall()
@@ -4641,6 +4657,7 @@ class LocalSQLiteWorld:
                 or _has_custom_sql_ext
                 or saved_rf is not None
                 or saved_tf is not str
+                or _db_hdr_drifted
                 or len(_ORIG_GC_GET_REFERENTS(self.conn)) != self._init_conn_referent_count
             ):
                 sql_complete = False

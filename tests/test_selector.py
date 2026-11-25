@@ -550,3 +550,34 @@ def test_s1_r9_exact_fraction_validation_and_pricing():
     with _patch43.object(ConditionalBitTransitionModel, "_draw_weighted_index", staticmethod(_spy_dwi62)):
         _m62_fl.sample_full_matrix([(0, 0)] * 3, _ZeroRng62(), family_ids=["a"] * 3, per_task_cold_setup_ms=[1 << 600] * 3)
     assert _emp_hits62[0] == 1
+    # S1-R63 M6 regression: exact arbitrary-precision integer-ticket sampling (`randrange`) realizes exact
+    # rational Bernoulli & weighted-index laws with zero 53-bit lattice bias even for den = 2 + 2^1206 and (1, 2^-600)!
+    class _TicketRng63:
+        def __init__(self, ticket: int):
+            self.ticket = ticket
+            self.seen_den: list[int] = []
+        def randrange(self, n: int) -> int:
+            self.seen_den.append(n)
+            return self.ticket
+        def random(self) -> float:
+            return 0.0
+    _p63 = Fr(1, 2 + (1 << 1206))
+    _t63_hit = _TicketRng63(0)
+    _t63_miss = _TicketRng63(1)
+    assert ConditionalBitTransitionModel._draw_exact_bernoulli(_p63, _t63_hit) is True
+    assert ConditionalBitTransitionModel._draw_exact_bernoulli(_p63, _t63_miss) is False
+    assert _t63_hit.seen_den == [2 + (1 << 1206)] and _t63_miss.seen_den == [2 + (1 << 1206)]
+    assert ConditionalBitTransitionModel._draw_weighted_index([Fr(1), Fr(1, 1 << 600)], _TicketRng63((1 << 600) - 1)) == 0
+    assert ConditionalBitTransitionModel._draw_weighted_index([Fr(1), Fr(1, 1 << 600)], _TicketRng63(1 << 600)) == 1
+    _m63_ex = fit_transition_model_from_dev([(0, 0)] * 3 + [(1, 1)] * 3, [(1, 0)] * 3 + [(0, 1)] * 3, prior_strength=1, dev_family_ids=["a"] * 3 + ["b"] * 3, dev_task_cold_setup_ms=[0] * 3 + [1] * 3)
+    _hits63 = []
+    for _tk in (0, 1):
+        _tr = _TicketRng63(_tk)
+        _used = [0]
+        def _w63(ws, r):
+            _used[0] += 1
+            return _orig_dwi62(ws, r)
+        with _patch43.object(ConditionalBitTransitionModel, "_draw_weighted_index", staticmethod(_w63)):
+            _m63_ex.sample_full_matrix([(0, 0)] * 3, _tr, family_ids=["f"] * 3, per_task_cold_setup_ms=[1 << 600] * 3)
+        _hits63.append((_used[0], _tr.seen_den[0]))
+    assert _hits63 == [(1, 2 + (1 << 1206)), (0, 2 + (1 << 1206))]

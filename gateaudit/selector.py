@@ -766,22 +766,52 @@ class ConditionalBitTransitionModel:
         return hashlib.sha256(payload.encode("utf-8")).hexdigest()
 
     @staticmethod
+    def _draw_exact_bernoulli(prob: Fr, rng: random.Random) -> bool:
+        """
+        Exact arbitrary-precision rational Bernoulli(prob) draw with zero 53-bit lattice bias:
+        uses `rng.randrange(prob.denominator) < prob.numerator` on standard `random.Random`
+        (exact probability `num / den` even when `den > 2^1200`), falling back to `Fr(rng.random()) < prob`
+        only for minimal `.random()`-only stubs without `randrange`.
+        """
+        if prob <= 0:
+            return False
+        if prob >= 1:
+            return True
+        if hasattr(rng, "randrange"):
+            return bool(rng.randrange(prob.denominator) < prob.numerator)
+        return Fr(rng.random()) < prob
+
+    @staticmethod
     def _draw_weighted_index(weights: Sequence[Fr], rng: random.Random) -> int:
-        """Exact-rational half-open CDF draw over strictly positive rational weights."""
-        total = sum(weights, Fr(0))
-        if total <= 0:
+        """
+        Exact arbitrary-precision rational discrete draw over strictly positive rational weights:
+        scales weights by their exact LCM into positive integers and samples via `rng.randrange(total_int)`
+        so every strictly positive rational bin receives its EXACT probability `w_i / sum(w)` with zero
+        53-bit float lattice distortion.
+        """
+        pos_entries = [(idx, w) for idx, w in enumerate(weights) if w > 0]
+        if not pos_entries:
             raise ValueError("Weighted index draw requires strictly positive total weight.")
-        u_fr = Fr(rng.random()) * total
-        acc = Fr(0)
-        last_idx = 0
-        for idx, w in enumerate(weights):
-            if w <= 0:
-                continue
-            last_idx = idx
-            acc += w
-            if u_fr < acc:
+        if len(pos_entries) == 1:
+            return pos_entries[0][0]
+        lcd = math.lcm(*(w.denominator for _, w in pos_entries))
+        int_entries = [(idx, int(w * lcd)) for idx, w in pos_entries]
+        total_int = sum(iw for _, iw in int_entries)
+        if hasattr(rng, "randrange"):
+            ticket = rng.randrange(total_int)
+            acc = 0
+            for idx, iw in int_entries:
+                acc += iw
+                if ticket < acc:
+                    return idx
+            return int_entries[-1][0]
+        u_fr = Fr(rng.random()) * total_int
+        acc_f = 0
+        for idx, iw in int_entries:
+            acc_f += iw
+            if u_fr < acc_f:
                 return idx
-        return last_idx
+        return int_entries[-1][0]
 
     def _draw_from_dist(
         self, dist: Tuple[Tuple[Tuple[int, ...], float], ...], rng: random.Random
@@ -884,8 +914,8 @@ class ConditionalBitTransitionModel:
                 if matched:
                     if not use_rt_cond:
                         n_matched = len(matched)
-                        p_emp = n_matched / (n_matched + self.prior_strength)
-                        if rng.random() < p_emp:
+                        p_emp_fr = Fr(n_matched, 1) / (Fr(n_matched, 1) + ps_fr)
+                        if self._draw_exact_bernoulli(p_emp_fr, rng):
                             chosen_block = matched[rng.randrange(n_matched)][0]
                             for idx_in_blk, row_idx in enumerate(pos_list):
                                 out_rows[row_idx] = chosen_block[idx_in_blk]
@@ -914,7 +944,7 @@ class ConditionalBitTransitionModel:
                             weights.append(Fr(1, 1) / (Fr(1, 1) + scaled_d * scaled_d))
                         eff_n = sum(weights, Fr(0))
                         p_emp_rt_fr = eff_n / (eff_n + ps_fr)
-                        if Fr(rng.random()) < p_emp_rt_fr:
+                        if self._draw_exact_bernoulli(p_emp_rt_fr, rng):
                             chosen_idx = self._draw_weighted_index(weights, rng)
                             chosen_block = matched[chosen_idx][0]
                             for idx_in_blk, row_idx in enumerate(pos_list):
@@ -961,10 +991,10 @@ class ConditionalBitTransitionModel:
             resids: List[Fr] = []
             n_fams = N // APPWORLD_FAMILY_SIZE
             n_dev_fams = len(self.dev_family_blocks)
-            p_emp_fam = n_dev_fams / (n_dev_fams + self.cheap_prior_total_mass)
+            p_emp_fam_fr = Fr(n_dev_fams, 1) / (Fr(n_dev_fams, 1) + Fr(self.cheap_prior_total_mass))
             for fam_idx in range(n_fams):
                 fam_name = f"sim_fam_{fam_idx}"
-                if rng.random() < p_emp_fam:
+                if self._draw_exact_bernoulli(p_emp_fam_fr, rng):
                     b_idx = rng.randrange(n_dev_fams)
                     blk = self.dev_family_blocks[b_idx]
                     rt_blk = self.dev_family_runtime_blocks[b_idx]
@@ -1021,10 +1051,10 @@ class ConditionalBitTransitionModel:
             fids: List[str] = []
             n_fams = N // APPWORLD_FAMILY_SIZE
             n_dev_fams = len(self.dev_family_blocks)
-            p_emp_fam = n_dev_fams / (n_dev_fams + self.cheap_prior_total_mass)
+            p_emp_fam_fr = Fr(n_dev_fams, 1) / (Fr(n_dev_fams, 1) + Fr(self.cheap_prior_total_mass))
             for fam_idx in range(n_fams):
                 fam_name = f"sim_fam_{fam_idx}"
-                if rng.random() < p_emp_fam:
+                if self._draw_exact_bernoulli(p_emp_fam_fr, rng):
                     blk = self.dev_family_blocks[rng.randrange(n_dev_fams)]
                     for c_row, _ in blk:
                         rows.append(c_row)

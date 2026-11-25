@@ -1169,12 +1169,12 @@ def test_m2_4_evaluate_fixed_budget_curve_immutable_and_validates():
     _sub48_bad = {**_sub48_ok, 5: (4, (1 / 3, 0.5))}
     assert len(evaluate_fixed_budget_curve(
         [2, 3, 4, 5], [2], 1,
-        lambda b, s: FixedBudgetResult("UCB-E", 1 if b in (3, 5) else 0, b, _sub48_ok[b][0], b, 1, b, b, _sub48_ok[b][1], False, 0, s, 4),
+        lambda b, s: FixedBudgetResult("UCB-E", 1 if b in (2, 3, 5) else 0, b, _sub48_ok[b][0], b, 1, b, b, _sub48_ok[b][1], False, 0, s, 4),
     )) == 4
     with pytest.raises(ValueError, match="shuffle occupancy|same-seed UCB-E curve prefix"):
         evaluate_fixed_budget_curve(
             [2, 3, 4, 5], [2], 1,
-            lambda b, s: FixedBudgetResult("UCB-E", 1 if b in (3, 5) else 0, b, _sub48_bad[b][0], b, 1, b, b, _sub48_bad[b][1], False, 0, s, 4),
+            lambda b, s: FixedBudgetResult("UCB-E", 1 if b in (2, 3, 5) else 0, b, _sub48_bad[b][0], b, 1, b, b, _sub48_bad[b][1], False, 0, s, 4),
         )
 
     # S1-R49 M2 closure regressions:
@@ -1526,8 +1526,34 @@ def test_m2_4_evaluate_fixed_budget_curve_immutable_and_validates():
     assert evaluate_fixed_budget_curve([2], [21, 47], 0, lambda _b, s: _u62_s0 if s == 21 else _u62_s1_ok, tie_ranks=(0, 1))[0]["accuracy"] == 1
     with pytest.raises(ValueError, match="Contradictory tie-breaking order"):
         evaluate_fixed_budget_curve([2], [21, 47], 0, lambda _b, s: _u62_s0 if s == 21 else _u62_s1_flip)
-    with pytest.raises(ValueError, match="Contradictory tie-breaking"):
+    with pytest.raises(ValueError, match="Contradictory .*tie-breaking"):
         evaluate_fixed_budget_curve([2], [21, 47], 0, lambda _b, s: _u62_s0 if s == 21 else _u62_s1_ok, tie_ranks=(1, 0))
+    # S1-R63 M2 regressions:
+    #   a) Genuine UCB-E exact-argmax near-tie (1/1_000_001 vs 1/1_000_000, winner=1, tie_ranks=(0,1)) is ACCEPTED
+    #      alone and alongside full census (no false 1e-12 near-tie rejection or DAG cycle!);
+    #   b) Impossible same-seed UCB-E Wave-2 acquisition prefix ((0,0) -> (0,0.5) at budget=[2,3], b_cells=2)
+    #      is REJECTED, while genuine (0,0)->(0.5,0), single-wave round-robin rem=2, and huge ucb_a=1e40 are ACCEPTED!
+    _q63 = 1_000_000
+    _n63 = _q63 + 1
+    _r63_nt = FixedBudgetResult("UCB-E", 1, 2 * _q63 + 1, _n63, 1, 2 * _q63 + 1, 2 * _q63 + 1, 2 * _q63 + 1, (1 / _n63, 1 / _q63), False, 0, 19, _n63)
+    _r63_cn = FixedBudgetResult("UCB-E", 0, 2 * _n63, _n63, 1, 2 * _n63, 2 * _n63, 2 * _n63, (1 / _n63, 1 / _n63), False, 0, 19, _n63)
+    assert len(evaluate_fixed_budget_curve([2 * _q63 + 1, 2 * _n63], [19], 0, lambda b, _s: _r63_nt if b == 2 * _q63 + 1 else _r63_cn, tie_ranks=(0, 1))) == 2
+    assert len(evaluate_fixed_budget_curve([2 * _q63 + 1, 2 * _n63], [19], 0, lambda b, _s: _r63_nt if b == 2 * _q63 + 1 else _r63_cn)) == 2
+    _m63_a = ((1, 1), (1, 1), (0, 0))
+    _m63_b = ((1, 0), (1, 1), (0, 1))
+    _r63_p2 = run_ucbe_fixed_budget(3, 2, lambda q: {(i, c): _m63_a[i][c] for i, c in q}, (0, 1), 2, b_cells=2, seed=0)
+    _r63_p3_bad = run_ucbe_fixed_budget(3, 2, lambda q: {(i, c): _m63_b[i][c] for i, c in q}, (0, 1), 3, b_cells=2, seed=0)
+    _r63_p3_ok = run_ucbe_fixed_budget(3, 2, lambda q: {(i, c): _m63_a[i][c] for i, c in q}, (0, 1), 3, b_cells=2, seed=0)
+    with pytest.raises(ValueError, match="acquisition prefix"):
+        evaluate_fixed_budget_curve([2, 3], [0], 0, lambda b, _s: _r63_p2 if b == 2 else _r63_p3_bad, tie_ranks=(0, 1))
+    assert len(evaluate_fixed_budget_curve([2, 3], [0], 0, lambda b, _s: _r63_p2 if b == 2 else _r63_p3_ok, tie_ranks=(0, 1))) == 2
+    _m63_c = ((0, 1), (1, 1), (1, 0))
+    _r63_rr2 = run_ucbe_fixed_budget(3, 2, lambda q: {(i, c): _m63_c[i][c] for i, c in q}, (0, 1), 2, b_cells=16, seed=0)
+    _r63_rr4 = run_ucbe_fixed_budget(3, 2, lambda q: {(i, c): _m63_c[i][c] for i, c in q}, (0, 1), 4, b_cells=16, seed=0)
+    assert len(evaluate_fixed_budget_curve([2, 4], [0], 1, lambda b, _s: _r63_rr2 if b == 2 else _r63_rr4, tie_ranks=(0, 1))) == 2
+    _r63_hi2 = run_ucbe_fixed_budget(3, 2, lambda q: {(i, c): _m63_c[i][c] for i, c in q}, (0, 1), 2, b_cells=2, ucb_a=1e40, seed=2)
+    _r63_hi3 = run_ucbe_fixed_budget(3, 2, lambda q: {(i, c): _m63_c[i][c] for i, c in q}, (0, 1), 3, b_cells=2, ucb_a=1e40, seed=2)
+    assert len(evaluate_fixed_budget_curve([2, 3], [2], 1, lambda b, _s: _r63_hi2 if b == 2 else _r63_hi3, tie_ranks=(0, 1))) == 2
 
 
 def test_tie_broken_argmax_max_first_and_production_pulse_prefix_unbiasedness():
