@@ -752,6 +752,20 @@ class HarnessContextBuilder:
                             "Tokenizer render_and_tokenize must return str rendered text for C3 compaction preview."
                         )
                     cand_req_ids = _validate_token_ids(raw_cand_req_ids, "summarizer_preview_token_ids")
+                    if getattr(self.tokenizer, "is_mock", False) is True:
+                        expected_cand_rendered = render_qwen3_chat_messages(cand_msgs, enable_thinking=False)
+                        if cand_rendered != expected_cand_rendered:
+                            raise ValueError(
+                                "C3 compaction preview rendered chat text drifted from canonical Qwen3 chat framing."
+                            )
+                        expected_cand_ids = _validate_token_ids(
+                            self.tokenizer.encode_text(expected_cand_rendered),
+                            "summarizer_preview_expected_token_ids",
+                        )
+                        if cand_req_ids != expected_cand_ids:
+                            raise ValueError(
+                                "C3 compaction preview token_ids drifted from canonical encoded chat prompt."
+                            )
                     if len(cand_req_ids) > self.config.max_summarizer_input_tokens:
                         overflow_sum_req_tokens = len(cand_req_ids)
                         break

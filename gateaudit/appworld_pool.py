@@ -83,41 +83,67 @@ def _sqlite_ro_uri(db_path: pathlib.Path) -> str:
     return f"file://{esc}?mode=ro" if raw.startswith("/") else f"file:{esc}?mode=ro"
 
 
-def _sqlite_ro_uri_for_file(db_path: pathlib.Path) -> Tuple[str, Optional[Tuple[int, int]]]:
-    """
-    Build a strictly non-mutating read-only SQLite URI for `db_path` plus its raw 2-byte format
-    header `(write_version, read_version)` read via pinned POSIX syscalls.
-    On a checkpointed WAL-format file (`(2, 2)`) with NO existing `-wal`/`-shm`/`-journal` sidecars,
-    appends `&immutable=1` so read-only observation NEVER creates `-wal` or `-shm` sidecar files.
-    """
-    raw = os.fspath(db_path)
-    hdr_vers: Optional[Tuple[int, int]] = None
+def _read_sqlite_header_versions(db_path: pathlib.Path) -> Optional[Tuple[int, int]]:
+    """Read SQLite header bytes 18..19 `(write_version, read_version)` ONCE before opening connections."""
     fd = -1
     try:
-        fd = _ORIG_OS_OPEN(raw, os.O_RDONLY)
+        fd = _ORIG_OS_OPEN(os.fspath(db_path), os.O_RDONLY)
         hdr = _ORIG_OS_READ(fd, 20)
         if len(hdr) >= 20:
-            hdr_vers = (hdr[18], hdr[19])
+            return (hdr[18], hdr[19])
+        return None
     except OSError:
-        hdr_vers = None
+        return None
     finally:
         if fd >= 0:
             try:
                 _ORIG_OS_CLOSE(fd)
             except OSError:
                 pass
-    has_sidecar = False
-    for suf in ("-wal", "-shm", "-journal"):
+
+
+def _classify_sqlite_ro_observation(
+    db_path: pathlib.Path,
+    init_hdr_vers: Optional[Tuple[int, int]],
+    *,
+    allow_immutable_on_delete: bool = False,
+) -> Tuple[Optional[str], Tuple[Optional[int], Optional[int], Optional[int]]]:
+    """
+    Determine a strictly non-mutating, lock-safe SQLite RO URI using ONLY `os.lstat` (NEVER opening
+    or closing any raw OS file descriptor on `db_path`, which on POSIX would drop all `fcntl` locks
+    held by SQLite connections in this process!).
+    Returns `(ro_uri_or_None, (wal_size, shm_size, journal_size))`:
+      - If a non-empty `-wal` (`size > 0`) or any `-shm` sidecar exists: returns `None` (fails closed
+        without opening a second SQLite handle or calling `backup`, which would either create `-shm`
+        or modify WAL read-mark bytes in `-shm`).
+      - If WAL-format (`init_hdr_vers == (2, 2)` or an empty 0-byte `-wal` exists) with NO `-shm` and
+        NO non-empty rollback journal: returns `file://...?mode=ro&immutable=1` (zero `-wal`/`-shm`
+        sidecars created or modified, and SQLite VFS preserves process `fcntl` locks).
+      - On DELETE-mode files: returns `?mode=ro` (or `&immutable=1` in non-clean DB-only paths when
+        no hot rollback journal exists, protecting against post-init DELETE->WAL conversion).
+    """
+    raw = os.fspath(db_path)
+
+    def _lstat_size(path_str: str) -> Optional[int]:
         try:
-            _ORIG_OS_LSTAT(raw + suf)
-            has_sidecar = True
-            break
+            return int(_ORIG_OS_LSTAT(path_str).st_size)
         except OSError:
-            pass
+            return None
+
+    wal_sz = _lstat_size(raw + "-wal")
+    shm_sz = _lstat_size(raw + "-shm")
+    jrn_sz = _lstat_size(raw + "-journal")
+    sidecar_sizes = (wal_sz, shm_sz, jrn_sz)
+    has_nonzero_wal = wal_sz is not None and wal_sz > 0
+    has_shm = shm_sz is not None
+    has_nonzero_jrn = jrn_sz is not None and jrn_sz > 0
+    if has_nonzero_wal or has_shm:
+        return None, sidecar_sizes
     base_uri = _sqlite_ro_uri(db_path)
-    if hdr_vers == (2, 2) and not has_sidecar:
-        return f"{base_uri}&immutable=1", hdr_vers
-    return base_uri, hdr_vers
+    is_wal_checkpointed = (init_hdr_vers == (2, 2)) or (wal_sz is not None)
+    if (is_wal_checkpointed or allow_immutable_on_delete) and not has_nonzero_jrn:
+        return f"{base_uri}&immutable=1", sidecar_sizes
+    return base_uri, sidecar_sizes
 import stat
 import struct
 import sys
@@ -3648,6 +3674,7 @@ class LocalSQLiteWorld:
         "_expected_self_attrs",
         "_init_conn",
         "_init_conn_referent_count",
+        "_init_db_hdr_vers",
         "_init_globals_baseline",
         "_init_isolation_level",
         "_init_sqlite_collations",
@@ -3726,6 +3753,7 @@ class LocalSQLiteWorld:
             self.db_path = run_dir / "world.sqlite3"
             shutil.copyfile(base_db, self.db_path)
             os.chmod(self.db_path, 0o600)
+            self._init_db_hdr_vers: Optional[Tuple[int, int]] = _read_sqlite_header_versions(self.db_path)
             self.conn = sqlite3.connect(str(self.db_path), factory=_TrackedSQLiteConnection, cached_statements=0)
             _st_db_init = _ORIG_OS_LSTAT(self.db_path)
             self._db_dev_ino: Tuple[int, int] = (int(_st_db_init.st_dev), int(_st_db_init.st_ino))
@@ -4289,8 +4317,10 @@ class LocalSQLiteWorld:
             and _ci_w_now.misses == self._expected_conn_cache_misses
         )
         _db_inode_matches = False
+        _db_lstat_size: Optional[int] = None
         try:
             _st_db_now = _ORIG_OS_LSTAT(self.db_path)
+            _db_lstat_size = int(_st_db_now.st_size)
             _db_inode_matches = (
                 stat.S_ISREG(_st_db_now.st_mode)
                 and type(self._db_dev_ino) is tuple
@@ -4300,11 +4330,18 @@ class LocalSQLiteWorld:
         except OSError:
             _db_inode_matches = False
         _ro_obs_conn: Optional[sqlite3.Connection] = None
-        _ro_hdr_vers: Optional[Tuple[int, int]] = None
-        if _conn_clean_ro and _db_inode_matches:
+        _ro_hdr_vers: Optional[Tuple[int, int]] = (
+            self._init_db_hdr_vers
+            if (type(self._init_db_hdr_vers) is tuple and len(self._init_db_hdr_vers) == 2)
+            else None
+        )
+        _ro_uri_clean, _sidecar_sizes = _classify_sqlite_ro_observation(
+            self.db_path, _ro_hdr_vers, allow_immutable_on_delete=False
+        )
+        if _conn_clean_ro and _db_inode_matches and _ro_uri_clean is not None:
             try:
-                _ro_uri_now, _ro_hdr_vers = _sqlite_ro_uri_for_file(self.db_path)
-                _ro_obs_conn = _ORIG_SQLITE_CONNECT(_ro_uri_now, uri=True, cached_statements=0)
+                _ro_obs_conn = _ORIG_SQLITE_CONNECT(_ro_uri_clean, uri=True, cached_statements=0, timeout=0.05)
+                _ro_obs_conn.execute("SELECT 1 FROM sqlite_master LIMIT 1").fetchone()
                 _st_db_post = _ORIG_OS_LSTAT(self.db_path)
                 if not (
                     stat.S_ISREG(_st_db_post.st_mode)
@@ -4321,17 +4358,19 @@ class LocalSQLiteWorld:
                         pass
                 _ro_obs_conn = None
         if _has_sqlite_hook or _ro_obs_conn is None:
-            # Non-mutating, zero-SQL, zero-serialize DB-only fast path: NEVER execute ANY SQL or
-            # `serialize()` on `self.conn`! (`serialize()` internally runs `PRAGMA page_count`, which
-            # resets `PRAGMA defer_foreign_keys=1` to 0 and fires trace/authorizer/progress hooks.)
-            # Observe ONLY via pure C getters on `self.conn` + on-disk DB bytes / private RO connection
-            # (or, if `self.db_path` was rotated/unlinked to a different inode while `not in_tx`, a
-            # zero-SQL C page backup of `self.conn` into `:memory:` so the live handle's own tables are
-            # hashed instead of the replacement file!), and honestly downgrade scope to `LOCAL_DB_ONLY_DIGEST_VERSION`!
-            disk_sha: Optional[str] = None
+            # Non-mutating, zero-SQL, zero-serialize, lock-preserving DB-only fast path:
+            # NEVER execute ANY SQL or `serialize()` on `self.conn`, NEVER open/close a raw OS fd on
+            # `self.db_path` (which would drop POSIX `fcntl` locks held by `self.conn` or same-process peers!),
+            # and NEVER open or back up an active WAL DB with non-empty `-wal` or `-shm` (which would create
+            # or modify `-shm` bytes). Observe ONLY via pure C getters on `self.conn`, `lstat` metadata, and
+            # lock-safe SQLite RO URI when non-mutating observation is available!
+            ro_schema_hook: List[Any] = []
             ro_tables_hook: List[Any] = []
+            wal_active_unobservable = False
             if not _db_inode_matches:
-                if not in_tx and self.conn is self._init_conn:
+                _wal_sz_r, _shm_sz_r, _ = _sidecar_sizes
+                _is_wal_rot = (_ro_hdr_vers == (2, 2)) or (_wal_sz_r is not None and _wal_sz_r > 0) or (_shm_sz_r is not None)
+                if not in_tx and not _is_wal_rot and self.conn is self._init_conn:
                     mem_bak: Optional[sqlite3.Connection] = None
                     try:
                         mem_bak = _ORIG_SQLITE_CONNECT(":memory:", cached_statements=0)
@@ -4339,6 +4378,7 @@ class LocalSQLiteWorld:
                         ro_schema_h = mem_bak.execute(
                             "SELECT rowid, rootpage, type, name, tbl_name, sql FROM sqlite_master ORDER BY rowid"
                         ).fetchall()
+                        ro_schema_hook = [[self._canon_sql_val(v) for v in row] for row in ro_schema_h]
                         for _rid_h, _rp_h, obj_type_h, obj_name_h, _tbl_h, _sql_h in ro_schema_h:
                             if (
                                 obj_type_h == "table"
@@ -4352,6 +4392,7 @@ class LocalSQLiteWorld:
                                 r_rows_h, _ = self._dump_sqlite_table_rows(mem_bak, "main", obj_name_h)
                                 ro_tables_hook.append([[ord(ch) for ch in obj_name_h], r_rows_h])
                     except sqlite3.Error:
+                        ro_schema_hook = []
                         ro_tables_hook = []
                     finally:
                         if mem_bak is not None:
@@ -4359,38 +4400,43 @@ class LocalSQLiteWorld:
                                 mem_bak.close()
                             except Exception:
                                 pass
+                elif _is_wal_rot:
+                    wal_active_unobservable = True
             else:
-                try:
-                    disk_sha = _ORIG_HASHLIB_SHA256(self.db_path.read_bytes()).hexdigest()
-                except OSError:
-                    disk_sha = None
-                ro_conn_h: Optional[sqlite3.Connection] = None
-                try:
-                    _ro_uri_h, _ = _sqlite_ro_uri_for_file(self.db_path)
-                    ro_conn_h = _ORIG_SQLITE_CONNECT(_ro_uri_h, uri=True, timeout=0.05)
-                    ro_schema_h = ro_conn_h.execute(
-                        "SELECT rowid, rootpage, type, name, tbl_name, sql FROM sqlite_master ORDER BY rowid"
-                    ).fetchall()
-                    for _rid_h, _rp_h, obj_type_h, obj_name_h, _tbl_h, _sql_h in ro_schema_h:
-                        if (
-                            obj_type_h == "table"
-                            and isinstance(obj_name_h, str)
-                            and (
-                                not obj_name_h.startswith("sqlite_")
-                                or obj_name_h == "sqlite_sequence"
-                                or obj_name_h.startswith("sqlite_stat")
-                            )
-                        ):
-                            r_rows_h, _ = self._dump_sqlite_table_rows(ro_conn_h, "main", obj_name_h)
-                            ro_tables_hook.append([[ord(ch) for ch in obj_name_h], r_rows_h])
-                except sqlite3.Error:
-                    ro_tables_hook = []
-                finally:
-                    if ro_conn_h is not None:
-                        try:
-                            ro_conn_h.close()
-                        except Exception:
-                            pass
+                _ro_uri_h, _sidecar_sizes = _classify_sqlite_ro_observation(
+                    self.db_path, _ro_hdr_vers, allow_immutable_on_delete=True
+                )
+                if _ro_uri_h is None:
+                    wal_active_unobservable = True
+                else:
+                    ro_conn_h: Optional[sqlite3.Connection] = None
+                    try:
+                        ro_conn_h = _ORIG_SQLITE_CONNECT(_ro_uri_h, uri=True, timeout=0.05)
+                        ro_schema_h = ro_conn_h.execute(
+                            "SELECT rowid, rootpage, type, name, tbl_name, sql FROM sqlite_master ORDER BY rowid"
+                        ).fetchall()
+                        ro_schema_hook = [[self._canon_sql_val(v) for v in row] for row in ro_schema_h]
+                        for _rid_h, _rp_h, obj_type_h, obj_name_h, _tbl_h, _sql_h in ro_schema_h:
+                            if (
+                                obj_type_h == "table"
+                                and isinstance(obj_name_h, str)
+                                and (
+                                    not obj_name_h.startswith("sqlite_")
+                                    or obj_name_h == "sqlite_sequence"
+                                    or obj_name_h.startswith("sqlite_stat")
+                                )
+                            ):
+                                r_rows_h, _ = self._dump_sqlite_table_rows(ro_conn_h, "main", obj_name_h)
+                                ro_tables_hook.append([[ord(ch) for ch in obj_name_h], r_rows_h])
+                    except sqlite3.Error:
+                        ro_schema_hook = []
+                        ro_tables_hook = []
+                    finally:
+                        if ro_conn_h is not None:
+                            try:
+                                ro_conn_h.close()
+                            except Exception:
+                                pass
             if conn_last_sql_error is None:
                 _hook_last_err_val: Any = None
             elif (
@@ -4415,6 +4461,10 @@ class LocalSQLiteWorld:
                 "frozen_clock": self.frozen_clock,
                 "in_transaction": in_tx,
                 "db_inode_rotated": not _db_inode_matches,
+                "db_lstat_size": _db_lstat_size,
+                "db_hdr_vers": list(_ro_hdr_vers) if _ro_hdr_vers is not None else None,
+                "db_sidecar_sizes": list(_sidecar_sizes),
+                "wal_active_unobservable": wal_active_unobservable,
                 "conn_isolation_level": _iso_val_h if (_iso_val_h is None or type(_iso_val_h) is str) else "__non_str__",
                 "conn_total_changes": conn_total_changes,
                 "conn_limits": conn_limits,
@@ -4424,7 +4474,7 @@ class LocalSQLiteWorld:
                 "conn_limits_restricted": bool(limits_restricted),
                 "conn_last_sql_error": _hook_last_err_val,
                 "conn_attr_drifted": bool(conn_attr_drifted),
-                "hook_disk_db_sha256": disk_sha,
+                "hook_ro_schema": ro_schema_hook,
                 "hook_ro_tables": ro_tables_hook,
             }
             return (
@@ -4619,24 +4669,29 @@ class LocalSQLiteWorld:
                 sql_complete = False
                 ro_conn: Optional[sqlite3.Connection] = None
                 try:
-                    _ro_uri_tx, _ = _sqlite_ro_uri_for_file(self.db_path)
-                    ro_conn = _ORIG_SQLITE_CONNECT(_ro_uri_tx, uri=True, timeout=0.05)
-                    ro_schema = ro_conn.execute(
-                        "SELECT rowid, rootpage, type, name, tbl_name, sql FROM sqlite_master ORDER BY rowid"
-                    ).fetchall()
-                    ro_tables: List[Any] = []
-                    for _rid_r, _rp_r, obj_type, obj_name, _tbl_name, _sql in ro_schema:
-                        if (
-                            obj_type == "table"
-                            and isinstance(obj_name, str)
-                            and (not obj_name.startswith("sqlite_") or obj_name == "sqlite_sequence" or obj_name.startswith("sqlite_stat"))
-                        ):
-                            r_rows, _ = self._dump_sqlite_table_rows(ro_conn, "main", obj_name)
-                            ro_tables.append([[ord(ch) for ch in obj_name], r_rows])
-                    committed_disk_snapshot = [
-                        [[self._canon_sql_val(v) for v in row] for row in ro_schema],
-                        ro_tables,
-                    ]
+                    _ro_uri_tx, _ = _classify_sqlite_ro_observation(
+                        self.db_path, _ro_hdr_vers, allow_immutable_on_delete=True
+                    )
+                    if _ro_uri_tx is None:
+                        committed_disk_snapshot = ["wal_active_unobservable"]
+                    else:
+                        ro_conn = _ORIG_SQLITE_CONNECT(_ro_uri_tx, uri=True, timeout=0.05)
+                        ro_schema = ro_conn.execute(
+                            "SELECT rowid, rootpage, type, name, tbl_name, sql FROM sqlite_master ORDER BY rowid"
+                        ).fetchall()
+                        ro_tables: List[Any] = []
+                        for _rid_r, _rp_r, obj_type, obj_name, _tbl_name, _sql in ro_schema:
+                            if (
+                                obj_type == "table"
+                                and isinstance(obj_name, str)
+                                and (not obj_name.startswith("sqlite_") or obj_name == "sqlite_sequence" or obj_name.startswith("sqlite_stat"))
+                            ):
+                                r_rows, _ = self._dump_sqlite_table_rows(ro_conn, "main", obj_name)
+                                ro_tables.append([[ord(ch) for ch in obj_name], r_rows])
+                        committed_disk_snapshot = [
+                            [[self._canon_sql_val(v) for v in row] for row in ro_schema],
+                            ro_tables,
+                        ]
                 except sqlite3.Error as exc:
                     committed_disk_snapshot = ["unreadable", repr(exc)]
                 finally:

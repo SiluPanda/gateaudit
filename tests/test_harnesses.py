@@ -664,3 +664,20 @@ def test_m4_7_divergence_step_alignment_and_censoring_distinction():
     _b61_bp.record_turn(2, "y", "b" * 320)
     with pytest.raises(ValueError, match="C3 compaction preview"):
         _b61_bp.build_next_prompt()
+
+    # S1-R62 M4 regression: canonical mock preview with appended valid int token IDs (or drifted text) MUST
+    # raise ValueError BEFORE overflow classification (never false `compaction_overflow` with 0 issued calls)!
+    for _drift62 in ("ids", "text"):
+        class _DriftPreview62(MockTestTokenizer):
+            def render_and_tokenize(self, msgs, enable_thinking=True, _k=_drift62):
+                s_t, ids_t = super().render_and_tokenize(msgs, enable_thinking)
+                if enable_thinking:
+                    return s_t, ids_t
+                return (s_t, ids_t + (17,) * 1601) if _k == "ids" else ("bad", ids_t)
+
+        _tok62 = _DriftPreview62()
+        _b62 = HarnessContextBuilder(_cfg61_bp, "dev_fam_000_1", "task", _tok62, make_mock_test_summarizer(_tok62))
+        _b62.record_turn(1, "x", "a" * 320)
+        _b62.record_turn(2, "y", "b" * 320)
+        with pytest.raises(ValueError, match="C3 compaction preview.*drifted"):
+            _b62.build_next_prompt()

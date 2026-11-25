@@ -913,8 +913,8 @@ class ConditionalBitTransitionModel:
                             scaled_d = Fr(8, 1) * d_b
                             weights.append(Fr(1, 1) / (Fr(1, 1) + scaled_d * scaled_d))
                         eff_n = sum(weights, Fr(0))
-                        p_emp_rt = float(eff_n / (eff_n + ps_fr))
-                        if rng.random() < p_emp_rt:
+                        p_emp_rt_fr = eff_n / (eff_n + ps_fr)
+                        if Fr(rng.random()) < p_emp_rt_fr:
                             chosen_idx = self._draw_weighted_index(weights, rng)
                             chosen_block = matched[chosen_idx][0]
                             for idx_in_blk, row_idx in enumerate(pos_list):

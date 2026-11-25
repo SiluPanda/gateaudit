@@ -1517,6 +1517,17 @@ def test_m2_4_evaluate_fixed_budget_curve_immutable_and_validates():
     _rn61 = _rnp58(_ids61, 2, lambda q: {(i, c): int(c == 0 and i % 2) for i, c in q}, (0, 1), _emb61, 11, warmup_per_candidate=1, b_cells=9, seed=21)
     with pytest.raises(ValueError, match="cannot be realized"):
         _dc61.replace(_rn61, estimated_scores=(0.383838383838384, _rn61.estimated_scores[1]))
+    # S1-R62 M2 regression: evaluate_fixed_budget_curve rejects mutually incompatible tie-breaking winners
+    # across seeds (and enforces explicit fixed tie_ranks when provided) while accepting genuine same-rank curves!
+    _ch62 = ((1, 1),) * 9
+    _u62_s0 = run_ucbe_fixed_budget(9, 2, lambda q: dict.fromkeys(q, 1), (0, 1), 2, b_cells=2, seed=21)
+    _u62_s1_ok = run_ucbe_fixed_budget(9, 2, lambda q: dict.fromkeys(q, 1), (0, 1), 2, b_cells=2, seed=47)
+    _u62_s1_flip = run_ucbe_fixed_budget(9, 2, lambda q: dict.fromkeys(q, 1), (1, 0), 2, b_cells=2, seed=47)
+    assert evaluate_fixed_budget_curve([2], [21, 47], 0, lambda _b, s: _u62_s0 if s == 21 else _u62_s1_ok, tie_ranks=(0, 1))[0]["accuracy"] == 1
+    with pytest.raises(ValueError, match="Contradictory tie-breaking order"):
+        evaluate_fixed_budget_curve([2], [21, 47], 0, lambda _b, s: _u62_s0 if s == 21 else _u62_s1_flip)
+    with pytest.raises(ValueError, match="Contradictory tie-breaking"):
+        evaluate_fixed_budget_curve([2], [21, 47], 0, lambda _b, s: _u62_s0 if s == 21 else _u62_s1_ok, tie_ranks=(1, 0))
 
 
 def test_tie_broken_argmax_max_first_and_production_pulse_prefix_unbiasedness():

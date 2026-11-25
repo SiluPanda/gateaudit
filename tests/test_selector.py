@@ -536,3 +536,17 @@ def test_s1_r9_exact_fraction_validation_and_pricing():
     assert _d61_0.sampling_mode == "family_block" and _d61_1t.sampling_mode == "family_block" and _d61_1c.objective == "cell_count_only"
     with pytest.raises(ValueError, match="require dev_family_ids"):
         fit_transition_model_from_dev(_ch61, _fu61, dev_task_cold_setup_ms=_rt61)
+    # S1-R62 M6 regression: exact rational comparison preserves strictly positive empirical-mixture probability
+    # even at extreme runtime separation (target setup 2^600 vs dev {0, 1}) where float(p_emp) would underflow to 0.0!
+    _m62_fl = fit_transition_model_from_dev([(0, 0)] * 6, [(0, 0)] * 3 + [(1, 1)] * 3, prior_strength=1.0, dev_family_ids=["a"] * 3 + ["b"] * 3, dev_task_cold_setup_ms=[0] * 3 + [1] * 3)
+    class _ZeroRng62:
+        def random(self):
+            return 0.0
+    _emp_hits62 = [0]
+    _orig_dwi62 = ConditionalBitTransitionModel._draw_weighted_index
+    def _spy_dwi62(weights, rng):
+        _emp_hits62[0] += 1
+        return _orig_dwi62(weights, rng)
+    with _patch43.object(ConditionalBitTransitionModel, "_draw_weighted_index", staticmethod(_spy_dwi62)):
+        _m62_fl.sample_full_matrix([(0, 0)] * 3, _ZeroRng62(), family_ids=["a"] * 3, per_task_cold_setup_ms=[1 << 600] * 3)
+    assert _emp_hits62[0] == 1

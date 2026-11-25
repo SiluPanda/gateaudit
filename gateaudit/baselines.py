@@ -5493,10 +5493,13 @@ def evaluate_fixed_budget_curve(
     seeds: Sequence[int],
     true_winner: int,
     runner_factory: Callable[[int, int], FixedBudgetResult],
+    tie_ranks: Optional[Sequence[int]] = None,
 ) -> List[Dict[str, Any]]:
     """
     Evaluate a precommitted fixed-budget cost-identification curve with immutable snapshotted
-    budgets and seeds, strict result consistency validation, and requested-vs-effective budgets.
+    budgets and seeds, strict result consistency validation, fixed tie-breaking consistency across
+    all curve runs (explicit `tie_ranks` when supplied, and universal DAG acyclicity of implied
+    tie-break precedence otherwise), and requested-vs-effective budgets.
     """
     if isinstance(budgets, (str, bytes)) or isinstance(seeds, (str, bytes)):
         raise ValueError("budgets and seeds must be sequences of strict ints.")
@@ -5510,6 +5513,11 @@ def evaluate_fixed_budget_curve(
         raise ValueError("Duplicate seeds detected in evaluate_fixed_budget_curve; seeds must be unique.")
     if not _is_strict_int(true_winner) or true_winner < 0:
         raise ValueError("true_winner must be nonnegative strict int.")
+    tr_raw_snap: Optional[Tuple[Any, ...]] = None
+    if tie_ranks is not None:
+        if isinstance(tie_ranks, (str, bytes)):
+            raise ValueError("tie_ranks must be a sequence of strict ints.")
+        tr_raw_snap = tuple(tie_ranks)
 
     out: List[Dict[str, Any]] = []
     expected_method: Optional[str] = None
@@ -5612,8 +5620,65 @@ def evaluate_fixed_budget_curve(
             "total_zero_denom_fallbacks": sum(r.zero_denom_fallbacks for r in results),
         })
 
-    # Post-pass: verify cross-budget pool-size & full-census exact-winner consistency even when N was revealed later!
+    # Post-pass: verify cross-budget pool-size, fixed tie-rank order, & full-census exact-winner consistency!
     if expected_M is not None:
+        tr_curve: Optional[Tuple[int, ...]] = (
+            _validate_tie_ranks(tr_raw_snap, expected_M) if tr_raw_snap is not None else None
+        )
+        tie_adj: Dict[int, Set[int]] = {}
+        for _rb_t, _eb_t, grp_t in all_curve_points:
+            for r_t in grp_t:
+                sc_t = tuple(float(x) for x in r_t.estimated_scores)
+                max_t = max(sc_t)
+                w_t = r_t.winner
+                is_census_t = (expected_N is not None and r_t.paid_cells == expected_N * expected_M)
+                if is_census_t:
+                    # Full census breaks ties strictly on exact counts; binary64 floats are injective for N < 2^53.
+                    if expected_N is not None and expected_N < (1 << 53):
+                        if tr_curve is not None:
+                            exp_w_t = _tie_broken_argmax_float(sc_t, tr_curve, eps=0.0)
+                            if w_t != exp_w_t:
+                                raise ValueError(
+                                    f"Contradictory full-census tie-breaking on {expected_method} curve "
+                                    f"(budget={_rb_t}, seed={r_t.seed}): winner={w_t} != expected {exp_w_t} under fixed tie_ranks."
+                                )
+                        for c_t in range(expected_M):
+                            if c_t != w_t and sc_t[c_t] == max_t:
+                                tie_adj.setdefault(w_t, set()).add(c_t)
+                else:
+                    tie_eps_t = 1e-12 if expected_method in ("UCB-E", "PULSE-ext", "Native-PULSE-adapted") else 0.0
+                    if tr_curve is not None:
+                        exp_w_t = _tie_broken_argmax_float(sc_t, tr_curve, eps=tie_eps_t)
+                        if w_t != exp_w_t:
+                            raise ValueError(
+                                f"Contradictory tie-breaking on {expected_method} curve "
+                                f"(budget={_rb_t}, seed={r_t.seed}): winner={w_t} != expected {exp_w_t} under fixed tie_ranks."
+                            )
+                    for c_t in range(expected_M):
+                        if c_t != w_t and sc_t[c_t] >= max_t - tie_eps_t:
+                            tie_adj.setdefault(w_t, set()).add(c_t)
+        if tie_adj:
+            active_t_nodes: Set[int] = set(tie_adj.keys())
+            for nbrs_t in tie_adj.values():
+                active_t_nodes.update(nbrs_t)
+            indeg_t: Dict[int, int] = {u_t: 0 for u_t in active_t_nodes}
+            for u_t, nbrs_t in tie_adj.items():
+                for v_t in nbrs_t:
+                    indeg_t[v_t] += 1
+            q_t = collections.deque(u_t for u_t, deg_t in indeg_t.items() if deg_t == 0)
+            visited_t = 0
+            while q_t:
+                u_t = q_t.popleft()
+                visited_t += 1
+                for v_t in tie_adj.get(u_t, ()):
+                    indeg_t[v_t] -= 1
+                    if indeg_t[v_t] == 0:
+                        q_t.append(v_t)
+            if visited_t < len(active_t_nodes):
+                raise ValueError(
+                    f"Contradictory tie-breaking order across {expected_method} fixed-budget curve: "
+                    f"no single fixed tie_ranks permutation explains all tied/near-tied winners."
+                )
         if expected_N is not None:
             if min_observed_N > expected_N:
                 raise ValueError(
