@@ -1579,6 +1579,38 @@ def test_m2_4_evaluate_fixed_budget_curve_immutable_and_validates():
     for _a65 in (0.0, 5e-324, 1.0, float(2**1023)):
         _r65_w = run_ucbe_fixed_budget(7, 1025, lambda q: {(i, c): int((37 * i + 11 * c) % 5 < 2) for i, c in q}, tuple(range(1025)), 2051, b_cells=16, ucb_a=_a65, seed=3)
         assert _r65_w.paid_cells == 2051 and _r65_w.paid_waves == 129
+    # S1-R66 M2 regressions:
+    #   a) Near-census forced saturated-arm reconciliation rejects conflicting full-column counts across seeds
+    #      and vs full census for UCB-E (4x2 & 57x4), PULSE-ext (57x4), and Native-PULSE (57x4);
+    #   b) Full-census exact binary64 pre-image rejects wrong tie-broken winner on (0.0, 0.0) at N=2^53 & N=2^54!
+    _u66_a = FixedBudgetResult("UCB-E", 0, 7, 4, 7, 1, 7, 7, (0.75, 1 / 3), False, 0, 0, 4)
+    _u66_b = FixedBudgetResult("UCB-E", 0, 7, 4, 7, 1, 7, 7, (1.0, 1 / 3), False, 0, 1, 4)
+    with pytest.raises(ValueError, match="full-column|common binary"):
+        evaluate_fixed_budget_curve([7], [0, 1], 0, lambda _b, s: _u66_a if s == 0 else _u66_b, tie_ranks=(0, 1))
+    from gateaudit.baselines import _is_exact_binary_mean as _iebm66
+    _p66_y = [[1 if (i * 7 + c * 3) % 5 < 2 else 0 for c in range(4)] for i in range(57)]
+    _ch66_57 = [[0] * 4 for _ in range(57)]
+    _ids66_57 = tuple(str(i) for i in range(57))
+    _emb66_57 = _FIE58(_ids66_57, 1, ((0.0,),) * 57, (0.0,) * 57, 4)
+    _pe66_227 = run_pulse_ext(_ch66_57, make_matrix_oracle(_p66_y, 57, 4), (0, 1, 2, 3), 227, b_cells=16, ucb_alpha=1.0, seed=0)
+    _np66_227 = _rnp58(_ids66_57, 4, make_matrix_oracle(_p66_y, 57, 4), (0, 1, 2, 3), _emb66_57, 227, warmup_per_candidate=1, b_cells=16, ucb_alpha=1.0, seed=0)
+    for _r66_part, _run_full66 in (
+        (_pe66_227, lambda z: run_pulse_ext(_ch66_57, make_matrix_oracle(z, 57, 4), (0, 1, 2, 3), 228, b_cells=16, ucb_alpha=1.0, seed=0)),
+        (_np66_227, lambda z: _rnp58(_ids66_57, 4, make_matrix_oracle(z, 57, 4), (0, 1, 2, 3), _emb66_57, 228, warmup_per_candidate=1, b_cells=16, ucb_alpha=1.0, seed=0)),
+    ):
+        _c_full66 = next(c for c, v in enumerate(_r66_part.estimated_scores) if _iebm66(v, 57))
+        _p66_z = [row[:] for row in _p66_y]
+        _p66_z[0][_c_full66] ^= 1
+        _w66_z = max(range(4), key=lambda c: (sum(r[c] for r in _p66_z), -c))
+        _r66_full_bad = _run_full66(_p66_z)
+        with pytest.raises(ValueError, match="full-column|near-census"):
+            evaluate_fixed_budget_curve([227, 228], [0], _w66_z, lambda b, _s, _rp=_r66_part, _rf=_r66_full_bad: _rp if b == 227 else _rf, tie_ranks=(0, 1, 2, 3))
+    for _n66_t in (1 << 53, 1 << 54):
+        _r66_ok = FixedBudgetResult("UCB-E", 0, 2 * _n66_t, _n66_t, 1, 2 * _n66_t, 2 * _n66_t, 2 * _n66_t, (0.0, 0.0), False, 0, 7, _n66_t)
+        _r66_bad = FixedBudgetResult("UCB-E", 1, 2 * _n66_t, _n66_t, 1, 2 * _n66_t, 2 * _n66_t, 2 * _n66_t, (0.0, 0.0), False, 0, 7, _n66_t)
+        assert len(evaluate_fixed_budget_curve([2 * _n66_t], [7], 0, lambda _b, _s: _r66_ok, tie_ranks=(0, 1))) == 1
+        with pytest.raises(ValueError, match="full-census tie-breaking"):
+            evaluate_fixed_budget_curve([2 * _n66_t], [7], 1, lambda _b, _s: _r66_bad, tie_ranks=(0, 1))
 
 
 def test_tie_broken_argmax_max_first_and_production_pulse_prefix_unbiasedness():

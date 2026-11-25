@@ -139,11 +139,11 @@ def _classify_sqlite_ro_observation(
     has_nonzero_jrn = jrn_sz is not None and jrn_sz > 0
     if has_nonzero_wal or has_shm:
         return None, sidecar_sizes
-    base_uri = _sqlite_ro_uri(db_path)
-    is_wal_checkpointed = (init_hdr_vers == (2, 2)) or (wal_sz is not None)
-    if (is_wal_checkpointed or allow_immutable_on_delete) and not has_nonzero_jrn:
-        return f"{base_uri}&immutable=1", sidecar_sizes
-    return base_uri, sidecar_sizes
+    # Always attach `&immutable=1` whenever no active WAL/SHM exists (even if a rollback `-journal`
+    # artifact is present!): SQLite's immutable VFS NEVER creates `-wal`/`-shm` sidecars (even if
+    # `db_path` transitioned to WAL while a stale `PERSIST`-mode `-journal` lingered!), NEVER runs
+    # hot-journal recovery writes, NEVER blocks on peer locks, and preserves process `fcntl` locks.
+    return f"{_sqlite_ro_uri(db_path)}&immutable=1", sidecar_sizes
 import stat
 import struct
 import sys
@@ -4301,7 +4301,7 @@ class LocalSQLiteWorld:
         _ro_uri_clean, _sidecar_sizes = _classify_sqlite_ro_observation(
             self.db_path, _ro_hdr_vers, allow_immutable_on_delete=True
         )
-        _db_hdr_drifted = False
+        _db_hdr_drifted = bool(_sidecar_sizes[2] is not None and _sidecar_sizes[2] > 0)
         if _conn_clean_ro and _db_inode_matches and _ro_uri_clean is not None:
             try:
                 _ro_obs_conn = _ORIG_SQLITE_CONNECT(_ro_uri_clean, uri=True, cached_statements=0, timeout=0.05)

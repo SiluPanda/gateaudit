@@ -4882,10 +4882,10 @@ def run_ucbe_fixed_budget(
             paid_cells += 1
 
     final_ests = [obs_sum[c] / obs_cnt[c] if obs_cnt[c] > 0 else 0.0 for c in range(M)]
-    if all(obs_cnt[c] == N for c in range(M)):
-        winner = exact_winner(obs_sum, tr_snap)
-    else:
-        winner = _tie_broken_argmax_float(final_ests, tr_snap, eps=0.0)
+    winner = max(
+        range(M),
+        key=lambda c: (Fr(obs_sum[c], obs_cnt[c]) if obs_cnt[c] > 0 else Fr(0, 1), -tr_snap[c]),
+    )
 
     return FixedBudgetResult(
         method="UCB-E",
@@ -5632,6 +5632,31 @@ def evaluate_fixed_budget_curve(
 
     # Post-pass: verify cross-budget pool-size, fixed tie-rank order, & full-census exact-winner consistency!
     if expected_M is not None:
+        def _binary64_count_bounds_on_n(sc_v: float, n_tot: int) -> Tuple[int, int]:
+            if sc_v == 0.0:
+                p_hi = (Fr(math.nextafter(0.0, 1.0)) / 2) * n_tot
+                return 0, min(n_tot, p_hi.numerator // p_hi.denominator)
+            if sc_v == 1.0:
+                p_lo = ((Fr(math.nextafter(1.0, 0.0)) + Fr(1)) / 2) * n_tot
+                return max(0, (p_lo.numerator + p_lo.denominator - 1) // p_lo.denominator), n_tot
+            lo_r = (Fr(math.nextafter(sc_v, 0.0)) + Fr(sc_v)) / 2
+            hi_r = (Fr(sc_v) + Fr(math.nextafter(sc_v, 1.0))) / 2
+            lo_cl = float(lo_r) == sc_v
+            hi_cl = float(hi_r) == sc_v
+            p_lo = lo_r * n_tot
+            p_hi = hi_r * n_tot
+            k_lo_v = (
+                (p_lo.numerator + p_lo.denominator - 1) // p_lo.denominator
+                if lo_cl
+                else (p_lo.numerator // p_lo.denominator + 1)
+            )
+            k_hi_v = (
+                p_hi.numerator // p_hi.denominator
+                if hi_cl
+                else ((p_hi.numerator - 1) // p_hi.denominator)
+            )
+            return max(0, k_lo_v), min(n_tot, k_hi_v)
+
         tr_curve: Optional[Tuple[int, ...]] = (
             _validate_tie_ranks(tr_raw_snap, expected_M) if tr_raw_snap is not None else None
         )
@@ -5643,17 +5668,27 @@ def evaluate_fixed_budget_curve(
                 w_t = r_t.winner
                 is_census_t = (expected_N is not None and r_t.paid_cells == expected_N * expected_M)
                 if is_census_t:
-                    # Full census breaks ties strictly on exact counts; binary64 floats are injective for N < 2^53.
-                    if expected_N is not None and expected_N < (1 << 53):
-                        if tr_curve is not None:
-                            exp_w_t = _tie_broken_argmax_float(sc_t, tr_curve, eps=0.0)
-                            if w_t != exp_w_t:
+                    # Full census breaks ties strictly on exact integer counts `K_c in [k_lo, k_hi]`:
+                    # exact binary64 pre-image handles ALL N (including N=2^53, 2^54, 2^1000, 2^2000)!
+                    assert expected_N is not None
+                    k_bds_t = [_binary64_count_bounds_on_n(sc_t[c_t], expected_N) for c_t in range(expected_M)]
+                    w_lo_t, w_hi_t = k_bds_t[w_t]
+                    for c_t in range(expected_M):
+                        if c_t == w_t:
+                            continue
+                        c_lo_t, c_hi_t = k_bds_t[c_t]
+                        if w_lo_t <= w_hi_t and c_lo_t <= c_hi_t:
+                            if w_hi_t < c_lo_t:
                                 raise ValueError(
-                                    f"Contradictory full-census tie-breaking on {expected_method} curve "
-                                    f"(budget={_rb_t}, seed={r_t.seed}): winner={w_t} != expected {exp_w_t} under fixed tie_ranks."
+                                    f"Contradictory full-census winner on {expected_method} curve "
+                                    f"(budget={_rb_t}, seed={r_t.seed}): winner={w_t} count <= {w_hi_t} < arm {c_t} count >= {c_lo_t}."
                                 )
-                        for c_t in range(expected_M):
-                            if c_t != w_t and sc_t[c_t] == max_t:
+                            if w_lo_t == w_hi_t == c_lo_t == c_hi_t:
+                                if tr_curve is not None and tr_curve[w_t] > tr_curve[c_t]:
+                                    raise ValueError(
+                                        f"Contradictory full-census tie-breaking on {expected_method} curve "
+                                        f"(budget={_rb_t}, seed={r_t.seed}): winner={w_t} is outranked by tied arm {c_t} under fixed tie_ranks."
+                                    )
                                 tie_adj.setdefault(w_t, set()).add(c_t)
                 elif expected_method == "UCB-E":
                     # `run_ucbe_fixed_budget` selects winner by exact rational argmax `Fr(y_sum, n_pulls)`
@@ -7836,32 +7871,254 @@ def evaluate_fixed_budget_curve(
                                 f"Contradictory cross-seed {expected_method} curve on arm {c_cs}: "
                                 f"subset-sum constraints admit no common binary vector in {{0,1}}^{n_uv}."
                             )
+            # Unified global per-arm full-column total reconciliation across ALL seeds & budgets
+            # (UCB-E, PULSE-ext, Native-PULSE-adapted): whenever `sum(min_miss) == N*M - paid_cells`,
+            # every arm with `min_miss[c] == 0` is mathematically forced to be saturated (`n_c == N`),
+            # reporting the exact true column mean `K_c / N` regardless of seed, budget, or proxy!
+            col_K_lo = [col_ones[c_cs] for c_cs in range(expected_M)]
+            col_K_hi = [expected_N - col_zeros[c_cs] for c_cs in range(expected_M)]
+            census_k_bds: Optional[List[Tuple[int, int]]] = None
             if census_scores is not None:
+                census_k_bds = [
+                    _binary64_count_bounds_on_n(census_scores[c_cs], expected_N)
+                    for c_cs in range(expected_M)
+                ]
                 for c_cs in range(expected_M):
-                    sc_cen = census_scores[c_cs]
-                    if sc_cen == 0.0:
-                        k_lo_c = 0
-                        k_hi_c = min(expected_N, math.floor(Fr(math.nextafter(0.0, math.inf)) / 2 * expected_N))
-                    elif sc_cen == 1.0:
-                        k_lo_c = max(0, math.ceil((Fr(1) + Fr(math.nextafter(1.0, -math.inf))) / 2 * expected_N))
-                        k_hi_c = expected_N
-                    else:
-                        sc_fr = Fr(sc_cen)
-                        lo_edge_fr = (sc_fr + Fr(math.nextafter(sc_cen, -math.inf))) / 2
-                        hi_edge_fr = (sc_fr + Fr(math.nextafter(sc_cen, math.inf))) / 2
-                        k_lo_c = max(0, math.ceil(lo_edge_fr * expected_N))
-                        k_hi_c = min(expected_N, math.floor(hi_edge_fr * expected_N))
-                    if col_ones[c_cs] > k_hi_c or col_zeros[c_cs] > expected_N - k_lo_c:
+                    k_lo_c, k_hi_c = census_k_bds[c_cs]
+                    if k_lo_c > col_K_lo[c_cs]:
+                        col_K_lo[c_cs] = k_lo_c
+                    if k_hi_c < col_K_hi[c_cs]:
+                        col_K_hi[c_cs] = k_hi_c
+                    if col_K_lo[c_cs] > col_K_hi[c_cs]:
                         raise ValueError(
                             f"Contradictory cross-seed {expected_method} curve outcomes on arm {c_cs}: "
                             f"revealed ({col_ones[c_cs]} ones, {col_zeros[c_cs]} zeros) incompatible with "
                             f"full-census total in [{k_lo_c}, {k_hi_c}]/{expected_N}."
                         )
-                    for rows_s, sum_s, desc_s in col_subset_constraints[c_cs]:
-                        if sum_s > k_hi_c or (len(rows_s) - sum_s) > expected_N - k_lo_c:
+            for req_b_cs, _, grp_cs in all_curve_points:
+                for r_cs in grp_cs:
+                    miss_cs = expected_N * expected_M - r_cs.paid_cells
+                    if miss_cs <= 0:
+                        continue
+                    sc_cs = r_cs.estimated_scores
+                    if miss_cs < expected_M or expected_method == "UCB-E":
+                        # Check forced saturated arms (`n_c == N`) when `miss_cs` is small enough to pin them:
+                        if miss_cs <= expected_M:
+                            min_miss_cs = [
+                                0 if _is_exact_binary_mean(sc_cs[c_cs], expected_N) else 1
+                                for c_cs in range(expected_M)
+                            ]
+                            sum_mm = sum(min_miss_cs)
+                            if sum_mm > miss_cs:
+                                raise ValueError(
+                                    f"Contradictory {expected_method} near-census scores at budget={req_b_cs}, seed={r_cs.seed}: "
+                                    f"{sum_mm} arm(s) cannot have full count N={expected_N}, exceeding missing cells {miss_cs}."
+                                )
+                            if sum_mm == miss_cs:
+                                for c_cs in range(expected_M):
+                                    if min_miss_cs[c_cs] == 0:
+                                        kl_f, kh_f = _binary64_count_bounds_on_n(sc_cs[c_cs], expected_N)
+                                        if kl_f > col_K_lo[c_cs]:
+                                            col_K_lo[c_cs] = kl_f
+                                        if kh_f < col_K_hi[c_cs]:
+                                            col_K_hi[c_cs] = kh_f
+                                        if col_K_lo[c_cs] > col_K_hi[c_cs]:
+                                            raise ValueError(
+                                                f"Contradictory forced full-column total on {expected_method} curve arm {c_cs} "
+                                                f"(budget={req_b_cs}, seed={r_cs.seed}): implied [{kl_f}, {kh_f}]/{expected_N} "
+                                                f"disjoint from curve bounds [{col_K_lo[c_cs]}, {col_K_hi[c_cs]}]/{expected_N}."
+                                            )
+                            if miss_cs == 1 and census_k_bds is not None:
+                                disjoint_cen = 0
+                                for c_cs in range(expected_M):
+                                    kl_f, kh_f = _binary64_count_bounds_on_n(sc_cs[c_cs], expected_N)
+                                    kc_lo, kc_hi = census_k_bds[c_cs]
+                                    if kh_f < kc_lo or kl_f > kc_hi or not _is_exact_binary_mean(sc_cs[c_cs], expected_N):
+                                        disjoint_cen += 1
+                                if disjoint_cen > 1:
+                                    raise ValueError(
+                                        f"Contradictory {expected_method} near-census scores vs full census at "
+                                        f"budget={req_b_cs}, seed={r_cs.seed}: {disjoint_cen} arms disagree with census despite only 1 missing cell."
+                                    )
+                    if expected_method == "UCB-E" and 0 < miss_cs < expected_N:
+                        n_lo_m = max(1, expected_N - miss_cs)
+                        for c_cs in range(expected_M):
+                            sc_v = sc_cs[c_cs]
+                            if miss_cs <= 64:
+                                best_kl = expected_N + 1
+                                best_kh = -1
+                                for n_try in range(n_lo_m, expected_N + 1):
+                                    if _is_exact_binary_mean(sc_v, n_try):
+                                        kl_t, kh_t = _binary64_count_bounds_on_n(sc_v, n_try)
+                                        if kl_t < best_kl:
+                                            best_kl = kl_t
+                                        if kh_t + (expected_N - n_try) > best_kh:
+                                            best_kh = kh_t + (expected_N - n_try)
+                                if best_kl > best_kh:
+                                    raise ValueError(
+                                        f"Contradictory UCB-E near-census score on arm {c_cs} at budget={req_b_cs}, "
+                                        f"seed={r_cs.seed}: score {sc_v!r} unreachable for n in [{n_lo_m}, {expected_N}]."
+                                    )
+                            else:
+                                kl_t, _ = _binary64_count_bounds_on_n(sc_v, n_lo_m)
+                                _, kh_t = _binary64_count_bounds_on_n(sc_v, expected_N)
+                                best_kl = kl_t
+                                best_kh = min(expected_N, kh_t + miss_cs)
+                            if best_kl > col_K_lo[c_cs]:
+                                col_K_lo[c_cs] = best_kl
+                            if best_kh < col_K_hi[c_cs]:
+                                col_K_hi[c_cs] = best_kh
+                            if col_K_lo[c_cs] > col_K_hi[c_cs]:
+                                raise ValueError(
+                                    f"Contradictory UCB-E cross-run column total on arm {c_cs} "
+                                    f"(budget={req_b_cs}, seed={r_cs.seed}): implied [{best_kl}, {best_kh}]/{expected_N} "
+                                    f"disjoint from curve bounds [{col_K_lo[c_cs]}, {col_K_hi[c_cs]}]/{expected_N}."
+                                )
+            for c_cs in range(expected_M):
+                k_lo_c, k_hi_c = col_K_lo[c_cs], col_K_hi[c_cs]
+                if col_ones[c_cs] > k_hi_c or col_zeros[c_cs] > expected_N - k_lo_c:
+                    raise ValueError(
+                        f"Contradictory cross-seed {expected_method} curve outcomes on arm {c_cs}: "
+                        f"revealed ({col_ones[c_cs]} ones, {col_zeros[c_cs]} zeros) incompatible with "
+                        f"column total in [{k_lo_c}, {k_hi_c}]/{expected_N}."
+                    )
+                for rows_s, sum_s, desc_s in col_subset_constraints[c_cs]:
+                    if sum_s > k_hi_c or (len(rows_s) - sum_s) > expected_N - k_lo_c:
+                        raise ValueError(
+                            f"Contradictory cross-seed {expected_method} curve subset sum on arm {c_cs}: "
+                            f"subset sum {sum_s}/{len(rows_s)} ({desc_s}) incompatible with column "
+                            f"total in [{k_lo_c}, {k_hi_c}]/{expected_N}."
+                        )
+
+            # Exact compact-N cross-seed shared-matrix bitvector verification for UCB-E (`N <= 10`):
+            # Checks exact existence of a common binary column vector `v_c in {0,1}^N` per arm across
+            # ALL seeds & budgets (and for `M == 2, N <= 8`, an exact joint binary matrix `(v_0, v_1)`
+            # matching every run's feasible `(n_0, n_1)` allocation, scores, and `paid_tasks`!).
+            if expected_method == "UCB-E" and expected_N <= 10:
+                seeded_ucbe_runs = [
+                    (req_b_cs, r_cs)
+                    for req_b_cs, _, grp_cs in all_curve_points
+                    for r_cs in grp_cs
+                    if r_cs.seed is not None
+                ]
+                if 2 <= len(seeded_ucbe_runs) <= 64:
+                    perm_masks_cache: Dict[Tuple[int, int], Tuple[int, ...]] = {}
+                    perm_rows_cache: Dict[Tuple[int, int], Tuple[int, ...]] = {}
+
+                    def _get_prefix_masks(s_k: int, c_k: int) -> Tuple[int, ...]:
+                        key_m = (s_k, c_k)
+                        res_m = perm_masks_cache.get(key_m)
+                        if res_m is None:
+                            pool_m = _LazyArmPool(expected_N, s_k, c_k)
+                            rows_m = tuple(pool_m.pop() for _ in range(expected_N))
+                            perm_rows_cache[key_m] = rows_m
+                            masks_m = [0]
+                            cur_m = 0
+                            for r_id_m in rows_m:
+                                cur_m |= 1 << r_id_m
+                                masks_m.append(cur_m)
+                            res_m = tuple(masks_m)
+                            perm_masks_cache[key_m] = res_m
+                        return res_m
+
+                    # Per-run feasible pull domains (respecting paid_cells, max_batch, scores, and N):
+                    run_arm_feas: List[List[Tuple[int, ...]]] = []
+                    run_m2_pairs: List[List[Tuple[int, int]]] = []
+                    for _req_u, r_u in seeded_ucbe_runs:
+                        sc_u = r_u.estimated_scores
+                        if r_u.paid_cells < expected_M:
+                            doms_u = [
+                                (1,) if sc_u[c_u] > 0.0 else (0, 1)
+                                for c_u in range(expected_M)
+                            ]
+                        else:
+                            b_lo_u = max(1, min(r_u.max_executed_batch, r_u.paid_cells) // expected_M)
+                            b_hi_u = min(expected_N, r_u.paid_tasks, r_u.paid_cells - (expected_M - 1) * b_lo_u)
+                            doms_u = [
+                                tuple(
+                                    nv for nv in range(b_lo_u, b_hi_u + 1)
+                                    if _is_exact_binary_mean(sc_u[c_u], nv)
+                                )
+                                for c_u in range(expected_M)
+                            ]
+                        run_arm_feas.append(doms_u)
+                        if expected_M == 2:
+                            m0 = _get_prefix_masks(r_u.seed, 0)  # type: ignore[arg-type]
+                            m1 = _get_prefix_masks(r_u.seed, 1)  # type: ignore[arg-type]
+                            pairs_u = [
+                                (n0, n1)
+                                for n0 in doms_u[0]
+                                for n1 in doms_u[1]
+                                if n0 + n1 == r_u.paid_cells
+                                and (m0[n0] | m1[n1]).bit_count() == r_u.paid_tasks
+                            ]
+                            run_m2_pairs.append(pairs_u)
+
+                    valid_cols: List[List[int]] = []
+                    for c_u in range(expected_M):
+                        cands_v = [
+                            v for v in range(1 << expected_N)
+                            if col_K_lo[c_u] <= v.bit_count() <= col_K_hi[c_u]
+                        ]
+                        for r_idx_u, (_req_u, r_u) in enumerate(seeded_ucbe_runs):
+                            masks_rc = _get_prefix_masks(r_u.seed, c_u)  # type: ignore[arg-type]
+                            sc_rc = r_u.estimated_scores[c_u]
+                            ns_rc = run_arm_feas[r_idx_u][c_u]
+                            if expected_M == 2:
+                                ns_rc = tuple(sorted({p[c_u] for p in run_m2_pairs[r_idx_u]}))
+                            cands_v = [
+                                v for v in cands_v
+                                if any(
+                                    (sc_rc == 0.0 if nv == 0 else ((v & masks_rc[nv]).bit_count() / nv == sc_rc))
+                                    for nv in ns_rc
+                                )
+                            ]
+                            if not cands_v:
+                                raise ValueError(
+                                    f"Contradictory cross-seed UCB-E curve on arm {c_u}: "
+                                    f"no common binary column vector in {{0,1}}^{expected_N} explains all runs."
+                                )
+                        valid_cols.append(cands_v)
+
+                    if expected_M == 2 and expected_N <= 8:
+                        # Exact joint 2-column matrix witness check across ALL runs and seeds:
+                        found_mat2 = False
+                        for v0 in valid_cols[0]:
+                            # Precompute matching (n0, n1) per run for this v0:
+                            ok_v0 = True
+                            rem_pairs_per_run: List[List[Tuple[int, int]]] = []
+                            for r_idx_u, (_req_u, r_u) in enumerate(seeded_ucbe_runs):
+                                m0 = _get_prefix_masks(r_u.seed, 0)  # type: ignore[arg-type]
+                                sc0 = r_u.estimated_scores[0]
+                                fp = [
+                                    (n0, n1) for n0, n1 in run_m2_pairs[r_idx_u]
+                                    if (sc0 == 0.0 if n0 == 0 else ((v0 & m0[n0]).bit_count() / n0 == sc0))
+                                ]
+                                if not fp:
+                                    ok_v0 = False
+                                    break
+                                rem_pairs_per_run.append(fp)
+                            if not ok_v0:
+                                continue
+                            for v1 in valid_cols[1]:
+                                ok_v1 = True
+                                for r_idx_u, (_req_u, r_u) in enumerate(seeded_ucbe_runs):
+                                    m1 = _get_prefix_masks(r_u.seed, 1)  # type: ignore[arg-type]
+                                    sc1 = r_u.estimated_scores[1]
+                                    if not any(
+                                        (sc1 == 0.0 if n1 == 0 else ((v1 & m1[n1]).bit_count() / n1 == sc1))
+                                        for _n0, n1 in rem_pairs_per_run[r_idx_u]
+                                    ):
+                                        ok_v1 = False
+                                        break
+                                if ok_v1:
+                                    found_mat2 = True
+                                    break
+                            if found_mat2:
+                                break
+                        if not found_mat2:
                             raise ValueError(
-                                f"Contradictory cross-seed {expected_method} curve subset sum on arm {c_cs}: "
-                                f"subset sum {sum_s}/{len(rows_s)} ({desc_s}) incompatible with full-census "
-                                f"total in [{k_lo_c}, {k_hi_c}]/{expected_N}."
+                                f"Contradictory cross-seed UCB-E curve: no common binary matrix in "
+                                f"{{0,1}}^({expected_N}x2) jointly explains all runs across seeds and budgets."
                             )
     return out
