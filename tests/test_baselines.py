@@ -1165,16 +1165,16 @@ def test_m2_4_evaluate_fixed_budget_curve_immutable_and_validates():
         _rep47_b(_r48_16, paid_tasks=4)
     with pytest.raises(ValueError, match="shuffle occupancy"):
         _rep47_b(_r48_17, paid_tasks=5)
-    _sub48_ok = {2: (2, (0.0, 0.0)), 3: (2, (0.0, 0.5)), 4: (3, (1 / 3, 0.0)), 5: (3, (1 / 3, 0.5))}
-    _sub48_bad = {**_sub48_ok, 5: (4, (1 / 3, 0.5))}
+    _sub48_ok = {2: (2, (0.0, 1.0), 1, 2, 1), 3: (2, (0.5, 1.0), 1, 3, 1), 4: (3, (0.0, 1 / 3), 2, 2, 1), 5: (3, (0.5, 1 / 3), 3, 2, 0)}
+    _sub48_bad = {**_sub48_ok, 5: (4, (0.5, 1 / 3), 3, 2, 0)}
     assert len(evaluate_fixed_budget_curve(
-        [2, 3, 4, 5], [2], 1,
-        lambda b, s: FixedBudgetResult("UCB-E", 1 if b in (2, 3, 5) else 0, b, _sub48_ok[b][0], b, 1, b, b, _sub48_ok[b][1], False, 0, s, 4),
+        [2, 3, 4, 5], [6], 0,
+        lambda b, s: FixedBudgetResult("UCB-E", _sub48_ok[b][4], b, _sub48_ok[b][0], _sub48_ok[b][2], _sub48_ok[b][3], b, b, _sub48_ok[b][1], False, 0, s, 4),
     )) == 4
     with pytest.raises(ValueError, match="shuffle occupancy|same-seed UCB-E curve prefix"):
         evaluate_fixed_budget_curve(
-            [2, 3, 4, 5], [2], 1,
-            lambda b, s: FixedBudgetResult("UCB-E", 1 if b in (2, 3, 5) else 0, b, _sub48_bad[b][0], b, 1, b, b, _sub48_bad[b][1], False, 0, s, 4),
+            [2, 3, 4, 5], [6], 0,
+            lambda b, s: FixedBudgetResult("UCB-E", _sub48_bad[b][4], b, _sub48_bad[b][0], _sub48_bad[b][2], _sub48_bad[b][3], b, b, _sub48_bad[b][1], False, 0, s, 4),
         )
 
     # S1-R49 M2 closure regressions:
@@ -1270,7 +1270,7 @@ def test_m2_4_evaluate_fixed_budget_curve_immutable_and_validates():
     assert FixedBudgetResult("UCB-E", 0, 5, 3, 1, 5, 5, 5, (0.0, 0.0, 0.0), False, 0, 0, 4).paid_tasks == 3
     _u53_1 = FixedBudgetResult("UCB-E", 0, 1, 1, 1, 1, 1, 1, (1.0, 0.0, 0.0), False, 0, 13, 11)
     _u53_2 = FixedBudgetResult("UCB-E", 1, 2, 2, 2, 1, 2, 2, (0.0, 1.0, 0.0), False, 0, 13, 11)
-    with pytest.raises(ValueError, match="pre-round-1"):
+    with pytest.raises(ValueError, match="pre-round-1|curve prefix"):
         evaluate_fixed_budget_curve([1, 2], [13], 0, lambda C, s: _u53_1 if C == 1 else _u53_2)
     for _n53 in (62_501, 70_001, (1 << 53) + 1):
         for _m53, _ext53, _fb53 in (("UCB-E", False, 0), ("PULSE-ext", True, 4)):
@@ -1544,7 +1544,7 @@ def test_m2_4_evaluate_fixed_budget_curve_immutable_and_validates():
     _r63_p2 = run_ucbe_fixed_budget(3, 2, lambda q: {(i, c): _m63_a[i][c] for i, c in q}, (0, 1), 2, b_cells=2, seed=0)
     _r63_p3_bad = run_ucbe_fixed_budget(3, 2, lambda q: {(i, c): _m63_b[i][c] for i, c in q}, (0, 1), 3, b_cells=2, seed=0)
     _r63_p3_ok = run_ucbe_fixed_budget(3, 2, lambda q: {(i, c): _m63_a[i][c] for i, c in q}, (0, 1), 3, b_cells=2, seed=0)
-    with pytest.raises(ValueError, match="acquisition prefix"):
+    with pytest.raises(ValueError, match="acquisition"):
         evaluate_fixed_budget_curve([2, 3], [0], 0, lambda b, _s: _r63_p2 if b == 2 else _r63_p3_bad, tie_ranks=(0, 1))
     assert len(evaluate_fixed_budget_curve([2, 3], [0], 0, lambda b, _s: _r63_p2 if b == 2 else _r63_p3_ok, tie_ranks=(0, 1))) == 2
     _m63_c = ((0, 1), (1, 1), (1, 0))
@@ -1554,6 +1554,26 @@ def test_m2_4_evaluate_fixed_budget_curve_immutable_and_validates():
     _r63_hi2 = run_ucbe_fixed_budget(3, 2, lambda q: {(i, c): _m63_c[i][c] for i, c in q}, (0, 1), 2, b_cells=2, ucb_a=1e40, seed=2)
     _r63_hi3 = run_ucbe_fixed_budget(3, 2, lambda q: {(i, c): _m63_c[i][c] for i, c in q}, (0, 1), 3, b_cells=2, ucb_a=1e40, seed=2)
     assert len(evaluate_fixed_budget_curve([2, 3], [2], 1, lambda b, _s: _r63_hi2 if b == 2 else _r63_hi3, tie_ranks=(0, 1))) == 2
+    # S1-R64 M2 regressions:
+    #   a) Later forced UCB-E & PULSE-ext wave-boundary acquisition splices ((2,3,4,6) on A/B matrices where
+    #      budget=3 gives (0.5, 1.0) / (2/3, 1.0) and budget=4 pulls dominated arm 0) are REJECTED while both
+    #      unmixed genuine curves A and B are ACCEPTED;
+    #   b) Cross-seed mixed ucb_a (seed=0 at a=0 vs seed=2 at a=100 on the same matrix) is REJECTED!
+    _a64 = ((0, 0), (1, 0), (1, 1))
+    _b64 = ((1, 0), (0, 0), (1, 1))
+    _ch64 = ((0, 0),) * 3
+    for _mode64 in ("A", "B"):
+        _m64 = _a64 if _mode64 == "A" else _b64
+        assert len(evaluate_fixed_budget_curve((2, 3, 4, 6), (0,), 0, lambda k, s, _m=_m64: run_ucbe_fixed_budget(3, 2, make_matrix_oracle(_m, 3, 2), (0, 1), k, b_cells=1, ucb_a=0, seed=s), tie_ranks=(0, 1))) == 4
+        assert len(evaluate_fixed_budget_curve((2, 3, 4, 6), (0,), 0, lambda k, s, _m=_m64: run_pulse_ext(_ch64, make_matrix_oracle(_m, 3, 2), (0, 1), k, b_cells=1, ucb_alpha=0, seed=s), tie_ranks=(0, 1))) == 4
+    with pytest.raises(ValueError, match="acquisition"):
+        evaluate_fixed_budget_curve((2, 3, 4, 6), (0,), 0, lambda k, s: run_ucbe_fixed_budget(3, 2, make_matrix_oracle(_a64 if k == 3 else _b64, 3, 2), (0, 1), k, b_cells=1, ucb_a=0, seed=s), tie_ranks=(0, 1))
+    with pytest.raises(ValueError, match="acquisition"):
+        evaluate_fixed_budget_curve((2, 3, 4, 6), (0,), 0, lambda k, s: run_pulse_ext(_ch64, make_matrix_oracle(_a64 if k == 3 else _b64, 3, 2), (0, 1), k, b_cells=1, ucb_alpha=0, seed=s), tie_ranks=(0, 1))
+    _m64_cs = ((1, 0), (0, 1), (0, 1), (1, 1), (0, 0))
+    assert len(evaluate_fixed_budget_curve((2, 3, 4, 10), (0, 2), 1, lambda k, s: run_ucbe_fixed_budget(5, 2, make_matrix_oracle(_m64_cs, 5, 2), (0, 1), k, b_cells=1, ucb_a=0.0, seed=s), tie_ranks=(0, 1))) == 4
+    with pytest.raises(ValueError, match="acquisition"):
+        evaluate_fixed_budget_curve((2, 3, 4, 10), (0, 2), 1, lambda k, s: run_ucbe_fixed_budget(5, 2, make_matrix_oracle(_m64_cs, 5, 2), (0, 1), k, b_cells=1, ucb_a=(0.0 if s == 0 else 100.0), seed=s), tie_ranks=(0, 1))
 
 
 def test_tie_broken_argmax_max_first_and_production_pulse_prefix_unbiasedness():

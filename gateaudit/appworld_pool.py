@@ -1285,43 +1285,16 @@ def _deep_process_globals_digest(
                     if _c_ci is not None:
                         h.update(b"SCI")
                         stack.append((_c_ci.hits, _c_ci.misses, _c_ci.maxsize, _c_ci.currsize))
-                    if _c_has_hooks:
-                        # Non-mutating pure-C inspection when any SQLite hook/callback/factory, pending
-                        # native SQLite error, or restrictive SQLITE_LIMIT_* is active: NEVER execute SQL,
-                        # `backup()`, or `serialize()` on `obj`!
-                        if out_opaque is not None:
-                            out_opaque.append("sqlite3.Connection_has_callbacks")
-                    else:
-                        # Strictly non-mutating external sqlite3.Connection observation:
-                        # NEVER execute SQL on an external connection (any execute() mutates its internal
-                        # statement-cache hits/misses/currsize!). Copy committed `main` pages via C-level
-                        # `backup()` into a private temporary `:memory:` DB (zero statement-cache mutation,
-                        # zero hooks!) to catch `deserialize()` and table changes, AND mark the external
-                        # connection opaque so scope honestly downgrades (connection-local PRAGMAs mutated
-                        # via `executescript` cannot be read without executing SQL on `obj`).
-                        if not _c_in_tx:
-                            _tmp_bk: Optional[sqlite3.Connection] = None
-                            try:
-                                _tmp_bk = _ORIG_SQLITE_CONNECT(":memory:", cached_statements=0)
-                                sqlite3.Connection.backup(obj, _tmp_bk)
-                                _pc_bk = _tmp_bk.execute("PRAGMA main.page_count").fetchone()
-                                if _pc_bk and int(_pc_bk[0]) > 0:
-                                    _c_ser_fn = getattr(sqlite3.Connection, "serialize", None)
-                                    if _c_ser_fn is not None:
-                                        _sb = _c_ser_fn(_tmp_bk, name="main")
-                                        if _sb:
-                                            h.update(b"SB")
-                                            h.update(_ORIG_HASHLIB_SHA256(_sb).digest())
-                            except Exception:
-                                pass
-                            finally:
-                                if _tmp_bk is not None:
-                                    try:
-                                        _tmp_bk.close()
-                                    except Exception:
-                                        pass
-                        if out_opaque is not None:
-                            out_opaque.append("external_sqlite_connection")
+                    # Strictly non-mutating, zero-I/O, zero-lock external sqlite3.Connection observation:
+                    # NEVER execute SQL, `backup()`, or `serialize()` on an external live SQLite connection!
+                    # Even read-only `backup()` acquires a WAL read-mark in `-shm` (mutating sidecar bytes
+                    # on first observation) and can block for the busy timeout under a peer `BEGIN EXCLUSIVE`
+                    # lock. Inspect ONLY pure C-struct getters above and immediately fail closed as opaque so
+                    # scope honestly downgrades to DB-only and triggers worker respawn!
+                    if out_opaque is not None:
+                        out_opaque.append(
+                            "sqlite3.Connection_has_callbacks" if _c_has_hooks else "external_sqlite_connection"
+                        )
                 except Exception:
                     h.update(b"ERR")
                     if out_opaque is not None:
@@ -1331,16 +1304,6 @@ def _deep_process_globals_digest(
                         try:
                             sqlite3.Connection.row_factory.__set__(obj, _c_saved_rf)
                             sqlite3.Connection.text_factory.__set__(obj, _c_saved_tf)
-                        except Exception:
-                            pass
-                    if _c_native_err == (0, 0) and _read_native_sqlite_errcode(obj) not in (None, (0, 0)):
-                        try:
-                            sqlite3.Connection.execute(obj, "SELECT 1")
-                        except Exception:
-                            pass
-                    if (not _c_in_tx) and _c_defer_fk == 1:
-                        try:
-                            sqlite3.Connection.execute(obj, "PRAGMA defer_foreign_keys = ON")
                         except Exception:
                             pass
                     _c_setcfg = getattr(sqlite3.Connection, "setconfig", None)

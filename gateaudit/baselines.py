@@ -6415,10 +6415,242 @@ def evaluate_fixed_budget_curve(
                         changed_any = True
                 return True, changed_any
 
+            def _is_ucbe_same_batch_prefix(r_a: FixedBudgetResult, r_b: FixedBudgetResult) -> bool:
+                if r_a.paid_cells >= r_b.paid_cells:
+                    return False
+                if r_a.paid_waves == 1 and r_b.paid_waves == 1:
+                    return True
+                if r_a.paid_waves == 1 and r_b.paid_waves >= 2 and r_a.paid_cells <= r_b.max_executed_batch:
+                    return True
+                if r_a.paid_waves >= 2 and r_b.paid_waves >= r_a.paid_waves and r_a.max_executed_batch == r_b.max_executed_batch:
+                    return True
+                return False
+
+            def _is_ucbe_wave_boundary_prefix(r_a: FixedBudgetResult, r_b: FixedBudgetResult) -> bool:
+                if not _is_ucbe_same_batch_prefix(r_a, r_b):
+                    return False
+                if r_a.paid_cells < expected_M or r_b.paid_waves <= r_a.paid_waves:
+                    return False
+                return r_a.paid_cells == r_a.paid_waves * r_b.max_executed_batch
+
+            def _ucbe_pair_t_constraint(
+                c_hi: int,
+                m1: float,
+                n1: int,
+                c_lo: int,
+                m2: float,
+                n2: int,
+                t_lo: float,
+                t_hi: float,
+                need_pos_t: bool,
+                tie_edges: List[Tuple[int, int]],
+            ) -> Optional[Tuple[float, float, bool]]:
+                """
+                Binary64-sound feasibility check for arm `c_hi` (mean `m1`, pulls `n1`) beating or
+                tie-winning over arm `c_lo` (mean `m2`, pulls `n2`) under UCB-E index
+                `m_c + sqrt(a / n_c)` for some finite `a >= 0` (`t = sqrt(a) in [t_lo, t_hi]`).
+                """
+                if n1 == n2:
+                    if m1 > m2:
+                        if tr_curve is not None and tr_curve[c_hi] > tr_curve[c_lo]:
+                            # Huge a >= 2^106 * n1 would saturate m1 + s == m2 + s and lose on tie_ranks.
+                            cap_t = (2**54) * (m1 - m2) * math.sqrt(n1)
+                            if cap_t < t_hi:
+                                t_hi = cap_t
+                    elif m1 == m2:
+                        if tr_curve is not None:
+                            if tr_curve[c_hi] > tr_curve[c_lo]:
+                                return None
+                        else:
+                            tie_edges.append((c_hi, c_lo))
+                    else:
+                        # m1 < m2 with n1 == n2: ONLY possible if huge `a` saturates binary64 addition
+                        # AND `c_hi` outranks `c_lo`!
+                        if tr_curve is not None:
+                            if tr_curve[c_hi] > tr_curve[c_lo]:
+                                return None
+                        else:
+                            tie_edges.append((c_hi, c_lo))
+                        req_t = (2**50) * (m2 - m1) * math.sqrt(n1)
+                        if req_t > t_lo:
+                            t_lo = req_t
+                        need_pos_t = True
+                elif n1 > n2:
+                    # c_hi has MORE pulls => SMALLER exploration bonus than c_lo for every a > 0.
+                    if m1 < m2:
+                        if n1 < (1 << 50):
+                            return None
+                    elif m1 == m2:
+                        # Only possible if a == 0 or tiny a vanishes in binary64, AND c_hi outranks c_lo!
+                        if tr_curve is not None:
+                            if tr_curve[c_hi] > tr_curve[c_lo]:
+                                return None
+                        else:
+                            tie_edges.append((c_hi, c_lo))
+                        if n1 < (1 << 50):
+                            tiny_cap = max(2e-15 * m1 * math.sqrt(n2), 1e-160 * math.sqrt(n2))
+                            if tiny_cap < t_hi:
+                                t_hi = tiny_cap
+                    else:
+                        if n1 < (1 << 50):
+                            gap_s = (1.0 / math.sqrt(n2)) - (1.0 / math.sqrt(n1))
+                            if gap_s > 0.0:
+                                cap_t = ((m1 - m2) / gap_s) * (1.0 + 1e-10) + 1e-12
+                                if cap_t < t_hi:
+                                    t_hi = cap_t
+                else:
+                    # n1 < n2: c_hi has FEWER pulls => LARGER exploration bonus than c_lo.
+                    if m1 == m2:
+                        if tr_curve is not None and tr_curve[c_hi] > tr_curve[c_lo]:
+                            need_pos_t = True
+                            if m1 > 0.0 and n2 < (1 << 50):
+                                req_t = 1e-18 * m1 * math.sqrt(n1)
+                                if req_t > t_lo:
+                                    t_lo = req_t
+                    elif m1 < m2:
+                        need_pos_t = True
+                        if n2 < (1 << 50):
+                            gap_s = (1.0 / math.sqrt(n1)) - (1.0 / math.sqrt(n2))
+                            if gap_s > 0.0:
+                                req_t = max(0.0, ((m2 - m1) / gap_s) * (1.0 - 1e-10) - 1e-12)
+                                if req_t > t_lo:
+                                    t_lo = req_t
+                if t_lo > t_hi or (need_pos_t and t_hi <= 0.0):
+                    return None
+                return t_lo, t_hi, need_pos_t
+
+            def _ucbe_tie_dag_acyclic(extra_edges: Sequence[Tuple[int, int]]) -> bool:
+                if not extra_edges:
+                    return True
+                adj_d: Dict[int, Set[int]] = {u: set(vs) for u, vs in tie_adj.items()}
+                nodes_d: Set[int] = set(adj_d.keys())
+                for vs in adj_d.values():
+                    nodes_d.update(vs)
+                for u, v in extra_edges:
+                    if u == v:
+                        return False
+                    adj_d.setdefault(u, set()).add(v)
+                    nodes_d.add(u)
+                    nodes_d.add(v)
+                indeg_d: Dict[int, int] = {u: 0 for u in nodes_d}
+                for u, vs in adj_d.items():
+                    for v in vs:
+                        indeg_d[v] += 1
+                q_d = collections.deque(u for u, d in indeg_d.items() if d == 0)
+                vis_d = 0
+                while q_d:
+                    u = q_d.popleft()
+                    vis_d += 1
+                    for v in adj_d.get(u, ()):
+                        indeg_d[v] -= 1
+                        if indeg_d[v] == 0:
+                            q_d.append(v)
+                return vis_d == len(nodes_d)
+
+            def _ucbe_wave_step_feasible(
+                r_a: FixedBudgetResult,
+                alloc_a: Tuple[int, ...],
+                r_b: FixedBudgetResult,
+                alloc_b: Tuple[int, ...],
+                t_lo: float,
+                t_hi: float,
+                need_pos_t: bool,
+                tie_edges: List[Tuple[int, int]],
+            ) -> Optional[Tuple[float, float, bool]]:
+                deltas = [alloc_b[c] - alloc_a[c] for c in range(expected_M)]
+                if any(d < 0 for d in deltas):
+                    return None
+                sc_a = r_a.estimated_scores
+                b_w = r_b.max_executed_batch
+                rem_w = r_b.paid_cells - r_a.paid_cells
+                if r_b.paid_waves == r_a.paid_waves + 1 and rem_w <= b_w:
+                    sat_picked = [
+                        c for c in range(expected_M)
+                        if deltas[c] > 0 and expected_N is not None and alloc_b[c] == expected_N
+                    ]
+                    unsat_picked = [
+                        c for c in range(expected_M)
+                        if deltas[c] > 0 and (expected_N is None or alloc_b[c] < expected_N)
+                    ]
+                    unpicked_avail = [
+                        c for c in range(expected_M)
+                        if deltas[c] == 0 and (expected_N is None or alloc_a[c] < expected_N)
+                    ]
+                    if expected_N is not None and len(unsat_picked) > 1:
+                        return None
+                    new_edges: List[Tuple[int, int]] = []
+                    cur_lo, cur_hi, cur_pos = t_lo, t_hi, need_pos_t
+                    for c_hi in sat_picked + unsat_picked:
+                        for c_lo in unpicked_avail:
+                            res_tc = _ucbe_pair_t_constraint(
+                                c_hi, sc_a[c_hi], alloc_a[c_hi],
+                                c_lo, sc_a[c_lo], alloc_a[c_lo],
+                                cur_lo, cur_hi, cur_pos, new_edges,
+                            )
+                            if res_tc is None:
+                                return None
+                            cur_lo, cur_hi, cur_pos = res_tc
+                    for c_hi in sat_picked:
+                        for c_lo in unsat_picked:
+                            res_tc = _ucbe_pair_t_constraint(
+                                c_hi, sc_a[c_hi], alloc_a[c_hi],
+                                c_lo, sc_a[c_lo], alloc_a[c_lo],
+                                cur_lo, cur_hi, cur_pos, new_edges,
+                            )
+                            if res_tc is None:
+                                return None
+                            cur_lo, cur_hi, cur_pos = res_tc
+                    tie_edges.extend(new_edges)
+                    return cur_lo, cur_hi, cur_pos
+                # Multi-wave jump (`r_b.paid_waves > r_a.paid_waves + 1`): wave `r_a.paid_waves + 1` MUST
+                # pick at least one first arm `c_first` receiving >= min(b_w, N - alloc_a[c_first], rem_w)
+                # pulls that beats every other available arm at `(sc_a, alloc_a)`!
+                avail_a = [c for c in range(expected_M) if expected_N is None or alloc_a[c] < expected_N]
+                surviving_cands: List[Tuple[float, float, bool, List[Tuple[int, int]]]] = []
+                for c_first in avail_a:
+                    min_first_take = min(b_w, rem_w)
+                    if expected_N is not None:
+                        min_first_take = min(min_first_take, expected_N - alloc_a[c_first])
+                    if deltas[c_first] < min_first_take or deltas[c_first] <= 0:
+                        continue
+                    c_edges: List[Tuple[int, int]] = []
+                    c_lo, c_hi, c_pos = t_lo, t_hi, need_pos_t
+                    ok_cf = True
+                    for c_other in avail_a:
+                        if c_other == c_first:
+                            continue
+                        res_tc = _ucbe_pair_t_constraint(
+                            c_first, sc_a[c_first], alloc_a[c_first],
+                            c_other, sc_a[c_other], alloc_a[c_other],
+                            c_lo, c_hi, c_pos, c_edges,
+                        )
+                        if res_tc is None:
+                            ok_cf = False
+                            break
+                        c_lo, c_hi, c_pos = res_tc
+                    if ok_cf and _ucbe_tie_dag_acyclic(tie_edges + c_edges):
+                        surviving_cands.append((c_lo, c_hi, c_pos, c_edges))
+                if not surviving_cands:
+                    return None
+                if len(surviving_cands) == 1:
+                    s_lo, s_hi, s_pos, s_edges = surviving_cands[0]
+                    tie_edges.extend(s_edges)
+                    return s_lo, s_hi, s_pos
+                return (
+                    min(x[0] for x in surviving_cands),
+                    max(x[1] for x in surviving_cands),
+                    all(x[2] for x in surviving_cands),
+                )
+
             by_seed_runs: Dict[int, List[Tuple[int, FixedBudgetResult]]] = {}
             for req_b_i, _, grp_results in all_curve_points:
                 for r_i in grp_results:
                     by_seed_runs.setdefault(r_i.seed, []).append((req_b_i, r_i))
+
+            curve_t_lo_u = 0.0
+            curve_t_hi_u = math.inf
+            curve_need_pos_u = False
+            curve_extra_ties_u: List[Tuple[int, int]] = []
 
             for seed_val, s_runs in by_seed_runs.items():
                 if len(s_runs) < 2:
@@ -6464,6 +6696,7 @@ def evaluate_fixed_budget_curve(
                     for i_p, j_p in pair_indices:
                         req_a, r_a = s_runs[i_p]
                         req_b, r_b = s_runs[j_p]
+                        same_batch_pref = _is_ucbe_same_batch_prefix(r_a, r_b)
                         for c_idx in range(expected_M):
                             sc_a = r_a.estimated_scores[c_idx]
                             sc_b = r_b.estimated_scores[c_idx]
@@ -6472,7 +6705,11 @@ def evaluate_fixed_budget_curve(
                             if dom_a is not None and dom_b is not None:
                                 new_dom_a = tuple(
                                     va for va in dom_a
-                                    if any(_ucbe_pair_pulls_compatible(sc_a, va, sc_b, vb) for vb in dom_b)
+                                    if any(
+                                        (not same_batch_pref or va <= vb)
+                                        and _ucbe_pair_pulls_compatible(sc_a, va, sc_b, vb)
+                                        for vb in dom_b
+                                    )
                                 )
                                 if not new_dom_a:
                                     raise ValueError(
@@ -6489,7 +6726,11 @@ def evaluate_fixed_budget_curve(
                                     any_tightened = True
                                 new_dom_b = tuple(
                                     vb for vb in dom_b
-                                    if any(_ucbe_pair_pulls_compatible(sc_b, vb, sc_a, va) for va in dom_a)
+                                    if any(
+                                        (not same_batch_pref or va <= vb)
+                                        and _ucbe_pair_pulls_compatible(sc_b, vb, sc_a, va)
+                                        for va in dom_a
+                                    )
                                 )
                                 if not new_dom_b:
                                     raise ValueError(
@@ -6507,6 +6748,25 @@ def evaluate_fixed_budget_curve(
 
                             lo_a, hi_a = run_los[i_p][c_idx], run_his[i_p][c_idx]
                             lo_b, hi_b = run_los[j_p][c_idx], run_his[j_p][c_idx]
+                            if same_batch_pref:
+                                if hi_a > hi_b:
+                                    hi_a = hi_b
+                                    if lo_a > hi_a:
+                                        raise ValueError(
+                                            f"Inconsistent same-seed UCB-E continuation on seed={seed_val}, arm={c_idx}: "
+                                            f"budget={req_a} pull lower bound {lo_a} exceeds budget={req_b} upper bound {hi_b}."
+                                        )
+                                    run_his[i_p][c_idx] = hi_a
+                                    any_tightened = True
+                                if lo_b < lo_a:
+                                    lo_b = lo_a
+                                    if lo_b > hi_b:
+                                        raise ValueError(
+                                            f"Inconsistent same-seed UCB-E continuation on seed={seed_val}, arm={c_idx}: "
+                                            f"budget={req_a} pull lower bound {lo_a} exceeds budget={req_b} upper bound {hi_b}."
+                                        )
+                                    run_los[j_p][c_idx] = lo_b
+                                    any_tightened = True
                             if lo_a < 1 or lo_b < 1:
                                 continue
                             res_a = _tighten_ucbe_arm_against_peer(sc_a, lo_a, hi_a, sc_b, lo_b, hi_b)
@@ -6594,6 +6854,43 @@ def evaluate_fixed_budget_curve(
                                 any_tightened = True
                     if not any_tightened:
                         break
+
+                # Step A wave-boundary strict-dominance guard (O(M^2), applies even to large non-compact runs):
+                for i_p, j_p in pair_indices:
+                    req_a, r_a = s_runs[i_p]
+                    req_b, r_b = s_runs[j_p]
+                    if not _is_ucbe_wave_boundary_prefix(r_a, r_b):
+                        continue
+                    cands_first = [c for c in range(expected_M) if run_his[j_p][c] > run_los[i_p][c]]
+                    if not cands_first:
+                        raise ValueError(
+                            f"Inconsistent same-seed UCB-E acquisition prefix on seed={seed_val}: "
+                            f"budget={req_a} -> budget={req_b} leaves no arm with feasible positive pull delta."
+                        )
+                    if expected_N is not None:
+                        avail_def = [c for c in range(expected_M) if run_his[i_p][c] < expected_N]
+                        any_undom = False
+                        for c_cand in cands_first:
+                            dom_by_avail = False
+                            for c_oth in avail_def:
+                                if c_oth == c_cand:
+                                    continue
+                                if (
+                                    r_a.estimated_scores[c_cand] < r_a.estimated_scores[c_oth]
+                                    and run_los[i_p][c_cand] > run_his[i_p][c_oth]
+                                    and run_his[i_p][c_cand] < (1 << 50)
+                                ):
+                                    dom_by_avail = True
+                                    break
+                            if not dom_by_avail:
+                                any_undom = True
+                                break
+                        if not any_undom:
+                            raise ValueError(
+                                f"Inconsistent same-seed UCB-E acquisition prefix on seed={seed_val}: "
+                                f"at budget={req_a} -> budget={req_b}, every arm with positive pull delta "
+                                f"({cands_first}) is strictly dominated under every finite ucb_a >= 0."
+                            )
 
                 # Universal same-seed `paid_tasks` & pre-round-1 score prefix consistency across budgets:
                 # Whenever `r_a` opens a subset of `r_b`'s cells (`paid_cells_a <= M` and `paid_cells_b >= paid_cells_a`),
@@ -6788,22 +7085,62 @@ def evaluate_fixed_budget_curve(
                         seen_orders.add(ord_key)
                         arm_obs: List[List[Tuple[int, int, int]]] = [[] for _ in range(expected_M)]
                         chosen_allocs: List[Tuple[int, Tuple[int, ...]]] = []
+                        chosen_by_idx: Dict[int, Tuple[int, ...]] = {}
                         dfs_nodes = 0
                         dfs_budget_hit = False
+
+                        def _witness_acq_feasible() -> bool:
+                            c_idxs = sorted(chosen_by_idx.keys(), key=lambda i: (s_runs[i][1].paid_cells, s_runs[i][0]))
+                            t_lo_w = curve_t_lo_u
+                            t_hi_w = curve_t_hi_u
+                            need_pos_w = curve_need_pos_u
+                            extra_tie_w: List[Tuple[int, int]] = list(curve_extra_ties_u)
+                            n_ci = len(c_idxs)
+                            for a_pos in range(n_ci):
+                                idx_a = c_idxs[a_pos]
+                                r_a_w = s_runs[idx_a][1]
+                                alloc_a_w = chosen_by_idx[idx_a]
+                                for b_pos in range(a_pos + 1, n_ci):
+                                    idx_b = c_idxs[b_pos]
+                                    r_b_w = s_runs[idx_b][1]
+                                    if not _is_ucbe_wave_boundary_prefix(r_a_w, r_b_w):
+                                        continue
+                                    alloc_b_w = chosen_by_idx[idx_b]
+                                    res_ws = _ucbe_wave_step_feasible(
+                                        r_a_w, alloc_a_w, r_b_w, alloc_b_w,
+                                        t_lo_w, t_hi_w, need_pos_w, extra_tie_w,
+                                    )
+                                    if res_ws is None:
+                                        return False
+                                    t_lo_w, t_hi_w, need_pos_w = res_ws
+                            return _ucbe_tie_dag_acyclic(extra_tie_w)
 
                         def _find_joint_witness(pos_o: int) -> bool:
                             nonlocal dfs_nodes, dfs_budget_hit
                             if pos_o == n_compact:
-                                return True
+                                return _witness_acq_feasible()
                             idx_r = order_r[pos_o]
-                            sc_r = s_runs[idx_r][1].estimated_scores
-                            pt_r = s_runs[idx_r][1].paid_tasks
+                            r_cur_w = s_runs[idx_r][1]
+                            sc_r = r_cur_w.estimated_scores
+                            pt_r = r_cur_w.paid_tasks
                             for alloc in per_run_allocs_by_idx[idx_r]:
                                 dfs_nodes += 1
                                 if dfs_nodes > 50_000:
                                     dfs_budget_hit = True
                                     return True
                                 ok_tasks = True
+                                for prev_idx, prev_alloc in chosen_by_idx.items():
+                                    r_prev_w = s_runs[prev_idx][1]
+                                    if _is_ucbe_same_batch_prefix(r_prev_w, r_cur_w):
+                                        if any(pa > ca for pa, ca in zip(prev_alloc, alloc)):
+                                            ok_tasks = False
+                                            break
+                                    elif _is_ucbe_same_batch_prefix(r_cur_w, r_prev_w):
+                                        if any(ca > pa for ca, pa in zip(alloc, prev_alloc)):
+                                            ok_tasks = False
+                                            break
+                                if not ok_tasks:
+                                    continue
                                 for prev_pt, prev_alloc in chosen_allocs:
                                     if prev_pt > pt_r:
                                         if prev_pt - pt_r > sum(max(0, pa - ca) for pa, ca in zip(prev_alloc, alloc)):
@@ -6862,9 +7199,11 @@ def evaluate_fixed_budget_curve(
                                         break
                                 if ok_all:
                                     chosen_allocs.append((pt_r, alloc))
+                                    chosen_by_idx[idx_r] = alloc
                                     if _find_joint_witness(pos_o + 1):
                                         return True
                                     chosen_allocs.pop()
+                                    del chosen_by_idx[idx_r]
                                 for c_idx in pushed:
                                     arm_obs[c_idx].pop()
                             return False
@@ -6874,9 +7213,35 @@ def evaluate_fixed_budget_curve(
                             raise ValueError(
                                 f"Inconsistent same-seed UCB-E curve prefix on seed={seed_val}: "
                                 f"no joint per-run pull allocation across budgets {[s_runs[i][0] for i in compact_run_indices]} "
-                                f"simultaneously admits a monotone binary outcome prefix on all {expected_M} arms."
+                                f"simultaneously admits a monotone binary outcome prefix and valid UCB-E acquisition rule."
                             )
                         if found_or_capped and not dfs_budget_hit:
+                            # Fold unconditional singleton-pair UCB-E `sqrt(a)` bounds into the curve-wide
+                            # shared `ucb_a` interval so conflicting exploration scales across seeds are caught!
+                            sing_idxs = sorted(
+                                (i for i in compact_run_indices if len(per_run_allocs_by_idx[i]) == 1),
+                                key=lambda i: (s_runs[i][1].paid_cells, s_runs[i][0]),
+                            )
+                            for a_sp in range(len(sing_idxs)):
+                                idx_sa = sing_idxs[a_sp]
+                                r_sa = s_runs[idx_sa][1]
+                                al_sa = per_run_allocs_by_idx[idx_sa][0]
+                                for b_sp in range(a_sp + 1, len(sing_idxs)):
+                                    idx_sb = sing_idxs[b_sp]
+                                    r_sb = s_runs[idx_sb][1]
+                                    if not _is_ucbe_wave_boundary_prefix(r_sa, r_sb):
+                                        continue
+                                    al_sb = per_run_allocs_by_idx[idx_sb][0]
+                                    res_sp = _ucbe_wave_step_feasible(
+                                        r_sa, al_sa, r_sb, al_sb,
+                                        curve_t_lo_u, curve_t_hi_u, curve_need_pos_u, curve_extra_ties_u,
+                                    )
+                                    if res_sp is None or not _ucbe_tie_dag_acyclic(curve_extra_ties_u):
+                                        raise ValueError(
+                                            f"Inconsistent cross-seed UCB-E acquisition rule on seed={seed_val}: "
+                                            f"no single finite ucb_a >= 0 and fixed tie_ranks explain all seeds on the curve."
+                                        )
+                                    curve_t_lo_u, curve_t_hi_u, curve_need_pos_u = res_sp
                             break
 
         # Same-seed Wave-2 & single-wave deterministic acquisition-prefix consistency (UCB-E & PULSE-ext):
@@ -6968,6 +7333,81 @@ def evaluate_fixed_budget_curve(
                                         f"at budget={req_b_aq} (rem={rem_b_aq}), only arms {sorted(allowed_rr)} receive a 2nd pull, "
                                         f"so arm {c_aq} cannot change from {sc_a_aq[c_aq]!r} to {sc_b_aq[c_aq]!r}."
                                     )
+
+        # Same-seed PULSE-ext post-round-1 wave-boundary acquisition consistency:
+        # At any wave boundary `r_a` (`paid_cells == M + 1` with unique non-binary pull-2 arm `c2`,
+        # pinning `n_a`), the next single-cell wave `r_b` (`paid_waves == r_a.paid_waves + 1`, `rem == 1`)
+        # chooses `best_arm = argmax_c (est_c + sqrt(ucb_alpha / n_c), -tr[c])`, so a strictly dominated
+        # arm (`n_pick > n_oth` and `sc_a[pick] < sc_a[oth]`) can NEVER receive that pull for any finite alpha >= 0!
+        if expected_method == "PULSE-ext" and expected_N is not None and expected_N >= 2:
+            census_k_hi_p: Optional[List[int]] = None
+            census_k_lo_p: Optional[List[int]] = None
+            if census_scores is not None and expected_N <= (1 << 53):
+                census_k_lo_p = [int(round(c_s * expected_N)) for c_s in census_scores]
+                census_k_hi_p = list(census_k_lo_p)
+            for seed_pq, runs_pq in by_seed_acq.items():
+                runs_pq_s = sorted(runs_pq, key=lambda item: (item[1].paid_cells, item[0]))
+                for idx_pa, (req_pa, r_pa) in enumerate(runs_pq_s):
+                    if r_pa.paid_cells != expected_M + 1:
+                        continue
+                    sc_pa = tuple(float(x) for x in r_pa.estimated_scores)
+                    non_bin_pa = [c for c in range(expected_M) if sc_pa[c] not in (0.0, 1.0)]
+                    if len(non_bin_pa) != 1:
+                        continue
+                    c2_pa = non_bin_pa[0]
+                    n_pa = [2 if c == c2_pa else 1 for c in range(expected_M)]
+                    for req_pb, r_pb in runs_pq_s[idx_pa + 1 :]:
+                        if r_pb.paid_cells != r_pa.paid_cells + 1 or r_pb.paid_waves != r_pa.paid_waves + 1:
+                            continue
+                        b_pb = r_pb.max_executed_batch
+                        if r_pa.paid_cells != r_pa.paid_waves * b_pb:
+                            continue
+                        if r_pa.paid_waves >= 2 and r_pa.max_executed_batch != b_pb:
+                            continue
+                        sc_pb = tuple(float(x) for x in r_pb.estimated_scores)
+                        changed_pb = [c for c in range(expected_M) if sc_pb[c] != sc_pa[c]]
+                        if len(changed_pb) > 1:
+                            raise ValueError(
+                                f"Inconsistent same-seed PULSE-ext acquisition prefix on seed={seed_pq}: "
+                                f"budget={req_pa} -> budget={req_pb} changed {len(changed_pb)} arms with 1 extra cell."
+                            )
+                        avail_pa = [c for c in range(expected_M) if n_pa[c] < expected_N]
+                        if len(changed_pb) == 1:
+                            cand_pb = [changed_pb[0]] if changed_pb[0] in avail_pa else []
+                        else:
+                            cand_pb = []
+                            for c_p in avail_pa:
+                                # Draw 2 of PULSE-ext ALWAYS uses beta_2 == 0 (`_RunningBetaTracker.n == 1 < 2`),
+                                # so an arm at n=1 with score 1.0 (or 0.0) and only one 1 (or one 0) in census
+                                # CANNOT remain at 1.0 (or 0.0) after receiving pull 2!
+                                if n_pa[c_p] == 1 and census_k_hi_p is not None and census_k_lo_p is not None:
+                                    if sc_pa[c_p] == 1.0 and census_k_hi_p[c_p] <= 1:
+                                        continue
+                                    if sc_pa[c_p] == 0.0 and census_k_lo_p[c_p] >= expected_N - 1:
+                                        continue
+                                cand_pb.append(c_p)
+                        any_valid_pb = False
+                        for c_pick in cand_pb:
+                            dominated = False
+                            for c_oth in avail_pa:
+                                if c_oth == c_pick:
+                                    continue
+                                if n_pa[c_pick] > n_pa[c_oth] and sc_pa[c_pick] < sc_pa[c_oth]:
+                                    dominated = True
+                                    break
+                                if n_pa[c_pick] == n_pa[c_oth] and sc_pa[c_pick] == sc_pa[c_oth]:
+                                    if tr_curve is not None and tr_curve[c_pick] > tr_curve[c_oth]:
+                                        dominated = True
+                                        break
+                            if not dominated:
+                                any_valid_pb = True
+                                break
+                        if not any_valid_pb:
+                            raise ValueError(
+                                f"Inconsistent same-seed PULSE-ext acquisition prefix on seed={seed_pq}: "
+                                f"at budget={req_pa} (scores={sc_pa!r}, pulls={n_pa}) -> budget={req_pb} "
+                                f"(scores={sc_pb!r}), every feasible recipient arm {cand_pb} is strictly dominated."
+                            )
 
         # Cross-seed common-matrix cell consistency across ALL budgets and seeds:
         # `evaluate_fixed_budget_curve` evaluates ONE fixed deterministic binary matrix `S* in {0, 1}^{N x M}`

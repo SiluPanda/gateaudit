@@ -1179,7 +1179,9 @@ def evaluate_policy_vs_best_fixed(
 
     # Unified high-precision dynamic Decimal simultaneous sup-t log-scale bootstrap with outward rounding:
     # EVERY non-constant arm (ordinary AND sub-ULP alike) shares ONE joint sup-t critical value so
-    # simultaneous bootstrap coverage is guaranteed >= 1 - alpha with zero alpha double-spending!
+    # empirical bootstrap calibration across the resampled distribution achieves >= 1 - alpha simultaneous
+    # bootstrap-quantile coverage (approximate finite-sample CI, not a finite-sample population guarantee)
+    # with zero alpha double-spending.
     with localcontext() as ctx:
         ctx.prec = dynamic_prec
         point_log_dec: Dict[str, Decimal] = {

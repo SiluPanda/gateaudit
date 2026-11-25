@@ -1703,15 +1703,19 @@ def test_m3_3_m3_4_m3_7_parallel_isolation_timeout_error_accounting_and_transcri
             _ap31._r41_sql.execute("CREATE TABLE r41_t(v TEXT)")
             _ap31._r41_sql.execute("INSERT INTO r41_t VALUES ('clean')")
             _ap31._r41_sql.commit()
-            _d41_1 = _ap31._deep_process_globals_digest(include_main=False)
+            _op41 = []
+            _ap31._deep_process_globals_digest(include_main=False, out_opaque=_op41)
+            assert "external_sqlite_connection" in _op41
+            bl41_sql = _ap31._capture_process_globals_baseline(include_main=False)
             _src41 = _sq32.connect(":memory:")
             _src41.execute("CREATE TABLE r41_t(v TEXT)")
             _src41.execute("INSERT INTO r41_t VALUES ('dirty')")
             _src41.commit()
             _ap31._r41_sql.deserialize(_src41.serialize())
             _src41.close()
-            _d41_2 = _ap31._deep_process_globals_digest(include_main=False)
-            assert _d41_1 != _d41_2
+            # External live sqlite3.Connection ALWAYS fails closed as opaque (zero backup/SQL/WAL mutation),
+            # guaranteeing DB-only downgrade and worker respawn on any deserialize/data drift!
+            assert _ap31._process_globals_drifted(bl41_sql)
         finally:
             _ap31._r41_sql.close()
             del _ap31._r41_sql
@@ -3202,6 +3206,42 @@ def test_m3_3_m3_4_m3_7_parallel_isolation_timeout_error_accounting_and_transcri
             "        _dig63[_lbl63] = _d1\n"
             "    finally: _w63.close()\n"
             "assert _dig63['del_c'] != _dig63['wal_c'] and _dig63['del_d'] != _dig63['wal_d']\n"
+            "# S1-R64 M3 regression: external module-global sqlite3.Connection on active WAL (rw & ro) mutates\n"
+            "# ZERO -shm/-wal/db bytes on 1st AND 2nd observation and returns boundedly (<1s) under peer BEGIN EXCLUSIVE!\n"
+            "import types as _ty64, time as _tm64\n"
+            "for _m64 in ('rw', 'ro'):\n"
+            "    _d64 = root / f'extwal64_{_m64}'; _d64.mkdir()\n"
+            "    _db64 = _d64 / 'ext#?%41.sqlite3'\n"
+            "    _wr64 = _sq61.connect(_db64, cached_statements=0)\n"
+            "    _wr64.execute('PRAGMA journal_mode=WAL'); _wr64.execute('CREATE TABLE s(v)'); _wr64.execute(\"INSERT INTO s VALUES('a')\"); _wr64.commit()\n"
+            "    _mod64 = _ty64.ModuleType(f'ga_r64_ext_{_m64}'); sys.modules[_mod64.__name__] = _mod64\n"
+            "    _mod64.conn = _wr64 if _m64 == 'rw' else _sq61.connect(ap._sqlite_ro_uri(_db64), uri=True, cached_statements=0)\n"
+            "    try:\n"
+            "        _w64 = ap.LocalSQLiteWorld('dev_fam_000_1', f'ext_{_m64}', _d64/'fix', _d64/'run')\n"
+            "        try:\n"
+            "            _wr64.execute(\"UPDATE s SET v='b'\"); _wr64.commit()\n"
+            "            _s0 = {p.name: p.read_bytes() for p in _db64.parent.glob(_db64.name + '*')}\n"
+            "            _dg1 = _w64.state_digest_with_kind()\n"
+            "            _s1 = {p.name: p.read_bytes() for p in _db64.parent.glob(_db64.name + '*')}\n"
+            "            _dg2 = _w64.state_digest_with_kind()\n"
+            "            _s2 = {p.name: p.read_bytes() for p in _db64.parent.glob(_db64.name + '*')}\n"
+            "            assert _s0 == _s1 == _s2 and _dg1 == _dg2 and _dg1[1] == ap.LOCAL_DB_ONLY_DIGEST_VERSION\n"
+            "        finally: _w64.close()\n"
+            "    finally:\n"
+            "        if _mod64.conn is not _wr64: _mod64.conn.close()\n"
+            "        _wr64.close(); sys.modules.pop(_mod64.__name__, None)\n"
+            "_dlk64 = root / 'extlock64'; _dlk64.mkdir(); _dblk64 = _dlk64 / 'ext.sqlite3'\n"
+            "_mlk64 = _ty64.ModuleType('ga_r64_extlock'); sys.modules[_mlk64.__name__] = _mlk64\n"
+            "_mlk64.conn = _sq61.connect(_dblk64, timeout=5.0, cached_statements=0)\n"
+            "_mlk64.conn.execute('CREATE TABLE x(v)'); _mlk64.conn.commit()\n"
+            "_wlk64 = ap.LocalSQLiteWorld('dev_fam_000_1', 'extlk', _dlk64/'fix', _dlk64/'run')\n"
+            "_plk64 = _sq61.connect(_dblk64, timeout=0.05)\n"
+            "try:\n"
+            "    _plk64.execute('BEGIN EXCLUSIVE')\n"
+            "    _t0 = _tm64.perf_counter(); _dlk = _wlk64.state_digest_with_kind(); _dt = _tm64.perf_counter() - _t0\n"
+            "    assert _dlk[1] == ap.LOCAL_DB_ONLY_DIGEST_VERSION and _dt < 1.0, _dt\n"
+            "finally:\n"
+            "    _plk64.rollback(); _plk64.close(); _wlk64.close(); _mlk64.conn.close(); sys.modules.pop(_mlk64.__name__, None)\n"
         )
         _sp58.run([_sys45.executable, "-c", _sub60_code], check=True, timeout=30)
 
