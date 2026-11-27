@@ -108,7 +108,7 @@ with tarfile.open(fileobj=io.BytesIO(raw_bytes), mode="r:gz") as tf:
 print(f"[OK] Unpacked GateAudit bundle ({{len(raw_bytes)/1024:.1f}} KiB, sha256={{actual_sha[:16]}}...) -> {{work_root}}")
 '''
 
-    c2_install = '''# Step 2: Verify GPU & build isolated uv Python 3.12 (SGLang) + Python 3.11 (AppWorld) venvs
+    c2_install = r'''# Step 2: Verify GPU & build isolated uv Python 3.12 (SGLang) + Python 3.11 (AppWorld) venvs
 import os, pathlib, shutil, subprocess, sys
 
 def _run(cmd, **kw):
@@ -176,7 +176,7 @@ aw_ver = _run([str(aw_venv / "bin" / "python"), "-c", "import appworld, transfor
 print(f"[OK] Ready on {gpu_name} ({gpu_mem_mib} MiB) | sglang={sgl_ver} | appworld={aw_ver}")
 '''
 
-    c3_stage = '''# Step 3: Stage pinned Qwen/Qwen3-8B@b968826 & extract default-deny AppWorld dev-only fixtures
+    c3_stage = r'''# Step 3: Stage pinned Qwen/Qwen3-8B@b968826 & extract default-deny AppWorld dev-only fixtures
 import json, os, pathlib, shutil, subprocess, time
 
 MODEL_ID = "Qwen/Qwen3-8B"
@@ -251,7 +251,7 @@ finally:
     tmp_tar.unlink(missing_ok=True)
 '''
 
-    c4_sglang = '''# Step 4: Launch local deterministic SGLang server on port 30000 & verify /health
+    c4_sglang = r'''# Step 4: Launch local deterministic SGLang server on port 30000 & verify /health
 import os, pathlib, subprocess, time, urllib.request
 
 gpu_info = subprocess.check_output(
@@ -318,7 +318,7 @@ if not chosen_backend:
     raise RuntimeError("Failed to start deterministic SGLang server; check /content/sglang_server.log")
 '''
 
-    c5_run = '''# Step 5: Execute Complete Disjoint Stage E0 + Stage E2 (CPPS-HC) + Stage E3 (Live Row Poll) & Export Summary
+    c5_run = r'''# Step 5: Execute Complete Disjoint Stage E0 + Stage E2 (CPPS-HC) + Stage E3 (Live Row Poll) & Export Summary
 import datetime, json, os, pathlib, subprocess, tarfile, time
 
 gpu_name = subprocess.check_output(
@@ -405,13 +405,13 @@ rep_report = {
         "exact_winner_match": colab_e3["exact_winner_match_vs_separate_reference"],
     },
 }
-(out_dir / "colab_replication_report.json").write_text(json.dumps(rep_report, indent=2) + "\\n")
+(out_dir / "colab_replication_report.json").write_text(json.dumps(rep_report, indent=2) + "\n")
 
 tar_out = pathlib.Path("/content/gateaudit_colab_results.tar.gz")
 with tarfile.open(tar_out, "w:gz") as tf:
     tf.add(out_dir, arcname=attempt_id)
 
-print("\\n=== GATEAUDIT_COLAB_SUMMARY_BEGIN ===")
+print("\n=== GATEAUDIT_COLAB_SUMMARY_BEGIN ===")
 print(json.dumps(rep_report, indent=2))
 print("=== GATEAUDIT_COLAB_SUMMARY_END ===")
 
