@@ -1206,7 +1206,8 @@ class SGLangHTTPClient:
             (
                 "system",
                 "GATEAUDIT_DISJOINT_RADIX_FLUSH_PROBE_SENTINEL_V1: "
-                "This prompt is exclusively for verifying KV cache eviction and shares no benchmark prefix.",
+                "This prompt is exclusively for verifying KV cache eviction and shares no benchmark prefix. "
+                + ("SENTINEL_PAGE_ALIGN_BLOCK_ALPHA_BRAVO_CHARLIE_DELTA_ECHO_FOXTROT_GOLF_HOTEL " * 16),
             ),
             ("user", "Reply with the single word READY and nothing else."),
         ]
