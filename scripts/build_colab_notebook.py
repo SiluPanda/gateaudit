@@ -1,9 +1,15 @@
 #!/usr/bin/env python3
 """
-Build a 100% self-contained Google Colab Pro+ (`1x A100 40GB/80GB` or `H100`) notebook
+Build a 100% self-contained Google Colab Pro+ (`H100` / `A100` / `G4` / `L4`) notebook
 (`notebooks/gateaudit_colab_a100.ipynb`) embedding the SHA-256-verified GateAudit codebase,
-frozen `phase1b_dev_v3` anchor, and frozen `Stage D` calibration artifacts (~270 KB gzipped)
+frozen `phase1b_dev_v3` anchor, and frozen `Stage D` calibration artifacts (~760 KiB gzipped)
 so zero private-GitHub credentials are required inside Colab.
+
+Uses:
+  - Colab `{ display-mode: "form" }` on Cell 1 so the base64 payload stays cleanly collapsed.
+  - `uv venv --python 3.12 /opt/sglang-venv` and `uv venv --python 3.11 /opt/appworld-venv`
+    so Colab's Ubuntu 24.04 + system Python 3.13 never conflicts with SGLang or AppWorld wheels.
+  - Automatic VRAM/concurrency adaptation across H100 (80GB), G4/A100 (40-96GB), and L4 (23GB).
 """
 from __future__ import annotations
 
@@ -45,9 +51,7 @@ def _build_embedded_tar_gz() -> tuple[str, str, int]:
     raw = buf.getvalue()
     sha = hashlib.sha256(raw).hexdigest()
     b64 = base64.b64encode(raw).decode("ascii")
-    # Wrap at 100 chars for clean JSON lines
-    wrapped = "\n".join(b64[i : i + 100] for i in range(0, len(b64), 100))
-    return wrapped, sha, len(raw)
+    return b64, sha, len(raw)
 
 
 def _md_cell(cid: str, text: str) -> dict:
@@ -57,15 +61,16 @@ def _md_cell(cid: str, text: str) -> dict:
     return {"cell_type": "markdown", "id": cid, "metadata": {}, "source": lines}
 
 
-def _code_cell(cid: str, code: str) -> dict:
+def _code_cell(cid: str, code: str, *, form: bool = False) -> dict:
     lines = [ln + "\n" for ln in code.splitlines()]
     if lines:
         lines[-1] = lines[-1].rstrip("\n")
+    meta = {"cellView": "form"} if form else {}
     return {
         "cell_type": "code",
         "execution_count": None,
         "id": cid,
-        "metadata": {},
+        "metadata": meta,
         "outputs": [],
         "source": lines,
     }
@@ -74,32 +79,26 @@ def _code_cell(cid: str, code: str) -> dict:
 def main() -> int:
     b64_payload, bundle_sha, bundle_bytes = _build_embedded_tar_gz()
 
-    md_intro = """# GateAudit: Cross-Hardware Closed-Loop `Stage E0 + E2 + E3` Replication (`Colab Pro+ A100 / H100`)
+    md_intro = """# GateAudit: Closed-Loop `Stage E0 + E2 + E3` Replication (`Colab Pro+ H100 / A100 / G4 / L4`)
 
-This self-contained notebook executes the complete disjoint `AppWorld dev` evaluation suite (`18` held-out tasks across `6` scenario families = `72` cells, `R0..R3`) on a single **Google Colab Pro+ `NVIDIA A100` (`40GB`/`80GB`) or `H100` (`80GB`)** GPU:
+This self-contained notebook executes the disjoint `AppWorld dev` evaluation suite (`18` held-out tasks across `6` scenario families = `72` cells, `R0..R3`) on Google Colab Pro+:
 
-1. **Zero Credentials Needed:** Unpacks the SHA-256-verified `GateAudit` package, `h100_driver.py`, `phase1b_dev_v3` anchor, and `Stage D` calibration directly from this notebook.
-2. **Strict Test-Split Protection:** Extracts `AppWorld v0.1.3.post1` via default-deny `prepare_verified_dev_appworld_dir` (`dev` only; `test_normal` and `test_challenge` are never materialized and the temporary archive is deleted immediately).
-3. **End-to-End Live Arms Executed on the Same GPU:**
-   - **Stage B:** Dev fixture prewarm, `/flush_cache` sentinel eviction proof, and 2-phase SQLite + Python worker isolation probe.
-   - **Stage D:** SHA-256-verified calibration resume (`ranked_fams[:6]`).
-   - **Stage E0 (`fixed_full_no_proxy`):** Exhaustive `72/72` 40-step ground-truth reference + cell-by-cell cross-hardware agreement check against the Modal `1x H100` reference.
-   - **Stage E2 (`atomic_cell_cpps_hc` + Step-8 Continuation):** Live Theorem 2(a) causal halting audit with token-hash-verified Step-8 SQLite replay and warm `RadixCache` continuation.
-   - **Stage E3 (`fixed_row_poll`):** Live proxy-free row-polling comparator (completing the standalone cold `Stage E3` baseline alongside `E0` and `E2` on identical hardware)."""
+1. **Zero Credentials Needed:** Unpacks the SHA-256-verified `GateAudit` package, `h100_driver.py`, `phase1b_dev_v3` anchor, and `Stage D` calibration directly from Cell 1.
+2. **Python 3.13-Proof Isolated Runtimes:** Uses `uv` to create isolated CPython `3.12` (`/opt/sglang-venv`) and CPython `3.11` (`/opt/appworld-venv`) environments on Ubuntu 24.04.
+3. **Strict Test-Split Protection:** Extracts `AppWorld v0.1.3.post1` via default-deny `prepare_verified_dev_appworld_dir` (`dev` only; `test_normal` and `test_challenge` are never materialized).
+4. **Live Arms Executed on the Same GPU:** `Stage B` (isolation) + `Stage D` (SHA-256 calibration resume) + **`Stage E0`** (`72/72` reference) + **`Stage E2`** (`Atom CPPS-HC` w/ Step-8 continuation) + **`Stage E3`** (live proxy-free `Row Poll`)."""
 
-    c1_unpack = f'''# Cell 1: Unpack embedded SHA-256-verified GateAudit bundle into /content/gateaudit
+    c1_unpack = f'''#@title Step 1: Unpack Embedded SHA-256-Verified GateAudit Bundle {{ display-mode: "form" }}
 import base64, hashlib, io, pathlib, shutil, tarfile
 
 EXPECTED_BUNDLE_SHA256 = "{bundle_sha}"
-BUNDLE_B64 = """
-{b64_payload}
-""".strip()
+BUNDLE_B64 = "{b64_payload}"
 
 raw_bytes = base64.b64decode(BUNDLE_B64)
 actual_sha = hashlib.sha256(raw_bytes).hexdigest()
 assert actual_sha == EXPECTED_BUNDLE_SHA256, f"Bundle SHA-256 mismatch: {{actual_sha}} != {{EXPECTED_BUNDLE_SHA256}}"
 
- work_root = pathlib.Path("/content/gateaudit")
+work_root = pathlib.Path("/content/gateaudit")
 if work_root.exists():
     shutil.rmtree(work_root)
 work_root.mkdir(parents=True, exist_ok=True)
@@ -107,75 +106,91 @@ with tarfile.open(fileobj=io.BytesIO(raw_bytes), mode="r:gz") as tf:
     tf.extractall(path=work_root)
 
 print(f"[OK] Unpacked GateAudit bundle ({{len(raw_bytes)/1024:.1f}} KiB, sha256={{actual_sha[:16]}}...) -> {{work_root}}")
-'''.replace("\n work_root =", "\nwork_root =")
+'''
 
-    c2_install = '''# Cell 2: Verify A100/H100 GPU & install SGLang + isolated /opt/appworld-venv (~3-4 min)
-import os, pathlib, subprocess, sys
+    c2_install = '''# Step 2: Verify GPU & build isolated uv Python 3.12 (SGLang) + Python 3.11 (AppWorld) venvs
+import os, pathlib, shutil, subprocess, sys
 
-gpu_out = subprocess.check_output(
-    ["nvidia-smi", "--query-gpu=name,memory.total,compute_cap,driver_version", "--format=csv,noheader,nounits"],
-    text=True,
-).strip()
+def _run(cmd, **kw):
+    p = subprocess.run(cmd, capture_output=True, text=True, **kw)
+    if p.returncode != 0:
+        print("STDOUT:", p.stdout[-2500:])
+        print("STDERR:", p.stderr[-2500:])
+        raise RuntimeError(f"Command failed (rc={p.returncode}): {cmd}")
+    return p
+
+gpu_out = _run(
+    ["nvidia-smi", "--query-gpu=name,memory.total,compute_cap,driver_version", "--format=csv,noheader,nounits"]
+).stdout.strip()
 print("[GPU]", gpu_out)
-gpu_line = gpu_out.splitlines()[0]
-gpu_name, gpu_mem_s, gpu_cc_s, gpu_drv = [x.strip() for x in gpu_line.split(",")]
+gpu_name, gpu_mem_s, gpu_cc_s, gpu_drv = [x.strip() for x in gpu_out.splitlines()[0].split(",")]
 gpu_mem_mib = int(float(gpu_mem_s))
 gpu_cc = float(gpu_cc_s)
 if gpu_cc < 8.0 or gpu_mem_mib < 22000:
     raise RuntimeError(
-        f"Detected {gpu_name} ({gpu_mem_mib} MiB, sm_{gpu_cc_s}); please select Colab Runtime -> Change runtime type -> A100 GPU!"
+        f"Detected {gpu_name} ({gpu_mem_mib} MiB, sm_{gpu_cc_s}); please switch Runtime -> Change runtime type -> H100 / A100 / G4 / L4!"
     )
 
-# 1. Ensure python3-venv is available on Ubuntu Colab
-subprocess.run(["apt-get", "update", "-qq"], check=True)
-subprocess.run(
-    ["apt-get", "install", "-y", "-qq", "--no-install-recommends", "python3-venv", "libnuma1"],
-    check=True,
-)
+# 1. Install uv binary via official installer (works on Ubuntu 24.04 PEP 668 without touching system pip)
+uv_bin = shutil.which("uv") or "/root/.local/bin/uv"
+if not pathlib.Path(uv_bin).is_file():
+    _run(["bash", "-lc", "curl -LsSf https://astral.sh/uv/install.sh | sh"])
+    for cand in ("/root/.local/bin/uv", "/root/.cargo/bin/uv"):
+        if pathlib.Path(cand).is_file():
+            uv_bin = cand
+            break
+print(f"[uv] Using {uv_bin}: {_run([uv_bin, '--version']).stdout.strip()}")
+_run(["apt-get", "update", "-qq"])
+_run(["apt-get", "install", "-y", "-qq", "--no-install-recommends", "libnuma1"])
 
-# 2. Install uv + SGLang in system Python
-subprocess.run([sys.executable, "-m", "pip", "install", "-q", "--upgrade", "pip", "uv"], check=True)
-subprocess.run(
-    ["uv", "pip", "install", "--system", "sglang[all]", "huggingface_hub>=0.28.0", "hf_transfer>=0.1.9"],
-    check=True,
-)
+# 2. Isolated CPython 3.12 venv for SGLang (/opt/sglang-venv)
+sgl_venv = pathlib.Path("/opt/sglang-venv")
+if not (sgl_venv / "bin" / "python").is_file():
+    print("[SGLang venv] Creating CPython 3.12 venv & installing sglang[all] ...")
+    _run([uv_bin, "venv", "--python", "3.12", str(sgl_venv)])
+    try:
+        _run([
+            uv_bin, "pip", "install", "--python", str(sgl_venv / "bin" / "python"),
+            "sglang[all]==0.5.10.post1", "huggingface_hub>=0.28.0", "hf_transfer>=0.1.9",
+        ])
+    except Exception:
+        print("[SGLang venv] Falling back to latest compatible sglang[all] wheel for Colab CUDA ...")
+        _run([
+            uv_bin, "pip", "install", "--python", str(sgl_venv / "bin" / "python"),
+            "sglang[all]", "huggingface_hub>=0.28.0", "hf_transfer>=0.1.9",
+        ])
 
-# 3. Create isolated /opt/appworld-venv with exact pinned AppWorld 0.1.3.post1 + transformers 4.51.3
+# 3. Isolated CPython 3.11 venv for AppWorld 0.1.3.post1 + transformers 4.51.3 (/opt/appworld-venv)
 aw_venv = pathlib.Path("/opt/appworld-venv")
 if not (aw_venv / "bin" / "appworld").is_file():
-    subprocess.run([sys.executable, "-m", "venv", str(aw_venv)], check=True)
-    subprocess.run([str(aw_venv / "bin" / "pip"), "install", "-q", "--upgrade", "pip"], check=True)
-    subprocess.run(
-        [
-            str(aw_venv / "bin" / "pip"),
-            "install",
-            "-q",
-            "appworld==0.1.3.post1",
-            "transformers==4.51.3",
-            "jinja2>=3.1.0",
-            "httpx>=0.27.0,<0.28.0",
-        ],
-        check=True,
-    )
-    subprocess.run([str(aw_venv / "bin" / "appworld"), "install"], check=True)
+    print("[AppWorld venv] Creating CPython 3.11 venv & installing appworld==0.1.3.post1 ...")
+    _run([uv_bin, "venv", "--python", "3.11", str(aw_venv)])
+    _run([
+        uv_bin, "pip", "install", "--python", str(aw_venv / "bin" / "python"),
+        "appworld==0.1.3.post1", "transformers==4.51.3", "jinja2>=3.1.0", "httpx>=0.27.0,<0.28.0",
+    ])
+    _run([str(aw_venv / "bin" / "appworld"), "install"])
 
-ver_chk = subprocess.check_output(
-    [str(aw_venv / "bin" / "python"), "-c", "import appworld, transformers; print(appworld.__version__, transformers.__version__)"],
-    text=True,
-).strip()
-print(f"[OK] Environment ready on {gpu_name} ({gpu_mem_mib} MiB): appworld/transformers = {ver_chk}")
+sgl_ver = _run([str(sgl_venv / "bin" / "python"), "-c", "import sglang, torch; print(sglang.__version__, torch.__version__, torch.version.cuda)"]).stdout.strip()
+aw_ver = _run([str(aw_venv / "bin" / "python"), "-c", "import appworld, transformers; print(appworld.__version__, transformers.__version__)"]).stdout.strip()
+print(f"[OK] Ready on {gpu_name} ({gpu_mem_mib} MiB) | sglang={sgl_ver} | appworld={aw_ver}")
 '''
 
-    c3_stage = '''# Cell 3: Download pinned Qwen/Qwen3-8B@b968826 & extract default-deny AppWorld dev-only fixtures
-import hashlib, json, os, pathlib, shutil, subprocess, sys, time
-
-os.environ["HF_HUB_ENABLE_HF_TRANSFER"] = "1"
-sys.path.insert(0, "/content/gateaudit")
+    c3_stage = '''# Step 3: Stage pinned Qwen/Qwen3-8B@b968826 & extract default-deny AppWorld dev-only fixtures
+import json, os, pathlib, shutil, subprocess, time
 
 MODEL_ID = "Qwen/Qwen3-8B"
 MODEL_REV = "b968826d9c46dd6066d109eabc6255188de91218"
-EXPECTED_MODEL_SHA256 = {
-    "config.json": "f7c4eadfbbf522470667b797a3c89be2524832d2d5997979248dc304fff447c30" if False else "f7c4eadfbbf522470667b797a3c89be2524832d2d599797248dc304fff447c30",
+model_dir = pathlib.Path("/content/cache/hf/qwen3-8b-b968826")
+
+if not (model_dir / ".verified_ok").is_file():
+    t0 = time.time()
+    dl_script = f"""
+import hashlib, os, pathlib
+os.environ["HF_HUB_ENABLE_HF_TRANSFER"] = "1"
+from huggingface_hub import snapshot_download
+EXPECTED = {{
+    "config.json": "f7c4eadfbbf522470667b797a3c89be2524832d2d599797248dc304fff447c30",
     "tokenizer_config.json": "d5d09f07b48c3086c508b30d1c9114bd1189145b74e982a265350c923acd8101",
     "tokenizer.json": "aeb13307a71acd8fe81861d94ad54ab689df773318809eed3cbe794b4492dae4",
     "model.safetensors.index.json": "f9fdbcb91c23971c13ec5d5f2573d2349e8f61f2f049371ec699281748fdb1bc",
@@ -183,35 +198,27 @@ EXPECTED_MODEL_SHA256 = {
     "model-00002-of-00005.safetensors": "5991236cea6fe21f3d43cab0f0e84448734fbbe0789816202989f2ddc9d18282",
     "model-00003-of-00005.safetensors": "c5185c4794be2d8a9784d5753c9922db38df478ce11f9ed0b415b7304d896836",
     "model-00004-of-00005.safetensors": "b5ee7de71fbf17db3d5704e0c8f2bc7d005ca9e1d7ca2aeb19827b0cfcaa917a",
-    "model-00005-of-00005.safetensors": "20c2d6666ab85c90786ccdd829cd2b9e7d30ef3b2ebbb998280e7e4014b542ff" if False else "20c2d6366ab85c90786ccdd829cd2b9e7d30ef3b2ebbb998280e7e4014b542ff",
-}
-
-def _sha256_file(p: pathlib.Path) -> str:
+    "model-00005-of-00005.safetensors": "20c2d6366ab85c90786ccdd829cd2b9e7d30ef3b2ebbb998280e7e4014b542ff",
+}}
+mdir = pathlib.Path("{model_dir}")
+mdir.mkdir(parents=True, exist_ok=True)
+snapshot_download(repo_id="{MODEL_ID}", revision="{MODEL_REV}", local_dir=str(mdir))
+for fn, exp in EXPECTED.items():
     h = hashlib.sha256()
-    with p.open("rb") as fh:
-        while chunk := fh.read(8 << 20):
-            h.update(chunk)
-    return h.hexdigest()
-
-model_dir = pathlib.Path("/content/cache/hf/qwen3-8b-b968826")
-if not (model_dir / ".verified_ok").is_file():
-    from huggingface_hub import snapshot_download
-    t0 = time.time()
-    model_dir.mkdir(parents=True, exist_ok=True)
-    snapshot_download(repo_id=MODEL_ID, revision=MODEL_REV, local_dir=str(model_dir))
-    for fname, exp_sha in EXPECTED_MODEL_SHA256.items():
-        got_sha = _sha256_file(model_dir / fname)
-        assert got_sha == exp_sha, f"Model file {fname} SHA-256 mismatch: {got_sha} != {exp_sha}"
-    (model_dir / ".verified_ok").write_text(f"{MODEL_ID}@{MODEL_REV}\\n")
+    with (mdir / fn).open("rb") as fh:
+        while b := fh.read(8 << 20):
+            h.update(b)
+    assert h.hexdigest() == exp, f"SHA mismatch on {{fn}}: {{h.hexdigest()}} != {{exp}}"
+(mdir / ".verified_ok").write_text("ok\\n")
+"""
+    subprocess.run(["/opt/sglang-venv/bin/python", "-c", dl_script], check=True)
     print(f"[OK] Downloaded & SHA-256-verified all 9 Qwen3-8B files in {time.time() - t0:.1f}s")
 else:
     print(f"[OK] Cached SHA-256-verified Qwen3-8B found at {model_dir}")
 
-# Default-deny dev-only AppWorld extraction (test_normal and test_challenge NEVER materialized)
 local_aw = pathlib.Path("/tmp/appworld_local")
 if local_aw.exists():
     shutil.rmtree(local_aw)
-
 tmp_dl = pathlib.Path("/tmp/aw_raw_dl")
 tmp_tar = pathlib.Path("/tmp/appworld_data.tar")
 try:
@@ -235,25 +242,35 @@ info, r_sha = prepare_verified_dev_appworld_dir(
     expected_extracted_content_sha256=FROZEN_PATH_E_MANIFEST['dev_extracted_content_sha256'],
     expected_ranked_families_sha256=FROZEN_PATH_E_MANIFEST['dev_ranked_families_sha256'],
 )
-print(json.dumps({'tar_info': info, 'ranked_sha': r_sha}))
+print(json.dumps({'extracted_files': info['extracted_files'], 'skipped_non_dev': info['skipped_non_dev_members'], 'sha256': info['extracted_content_sha256'][:16]}))
 """
     ext_out = subprocess.check_output(["/opt/appworld-venv/bin/python", "-c", extract_code], text=True).strip()
-    print("[OK] Default-deny dev-only extraction verified:", ext_out.splitlines()[-1])
+    print("[OK] Default-deny dev-only AppWorld extraction verified:", ext_out.splitlines()[-1])
 finally:
     shutil.rmtree(tmp_dl, ignore_errors=True)
     tmp_tar.unlink(missing_ok=True)
 '''
 
-    c4_sglang = '''# Cell 4: Launch local deterministic SGLang server on port 30000 & verify /health
-import os, pathlib, subprocess, sys, time, urllib.request
+    c4_sglang = '''# Step 4: Launch local deterministic SGLang server on port 30000 & verify /health
+import os, pathlib, subprocess, time, urllib.request
 
-gpu_cc_s = subprocess.check_output(
-    ["nvidia-smi", "--query-gpu=compute_cap", "--format=csv,noheader,nounits"], text=True
-).strip().splitlines()[0].strip()
-gpu_cc = float(gpu_cc_s)
+gpu_info = subprocess.check_output(
+    ["nvidia-smi", "--query-gpu=name,memory.total,compute_cap", "--format=csv,noheader,nounits"], text=True
+).strip().splitlines()[0]
+g_name, g_mem_s, g_cc_s = [x.strip() for x in gpu_info.split(",")]
+g_mem_mib = int(float(g_mem_s))
+g_cc = float(g_cc_s)
 
-# Select deterministic attention backend appropriate for Hopper (sm_90 -> fa3) vs Ampere/Ada (sm_80/89 -> flashinfer -> triton)
-candidate_backends = ["fa3"] if gpu_cc >= 9.0 else ["flashinfer", "triton"]
+# Hopper (sm_90 -> fa3); Ampere/Ada/Blackwell -> flashinfer then triton
+if abs(g_cc - 9.0) < 0.05:
+    candidate_backends = ["fa3", "flashinfer", "triton"]
+else:
+    candidate_backends = ["flashinfer", "triton"]
+
+# Adapt KV pool sizing to 80GB (H100) vs 40GB+ (A100/G4) vs 23GB (L4)
+mem_frac = "0.82" if g_mem_mib >= 70000 else ("0.85" if g_mem_mib >= 38000 else "0.88")
+extra_sgl_args = ["--max-running-requests", "4"] if g_mem_mib < 30000 else []
+
 sgl_log = pathlib.Path("/content/sglang_server.log")
 sgl_proc = None
 chosen_backend = None
@@ -263,17 +280,18 @@ for attn_be in candidate_backends:
         sgl_proc.terminate()
         sgl_proc.wait(timeout=15)
     cmd = [
-        sys.executable, "-m", "sglang.launch_server",
+        "/opt/sglang-venv/bin/python", "-m", "sglang.launch_server",
         "--model-path", "/content/cache/hf/qwen3-8b-b968826",
         "--dtype", "bfloat16",
         "--context-length", "32768",
-        "--mem-fraction-static", "0.82",
+        "--mem-fraction-static", mem_frac,
         "--attention-backend", attn_be,
         "--host", "127.0.0.1",
         "--port", "30000",
         "--enable-deterministic-inference",
+        *extra_sgl_args,
     ]
-    print(f"[SGLang] Attempting launch with --attention-backend {attn_be} ...")
+    print(f"[SGLang] Launching on {g_name} ({g_mem_mib} MiB, sm_{g_cc_s}) with backend={attn_be}, mem_frac={mem_frac} ...")
     env_sgl = dict(os.environ, SGLANG_DISABLE_CUDNN_CHECK="1", PYTHONUNBUFFERED="1")
     fh = sgl_log.open("w", encoding="utf-8")
     sgl_proc = subprocess.Popen(cmd, stdout=fh, stderr=subprocess.STDOUT, env=env_sgl, start_new_session=True)
@@ -281,8 +299,8 @@ for attn_be in candidate_backends:
     healthy = False
     while time.time() - t0 < 240:
         if sgl_proc.poll() is not None:
-            print(f"[SGLang] Backend {attn_be} exited early (rc={sgl_proc.returncode}); tail:")
-            print(sgl_log.read_text(encoding="utf-8", errors="ignore")[-1500:])
+            print(f"[SGLang] Backend {attn_be} exited (rc={sgl_proc.returncode}); tail:")
+            print(sgl_log.read_text(encoding="utf-8", errors="ignore")[-1800:])
             break
         try:
             with urllib.request.urlopen("http://127.0.0.1:30000/health", timeout=3) as resp:
@@ -293,21 +311,21 @@ for attn_be in candidate_backends:
             time.sleep(2.0)
     if healthy:
         chosen_backend = attn_be
-        print(f"[OK] SGLang server healthy on port 30000 in {time.time() - t0:.1f}s (backend={chosen_backend}, pid={sgl_proc.pid})")
+        print(f"[OK] SGLang healthy on port 30000 in {time.time() - t0:.1f}s (backend={chosen_backend}, pid={sgl_proc.pid})")
         break
 
 if not chosen_backend:
-    raise RuntimeError("Failed to start deterministic SGLang server; inspect /content/sglang_server.log")
+    raise RuntimeError("Failed to start deterministic SGLang server; check /content/sglang_server.log")
 '''
 
-    c5_run = '''# Cell 5: Execute Complete Disjoint Stage E0 + Stage E2 (CPPS-HC) + Stage E3 (Live Row Poll) & Export Bundle
+    c5_run = '''# Step 5: Execute Complete Disjoint Stage E0 + Stage E2 (CPPS-HC) + Stage E3 (Live Row Poll) & Export Summary
 import datetime, json, os, pathlib, subprocess, tarfile, time
 
 gpu_name = subprocess.check_output(
     ["nvidia-smi", "--query-gpu=name", "--format=csv,noheader"], text=True
 ).strip().splitlines()[0].strip()
 stamp = datetime.datetime.now(datetime.timezone.utc).strftime("%Y%m%dT%H%M%SZ")
-attempt_id = f"colab_a100_e0_e2_e3_{stamp}"
+attempt_id = f"colab_e0_e2_e3_{stamp}"
 out_dir = pathlib.Path("/content/results") / attempt_id
 out_dir.mkdir(parents=True, exist_ok=True)
 img_tag = f"colab_{gpu_name.lower().replace(' ', '_')}_attn_{chosen_backend}"
@@ -321,8 +339,8 @@ driver_cmd = [
     "--sglang-url", "http://127.0.0.1:30000",
     "--out-dir", str(out_dir),
     "--num-workers", "8",
-    "--step-timeout-s", "240.0",
-    "--task-timeout-s", "1500.0",
+    "--step-timeout-s", "300.0",
+    "--task-timeout-s", "1800.0",
     "--full-max-gen-tokens", "4096",
     "--regime", "A_same_oracle_deterministic",
     "--image-tag", img_tag,
@@ -342,7 +360,6 @@ rc = proc.wait()
 if rc != 0:
     raise RuntimeError(f"Driver exited with non-zero code rc={rc}")
 
-# Build cross-hardware comparison against Modal 1x H100 reference
 h100_e0 = json.loads(
     pathlib.Path("/content/gateaudit/runs/modal_h100/path_e_complete_v1_20261127T171134Z_3bc109e6/stage_e_arm_full_forked.json").read_text()
 )
@@ -390,7 +407,7 @@ rep_report = {
 }
 (out_dir / "colab_replication_report.json").write_text(json.dumps(rep_report, indent=2) + "\\n")
 
-tar_out = pathlib.Path("/content/gateaudit_colab_a100_results.tar.gz")
+tar_out = pathlib.Path("/content/gateaudit_colab_results.tar.gz")
 with tarfile.open(tar_out, "w:gz") as tf:
     tf.add(out_dir, arcname=attempt_id)
 
@@ -411,7 +428,7 @@ except Exception as dl_exc:
     nb = {
         "cells": [
             _md_cell("ga-intro", md_intro),
-            _code_cell("ga-c1-unpack", c1_unpack),
+            _code_cell("ga-c1-unpack", c1_unpack, form=True),
             _code_cell("ga-c2-install", c2_install),
             _code_cell("ga-c3-stage", c3_stage),
             _code_cell("ga-c4-sglang", c4_sglang),
@@ -420,8 +437,7 @@ except Exception as dl_exc:
         "metadata": {
             "accelerator": "GPU",
             "colab": {
-                "gpuType": "A100",
-                "machine_shape": "hm",
+                "gpuType": "H100",
                 "provenance": [],
             },
             "kernelspec": {
