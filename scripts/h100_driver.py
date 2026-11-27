@@ -3121,6 +3121,8 @@ def _run_path_e_pilot(
     dev_extracted_content_sha256: Optional[str] = None,
     resume_cal_dir: Optional[pathlib.Path] = None,
     enable_p1_continuation: bool = True,
+    skip_stage_e1: bool = False,
+    allow_cross_hardware_cal_resume: bool = False,
 ) -> Dict[str, Any]:
     """
     Execute the precommitted `S2-R2-PATH-E` Causal Prefix-Invariant Step-K (`K=8`) Dev Pilot (`dev` ONLY):
@@ -3368,13 +3370,37 @@ def _run_path_e_pilot(
                 if not req_p.is_file():
                     raise RuntimeError(f"PATH E RESUME REFUSED: missing calibration artifact {req_p}")
             prov_prev = json.loads(prov_prev_p.read_text(encoding="utf-8"))
-            if prov_prev.get("config_sha256") != config_sha:
+            prev_cfg_sha = str(prov_prev.get("config_sha256") or "")
+            if allow_cross_hardware_cal_resume:
+                for req_k in (
+                    "amendment_id",
+                    "dev_extracted_content_sha256",
+                    "model_id",
+                    "model_revision",
+                    "template_sha256",
+                    "parser_sha256",
+                    "appworld_protocol_v3_sha256",
+                    "r_full_roster_sha256",
+                    "r_p1_roster_sha256",
+                    "r_prompt_protocol_sha256",
+                    "cal_families",
+                    "eval_families",
+                    "p1_max_steps",
+                    "b_cells",
+                    "delta",
+                    "tie_ranks",
+                ):
+                    if prov_prev.get(req_k) != provenance.get(req_k):
+                        raise RuntimeError(
+                            f"PATH E CROSS-HARDWARE RESUME REFUSED: {req_k}={prov_prev.get(req_k)!r} != {provenance.get(req_k)!r}."
+                        )
+            elif prev_cfg_sha != config_sha:
                 raise RuntimeError(
                     f"PATH E RESUME REFUSED: calibration config_sha256={prov_prev.get('config_sha256')!r} "
                     f"!= current {config_sha!r}."
                 )
-            raw_cal_p1_map = _load_checkpoint_map(p1_prev_p, ("task_id", "candidate"), expected_config_sha256=config_sha)
-            raw_cal_full_map = _load_checkpoint_map(full_prev_p, ("task_id", "candidate"), expected_config_sha256=config_sha)
+            raw_cal_p1_map = _load_checkpoint_map(p1_prev_p, ("task_id", "candidate"), expected_config_sha256=prev_cfg_sha)
+            raw_cal_full_map = _load_checkpoint_map(full_prev_p, ("task_id", "candidate"), expected_config_sha256=prev_cfg_sha)
             if len(raw_cal_p1_map) != 4 * len(cal_tasks) or len(raw_cal_full_map) != 4 * len(cal_tasks):
                 raise RuntimeError(
                     f"PATH E RESUME REFUSED: expected {4 * len(cal_tasks)} P1/Full calibration cells, got "
@@ -3889,7 +3915,26 @@ def _run_path_e_pilot(
         est_e1_audit_s = est_unhalted_full_s if enable_p1_continuation else e0_elapsed_s
         req_e1_s = max(900.0, 1.15 * (obs_eval_p1_s + est_e1_audit_s) + 120.0)
         rem_before_e1 = _remaining_s()
-        if rem_before_e1 < req_e1_s and deadline_mono is not None:
+        if skip_stage_e1:
+            s0_cpu_act = (
+                sel_e.select_stage0(
+                    n_tasks=len(eval_tasks),
+                    tie_ranks=PATH_D_TIE_RANKS,
+                    delta=0.05,
+                    b_cells=PATH_D_B_CELLS,
+                    seed=PATH_D_SELECTOR_SEED,
+                )[0]
+                if sel_e is not None
+                else eval_policy_arm
+            )
+            arm_e1 = {
+                "status": "skipped_duplicate_full_forked_stage0_verified",
+                "policy_arm": eval_policy_arm,
+                "calibration_source": cal_source,
+                "stage0_action": s0_cpu_act,
+                "reason": "skip_stage_e1_enabled_to_prioritize_e0_e2_e3",
+            }
+        elif rem_before_e1 < req_e1_s and deadline_mono is not None:
             arm_e1: Dict[str, Any] = {
                 "status": "not_measured",
                 "policy_arm": eval_policy_arm,
@@ -4073,7 +4118,15 @@ def main() -> int:
     ap = argparse.ArgumentParser(description="GateAudit Step-2 H100 Experiment Driver (dev only)")
     ap.add_argument(
         "--mode",
-        choices=["preflight", "phase1a_screen", "phase1b_dev", "path_d_pilot", "path_e_pilot", "path_e_resume"],
+        choices=[
+            "preflight",
+            "phase1a_screen",
+            "phase1b_dev",
+            "path_d_pilot",
+            "path_e_pilot",
+            "path_e_resume",
+            "path_e_colab_a100",
+        ],
         required=True,
     )
     ap.add_argument("--model-dir", type=pathlib.Path, required=True)
@@ -4091,6 +4144,7 @@ def main() -> int:
     ap.add_argument("--gate-receipt", type=pathlib.Path, default=None)
     ap.add_argument("--anchor-phase1b-dir", type=pathlib.Path, default=None)
     ap.add_argument("--resume-cal-dir", type=pathlib.Path, default=None)
+    ap.add_argument("--skip-stage-e1", action="store_true")
     ap.add_argument("--amendment-id", type=str, default="")
     ap.add_argument("--pool-backend", choices=["appworld", "local_sqlite"], default="appworld")
     ap.add_argument("--use-mock-tokenizer", action="store_true")
@@ -4149,7 +4203,7 @@ def main() -> int:
             use_mock_tokenizer=args.use_mock_tokenizer,
             dev_extracted_content_sha256=(args.dev_content_sha256.strip() or None),
         )
-    elif args.mode in ("path_e_pilot", "path_e_resume"):
+    elif args.mode in ("path_e_pilot", "path_e_resume", "path_e_colab_a100"):
         if not args.amendment_id.strip():
             raise SystemExit("PATH E REFUSED: --amendment-id is required.")
         _run_path_e_pilot(
@@ -4169,6 +4223,8 @@ def main() -> int:
             use_mock_tokenizer=args.use_mock_tokenizer,
             dev_extracted_content_sha256=(args.dev_content_sha256.strip() or None),
             resume_cal_dir=args.resume_cal_dir,
+            skip_stage_e1=bool(args.skip_stage_e1 or args.mode == "path_e_colab_a100"),
+            allow_cross_hardware_cal_resume=bool(args.mode == "path_e_colab_a100"),
         )
     return 0
 
