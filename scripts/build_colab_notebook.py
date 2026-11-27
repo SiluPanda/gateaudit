@@ -274,9 +274,9 @@ if abs(g_cc - 9.0) < 0.05:
 else:
     candidate_backends = ["triton", "flashinfer"]
 
-# Adapt KV pool sizing to 80GB (H100) vs 40GB+ (A100/G4) vs 23GB (L4)
+# Adapt KV pool sizing to 80GB+ (H100/G4) vs 40GB+ (A100) vs 23GB (L4)
 mem_frac = "0.82" if g_mem_mib >= 70000 else ("0.85" if g_mem_mib >= 38000 else "0.85")
-extra_sgl_args = ["--max-running-requests", "4", "--cuda-graph-max-bs", "4"] if g_mem_mib < 30000 else []
+extra_sgl_args = ["--max-running-requests", "8", "--cuda-graph-max-bs", "8"] if g_mem_mib < 30000 else []
 
 sgl_log = pathlib.Path("/content/sglang_server.log")
 sgl_proc = None
@@ -351,8 +351,8 @@ driver_cmd = [
     "--sglang-url", "http://127.0.0.1:30000",
     "--out-dir", str(out_dir),
     "--num-workers", "8",
-    "--step-timeout-s", "300.0",
-    "--task-timeout-s", "1800.0",
+    "--step-timeout-s", "1200.0",
+    "--task-timeout-s", "3600.0",
     "--full-max-gen-tokens", "4096",
     "--regime", "A_same_oracle_deterministic",
     "--image-tag", img_tag,
@@ -449,7 +449,7 @@ except Exception as dl_exc:
         "metadata": {
             "accelerator": "GPU",
             "colab": {
-                "gpuType": "H100",
+                "gpuType": "G4",
                 "provenance": [],
             },
             "kernelspec": {
