@@ -251,8 +251,11 @@ finally:
     tmp_tar.unlink(missing_ok=True)
 '''
 
-    c4_sglang = r'''# Step 4: Launch local deterministic SGLang server on port 30000 & verify /health
-import os, pathlib, shutil, subprocess, time, urllib.request
+    c4_sglang = r'''# Step 4: Launch local deterministic SGLang server on port 30000 & verify /health + RadixCache
+import json, os, pathlib, shutil, subprocess, time, urllib.request
+
+subprocess.run(["pkill", "-9", "-f", "sglang.launch_server"], check=False)
+time.sleep(2.0)
 
 if not shutil.which("ninja") and not pathlib.Path("/opt/sglang-venv/bin/ninja").is_file():
     subprocess.run(["apt-get", "update", "-qq"], check=True)
@@ -265,11 +268,11 @@ g_name, g_mem_s, g_cc_s = [x.strip() for x in gpu_info.split(",")]
 g_mem_mib = int(float(g_mem_s))
 g_cc = float(g_cc_s)
 
-# Hopper (sm_90 -> fa3); Ampere/Ada/Blackwell -> flashinfer then triton
+# SGLang deterministic inference with RadixCache supports fa3 (sm_90) and triton (sm_80/sm_89+)
 if abs(g_cc - 9.0) < 0.05:
-    candidate_backends = ["fa3", "flashinfer", "triton"]
+    candidate_backends = ["fa3", "triton", "flashinfer"]
 else:
-    candidate_backends = ["flashinfer", "triton"]
+    candidate_backends = ["triton", "flashinfer"]
 
 # Adapt KV pool sizing to 80GB (H100) vs 40GB+ (A100/G4) vs 23GB (L4)
 mem_frac = "0.82" if g_mem_mib >= 70000 else ("0.85" if g_mem_mib >= 38000 else "0.85")
