@@ -1,0 +1,76 @@
+{
+  "elapsed_s": 66.71,
+  "flush_sentinel_proof": {
+    "cold_cached_tokens": 0,
+    "cold_comp_tokens": 2,
+    "cold_prompt_tokens": 60,
+    "final_flush_ok": true,
+    "post_flush_cached_tokens": 0,
+    "post_flush_comp_tokens": 2,
+    "post_flush_prompt_tokens": 60,
+    "sentinel_prompt_tokens": 60,
+    "verified_eviction": true,
+    "warm_cached_tokens": 59,
+    "warm_comp_tokens": 2,
+    "warm_prompt_tokens": 60
+  },
+  "isolation_and_reset_probe": {
+    "all_passed": true,
+    "backend": "appworld",
+    "checks": {
+      "canonical_digest_kind_verified": true,
+      "db_digest_detected_mutation_under_identical_transcript": true,
+      "distinct_sibling_pids": true,
+      "identical_controlled_tgc": true,
+      "identical_controlled_transcripts": true,
+      "identical_raw_unstripped_transcripts": true,
+      "reset_digest_matches_clean_sibling": true,
+      "same_pid_appworld_db_reset_verified": true,
+      "slot0_reset_pid_contract": true,
+      "statuses_ok": true
+    },
+    "controlled_outputs": {
+      "a": "ISO_STEP1_OK",
+      "b": "ISO_STEP1_OK",
+      "reset_slot0": "ISO_STEP1_OK"
+    },
+    "digest_kinds": {
+      "a": "appworld_db_state_v3",
+      "b": "appworld_db_state_v3",
+      "reset_slot0": "appworld_db_state_v3"
+    },
+    "digests": {
+      "a": "f9783e982bdc8d023d02c1fd1aa04d51643c1fd095118552595b4d61512802ee",
+      "b": "de7f5db5d4f6d3b8a243a4a2206432710e67bc2aea499875b431c782864bb3f9",
+      "reset_slot0": "de7f5db5d4f6d3b8a243a4a2206432710e67bc2aea499875b431c782864bb3f9"
+    },
+    "enforce_same_slot0_pid": false,
+    "expected_digest_kind": "appworld_db_state_v3",
+    "same_pid_appworld_db_reset": {
+      "d_before": "2ae9665ba3b1064f3521461f9ce02415b27c6f8b89fedb2a5e981dad284ed447",
+      "d_mutated": "c70a7168c605a58b0920fe649af10c39bf38af40e98bc402373de626fde3e58e",
+      "d_reset": "2ae9665ba3b1064f3521461f9ce02415b27c6f8b89fedb2a5e981dad284ed447",
+      "db_changed_on_mutation": true,
+      "db_restored_exact": true,
+      "mut_ok": true,
+      "pid_end": 659,
+      "pid_start": 659,
+      "rst_ok": true,
+      "same_pid": true
+    },
+    "slot0_reset_mechanism": "quarantined_and_respawned_clean_pid",
+    "task_id": "0d8a4ee_1",
+    "worker_pids": {
+      "a": 609,
+      "b": 612,
+      "reset_slot0": 645
+    }
+  },
+  "prewarm": {
+    "bytes_read": 138102510,
+    "dev_allowlisted_only": true,
+    "dev_task_count": 57,
+    "elapsed_s": 0.079,
+    "files_touched": 1382
+  }
+}

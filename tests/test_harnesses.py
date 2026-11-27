@@ -232,6 +232,7 @@ def test_s1_r9_c3_rendered_summarizer_cap_and_pinned_hf_revision():
     #     b) HF chat_template mutated BETWEEN text render and token-ID render MUST raise RuntimeError!
     class _MidMutateHF:
         chat_template = "{% for m in messages %}{{ m.content }}{% endfor %}"
+        vocab_size = 151936
 
         def apply_chat_template(self, msgs, tokenize=False, **kw):
             if not tokenize:
@@ -306,6 +307,7 @@ def test_s1_r9_c3_rendered_summarizer_cap_and_pinned_hf_revision():
     # 4. HuggingFaceChatTokenizerAdapter rejects unpinned "main", empty chat_template, AND post-init template mutation!
     class _DummyHF:
         chat_template = "{% for m in messages %}{{ m.content }}{% endfor %}"
+        vocab_size = 151936
 
         def apply_chat_template(self, msgs, tokenize=False, **kw):
             return [1, 2] if tokenize else "ok"

@@ -135,12 +135,12 @@ def _validate_unit_float(val: Any, name: str, *, allow_fraction: bool = True) ->
 def _validate_cohort_alias(cohort_id: Any, tasks: Tuple[TaskDescriptor, ...]) -> str:
     if type(cohort_id) is not str or not _OPAQUE_COHORT_RE.match(cohort_id):
         raise ValueError(
-            f"cohort_id must be an opaque alias matching ^[A-Za-z][A-Za-z0-9_-]{{0,63}}$, got {cohort_id!r}."
+            "cohort_id must be an opaque alias matching ^[A-Za-z][A-Za-z0-9_-]{0,63}$ (invalid value redacted)."
         )
     for t in tasks:
         if t.task_id in cohort_id or t.family_id in cohort_id:
             raise ProtectedSplitComplianceError(
-                f"cohort_id {cohort_id!r} must be an opaque alias and MUST NOT contain task_id or family_id."
+                "cohort_id must be an opaque alias and MUST NOT contain task_id or family_id (value redacted)."
             )
     return cohort_id
 
@@ -364,7 +364,7 @@ class Phase2ReleaseAuthorization:
             raise TypeError("Phase2ReleaseAuthorization subclasses are not permitted.")
         if self.approved_split != "test_normal":
             raise ProtectedSplitComplianceError(
-                f"Phase2ReleaseAuthorization only permits 'test_normal', got {self.approved_split!r}."
+                "Phase2ReleaseAuthorization only permits 'test_normal' (invalid split redacted)."
             )
         if self.phase1_dev_gate_passed is not True:
             raise ProtectedSplitComplianceError("Phase2ReleaseAuthorization requires phase1_dev_gate_passed=True.")
@@ -3093,10 +3093,12 @@ class SimulatedServingBackend(CohortExecutionBackend):
         post_p1_residency: float = 0.0,
         allow_simulated_regime_b: bool = False,
         backend_revision: str = "sim_serving_v2",
+        harness_roster_sha256: Optional[str] = None,
     ) -> None:
         self._cheap = _materialize_binary_matrix(cheap_matrix, "cheap_matrix")
         self._N = len(self._cheap)
         self._M = len(self._cheap[0])
+        self.harness_roster_size: int = self._M
         self._full = _materialize_binary_matrix(full_matrix, "full_matrix", expected_N=self._N, expected_M=self._M)
         self._cost = cost_model
         self._residency = _validate_unit_float(initial_residency, "initial_residency")
@@ -3111,6 +3113,11 @@ class SimulatedServingBackend(CohortExecutionBackend):
         self.timing_provenance = "simulated_model"
         self.backend_revision = str(backend_revision)
         self.cache_counter_scope = "per_cohort"
+        if harness_roster_sha256 is not None and (
+            type(harness_roster_sha256) is not str or not _SHA256_RE.match(harness_roster_sha256)
+        ):
+            raise ValueError("SimulatedServingBackend harness_roster_sha256 must be a valid 64-hex SHA-256 or None.")
+        self.harness_roster_sha256: Optional[str] = harness_roster_sha256
         if allow_simulated_regime_b:
             self.supported_regimes = frozenset({"A_same_oracle_deterministic", "B_deployment_normal"})
         else:
@@ -3699,6 +3706,23 @@ def _run_sealed_cohort_policy_internal(
             raise ProtectedSplitComplianceError(
                 "Phase2ReleaseAuthorization harness_roster_sha256 does not match the harness roster being run."
             )
+        backend_roster_sha = getattr(backend, "harness_roster_sha256", None)
+        require_backend_roster = (not isinstance(backend, SimulatedServingBackend)) or (snap_timing_prov == "measured_wall")
+        if require_backend_roster and (
+            type(backend_roster_sha) is not str or not _SHA256_RE.match(backend_roster_sha)
+        ):
+            raise ProtectedSplitComplianceError(
+                "Scored/measured backend must expose a valid 64-hex harness_roster_sha256 commitment."
+            )
+        if backend_roster_sha is not None and (
+            type(backend_roster_sha) is not str
+            or not _SHA256_RE.match(backend_roster_sha)
+            or backend_roster_sha != harness_roster_sha256
+            or release_authorization.harness_roster_sha256 != backend_roster_sha
+        ):
+            raise ProtectedSplitComplianceError(
+                "Phase2ReleaseAuthorization harness_roster_sha256 does not match the backend's actual harness roster."
+            )
         if model is not None:
             if not isinstance(model, ProspectiveSelectorModel):
                 raise ValueError("model must be ProspectiveSelectorModel.")
@@ -3711,9 +3735,46 @@ def _run_sealed_cohort_policy_internal(
                 f"Refusing immediate per-cohort reference evaluation on protected split {split_name!r} "
                 f"while blind_release_mode=True (withhold test feedback until final frozen aggregation)."
             )
+    else:
+        backend_roster_sha_dev = getattr(backend, "harness_roster_sha256", None)
+        require_backend_roster_dev = (not isinstance(backend, SimulatedServingBackend)) or (snap_timing_prov == "measured_wall")
+        if require_backend_roster_dev and (
+            type(backend_roster_sha_dev) is not str or not _SHA256_RE.match(backend_roster_sha_dev)
+        ):
+            raise ValueError(
+                "Scored/measured backend must expose a valid 64-hex harness_roster_sha256 commitment."
+            )
+        if backend_roster_sha_dev is not None and (
+            type(backend_roster_sha_dev) is not str
+            or not _SHA256_RE.match(backend_roster_sha_dev)
+            or backend_roster_sha_dev != harness_roster_sha256
+        ):
+            raise ValueError(
+                "Caller harness_roster_sha256 does not match the backend's actual harness roster."
+            )
 
     if not _is_strict_int(M) or M < 2:
         raise ValueError(f"M must be strict int >= 2, got {M!r}.")
+    # Verify M against backend roster cardinality whenever exposed (and mandatorily on scored/measured backends,
+    # fixes S2-R18 P1: prevents a 4-candidate roster commitment from running a 2-column no-proxy poll!).
+    backend_roster_size = getattr(backend, "harness_roster_size", None)
+    require_backend_size = (not isinstance(backend, SimulatedServingBackend)) or (snap_timing_prov == "measured_wall")
+    if require_backend_size and (not _is_strict_int(backend_roster_size) or backend_roster_size != M):
+        if is_protected:
+            raise ProtectedSplitComplianceError(
+                "Caller candidate count M does not match the backend's actual harness roster cardinality."
+            )
+        raise ValueError(
+            f"Caller candidate count M={M} does not match backend harness_roster_size={backend_roster_size!r}."
+        )
+    if backend_roster_size is not None and (not _is_strict_int(backend_roster_size) or backend_roster_size != M):
+        if is_protected:
+            raise ProtectedSplitComplianceError(
+                "Caller candidate count M does not match the backend's actual harness roster cardinality."
+            )
+        raise ValueError(
+            f"Caller candidate count M={M} does not match backend harness_roster_size={backend_roster_size!r}."
+        )
     if isinstance(tie_ranks, (str, bytes)):
         raise ValueError("tie_ranks must be a sequence of strict ints.")
     tr_snap = tuple(tie_ranks)
@@ -4812,9 +4873,28 @@ def run_same_matrix_residency_intervention(
             )
         # Re-validate authorization invariants & cryptographic manifest_sha256 BEFORE touching backend residency!
         _revalidate_exact_dataclass(release_authorization, Phase2ReleaseAuthorization)
+        backend_roster_sha = getattr(backend, "harness_roster_sha256", None)
+        require_backend_roster_iv = (not isinstance(backend, SimulatedServingBackend)) or (
+            getattr(backend, "timing_provenance", None) == "measured_wall"
+        )
+        if require_backend_roster_iv and (
+            type(backend_roster_sha) is not str or not _SHA256_RE.match(backend_roster_sha)
+        ):
+            raise ProtectedSplitComplianceError(
+                "Scored/measured backend must expose a valid 64-hex harness_roster_sha256 commitment."
+            )
         if (
             release_authorization.approved_split != split_name
             or release_authorization.harness_roster_sha256 != harness_roster_sha256
+            or (
+                backend_roster_sha is not None
+                and (
+                    type(backend_roster_sha) is not str
+                    or not _SHA256_RE.match(backend_roster_sha)
+                    or backend_roster_sha != harness_roster_sha256
+                    or release_authorization.harness_roster_sha256 != backend_roster_sha
+                )
+            )
         ):
             raise ProtectedSplitComplianceError(
                 f"HOLD on protected AppWorld split {split_name!r}: refusing intervention without verified "
@@ -4825,6 +4905,40 @@ def run_same_matrix_residency_intervention(
                 f"Refusing immediate per-cohort reference evaluation on protected split {split_name!r} "
                 f"while blind_release_mode=True."
             )
+    else:
+        backend_roster_sha_dev = getattr(backend, "harness_roster_sha256", None)
+        require_backend_roster_iv_dev = (not isinstance(backend, SimulatedServingBackend)) or (
+            getattr(backend, "timing_provenance", None) == "measured_wall"
+        )
+        if require_backend_roster_iv_dev and (
+            type(backend_roster_sha_dev) is not str or not _SHA256_RE.match(backend_roster_sha_dev)
+        ):
+            raise ValueError(
+                "Scored/measured backend must expose a valid 64-hex harness_roster_sha256 commitment."
+            )
+        if backend_roster_sha_dev is not None and (
+            type(backend_roster_sha_dev) is not str
+            or not _SHA256_RE.match(backend_roster_sha_dev)
+            or backend_roster_sha_dev != harness_roster_sha256
+        ):
+            raise ValueError(
+                "Caller harness_roster_sha256 does not match the backend's actual harness roster."
+            )
+
+    backend_roster_size_iv = getattr(backend, "harness_roster_size", None)
+    require_backend_size_iv = (not isinstance(backend, SimulatedServingBackend)) or (
+        getattr(backend, "timing_provenance", None) == "measured_wall"
+    )
+    if (require_backend_size_iv or backend_roster_size_iv is not None) and (
+        not _is_strict_int(backend_roster_size_iv) or backend_roster_size_iv != M
+    ):
+        if split_name in PROTECTED_SPLITS:
+            raise ProtectedSplitComplianceError(
+                "Caller candidate count M does not match the backend's actual harness roster cardinality."
+            )
+        raise ValueError(
+            f"Caller candidate count M={M} does not match backend harness_roster_size={backend_roster_size_iv!r}."
+        )
 
     order: Tuple[str, str] = ("warm", "cold") if random.Random(order_seed).random() < 0.5 else ("cold", "warm")
     records: Dict[str, SealedCohortRecord] = {}

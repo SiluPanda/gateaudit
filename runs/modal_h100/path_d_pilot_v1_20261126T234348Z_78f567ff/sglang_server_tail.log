@@ -1,0 +1,135 @@
+77, #queue-req: 0
+[2026-11-27 00:40:25] Decode batch, #running-req: 1, #token: 23553, token usage: 0.07, cuda graph: True, gen throughput (token/s): 63.78, #queue-req: 0
+[2026-11-27 00:40:26] Decode batch, #running-req: 1, #token: 23593, token usage: 0.07, cuda graph: True, gen throughput (token/s): 63.61, #queue-req: 0
+[2026-11-27 00:40:26] Decode batch, #running-req: 1, #token: 23633, token usage: 0.07, cuda graph: True, gen throughput (token/s): 63.62, #queue-req: 0
+[2026-11-27 00:40:27] Decode batch, #running-req: 1, #token: 23673, token usage: 0.07, cuda graph: True, gen throughput (token/s): 63.56, #queue-req: 0
+[2026-11-27 00:40:28] Decode batch, #running-req: 1, #token: 23713, token usage: 0.07, cuda graph: True, gen throughput (token/s): 63.44, #queue-req: 0
+[2026-11-27 00:40:28] Decode batch, #running-req: 1, #token: 23753, token usage: 0.07, cuda graph: True, gen throughput (token/s): 63.43, #queue-req: 0
+[2026-11-27 00:40:29] Decode batch, #running-req: 1, #token: 23793, token usage: 0.07, cuda graph: True, gen throughput (token/s): 63.44, #queue-req: 0
+[2026-11-27 00:40:30] Decode batch, #running-req: 1, #token: 23833, token usage: 0.07, cuda graph: True, gen throughput (token/s): 63.34, #queue-req: 0
+[2026-11-27 00:40:30] Decode batch, #running-req: 1, #token: 23873, token usage: 0.07, cuda graph: True, gen throughput (token/s): 63.29, #queue-req: 0
+[2026-11-27 00:40:31] Decode batch, #running-req: 1, #token: 23913, token usage: 0.07, cuda graph: True, gen throughput (token/s): 63.28, #queue-req: 0
+[2026-11-27 00:40:32] Decode batch, #running-req: 1, #token: 23953, token usage: 0.07, cuda graph: True, gen throughput (token/s): 63.21, #queue-req: 0
+[2026-11-27 00:40:32] Decode batch, #running-req: 1, #token: 23993, token usage: 0.07, cuda graph: True, gen throughput (token/s): 63.12, #queue-req: 0
+[2026-11-27 00:40:33] Decode batch, #running-req: 1, #token: 24033, token usage: 0.07, cuda graph: True, gen throughput (token/s): 63.12, #queue-req: 0
+[2026-11-27 00:40:33] INFO:     127.0.0.1:39361 - "POST /generate HTTP/1.1" 200 OK
+[2026-11-27 00:40:33] Prefill batch, #new-seq: 1, #new-token: 72, #cached-token: 24038, token usage: 0.07, #running-req: 0, #queue-req: 0, cuda graph: False, input throughput (token/s): 5.70
+[2026-11-27 00:40:34] Decode batch, #running-req: 1, #token: 24145, token usage: 0.07, cuda graph: True, gen throughput (token/s): 46.07, #queue-req: 0
+[2026-11-27 00:40:34] Decode batch, #running-req: 1, #token: 24185, token usage: 0.07, cuda graph: True, gen throughput (token/s): 62.96, #queue-req: 0
+[2026-11-27 00:40:35] Decode batch, #running-req: 1, #token: 24225, token usage: 0.07, cuda graph: True, gen throughput (token/s): 62.84, #queue-req: 0
+[2026-11-27 00:40:36] Decode batch, #running-req: 1, #token: 24265, token usage: 0.07, cuda graph: True, gen throughput (token/s): 62.80, #queue-req: 0
+[2026-11-27 00:40:36] Decode batch, #running-req: 1, #token: 24305, token usage: 0.07, cuda graph: True, gen throughput (token/s): 62.81, #queue-req: 0
+[2026-11-27 00:40:37] Decode batch, #running-req: 1, #token: 24345, token usage: 0.07, cuda graph: True, gen throughput (token/s): 62.72, #queue-req: 0
+[2026-11-27 00:40:37] Decode batch, #running-req: 1, #token: 24385, token usage: 0.07, cuda graph: True, gen throughput (token/s): 62.65, #queue-req: 0
+[2026-11-27 00:40:38] Decode batch, #running-req: 1, #token: 24425, token usage: 0.07, cuda graph: True, gen throughput (token/s): 62.65, #queue-req: 0
+[2026-11-27 00:40:39] Decode batch, #running-req: 1, #token: 24465, token usage: 0.07, cuda graph: True, gen throughput (token/s): 62.60, #queue-req: 0
+[2026-11-27 00:40:39] Decode batch, #running-req: 1, #token: 24505, token usage: 0.07, cuda graph: True, gen throughput (token/s): 62.51, #queue-req: 0
+[2026-11-27 00:40:40] Decode batch, #running-req: 1, #token: 24545, token usage: 0.07, cuda graph: True, gen throughput (token/s): 62.50, #queue-req: 0
+[2026-11-27 00:40:41] Decode batch, #running-req: 1, #token: 24585, token usage: 0.07, cuda graph: True, gen throughput (token/s): 62.47, #queue-req: 0
+[2026-11-27 00:40:41] Decode batch, #running-req: 1, #token: 24625, token usage: 0.07, cuda graph: True, gen throughput (token/s): 62.34, #queue-req: 0
+[2026-11-27 00:40:42] Decode batch, #running-req: 1, #token: 24665, token usage: 0.07, cuda graph: True, gen throughput (token/s): 62.35, #queue-req: 0
+[2026-11-27 00:40:43] Decode batch, #running-req: 1, #token: 24705, token usage: 0.07, cuda graph: True, gen throughput (token/s): 62.35, #queue-req: 0
+[2026-11-27 00:40:43] Decode batch, #running-req: 1, #token: 24745, token usage: 0.07, cuda graph: True, gen throughput (token/s): 62.18, #queue-req: 0
+[2026-11-27 00:40:44] Decode batch, #running-req: 1, #token: 24785, token usage: 0.07, cuda graph: True, gen throughput (token/s): 62.19, #queue-req: 0
+[2026-11-27 00:40:45] Decode batch, #running-req: 1, #token: 24825, token usage: 0.07, cuda graph: True, gen throughput (token/s): 62.19, #queue-req: 0
+[2026-11-27 00:40:45] INFO:     127.0.0.1:27419 - "POST /generate HTTP/1.1" 200 OK
+[2026-11-27 00:40:45] Prefill batch, #new-seq: 1, #new-token: 63, #cached-token: 24831, token usage: 0.07, #running-req: 0, #queue-req: 0, cuda graph: False, input throughput (token/s): 6.13
+[2026-11-27 00:40:45] Decode batch, #running-req: 1, #token: 24928, token usage: 0.07, cuda graph: True, gen throughput (token/s): 46.24, #queue-req: 0
+[2026-11-27 00:40:46] Decode batch, #running-req: 1, #token: 24968, token usage: 0.07, cuda graph: True, gen throughput (token/s): 62.02, #queue-req: 0
+[2026-11-27 00:40:47] Decode batch, #running-req: 1, #token: 25008, token usage: 0.07, cuda graph: True, gen throughput (token/s): 61.89, #queue-req: 0
+[2026-11-27 00:40:47] Decode batch, #running-req: 1, #token: 25048, token usage: 0.07, cuda graph: True, gen throughput (token/s): 61.88, #queue-req: 0
+[2026-11-27 00:40:48] Decode batch, #running-req: 1, #token: 25088, token usage: 0.07, cuda graph: True, gen throughput (token/s): 61.89, #queue-req: 0
+[2026-11-27 00:40:49] Decode batch, #running-req: 1, #token: 25128, token usage: 0.07, cuda graph: True, gen throughput (token/s): 61.74, #queue-req: 0
+[2026-11-27 00:40:49] Decode batch, #running-req: 1, #token: 25168, token usage: 0.07, cuda graph: True, gen throughput (token/s): 61.73, #queue-req: 0
+[2026-11-27 00:40:50] Decode batch, #running-req: 1, #token: 25208, token usage: 0.07, cuda graph: True, gen throughput (token/s): 61.74, #queue-req: 0
+[2026-11-27 00:40:51] Decode batch, #running-req: 1, #token: 25248, token usage: 0.07, cuda graph: True, gen throughput (token/s): 61.62, #queue-req: 0
+[2026-11-27 00:40:51] Decode batch, #running-req: 1, #token: 25288, token usage: 0.07, cuda graph: True, gen throughput (token/s): 61.59, #queue-req: 0
+[2026-11-27 00:40:52] Decode batch, #running-req: 1, #token: 25328, token usage: 0.07, cuda graph: True, gen throughput (token/s): 61.60, #queue-req: 0
+[2026-11-27 00:40:53] Decode batch, #running-req: 1, #token: 25368, token usage: 0.07, cuda graph: True, gen throughput (token/s): 61.50, #queue-req: 0
+[2026-11-27 00:40:53] Decode batch, #running-req: 1, #token: 25408, token usage: 0.07, cuda graph: True, gen throughput (token/s): 61.43, #queue-req: 0
+[2026-11-27 00:40:54] Decode batch, #running-req: 1, #token: 25448, token usage: 0.07, cuda graph: True, gen throughput (token/s): 61.44, #queue-req: 0
+[2026-11-27 00:40:54] Decode batch, #running-req: 1, #token: 25488, token usage: 0.07, cuda graph: True, gen throughput (token/s): 61.38, #queue-req: 0
+[2026-11-27 00:40:55] Decode batch, #running-req: 1, #token: 25528, token usage: 0.07, cuda graph: True, gen throughput (token/s): 61.28, #queue-req: 0
+[2026-11-27 00:40:56] Decode batch, #running-req: 1, #token: 25568, token usage: 0.07, cuda graph: True, gen throughput (token/s): 61.29, #queue-req: 0
+[2026-11-27 00:40:56] INFO:     127.0.0.1:17314 - "POST /generate HTTP/1.1" 200 OK
+[2026-11-27 00:40:56] Prefill batch, #new-seq: 1, #new-token: 72, #cached-token: 25581, token usage: 0.07, #running-req: 0, #queue-req: 0, cuda graph: False, input throughput (token/s): 5.54
+[2026-11-27 00:40:57] Decode batch, #running-req: 1, #token: 25680, token usage: 0.07, cuda graph: True, gen throughput (token/s): 45.25, #queue-req: 0
+[2026-11-27 00:40:57] Decode batch, #running-req: 1, #token: 25720, token usage: 0.07, cuda graph: True, gen throughput (token/s): 61.15, #queue-req: 0
+[2026-11-27 00:40:58] Decode batch, #running-req: 1, #token: 25760, token usage: 0.07, cuda graph: True, gen throughput (token/s): 61.04, #queue-req: 0
+[2026-11-27 00:40:59] Decode batch, #running-req: 1, #token: 25800, token usage: 0.07, cuda graph: True, gen throughput (token/s): 61.02, #queue-req: 0
+[2026-11-27 00:40:59] Decode batch, #running-req: 1, #token: 25840, token usage: 0.07, cuda graph: True, gen throughput (token/s): 61.00, #queue-req: 0
+[2026-11-27 00:41:00] Decode batch, #running-req: 1, #token: 25880, token usage: 0.07, cuda graph: True, gen throughput (token/s): 60.94, #queue-req: 0
+[2026-11-27 00:41:01] Decode batch, #running-req: 1, #token: 25920, token usage: 0.07, cuda graph: True, gen throughput (token/s): 60.89, #queue-req: 0
+[2026-11-27 00:41:01] Decode batch, #running-req: 1, #token: 25960, token usage: 0.07, cuda graph: True, gen throughput (token/s): 60.89, #queue-req: 0
+[2026-11-27 00:41:02] Decode batch, #running-req: 1, #token: 26000, token usage: 0.07, cuda graph: True, gen throughput (token/s): 60.83, #queue-req: 0
+[2026-11-27 00:41:03] Decode batch, #running-req: 1, #token: 26040, token usage: 0.07, cuda graph: True, gen throughput (token/s): 60.70, #queue-req: 0
+[2026-11-27 00:41:03] Decode batch, #running-req: 1, #token: 26080, token usage: 0.07, cuda graph: True, gen throughput (token/s): 60.72, #queue-req: 0
+[2026-11-27 00:41:04] Decode batch, #running-req: 1, #token: 26120, token usage: 0.07, cuda graph: True, gen throughput (token/s): 60.71, #queue-req: 0
+[2026-11-27 00:41:05] Decode batch, #running-req: 1, #token: 26160, token usage: 0.07, cuda graph: True, gen throughput (token/s): 60.57, #queue-req: 0
+[2026-11-27 00:41:05] Decode batch, #running-req: 1, #token: 26200, token usage: 0.07, cuda graph: True, gen throughput (token/s): 60.55, #queue-req: 0
+[2026-11-27 00:41:06] Decode batch, #running-req: 1, #token: 26240, token usage: 0.07, cuda graph: True, gen throughput (token/s): 60.60, #queue-req: 0
+[2026-11-27 00:41:07] Decode batch, #running-req: 1, #token: 26280, token usage: 0.07, cuda graph: True, gen throughput (token/s): 60.46, #queue-req: 0
+[2026-11-27 00:41:07] Decode batch, #running-req: 1, #token: 26320, token usage: 0.07, cuda graph: True, gen throughput (token/s): 60.46, #queue-req: 0
+[2026-11-27 00:41:08] Decode batch, #running-req: 1, #token: 26360, token usage: 0.07, cuda graph: True, gen throughput (token/s): 60.43, #queue-req: 0
+[2026-11-27 00:41:08] INFO:     127.0.0.1:50123 - "POST /generate HTTP/1.1" 200 OK
+[2026-11-27 00:41:08] Prefill batch, #new-seq: 1, #new-token: 63, #cached-token: 26374, token usage: 0.07, #running-req: 0, #queue-req: 0, cuda graph: False, input throughput (token/s): 5.95
+[2026-11-27 00:41:09] Decode batch, #running-req: 1, #token: 26463, token usage: 0.07, cuda graph: True, gen throughput (token/s): 44.99, #queue-req: 0
+[2026-11-27 00:41:09] Decode batch, #running-req: 1, #token: 26503, token usage: 0.07, cuda graph: True, gen throughput (token/s): 60.28, #queue-req: 0
+[2026-11-27 00:41:10] Decode batch, #running-req: 1, #token: 26543, token usage: 0.07, cuda graph: True, gen throughput (token/s): 60.16, #queue-req: 0
+[2026-11-27 00:41:11] Decode batch, #running-req: 1, #token: 26583, token usage: 0.07, cuda graph: True, gen throughput (token/s): 60.16, #queue-req: 0
+[2026-11-27 00:41:11] Decode batch, #running-req: 1, #token: 26623, token usage: 0.07, cuda graph: True, gen throughput (token/s): 60.15, #queue-req: 0
+[2026-11-27 00:41:12] Decode batch, #running-req: 1, #token: 26663, token usage: 0.07, cuda graph: True, gen throughput (token/s): 60.00, #queue-req: 0
+[2026-11-27 00:41:13] Decode batch, #running-req: 1, #token: 26703, token usage: 0.07, cuda graph: True, gen throughput (token/s): 60.03, #queue-req: 0
+[2026-11-27 00:41:13] Decode batch, #running-req: 1, #token: 26743, token usage: 0.07, cuda graph: True, gen throughput (token/s): 60.00, #queue-req: 0
+[2026-11-27 00:41:14] Decode batch, #running-req: 1, #token: 26783, token usage: 0.08, cuda graph: True, gen throughput (token/s): 59.93, #queue-req: 0
+[2026-11-27 00:41:15] Decode batch, #running-req: 1, #token: 26823, token usage: 0.08, cuda graph: True, gen throughput (token/s): 59.91, #queue-req: 0
+[2026-11-27 00:41:15] Decode batch, #running-req: 1, #token: 26863, token usage: 0.08, cuda graph: True, gen throughput (token/s): 59.88, #queue-req: 0
+[2026-11-27 00:41:16] Decode batch, #running-req: 1, #token: 26903, token usage: 0.08, cuda graph: True, gen throughput (token/s): 59.80, #queue-req: 0
+[2026-11-27 00:41:17] Decode batch, #running-req: 1, #token: 26943, token usage: 0.08, cuda graph: True, gen throughput (token/s): 59.76, #queue-req: 0
+[2026-11-27 00:41:17] Decode batch, #running-req: 1, #token: 26983, token usage: 0.08, cuda graph: True, gen throughput (token/s): 59.71, #queue-req: 0
+[2026-11-27 00:41:18] Decode batch, #running-req: 1, #token: 27023, token usage: 0.08, cuda graph: True, gen throughput (token/s): 59.69, #queue-req: 0
+[2026-11-27 00:41:19] Decode batch, #running-req: 1, #token: 27063, token usage: 0.08, cuda graph: True, gen throughput (token/s): 59.59, #queue-req: 0
+[2026-11-27 00:41:19] Decode batch, #running-req: 1, #token: 27103, token usage: 0.08, cuda graph: True, gen throughput (token/s): 59.55, #queue-req: 0
+[2026-11-27 00:41:20] INFO:     127.0.0.1:16279 - "POST /generate HTTP/1.1" 200 OK
+[2026-11-27 00:41:20] Prefill batch, #new-seq: 1, #new-token: 72, #cached-token: 27124, token usage: 0.08, #running-req: 0, #queue-req: 0, cuda graph: False, input throughput (token/s): 5.38
+[2026-11-27 00:41:20] Decode batch, #running-req: 1, #token: 27215, token usage: 0.08, cuda graph: True, gen throughput (token/s): 44.04, #queue-req: 0
+[2026-11-27 00:41:21] Decode batch, #running-req: 1, #token: 27255, token usage: 0.08, cuda graph: True, gen throughput (token/s): 59.44, #queue-req: 0
+[2026-11-27 00:41:22] Decode batch, #running-req: 1, #token: 27295, token usage: 0.08, cuda graph: True, gen throughput (token/s): 59.36, #queue-req: 0
+[2026-11-27 00:41:22] Decode batch, #running-req: 1, #token: 27335, token usage: 0.08, cuda graph: True, gen throughput (token/s): 59.33, #queue-req: 0
+[2026-11-27 00:41:23] Decode batch, #running-req: 1, #token: 27375, token usage: 0.08, cuda graph: True, gen throughput (token/s): 59.31, #queue-req: 0
+[2026-11-27 00:41:24] Decode batch, #running-req: 1, #token: 27415, token usage: 0.08, cuda graph: True, gen throughput (token/s): 59.26, #queue-req: 0
+[2026-11-27 00:41:24] Decode batch, #running-req: 1, #token: 27455, token usage: 0.08, cuda graph: True, gen throughput (token/s): 59.19, #queue-req: 0
+[2026-11-27 00:41:25] Decode batch, #running-req: 1, #token: 27495, token usage: 0.08, cuda graph: True, gen throughput (token/s): 59.17, #queue-req: 0
+[2026-11-27 00:41:26] Decode batch, #running-req: 1, #token: 27535, token usage: 0.08, cuda graph: True, gen throughput (token/s): 59.14, #queue-req: 0
+[2026-11-27 00:41:26] Decode batch, #running-req: 1, #token: 27575, token usage: 0.08, cuda graph: True, gen throughput (token/s): 59.05, #queue-req: 0
+[2026-11-27 00:41:27] Decode batch, #running-req: 1, #token: 27615, token usage: 0.08, cuda graph: True, gen throughput (token/s): 59.05, #queue-req: 0
+[2026-11-27 00:41:28] Decode batch, #running-req: 1, #token: 27655, token usage: 0.08, cuda graph: True, gen throughput (token/s): 59.04, #queue-req: 0
+[2026-11-27 00:41:28] Decode batch, #running-req: 1, #token: 27695, token usage: 0.08, cuda graph: True, gen throughput (token/s): 58.91, #queue-req: 0
+[2026-11-27 00:41:29] Decode batch, #running-req: 1, #token: 27735, token usage: 0.08, cuda graph: True, gen throughput (token/s): 58.90, #queue-req: 0
+[2026-11-27 00:41:30] Decode batch, #running-req: 1, #token: 27775, token usage: 0.08, cuda graph: True, gen throughput (token/s): 58.89, #queue-req: 0
+[2026-11-27 00:41:30] Decode batch, #running-req: 1, #token: 27815, token usage: 0.08, cuda graph: True, gen throughput (token/s): 58.77, #queue-req: 0
+[2026-11-27 00:41:31] Decode batch, #running-req: 1, #token: 27855, token usage: 0.08, cuda graph: True, gen throughput (token/s): 58.71, #queue-req: 0
+[2026-11-27 00:41:32] Decode batch, #running-req: 1, #token: 27895, token usage: 0.08, cuda graph: True, gen throughput (token/s): 58.76, #queue-req: 0
+[2026-11-27 00:41:32] INFO:     127.0.0.1:38612 - "POST /generate HTTP/1.1" 200 OK
+[2026-11-27 00:41:32] Prefill batch, #new-seq: 1, #new-token: 63, #cached-token: 27917, token usage: 0.08, #running-req: 0, #queue-req: 0, cuda graph: False, input throughput (token/s): 5.78
+[2026-11-27 00:41:33] Decode batch, #running-req: 1, #token: 27998, token usage: 0.08, cuda graph: True, gen throughput (token/s): 43.15, #queue-req: 0
+[2026-11-27 00:41:33] Decode batch, #running-req: 1, #token: 28038, token usage: 0.08, cuda graph: True, gen throughput (token/s): 58.62, #queue-req: 0
+[2026-11-27 00:41:34] Decode batch, #running-req: 1, #token: 28078, token usage: 0.08, cuda graph: True, gen throughput (token/s): 58.47, #queue-req: 0
+[2026-11-27 00:41:35] Decode batch, #running-req: 1, #token: 28118, token usage: 0.08, cuda graph: True, gen throughput (token/s): 58.50, #queue-req: 0
+[2026-11-27 00:41:36] Decode batch, #running-req: 1, #token: 28158, token usage: 0.08, cuda graph: True, gen throughput (token/s): 58.49, #queue-req: 0
+[2026-11-27 00:41:36] Decode batch, #running-req: 1, #token: 28198, token usage: 0.08, cuda graph: True, gen throughput (token/s): 58.37, #queue-req: 0
+[2026-11-27 00:41:37] Decode batch, #running-req: 1, #token: 28238, token usage: 0.08, cuda graph: True, gen throughput (token/s): 58.35, #queue-req: 0
+[2026-11-27 00:41:38] Decode batch, #running-req: 1, #token: 28278, token usage: 0.08, cuda graph: True, gen throughput (token/s): 58.35, #queue-req: 0
+[2026-11-27 00:41:38] Decode batch, #running-req: 1, #token: 28318, token usage: 0.08, cuda graph: True, gen throughput (token/s): 58.26, #queue-req: 0
+[2026-11-27 00:41:39] Decode batch, #running-req: 1, #token: 28358, token usage: 0.08, cuda graph: True, gen throughput (token/s): 58.19, #queue-req: 0
+[2026-11-27 00:41:40] Decode batch, #running-req: 1, #token: 28398, token usage: 0.08, cuda graph: True, gen throughput (token/s): 58.19, #queue-req: 0
+[2026-11-27 00:41:40] Decode batch, #running-req: 1, #token: 28438, token usage: 0.08, cuda graph: True, gen throughput (token/s): 58.13, #queue-req: 0
+[2026-11-27 00:41:41] Decode batch, #running-req: 1, #token: 28478, token usage: 0.08, cuda graph: True, gen throughput (token/s): 58.02, #queue-req: 0
+[2026-11-27 00:41:42] Decode batch, #running-req: 1, #token: 28518, token usage: 0.08, cuda graph: True, gen throughput (token/s): 58.05, #queue-req: 0
+[2026-11-27 00:41:42] Decode batch, #running-req: 1, #token: 28558, token usage: 0.08, cuda graph: True, gen throughput (token/s): 58.00, #queue-req: 0
+[2026-11-27 00:41:43] Decode batch, #running-req: 1, #token: 28598, token usage: 0.08, cuda graph: True, gen throughput (token/s): 57.89, #queue-req: 0
+[2026-11-27 00:41:44] Decode batch, #running-req: 1, #token: 28638, token usage: 0.08, cuda graph: True, gen throughput (token/s): 57.90, #queue-req: 0
+[2026-11-27 00:41:44] INFO:     127.0.0.1:58201 - "POST /generate HTTP/1.1" 200 OK
+[2026-11-27 00:41:53] SIGTERM received. signum=None frame=None. Draining requests and shutting down...
+[2026-11-27 00:41:54] Subprocess scheduler_0 (pid=61) crashed with exit code -15. Triggering SIGQUIT for cleanup...
+[2026-11-27 00:41:54] SIGQUIT received. signum=None, frame=None. It usually means one child failed.

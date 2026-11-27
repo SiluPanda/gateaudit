@@ -1,0 +1,135 @@
+, completion_template=None, file_storage_path='sglang_storage', enable_cache_report=False, reasoning_parser=None, tool_call_parser=None, tool_server=None, sampling_defaults='model', dp_size=1, load_balance_method='round_robin', attn_cp_size=1, moe_dp_size=1, dist_init_addr=None, nnodes=1, node_rank=0, json_model_override_args='{}', preferred_sampling_params=None, enable_lora=None, enable_lora_overlap_loading=None, max_lora_rank=None, lora_target_modules=None, lora_paths=None, max_loaded_loras=None, max_loras_per_batch=8, lora_eviction_policy='lru', lora_backend='csgmv', max_lora_chunk_size=16, experts_shared_outer_loras=None, attention_backend='fa3', decode_attention_backend=None, prefill_attention_backend=None, sampling_backend='pytorch', grammar_backend='xgrammar', mm_attention_backend=None, fp8_gemm_runner_backend='auto', fp4_gemm_runner_backend='auto', nsa_prefill_backend=None, nsa_decode_backend=None, disable_flashinfer_autotune=False, mamba_backend='triton', speculative_algorithm=None, speculative_draft_model_path=None, speculative_draft_model_revision=None, speculative_draft_load_format=None, speculative_num_steps=None, speculative_eagle_topk=None, speculative_num_draft_tokens=None, speculative_accept_threshold_single=1.0, speculative_accept_threshold_acc=1.0, speculative_token_map=None, speculative_attention_mode='prefill', speculative_draft_attention_backend=None, speculative_moe_runner_backend='auto', speculative_moe_a2a_backend=None, speculative_draft_model_quantization=None, speculative_ngram_min_bfs_breadth=1, speculative_ngram_max_bfs_breadth=10, speculative_ngram_match_type='BFS', speculative_ngram_max_trie_depth=18, speculative_ngram_capacity=10000000, enable_multi_layer_eagle=False, ep_size=1, moe_a2a_backend='none', moe_runner_backend='auto', flashinfer_mxfp4_moe_precision='default', enable_flashinfer_allreduce_fusion=False, enforce_disable_flashinfer_allreduce_fusion=False, enable_aiter_allreduce_fusion=False, deepep_mode='auto', ep_num_redundant_experts=0, ep_dispatch_algorithm=None, init_expert_location='trivial', enable_eplb=False, eplb_algorithm='auto', eplb_rebalance_num_iterations=1000, eplb_rebalance_layers_per_chunk=None, eplb_min_rebalancing_utilization_threshold=1.0, expert_distribution_recorder_mode=None, expert_distribution_recorder_buffer_size=1000, enable_expert_distribution_metrics=False, deepep_config=None, moe_dense_tp_size=None, elastic_ep_backend=None, enable_elastic_expert_backup=False, mooncake_ib_device=None, max_mamba_cache_size=None, mamba_ssm_dtype=None, mamba_full_memory_ratio=0.9, mamba_scheduler_strategy='no_buffer', mamba_track_interval=256, linear_attn_backend='triton', linear_attn_decode_backend=None, linear_attn_prefill_backend=None, enable_hierarchical_cache=False, hicache_ratio=2.0, hicache_size=0, hicache_write_policy='write_through', hicache_io_backend='kernel', hicache_mem_layout='layer_first', hicache_storage_backend=None, hicache_storage_prefetch_policy='best_effort', hicache_storage_backend_extra_config=None, enable_hisparse=False, hisparse_config=None, enable_lmcache=False, kt_weight_path=None, kt_method='AMXINT4', kt_cpuinfer=None, kt_threadpool_count=2, kt_num_gpu_experts=None, kt_max_deferred_experts_per_token=None, dllm_algorithm=None, dllm_algorithm_config=None, enable_double_sparsity=False, ds_channel_config_path=None, ds_heavy_channel_num=32, ds_heavy_token_num=256, ds_heavy_channel_type='qk', ds_sparse_decode_threshold=4096, cpu_offload_gb=0, offload_group_size=-1, offload_num_in_group=1, offload_prefetch_step=1, offload_mode='cpu', multi_item_scoring_delimiter=None, disable_radix_cache=False, cuda_graph_max_bs=256, cuda_graph_bs=[1, 2, 4, 8, 12, 16, 24, 32, 40, 48, 56, 64, 72, 80, 88, 96, 104, 112, 120, 128, 136, 144, 152, 160, 168, 176, 184, 192, 200, 208, 216, 224, 232, 240, 248, 256], disable_cuda_graph=False, disable_cuda_graph_padding=False, enable_profile_cuda_graph=False, enable_cudagraph_gc=False, enable_layerwise_nvtx_marker=False, enable_nccl_nvls=False, enable_symm_mem=False, disable_flashinfer_cutlass_moe_fp4_allgather=False, enable_tokenizer_batch_encode=False, disable_tokenizer_batch_decode=False, disable_outlines_disk_cache=False, disable_custom_all_reduce=False, enable_mscclpp=False, enable_torch_symm_mem=False, pre_warm_nccl=False, disable_overlap_schedule=False, enable_mixed_chunk=False, enable_dp_attention=False, enable_dp_lm_head=False, enable_two_batch_overlap=False, enable_single_batch_overlap=False, tbo_token_distribution_threshold=0.48, enable_torch_compile=False, disable_piecewise_cuda_graph=True, enforce_piecewise_cuda_graph=False, enable_torch_compile_debug_mode=False, torch_compile_max_bs=32, piecewise_cuda_graph_max_tokens=8192, piecewise_cuda_graph_tokens=[4, 8, 12, 16, 20, 24, 28, 32, 48, 64, 80, 96, 112, 128, 144, 160, 176, 192, 208, 224, 240, 256, 288, 320, 352, 384, 416, 448, 480, 512, 576, 640, 704, 768, 832, 896, 960, 1024, 1280, 1536, 1792, 2048, 2304, 2560, 2816, 3072, 3328, 3584, 3840, 4096, 4608, 5120, 5632, 6144, 6656, 7168, 7680, 8192], piecewise_cuda_graph_compiler='eager', torchao_config='', enable_nan_detection=False, enable_p2p_check=False, triton_attention_reduce_in_fp32=False, triton_attention_num_kv_splits=8, triton_attention_split_tile_size=None, num_continuous_decode_steps=1, delete_ckpt_after_loading=False, enable_memory_saver=False, enable_weights_cpu_backup=False, enable_draft_weights_cpu_backup=False, allow_auto_truncate=False, enable_custom_logit_processor=False, flashinfer_mla_disable_ragged=False, disable_shared_experts_fusion=False, disable_chunked_prefix_cache=False, disable_fast_image_processor=False, keep_mm_feature_on_device=False, enable_return_hidden_states=False, enable_return_routed_experts=False, scheduler_recv_interval=1, numa_node=None, enable_deterministic_inference=True, rl_on_policy_target=None, enable_attn_tp_input_scattered=False, gc_threshold=None, enable_nsa_prefill_context_parallel=False, nsa_prefill_cp_mode='round-robin-split', enable_fused_qk_norm_rope=False, enable_precise_embedding_interpolation=False, enable_fused_moe_sum_all_reduce=False, enable_prefill_context_parallel=False, prefill_cp_mode='in-seq-split', enable_dynamic_batch_tokenizer=False, dynamic_batch_tokenizer_batch_size=32, dynamic_batch_tokenizer_batch_timeout=0.002, debug_tensor_dump_output_folder=None, debug_tensor_dump_layers=None, debug_tensor_dump_input_file=None, debug_tensor_dump_inject=False, disaggregation_mode='null', disaggregation_transfer_backend='mooncake', disaggregation_bootstrap_port=8998, disaggregation_ib_device=None, disaggregation_decode_enable_offload_kvcache=False, num_reserved_decode_tokens=512, disaggregation_decode_polling_interval=1, encoder_only=False, language_only=False, encoder_transfer_backend='zmq_to_scheduler', encoder_urls=[], enable_adaptive_dispatch_to_encoder=False, custom_weight_loader=[], weight_loader_disable_mmap=False, remote_instance_weight_loader_seed_instance_ip=None, remote_instance_weight_loader_seed_instance_service_port=None, remote_instance_weight_loader_send_weights_group_ports=None, remote_instance_weight_loader_backend='nccl', remote_instance_weight_loader_start_seed_via_transfer_engine=False, engine_info_bootstrap_port=6789, modelexpress_config=None, enable_pdmux=False, pdmux_config_path=None, sm_group_num=8, enable_broadcast_mm_inputs_process=False, enable_prefix_mm_cache=False, mm_enable_dp_encoder=False, mm_process_config={}, limit_mm_data_per_request=None, enable_mm_global_cache=False, decrypted_config_file=None, decrypted_draft_config_file=None, forward_hooks=None)
+[2026-11-26 22:26:34] Using default HuggingFace chat template with detected content format: string
+[2026-11-26 22:26:48] Init torch distributed begin.
+[Gloo] Rank 0 is connected to 0 peer ranks. Expected number of connected peer ranks is : 0
+[Gloo] Rank 0 is connected to 0 peer ranks. Expected number of connected peer ranks is : 0
+[Gloo] Rank 0 is connected to 0 peer ranks. Expected number of connected peer ranks is : 0
+[2026-11-26 22:26:48] Init torch distributed ends. elapsed=0.30 s, mem usage=0.10 GB
+[2026-11-26 22:26:51] Load weight begin. avail mem=78.51 GB
+
+Multi-thread loading shards:   0% Completed | 0/5 [00:00<?, ?it/s]
+Multi-thread loading shards:  20% Completed | 1/5 [00:00<00:03,  1.02it/s]
+Multi-thread loading shards:  40% Completed | 2/5 [00:02<00:03,  1.03s/it]
+Multi-thread loading shards:  60% Completed | 3/5 [00:03<00:02,  1.10s/it]
+Multi-thread loading shards:  80% Completed | 4/5 [00:04<00:01,  1.04s/it]
+Multi-thread loading shards: 100% Completed | 5/5 [00:04<00:00,  1.25it/s]
+Multi-thread loading shards: 100% Completed | 5/5 [00:04<00:00,  1.10it/s]
+[2026-11-26 22:26:57] Load weight end. elapsed=5.62 s, type=Qwen3ForCausalLM, avail mem=63.23 GB, mem usage=15.28 GB.
+/usr/local/lib/python3.12/dist-packages/torch/library.py:364: UserWarning: Warning only once for all operators,  other operators may also be overridden.
+  Overriding a previously registered kernel for the same operator and the same dispatch key
+  operator: aten::mm(Tensor self, Tensor mat2) -> Tensor
+    registered at /pytorch/build/aten/src/ATen/RegisterSchema.cpp:6
+  dispatch key: CUDA
+  previous kernel: registered at /pytorch/aten/src/ATen/LegacyBatchingRegistrations.cpp:1079
+       new kernel: registered at /sgl-workspace/sglang/python/sglang/srt/batch_invariant_ops/batch_invariant_ops.py:949 (Triggered internally at /pytorch/aten/src/ATen/core/dispatch/OperatorEntry.cpp:218.)
+  self.m.impl(
+[2026-11-26 22:26:57] Using KV cache dtype: torch.bfloat16
+[2026-11-26 22:26:57] KV Cache is allocated. #tokens: 357464, K size: 24.55 GB, V size: 24.55 GB
+[2026-11-26 22:26:57] Memory pool end. avail mem=13.49 GB
+[2026-11-26 22:26:59] Capture cuda graph begin. This can take up to several minutes. avail mem=13.49 GB
+[2026-11-26 22:26:59] Capture cuda graph bs [1, 2, 4, 8, 12, 16, 24, 32, 40, 48, 56, 64, 72, 80, 88, 96, 104, 112, 120, 128, 136, 144, 152, 160, 168, 176, 184, 192, 200, 208, 216, 224, 232, 240, 248, 256]
+
+  0%|          | 0/36 [00:00<?, ?it/s]
+Capturing batches (bs=256 avail_mem=13.32 GB):   0%|          | 0/36 [00:00<?, ?it/s]
+Capturing batches (bs=256 avail_mem=13.32 GB):   3%|▎         | 1/36 [00:24<14:34, 25.00s/it]
+Capturing batches (bs=248 avail_mem=13.16 GB):   3%|▎         | 1/36 [00:24<14:34, 25.00s/it]
+Capturing batches (bs=248 avail_mem=13.16 GB):   6%|▌         | 2/36 [00:25<05:55, 10.45s/it]
+Capturing batches (bs=240 avail_mem=13.16 GB):   6%|▌         | 2/36 [00:25<05:55, 10.45s/it]
+Capturing batches (bs=240 avail_mem=13.16 GB):   8%|▊         | 3/36 [00:25<03:09,  5.74s/it]
+Capturing batches (bs=232 avail_mem=13.15 GB):   8%|▊         | 3/36 [00:25<03:09,  5.74s/it]
+Capturing batches (bs=232 avail_mem=13.15 GB):  11%|█         | 4/36 [00:25<01:52,  3.52s/it]
+Capturing batches (bs=224 avail_mem=13.15 GB):  11%|█         | 4/36 [00:25<01:52,  3.52s/it]
+Capturing batches (bs=224 avail_mem=13.15 GB):  14%|█▍        | 5/36 [00:25<01:11,  2.29s/it]
+Capturing batches (bs=216 avail_mem=13.14 GB):  14%|█▍        | 5/36 [00:25<01:11,  2.29s/it]
+Capturing batches (bs=216 avail_mem=13.14 GB):  17%|█▋        | 6/36 [00:25<00:46,  1.55s/it]
+Capturing batches (bs=208 avail_mem=13.14 GB):  17%|█▋        | 6/36 [00:25<00:46,  1.55s/it]
+Capturing batches (bs=208 avail_mem=13.14 GB):  19%|█▉        | 7/36 [00:25<00:31,  1.08s/it]
+Capturing batches (bs=200 avail_mem=13.13 GB):  19%|█▉        | 7/36 [00:25<00:31,  1.08s/it]
+Capturing batches (bs=200 avail_mem=13.13 GB):  22%|██▏       | 8/36 [00:26<00:22,  1.25it/s]
+Capturing batches (bs=192 avail_mem=13.13 GB):  22%|██▏       | 8/36 [00:26<00:22,  1.25it/s]
+Capturing batches (bs=192 avail_mem=13.13 GB):  25%|██▌       | 9/36 [00:33<01:21,  3.02s/it]
+Capturing batches (bs=184 avail_mem=13.12 GB):  25%|██▌       | 9/36 [00:33<01:21,  3.02s/it]
+Capturing batches (bs=184 avail_mem=13.12 GB):  28%|██▊       | 10/36 [00:34<00:55,  2.13s/it]
+Capturing batches (bs=176 avail_mem=13.12 GB):  28%|██▊       | 10/36 [00:34<00:55,  2.13s/it]
+Capturing batches (bs=176 avail_mem=13.12 GB):  31%|███       | 11/36 [00:34<00:37,  1.52s/it]
+Capturing batches (bs=168 avail_mem=13.11 GB):  31%|███       | 11/36 [00:34<00:37,  1.52s/it]
+Capturing batches (bs=168 avail_mem=13.11 GB):  33%|███▎      | 12/36 [00:34<00:26,  1.10s/it]
+Capturing batches (bs=160 avail_mem=13.11 GB):  33%|███▎      | 12/36 [00:34<00:26,  1.10s/it]
+Capturing batches (bs=160 avail_mem=13.11 GB):  36%|███▌      | 13/36 [00:34<00:18,  1.24it/s]
+Capturing batches (bs=152 avail_mem=13.10 GB):  36%|███▌      | 13/36 [00:34<00:18,  1.24it/s]
+Capturing batches (bs=152 avail_mem=13.10 GB):  39%|███▉      | 14/36 [00:34<00:13,  1.67it/s]
+Capturing batches (bs=144 avail_mem=13.10 GB):  39%|███▉      | 14/36 [00:34<00:13,  1.67it/s]
+Capturing batches (bs=144 avail_mem=13.10 GB):  42%|████▏     | 15/36 [00:34<00:09,  2.21it/s]
+Capturing batches (bs=136 avail_mem=13.09 GB):  42%|████▏     | 15/36 [00:34<00:09,  2.21it/s]
+Capturing batches (bs=136 avail_mem=13.09 GB):  44%|████▍     | 16/36 [00:34<00:06,  2.86it/s]
+Capturing batches (bs=128 avail_mem=13.09 GB):  44%|████▍     | 16/36 [00:34<00:06,  2.86it/s]
+Capturing batches (bs=128 avail_mem=13.09 GB):  47%|████▋     | 17/36 [00:44<00:59,  3.15s/it]
+Capturing batches (bs=120 avail_mem=13.08 GB):  47%|████▋     | 17/36 [00:44<00:59,  3.15s/it]
+Capturing batches (bs=120 avail_mem=13.08 GB):  50%|█████     | 18/36 [00:44<00:40,  2.24s/it]
+Capturing batches (bs=112 avail_mem=13.07 GB):  50%|█████     | 18/36 [00:44<00:40,  2.24s/it]
+Capturing batches (bs=112 avail_mem=13.07 GB):  53%|█████▎    | 19/36 [00:44<00:27,  1.60s/it]
+Capturing batches (bs=104 avail_mem=13.07 GB):  53%|█████▎    | 19/36 [00:44<00:27,  1.60s/it]
+Capturing batches (bs=104 avail_mem=13.07 GB):  56%|█████▌    | 20/36 [00:44<00:18,  1.16s/it]
+Capturing batches (bs=96 avail_mem=13.06 GB):  56%|█████▌    | 20/36 [00:44<00:18,  1.16s/it] 
+Capturing batches (bs=96 avail_mem=13.06 GB):  58%|█████▊    | 21/36 [00:44<00:12,  1.18it/s]
+Capturing batches (bs=88 avail_mem=13.06 GB):  58%|█████▊    | 21/36 [00:44<00:12,  1.18it/s]
+Capturing batches (bs=88 avail_mem=13.06 GB):  61%|██████    | 22/36 [00:45<00:08,  1.60it/s]
+Capturing batches (bs=80 avail_mem=13.05 GB):  61%|██████    | 22/36 [00:45<00:08,  1.60it/s]
+Capturing batches (bs=80 avail_mem=13.05 GB):  64%|██████▍   | 23/36 [00:45<00:06,  2.08it/s]
+Capturing batches (bs=72 avail_mem=13.05 GB):  64%|██████▍   | 23/36 [00:45<00:06,  2.08it/s]
+Capturing batches (bs=72 avail_mem=13.05 GB):  67%|██████▋   | 24/36 [00:45<00:04,  2.71it/s]
+Capturing batches (bs=64 avail_mem=13.04 GB):  67%|██████▋   | 24/36 [00:45<00:04,  2.71it/s]
+Capturing batches (bs=64 avail_mem=13.04 GB):  69%|██████▉   | 25/36 [00:55<00:37,  3.40s/it]
+Capturing batches (bs=56 avail_mem=13.04 GB):  69%|██████▉   | 25/36 [00:55<00:37,  3.40s/it]
+Capturing batches (bs=56 avail_mem=13.04 GB):  72%|███████▏  | 26/36 [00:55<00:24,  2.43s/it]
+Capturing batches (bs=48 avail_mem=13.03 GB):  72%|███████▏  | 26/36 [00:55<00:24,  2.43s/it]
+Capturing batches (bs=48 avail_mem=13.03 GB):  75%|███████▌  | 27/36 [00:56<00:15,  1.75s/it]
+Capturing batches (bs=40 avail_mem=13.03 GB):  75%|███████▌  | 27/36 [00:56<00:15,  1.75s/it]
+Capturing batches (bs=40 avail_mem=13.03 GB):  78%|███████▊  | 28/36 [00:56<00:10,  1.26s/it]
+Capturing batches (bs=32 avail_mem=13.02 GB):  78%|███████▊  | 28/36 [00:56<00:10,  1.26s/it]
+Capturing batches (bs=32 avail_mem=13.02 GB):  81%|████████  | 29/36 [00:56<00:06,  1.09it/s]
+Capturing batches (bs=24 avail_mem=13.01 GB):  81%|████████  | 29/36 [00:56<00:06,  1.09it/s]
+Capturing batches (bs=24 avail_mem=13.01 GB):  83%|████████▎ | 30/36 [00:56<00:04,  1.48it/s]
+Capturing batches (bs=16 avail_mem=13.01 GB):  83%|████████▎ | 30/36 [00:56<00:04,  1.48it/s]
+Capturing batches (bs=16 avail_mem=13.01 GB):  86%|████████▌ | 31/36 [00:56<00:02,  1.89it/s]
+Capturing batches (bs=12 avail_mem=13.00 GB):  86%|████████▌ | 31/36 [00:56<00:02,  1.89it/s]
+Capturing batches (bs=12 avail_mem=13.00 GB):  89%|████████▉ | 32/36 [00:56<00:01,  2.48it/s]
+Capturing batches (bs=8 avail_mem=13.00 GB):  89%|████████▉ | 32/36 [00:56<00:01,  2.48it/s] 
+Capturing batches (bs=8 avail_mem=13.00 GB):  92%|█████████▏| 33/36 [00:56<00:00,  3.14it/s]
+Capturing batches (bs=4 avail_mem=13.00 GB):  92%|█████████▏| 33/36 [00:56<00:00,  3.14it/s]
+Capturing batches (bs=4 avail_mem=13.00 GB):  94%|█████████▍| 34/36 [00:57<00:00,  3.78it/s]
+Capturing batches (bs=2 avail_mem=12.99 GB):  94%|█████████▍| 34/36 [00:57<00:00,  3.78it/s]
+Capturing batches (bs=2 avail_mem=12.99 GB):  97%|█████████▋| 35/36 [00:57<00:00,  4.43it/s]
+Capturing batches (bs=1 avail_mem=12.98 GB):  97%|█████████▋| 35/36 [00:57<00:00,  4.43it/s]
+Capturing batches (bs=1 avail_mem=12.98 GB): 100%|██████████| 36/36 [00:57<00:00,  3.44it/s]
+Capturing batches (bs=1 avail_mem=12.98 GB): 100%|██████████| 36/36 [00:57<00:00,  1.60s/it]
+[2026-11-26 22:27:57] Capture cuda graph end. Time elapsed: 58.52 s. mem usage=0.51 GB. avail mem=12.98 GB.
+[2026-11-26 22:27:57] Disable piecewise CUDA graph because --disable-piecewise-cuda-graph is set
+[2026-11-26 22:27:59] max_total_num_tokens=357464, chunked_prefill_size=8192, max_prefill_tokens=16384, max_running_requests=4096, context_len=32768, available_gpu_mem=12.98 GB
+[2026-11-26 22:27:59] INFO:     Started server process [32]
+[2026-11-26 22:27:59] INFO:     Waiting for application startup.
+[2026-11-26 22:27:59] Using default chat sampling params from model generation config: {'temperature': 0.6, 'top_k': 20, 'top_p': 0.95}
+[2026-11-26 22:27:59] INFO:     Application startup complete.
+[2026-11-26 22:27:59] INFO:     Uvicorn running on http://127.0.0.1:30000 (Press CTRL+C to quit)
+[2026-11-26 22:28:00] INFO:     127.0.0.1:37364 - "GET /health HTTP/1.1" 503 Service Unavailable
+[2026-11-26 22:28:00] INFO:     127.0.0.1:60783 - "GET /model_info HTTP/1.1" 200 OK
+[2026-11-26 22:28:01] INFO:     127.0.0.1:42184 - "GET /health HTTP/1.1" 503 Service Unavailable
+[2026-11-26 22:28:03] INFO:     127.0.0.1:16204 - "GET /health HTTP/1.1" 503 Service Unavailable
+[2026-11-26 22:28:04] INFO:     127.0.0.1:47680 - "GET /health HTTP/1.1" 503 Service Unavailable
+[2026-11-26 22:28:06] INFO:     127.0.0.1:52529 - "GET /health HTTP/1.1" 503 Service Unavailable
+[2026-11-26 22:28:07] INFO:     127.0.0.1:39483 - "GET /health HTTP/1.1" 503 Service Unavailable
+[2026-11-26 22:28:09] INFO:     127.0.0.1:32095 - "GET /health HTTP/1.1" 503 Service Unavailable
+[2026-11-26 22:28:10] INFO:     127.0.0.1:62455 - "GET /health HTTP/1.1" 503 Service Unavailable
+[2026-11-26 22:28:12] INFO:     127.0.0.1:20950 - "GET /health HTTP/1.1" 503 Service Unavailable
+[2026-11-26 22:28:13] Prefill batch, #new-seq: 1, #new-token: 6, #cached-token: 0, token usage: 0.00, #running-req: 0, #queue-req: 0, cuda graph: False, input throughput (token/s): 0.00
+[2026-11-26 22:28:13] INFO:     127.0.0.1:40950 - "POST /generate HTTP/1.1" 200 OK
+[2026-11-26 22:28:13] The server is fired up and ready to roll!
+[2026-11-26 22:28:13] Prefill batch, #new-seq: 1, #new-token: 1, #cached-token: 0, token usage: 0.00, #running-req: 0, #queue-req: 0, cuda graph: False, input throughput (token/s): 16.00
+[2026-11-26 22:28:14] INFO:     127.0.0.1:59887 - "GET /health HTTP/1.1" 200 OK
+[2026-11-26 22:28:16] Prefill batch, #new-seq: 1, #new-token: 1, #cached-token: 0, token usage: 0.00, #running-req: 0, #queue-req: 0, cuda graph: False, input throughput (token/s): 0.38
+[2026-11-26 22:28:17] INFO:     127.0.0.1:29448 - "GET /health HTTP/1.1" 200 OK
+[2026-11-26 22:28:20] Cache flushed successfully!
+[2026-11-26 22:28:20] INFO:     127.0.0.1:48122 - "POST /flush_cache HTTP/1.1" 200 OK
+[2026-11-26 22:28:21] SIGTERM received. signum=None frame=None. Draining requests and shutting down...
+[2026-11-26 22:28:21] Subprocess scheduler_0 (pid=61) crashed with exit code -15. Triggering SIGQUIT for cleanup...
+[2026-11-26 22:28:21] SIGQUIT received. signum=None, frame=None. It usually means one child failed.

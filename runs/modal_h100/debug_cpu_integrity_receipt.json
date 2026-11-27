@@ -1,0 +1,437 @@
+{
+  "all_57_dev_turn1_distinct": true,
+  "billing_summary_receipt": {
+    "billed_cost_usd": 0.0,
+    "container_all_in_rate_usd_hr": 4.7124,
+    "credits_used_usd": 16.32,
+    "metered_cost_usd": 16.42575605,
+    "path": "runs/modal_h100/modal_billing_summary_pre_path_d.json",
+    "queried_utc": "2026-11-26T23:22:50Z",
+    "remaining_free_credit_est_usd": 13.68
+  },
+  "c3_summarizer_calls": 4,
+  "calls_saved": 14,
+  "deployed_spend_authority": {
+    "app_name": "gateaudit-spend-authority",
+    "fn_name": "handle_spend_op",
+    "ledger_attempts_count": 1,
+    "ledger_bootstrapped_utc": "2026-11-25T22:28:06Z",
+    "ledger_version": "gateaudit_spend_ledger_v2",
+    "verified_authority_code_sha256": "073bfbc96a0e59cb3349c4ec05b4360c86342433ea24f0789bee2e4ae1bdaad4"
+  },
+  "dev_only_tar_extraction": {
+    "default_deny_policy": true,
+    "dev_only_allowlisted_extraction": true,
+    "dev_task_count": 57,
+    "dev_task_ids_sha256": "2d6840845aeb250a4779278b97d9077fa68ba13e2bc59712239a80e8c0e3578a",
+    "extracted_content_sha256": "af84d4ef8e05e14b6d6251b52d21a2fd3f3cee572be68681e063b463baae52b1",
+    "extracted_files": 1416,
+    "materialized_data_top_entries": [
+      "api_docs",
+      "base_dbs",
+      "datasets",
+      "tasks",
+      "version.txt"
+    ],
+    "materialized_dataset_files": [
+      "dev.txt"
+    ],
+    "skipped_non_dev_members": 15305
+  },
+  "dev_ranked_families_sha256": "dccc70b8bba0bc321b878fde701f8c2ec508e7736318b6da86efc8a3de4f65d9",
+  "digest_kind": "appworld_db_state_v3",
+  "flush_verified": true,
+  "fork_scope": "canonical_appworld_db_and_transcript",
+  "git_provenance": {
+    "dirty_files": [
+      {
+        "path": "gateaudit/appworld_pool.py",
+        "sha256_16": "36855c5d28e6bc50"
+      },
+      {
+        "path": "gateaudit/forking.py",
+        "sha256_16": "614a3cd6e5f6ea4a"
+      },
+      {
+        "path": "gateaudit/harnesses.py",
+        "sha256_16": "9b9c9b33721aad9d"
+      },
+      {
+        "path": "gateaudit/runner.py",
+        "sha256_16": "1300618916a52e10"
+      },
+      {
+        "path": "tests/test_harnesses.py",
+        "sha256_16": "90f80ba25610970b"
+      },
+      {
+        "path": "tests/test_runner.py",
+        "sha256_16": "af2e7e9caed2cc32"
+      },
+      {
+        "path": "docs/amendment_s2_r1_path_d.md",
+        "sha256_16": "be5855b5df0f07ff"
+      },
+      {
+        "path": "gateaudit/live_sglang.py",
+        "sha256_16": "cfbcb2026e1a562c"
+      },
+      {
+        "path": "gateaudit/spend_guard.py",
+        "sha256_16": "cefc195beb9c6498"
+      },
+      {
+        "path": "reviews/s2_r10_prompt.md",
+        "sha256_16": "56c135d1bf148331"
+      },
+      {
+        "path": "reviews/s2_r10_review.md",
+        "sha256_16": "05f98fdc7093cf8d"
+      },
+      {
+        "path": "reviews/s2_r11_prompt.md",
+        "sha256_16": "ee5e5d474c364238"
+      },
+      {
+        "path": "reviews/s2_r11_review.md",
+        "sha256_16": "623cfd9f0571dc2a"
+      },
+      {
+        "path": "reviews/s2_r12_prompt.md",
+        "sha256_16": "a7348d201c962c67"
+      },
+      {
+        "path": "reviews/s2_r12_review.md",
+        "sha256_16": "f5fa2ea99e59c8a9"
+      },
+      {
+        "path": "reviews/s2_r13_prompt.md",
+        "sha256_16": "4647565b40e29cc2"
+      },
+      {
+        "path": "reviews/s2_r13_review.md",
+        "sha256_16": "f1fcf4e10961f39b"
+      },
+      {
+        "path": "reviews/s2_r14_prompt.md",
+        "sha256_16": "ffc61e6ba84f4d1a"
+      },
+      {
+        "path": "reviews/s2_r14_review.md",
+        "sha256_16": "e6952c172071a5b8"
+      },
+      {
+        "path": "reviews/s2_r15_prompt.md",
+        "sha256_16": "7eaeb8297dad446f"
+      },
+      {
+        "path": "reviews/s2_r15_review.md",
+        "sha256_16": "343638125f42b08a"
+      },
+      {
+        "path": "reviews/s2_r16_prompt.md",
+        "sha256_16": "0953aaf3e3f7345c"
+      },
+      {
+        "path": "reviews/s2_r16_review.md",
+        "sha256_16": "cc5d890431b3b0a5"
+      },
+      {
+        "path": "reviews/s2_r17_prompt.md",
+        "sha256_16": "0fb72cafa94f5f3e"
+      },
+      {
+        "path": "reviews/s2_r17_review.md",
+        "sha256_16": "ac45bc0d6c0f11a2"
+      },
+      {
+        "path": "reviews/s2_r18_prompt.md",
+        "sha256_16": "2f577ef7101310f2"
+      },
+      {
+        "path": "reviews/s2_r18_review.md",
+        "sha256_16": "f9e670a7909c030e"
+      },
+      {
+        "path": "reviews/s2_r19_prompt.md",
+        "sha256_16": "ad39c2fd17c3bf58"
+      },
+      {
+        "path": "reviews/s2_r19_review.md",
+        "sha256_16": "275d4a4df2aab77b"
+      },
+      {
+        "path": "reviews/s2_r1_prompt.md",
+        "sha256_16": "86e77f3e4892323a"
+      },
+      {
+        "path": "reviews/s2_r1_review.md",
+        "sha256_16": "972bb3536b116146"
+      },
+      {
+        "path": "reviews/s2_r20_prompt.md",
+        "sha256_16": "58ddb14f4994a0dc"
+      },
+      {
+        "path": "reviews/s2_r20_review.md",
+        "sha256_16": "f476ad6888a91a4a"
+      },
+      {
+        "path": "reviews/s2_r21_prompt.md",
+        "sha256_16": "f925d8ed3e407bfc"
+      },
+      {
+        "path": "reviews/s2_r21_review.md",
+        "sha256_16": "a1af100dfda2068c"
+      },
+      {
+        "path": "reviews/s2_r22_prompt.md",
+        "sha256_16": "7bf10e1bbbd985af"
+      },
+      {
+        "path": "reviews/s2_r22_review.md",
+        "sha256_16": "e3b0c44298fc1c14"
+      },
+      {
+        "path": "reviews/s2_r23_prompt.md",
+        "sha256_16": "4712514b2760571b"
+      },
+      {
+        "path": "reviews/s2_r23_review.md",
+        "sha256_16": "39c91c4f013377ce"
+      },
+      {
+        "path": "reviews/s2_r24_prompt.md",
+        "sha256_16": "04413a5084ec5a98"
+      },
+      {
+        "path": "reviews/s2_r24_review.md",
+        "sha256_16": "8174d652420123af"
+      },
+      {
+        "path": "reviews/s2_r25_prompt.md",
+        "sha256_16": "caf55d3c920098a7"
+      },
+      {
+        "path": "reviews/s2_r25_review.md",
+        "sha256_16": "7c4e7439e21bcea3"
+      },
+      {
+        "path": "reviews/s2_r26_prompt.md",
+        "sha256_16": "6dee6d88743ec32e"
+      },
+      {
+        "path": "reviews/s2_r26_review.md",
+        "sha256_16": "d33bdc915e99d00a"
+      },
+      {
+        "path": "reviews/s2_r27_prompt.md",
+        "sha256_16": "3fcfb375cf0a33bf"
+      },
+      {
+        "path": "reviews/s2_r27_review.md",
+        "sha256_16": "e651089e5697681f"
+      },
+      {
+        "path": "reviews/s2_r28_prompt.md",
+        "sha256_16": "52f109a5e317b1eb"
+      },
+      {
+        "path": "reviews/s2_r28_review.md",
+        "sha256_16": "63171bc6a2d0fdee"
+      },
+      {
+        "path": "reviews/s2_r29_prompt.md",
+        "sha256_16": "cdf001f16febdef5"
+      },
+      {
+        "path": "reviews/s2_r29_review.md",
+        "sha256_16": "90eb94b74c0803bb"
+      },
+      {
+        "path": "reviews/s2_r2_prompt.md",
+        "sha256_16": "7a65574b4ce7cc6d"
+      },
+      {
+        "path": "reviews/s2_r2_review.md",
+        "sha256_16": "562db6beb340da24"
+      },
+      {
+        "path": "reviews/s2_r30_prompt.md",
+        "sha256_16": "dd6e09fd73bbe817"
+      },
+      {
+        "path": "reviews/s2_r30_review.md",
+        "sha256_16": "fdfbacae45530e7e"
+      },
+      {
+        "path": "reviews/s2_r31_prompt.md",
+        "sha256_16": "a8895ee9c10e354e"
+      },
+      {
+        "path": "reviews/s2_r31_review.md",
+        "sha256_16": "50d7e24695b5cc08"
+      },
+      {
+        "path": "reviews/s2_r32_prompt.md",
+        "sha256_16": "2b7fef1105297ff8"
+      },
+      {
+        "path": "reviews/s2_r32_review.md",
+        "sha256_16": "6cbbaf0132bd2238"
+      },
+      {
+        "path": "reviews/s2_r33_prompt.md",
+        "sha256_16": "af46667c9015db0e"
+      },
+      {
+        "path": "reviews/s2_r33_review.md",
+        "sha256_16": "ca329e8d968130d7"
+      },
+      {
+        "path": "reviews/s2_r34_prompt.md",
+        "sha256_16": "d453c5ca9cd1d93e"
+      },
+      {
+        "path": "reviews/s2_r34_review.md",
+        "sha256_16": "7e50b62479d09e59"
+      },
+      {
+        "path": "reviews/s2_r35_prompt.md",
+        "sha256_16": "fc049f0ea8967dff"
+      },
+      {
+        "path": "reviews/s2_r35_review.md",
+        "sha256_16": "b9a8dce13ce713c1"
+      },
+      {
+        "path": "reviews/s2_r36_prompt.md",
+        "sha256_16": "046d975db8fe5397"
+      },
+      {
+        "path": "reviews/s2_r36_review.md",
+        "sha256_16": "a3a5482a6a8b8599"
+      },
+      {
+        "path": "reviews/s2_r3_prompt.md",
+        "sha256_16": "bc8191495df4bd2f"
+      },
+      {
+        "path": "reviews/s2_r3_review.md",
+        "sha256_16": "da5ce026d21cec12"
+      },
+      {
+        "path": "reviews/s2_r4_prompt.md",
+        "sha256_16": "28149eaa8d2fb785"
+      },
+      {
+        "path": "reviews/s2_r4_review.md",
+        "sha256_16": "1705964c356b62e7"
+      },
+      {
+        "path": "reviews/s2_r5_prompt.md",
+        "sha256_16": "e47a5f390f6e0700"
+      },
+      {
+        "path": "reviews/s2_r5_review.md",
+        "sha256_16": "d8c6f1a0b5a74841"
+      },
+      {
+        "path": "reviews/s2_r6_prompt.md",
+        "sha256_16": "f8c8a9e737ab58c9"
+      },
+      {
+        "path": "reviews/s2_r6_review.md",
+        "sha256_16": "d3b7dccf20a2b87c"
+      },
+      {
+        "path": "reviews/s2_r7_prompt.md",
+        "sha256_16": "34dec3fe2573a317"
+      },
+      {
+        "path": "reviews/s2_r7_review.md",
+        "sha256_16": "002d4da739f9dd33"
+      },
+      {
+        "path": "reviews/s2_r8_prompt.md",
+        "sha256_16": "dcc7d0f4df0a1fdc"
+      },
+      {
+        "path": "reviews/s2_r8_review.md",
+        "sha256_16": "0b1705c643fe3496"
+      },
+      {
+        "path": "reviews/s2_r9_prompt.md",
+        "sha256_16": "82725fb517582539"
+      },
+      {
+        "path": "reviews/s2_r9_review.md",
+        "sha256_16": "200bb59e341b855f"
+      },
+      {
+        "path": "scripts/analyze_phase1b_dev.py",
+        "sha256_16": "b4ed7e4789594b48"
+      },
+      {
+        "path": "scripts/h100_driver.py",
+        "sha256_16": "f7ad239d3c210e30"
+      },
+      {
+        "path": "scripts/modal_pilot.py",
+        "sha256_16": "f449af0b16d6f968"
+      },
+      {
+        "path": "scripts/modal_prestage.py",
+        "sha256_16": "8c19960ed013307f"
+      },
+      {
+        "path": "scripts/spend_authority.py",
+        "sha256_16": "8df279fa607a6bef"
+      },
+      {
+        "path": "tests/test_live_sglang.py",
+        "sha256_16": "a848284d69a78419"
+      }
+    ],
+    "git_head": "8dc13b41056146d9d7cc94a0f299a1bfb8aa09e0"
+  },
+  "iso_passed": true,
+  "manifest_parser_sha256": "27126efbb637665962b9232ac11acd83188277f6620e4660d843ea7d2a4a98ea",
+  "manifest_s_full_roster_sha256": "a31b1f634881dc9356afddc4b467bb2db7c8a405cdb387e1e63c60deec359ffa",
+  "max_fork_replay_verified": 5,
+  "modal_app_id": "ap-3BBBBxImgvr8rY7HLS0NRS",
+  "model_attestation": {
+    "all_weights_and_metadata_sha256_verified": true,
+    "file_sha256": {
+      "config.json": "f7c4eadfbbf522470667b797a3c89be2524832d2d599797248dc304fff447c30",
+      "model-00001-of-00005.safetensors": "31d6a825ae35f11fb85b195b4c42c146c051e446433125a215336abdf95cbf5f",
+      "model-00002-of-00005.safetensors": "5991236cea6fe21f3d43cab0f0e84448734fbbe0789816202989f2ddc9d18282",
+      "model-00003-of-00005.safetensors": "c5185c4794be2d8a9784d5753c9922db38df478ce11f9ed0b415b7304d896836",
+      "model-00004-of-00005.safetensors": "b5ee7de71fbf17db3d5704e0c8f2bc7d005ca9e1d7ca2aeb19827b0cfcaa917a",
+      "model-00005-of-00005.safetensors": "20c2d6366ab85c90786ccdd829cd2b9e7d30ef3b2ebbb998280e7e4014b542ff",
+      "model.safetensors.index.json": "f9fdbcb91c23971c13ec5d5f2573d2349e8f61f2f049371ec699281748fdb1bc",
+      "tokenizer.json": "aeb13307a71acd8fe81861d94ad54ab689df773318809eed3cbe794b4492dae4",
+      "tokenizer_config.json": "d5d09f07b48c3086c508b30d1c9114bd1189145b74e982a265350c923acd8101"
+    },
+    "marker": "Qwen/Qwen3-8B@b968826d9c46dd6066d109eabc6255188de91218",
+    "shard_count": 5,
+    "template_sha256": "a55ee1b1660128b7098723e0abcd92caa0788061051c62d51cbe87d9cf1974d8",
+    "verify_s": 16.72
+  },
+  "model_vocab_size": 151936,
+  "probe_scope_note": "Real AppWorld 0.1.3.post1 + pinned Qwen3-8B weights/tokenizer on CPU; scripted mock HTTP server (not live SGLang/H100).",
+  "raw_transcripts_identical": true,
+  "same_pid_reset": true,
+  "tokenizer_len": 151669,
+  "verified_utc": "2026-11-26T23:24:55Z",
+  "volume_manifest_hashes": {
+    "appworld_protocol_v3_sha256": "885dbb21904d1034200dcfbfa59f9c2b06584f2b4097c9f4a6c0e5e23f7c727c",
+    "c_full_roster_sha256": "16ce7defdee786c4825eab5b0ad7ff272d31f2408a90f004e38c67c2d79e0295",
+    "parser_sha256": "27126efbb637665962b9232ac11acd83188277f6620e4660d843ea7d2a4a98ea",
+    "phase1b_full_jsonl_sha256": "fedf4146eb7c34567c8272515b236b9e250bd32428867006871c6c44310c4c1a",
+    "phase1b_p1_jsonl_sha256": "4a03772fc04e5b1a6ab3811a8ebfe40fe972f5146d7aa03b8bd0cf66a9237644",
+    "s_full_roster_sha256": "a31b1f634881dc9356afddc4b467bb2db7c8a405cdb387e1e63c60deec359ffa",
+    "s_p1_roster_sha256": "9b2e0c545eb1fe4f6d6a3cee5bdd852f83dcdc6b3f1b106079604fae6295b2c5",
+    "s_prompt_protocol_sha256": "a7dcca78773f2c6e5cd9b0461bf68caeca885b593dec8e54c30906dad9b4fce7"
+  }
+}

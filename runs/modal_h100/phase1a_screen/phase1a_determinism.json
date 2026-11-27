@@ -1,0 +1,109 @@
+{
+  "cold": {
+    "completed_steps": 0,
+    "completion_token_hashes": [
+      "29c94b7fdc3bdef5ed1edbb64956f072a98d0e020def423ac63e2c80c8c52762"
+    ],
+    "completion_tokens_total": 1024,
+    "controller_wall_ms": 21132.83,
+    "db_clone_reset_ms": 2809.2912420000002,
+    "digest": "fc7566c0a214321cd51e508f2ce878acc014eed720efb97a3a0bc6374daeae55",
+    "digest_kind": "appworld_transcript_v1",
+    "error": null,
+    "eval_tgc_ms": 220.6275340000161,
+    "fork_replay_ms": 0.0,
+    "fork_replay_verified": 0,
+    "fork_step": null,
+    "harness_name": "C0_full_history",
+    "kv_cached_tokens_total": 0,
+    "llm_calls": 1,
+    "llm_wall_ms": 14904.25,
+    "prompt_token_hashes": [
+      "1f1a07cdaa1579f3241a89768be67808ad5a8aa9e1f0ea98e9150fafb7d0bcdc"
+    ],
+    "prompt_tokens_total": 318,
+    "status": "ok",
+    "summarizer_calls": 0,
+    "summarizer_completion_tokens": 0,
+    "summarizer_prompt_tokens": 0,
+    "summarizer_wall_ms": 0.0,
+    "task_id": "0d8a4ee_1",
+    "terminal_reason": "agent_done",
+    "tgc_pass": 0,
+    "timed_out": false,
+    "tool_exec_ms": null,
+    "truncated_thinking_turns": 1
+  },
+  "cold_warm_identical": true,
+  "mixed": {
+    "completed_steps": 0,
+    "completion_token_hashes": [
+      "29c94b7fdc3bdef5ed1edbb64956f072a98d0e020def423ac63e2c80c8c52762"
+    ],
+    "completion_tokens_total": 1024,
+    "controller_wall_ms": 18750.86,
+    "db_clone_reset_ms": 2742.9107819999954,
+    "digest": "fc7566c0a214321cd51e508f2ce878acc014eed720efb97a3a0bc6374daeae55",
+    "digest_kind": "appworld_transcript_v1",
+    "error": null,
+    "eval_tgc_ms": 227.75014600000532,
+    "fork_replay_ms": 0.0,
+    "fork_replay_verified": 0,
+    "fork_step": null,
+    "harness_name": "C0_full_history",
+    "kv_cached_tokens_total": 45,
+    "llm_calls": 1,
+    "llm_wall_ms": 9484.67,
+    "prompt_token_hashes": [
+      "1f1a07cdaa1579f3241a89768be67808ad5a8aa9e1f0ea98e9150fafb7d0bcdc"
+    ],
+    "prompt_tokens_total": 318,
+    "status": "ok",
+    "summarizer_calls": 0,
+    "summarizer_completion_tokens": 0,
+    "summarizer_prompt_tokens": 0,
+    "summarizer_wall_ms": 0.0,
+    "task_id": "0d8a4ee_1",
+    "terminal_reason": "agent_done",
+    "tgc_pass": 0,
+    "timed_out": false,
+    "tool_exec_ms": null,
+    "truncated_thinking_turns": 1
+  },
+  "serial_mixed_identical": true,
+  "warm": {
+    "completed_steps": 0,
+    "completion_token_hashes": [
+      "29c94b7fdc3bdef5ed1edbb64956f072a98d0e020def423ac63e2c80c8c52762"
+    ],
+    "completion_tokens_total": 1024,
+    "controller_wall_ms": 15088.59,
+    "db_clone_reset_ms": 2624.7706310000185,
+    "digest": "fc7566c0a214321cd51e508f2ce878acc014eed720efb97a3a0bc6374daeae55",
+    "digest_kind": "appworld_transcript_v1",
+    "error": null,
+    "eval_tgc_ms": 216.85252600002514,
+    "fork_replay_ms": 0.0,
+    "fork_replay_verified": 0,
+    "fork_step": null,
+    "harness_name": "C0_full_history",
+    "kv_cached_tokens_total": 317,
+    "llm_calls": 1,
+    "llm_wall_ms": 8973.65,
+    "prompt_token_hashes": [
+      "1f1a07cdaa1579f3241a89768be67808ad5a8aa9e1f0ea98e9150fafb7d0bcdc"
+    ],
+    "prompt_tokens_total": 318,
+    "status": "ok",
+    "summarizer_calls": 0,
+    "summarizer_completion_tokens": 0,
+    "summarizer_prompt_tokens": 0,
+    "summarizer_wall_ms": 0.0,
+    "task_id": "0d8a4ee_1",
+    "terminal_reason": "agent_done",
+    "tgc_pass": 0,
+    "timed_out": false,
+    "tool_exec_ms": null,
+    "truncated_thinking_turns": 1
+  }
+}

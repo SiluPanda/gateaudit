@@ -1,0 +1,146 @@
+# Round S2-R1 verdict: **HOLD `test_normal`**
+
+The strongest result is not a 2.22× speedup. It is that **on this fixed 57-task dev suite, the four context managers produce exactly one winner-changing outcome, while prefix sharing eliminates a substantial amount of actual generation work.** The statistical audit has almost nothing to save on this matrix. The systems optimization does—but its wall-clock benefit has not been measured against a fair baseline.
+
+I audited the permitted files only, without reading `reviews/` or git history, modifying the repository, or launching a GPU job. I reconstructed the two matrices from the 456 JSONL records and reproduced the 200-seed replay.
+
+**Split finding:** Every identifiable task in the supplied H100 artifacts belongs to the same 57-task dev set, containing exactly 19 families with variants `{1,2,3}`. The GPU driver explicitly loads `dev` in preflight, screening, calibration, and inspection (`scripts/h100_driver.py:163–165,288–290,698–701,943–953`). **No protected task execution, trajectory, or score appears in the evidence.** I would not sign the stronger claim that protected data were physically inaccessible: prestaging archives the whole data directory and reads protected ID lists to count them, not to run their tasks (`scripts/modal_prestage.py:124–129,147–157`). Nor can a partial artifact archive prove a negative about unrecorded jobs. Both test splits remain held.
+
+## 1. Data and Step-2 engineering audit
+
+### What the screens actually establish
+
+| Run | Independently verified result | Qualification |
+|---|---|---|
+| Preflight | One `NVIDIA H100 80GB HBM3`, 81,559 MiB; SGLang `0.5.10.post1`, PyTorch `2.9.1+cu130`, pinned Qwen3-8B revision. Reported identical cold/warm/mixed completions; cached input `0/318` cold versus `317/318` warm. | Both cold and warm generated 128 tokens; the cold response was truncated inside thinking and yielded **no action**. This is a serving smoke test. The receipt retains identity booleans, not the raw token sequences. FA3/BF16/deterministic launch configuration is in `scripts/modal_pilot.py:176–200`; measurements are in `runs/modal_h100/preflight_result.json:4–65`. |
+| v1 | Eight of nine tasks lost all four Full branches before executing an action: **32/36 zero-action branches**, 32 truncated turns out of 99 independent main calls, **0/36 Full TGC**. P1 also scored 0/36. | The dedicated determinism probe reproduced a one-call failure, not a successful agent episode. |
+| v2 | Four recorded task pairs, 16 independent Full cells, **0/16 TGC**, 0/209 detected truncated independent main calls. `0d8a4ee_1` had four C3 summarizer calls. Its C0 determinism probe matched across 40 calls, **535,143 cumulative prompt tokens** and 23,090 completion tokens per condition. | Not a 535K context: it is a sum across turns. C0 hit its step limit and failed. The archive has no final receipt, P1 matrix, or summary. The server tail ends in SIGTERM during decode, consistent with interruption, but does **not** independently verify the claimed 50-minute watchdog cause; the launcher also sends SIGTERM during ordinary cleanup. |
+| Diagnostic | `23cf851_3` passed, 2/2 assertions, in four actions. `57c3486_1` and `_3` each passed four checks and failed only answer matching despite `task_completed_flag=true`. | The specific `answer=1` claim is true for `_1`, **not `_3`**: `_3` used `answer=count` and `answer=127`. This was a selected four-task, 20-step C0 diagnostic, not a rate estimate. Both Spotify variants still failed under **all four** final v3 Full harnesses; the prompt rule did not establish a rescue. See `inspect_trace_result.json`, `summary.results`, especially the entries at lines 157–204 and 333 onward; `scripts/h100_driver.py:943–953,963–1006`. |
+| v3 | **9/9** fork pairs labeled `equivalent`, all `transcript_only_opt_out`. Both Full and P1 totals were **`[3,3,3,3]`**: exactly the three `23cf851` variants passed. The passing C0 probe `23cf851_3` matched cold/warm/mixed, with four generations and three actions. | **Zero** of six harness pairs disagreed; margin **zero**. Independent Full had 0/380 detected truncated main calls. The broader client telemetry reports 0/979 and `5,170,257 / 5,596,697 = 92.38%` cached prompt tokens; those 979 include other arms, diagnostics, proxy and summary requests. This is not a 979-call Full-only truncation or cache statistic. |
+
+Screen sources: `runs/modal_h100/{phase1a_screen,phase1a_screen_v2,phase1a_screen_v3}/phase1a_{fork_tasks.jsonl,determinism.json}`, the available P1 ledgers, and `phase1a_screen_v3/phase1a_summary.json`. Across the three screens, all **88 recorded independent/forked branch pairs** matched on stored prompt/completion hashes, transcript digest, steps, terminal reason and TGC. Also encouraging: all 36 overlapping v3 independent Full cells **and** all 36 overlapping P1 cells matched their Phase-1b counterparts on those fields. These are meaningful reproducibility checks—not full-state attestation.
+
+### The 2.22× claim: genuine work reduction, unidentified time attribution
+
+I summed the nine v3 task records, not the summary percentages:
+
+| v3 Full, nine tasks | Independent | Forked |
+|---|---:|---:|
+| Main generation calls | 380 | 222 |
+| Additional summarizer calls | 5 | 5 |
+| Main completion tokens | 182,286 | 82,511 |
+| Main prompt tokens | 2,548,772 | 1,764,437 |
+| Cached prompt tokens | 2,299,430 | 1,764,215 |
+| **Uncached prompt tokens** | **249,342** | **222** |
+| Cached fraction | 90.217% | **99.987%** |
+| Sum of task elapsed times | 2,372.695 s | 1,068.043 s |
+
+**The fork arm missed exactly one prompt token per physical main call.** The same signature appears in v1 and v2. Independent execution ran first for each task, then forked execution immediately used the same server/cache; multiple task pairs could run concurrently (`scripts/h100_driver.py:426–456,495–507`). The second arm was effectively handed its trajectories’ prefilled inputs.
+
+What is attributable is **158 fewer main calls (41.58%)**, or 385→227 including summarization, and **99,775 fewer main completion tokens (54.74%)**. What is *not* attributable is a number of seconds or a percentage of the observed speedup due to cache carryover. Descriptively, `2.222 = 1.712 × 1.298`: the first factor is the call-count ratio, the second is the ratio of task-seconds per call. **The second factor is not a cache-effect estimate.** The calls avoided were longer on average; completion-token volume alone changed by **2.209×**. Batching, replay, CPU work and contention also changed.
+
+There is a second defect: the two arm totals sum to **3,440.74 s**, exceeding the **2,493.40 s entire screen**. They are overlapping task intervals, not two measured cohort makespans. The reported 0.91 “serial rollouts/min” uses the same sum (`scripts/h100_driver.py:613–618,657–662`). **Publish the generation savings. Withdraw the causal 2.22× wall-clock headline.** There is no honest post-hoc correction from these records.
+
+### Full 57-task calibration
+
+The two primary sources are `runs/modal_h100/phase1b_dev_v3/phase1b_full_cells.jsonl:1–228` and `phase1b_p1_cells.jsonl:1–228`. Each contains 228 unique `(task_id,candidate)` keys, four candidates per task, binary TGC, 228 `status="ok"`, no recorded infrastructure error and no timeout. “Zero errors” must mean **infrastructure** errors, not error-free agent/tool behavior.
+
+| Recomputed metric | Result |
+|---|---|
+| Full totals | **15, 15, 15, 16**: 26.32%, 26.32%, 26.32%, 28.07%. C3 wins by one. |
+| Full row patterns | **41** `0000`, **15** `1111`, **1** `0001`. Only `df61dc5_3` disagrees. Pair disagreements in order `01,02,03,12,13,23`: **0,0,1,0,1,1**. |
+| P1 totals | **10,10,8,10**. Fixed tie priority selects C0, not C3. All four agree on **55/57** rows. P1 misses **3/3** nonzero Full pairwise differences, all on the **same task**; it invents differences on **6/339** tied pairs. `invoke_single_fallback` is correct. |
+| Full pass lengths | 61 passing cells: **32 at 3 actions, 20 at 4, 4 at 5, 4 at 6, 1 at 9**. Median 3; none above 9. These are not 61 independent task successes. |
+| Actual first prompt divergence from C0 | Full: C1 **10/57** (17.54%, turn 12); C2 **26/57** (45.61%, turn 6); C3 **15/57** (26.32%, turns 6–12), **32 completed summarizer calls**. Of those diverging candidate cells, respectively **0, 2, 3** passed. P1 divergence counts were **18, 53, 6**. These counts come from comparing prompt-hash sequences, not just assuming that exceeding a step threshold changed the prompt. |
+| P1→Full errors | **61/228 cells**, on **17/57 tasks**. For `Full−P1`, ten rows were all `+1`, four all `−1`, three nonuniform. Thus **14/17 = 82.35%** of erroneous rows were pure common offsets; they account for **56/61** erroneous cells. |
+| Truncation and stopping | Unlike the nine-task screen, Full dev had **26/2,100** detected truncated main calls (**1.24%**); all 26 affected rollouts failed and were recorded as `agent_done`. Full terminal reasons: 202 `agent_done`, 19 step limit, 7 context overflow. The parser detects unclosed leading `<think>`, not every generation cut short (`gateaudit/live_sglang.py:83–117,765–769`). |
+| Physical workload | Full main generation: **13,229,567 / 14,813,086 = 89.31%** prompt tokens cached; 1,173,667 completion tokens. Summarization adds 121,148 input and 6,304 output tokens. Mean Full DB reset **2.689 s**, main LLM request wall **72.076 s**; the latter’s median is only **40.928 s**. P1 was not free: 1,986 main calls plus 12 summaries. |
+
+**I cannot verify “54.5 minutes total” or the dollar balance from the artifacts.** There is no Phase-1b launcher receipt or elapsed-time summary in the supplied directory. More seriously, the Full and P1 controller spans sum to **21,187.98 s and 9,391.17 s**. At the launcher's default eight simultaneous cells, even perfect occupancy requires **at least 63.71 minutes** before startup or analysis. A 54.5-minute run would require at least ten concurrent cells on average-capacity grounds, different timing coverage, or different accounting. The worker count is configurable, so this is a request for the actual invocation and billing receipt—not an accusation that the run was impossible (`scripts/modal_pilot.py:479–489,512–521`; `gateaudit/appworld_pool.py:6095–6096,6387–6415`).
+
+### Offline replay
+
+Re-executing the implemented algorithms with the reconstructed matrices, tie ranks `(0,1,2,3)`, and **seeds 100–299** reproduces the stored 200-seed figures:
+
+| Policy | Mean paid cells / 228 | Wrong winner |
+|---|---:|---:|
+| Row CPPS | 225.92 | 4/200 |
+| Atomic CPPS | 228.00 | 0/200 |
+| Row / Atomic ALPHA | 228.00 / 228.00 | 0 / 0 |
+| No-proxy Row / Cell polling | 228.00 / **219.85** | 0 / **6/200** |
+
+All four Row-CPPS early certificates were **wrong**. Every correct Row-CPPS run opened all 57 tasks. That is compatible with the per-matrix risk guarantee; it is not a useful demonstration of early correct certification. The no-proxy cell comparator deserves room in the main table.
+
+At budgets **40, 80, 120, 160, 200**, PULSE-ext error was **73, 69.5, 67, 62.5, 32%**; UCB-E was **79.5, 74, 72.5, 66, 38%**. The quoted “32–74%” omits 79.5%. These are exact-winner errors over random draws on **one matrix**, not utility losses of 32–79.5%: here choosing the wrong candidate costs just one dev pass. Nor are fixed-budget policies promising the same risk guarantee. The current driver specifies **50** seeds and one near-census comparator budget, not the stored 200-seed curve (`scripts/h100_driver.py:825–865`; `phase1b_dev_analysis.json:75–163`). Archive the actual analysis entry point and seed manifest. The independent verifier is at [`/tmp/fullstats_audit.py`](/tmp/fullstats_audit.py), runnable from the repo with `TMPDIR=/tmp PYTHONDONTWRITEBYTECODE=1 .venv/bin/python /tmp/fullstats_audit.py --replay`.
+
+### Engineering and protocol disposition
+
+1. **The scientific stop was bypassed.** V3 explicitly returned `stop_no_full_disagreement`, with proxy agreement 1.0 and error-on-disagreements undefined. The driver reports that result but does not enforce it; Phase 1b takes no gate receipt. The 57-task run is valuable **exploratory calibration after a failed screen**, not a preregistered pass. The later `invoke_single_fallback` is also a decision, not evidence the 4B fallback ran. See `phase1a_screen_v3/phase1a_summary.json:108–117`, `scripts/h100_driver.py:620–671,834–837`, and the blueprint at `docs/paper_spec_decaudit.md:95,101–106,121–127`.
+2. **The isolation probe can pass without checking isolation.** It tests two statuses and unequal PIDs, never the printed sentinel and never a sibling’s DB state. The real digest hashes task ID, outputs and TGC; the fork checker explicitly opts out of full state. The live-named tests use a mock server and synthetic/local SQLite worlds. Require a checked, barrier-ordered sibling mutation, clean reset, replayed observations, canonical terminal DB-state digest, and strict raw token IDs. The HTTP client currently allows re-tokenization and even placeholder IDs if server fields are missing. These are integrity gaps, **not evidence that existing TGCs are wrong** (`scripts/h100_driver.py:312–325,457–462`; `gateaudit/appworld_pool.py:5242–5250`; `gateaudit/live_sglang.py:431–467`; `tests/test_live_sglang.py:178–193,235–255`).
+3. **The live cost comparison is not ready.** Phase 1b ran P1 then independent Full, not optimized no-proxy Full. The backend parallelizes cell batches but loops Full tasks and fork siblings serially, then reports computed wave sizes rather than a measured schedule. Its “residency” is cumulative hits, warm treatment does not establish a specified state, cold treatment ignores flush failure, and restore is a no-op. Give every arm the same work-conserving scheduler and legitimate within-wave reuse. Measure actual first-touch state separately from hits accumulated later in an episode (`scripts/h100_driver.py:795–825`; `gateaudit/live_sglang.py:904–952,1043–1052,1087–1119`; `gateaudit/forking.py:1117–1139`).
+4. **Fail closed on observation and provenance.** Unknown/non-OK outcomes can be converted to `0`; resumed cells are keyed by task/candidate without a config commitment, malformed lines can be skipped, cached determinism can be accepted from booleans, and only remaining work is timed. A resumed P1 scan does not recreate post-P1 cache state. Separate reusable *labels* from non-reusable *timing runs*. Bind every receipt to code, weights, image digest, prompts, parser, tokenizer, limits, workers, schedule and task manifest. Before protected use, eliminate per-task checkpoint/log output from the live adapter, not just the final serializer (`scripts/h100_driver.py:96–110,329–340,415–421,736–738,775–822`; `gateaudit/live_sglang.py:995–1011,1050–1071,1101–1105`).
+
+**Were the dev iterations clean?** Legitimate development, yes. Confirmatory evidence for the originally frozen system, no. Disclose the old launcher’s `0.4.6.post5`/Torch `2.6.0` pins versus the actual live stack; the 1024→4096 Full cap, which also reduces admissible prompt length from 31,744 to 28,672 tokens; the P1 cap remaining 1024; the one-shot example, forced incremental protocol and grader-informed completion rule; which dev traces and assertions were inspected; the incomplete v2 attempt; and the failed screen before expansion. The roster hash covers `HarnessConfig`, **not** the external formatted instruction. Freeze both. Do not attribute v1→v3 improvement to one intervention, especially since the passing QA diagnostic predated the action-only fix (`scripts/launch_h100_pilot.sh:22–27`; `gateaudit/harnesses.py:296–305,357–359,372–402`; `gateaudit/live_sglang.py:120–146,158–177`).
+
+## 2. What `[15,15,15,16]` proves—and what it does not
+
+**C3 is the exact tie-broken winner of the recorded dev matrix.** It is not established as the better harness for new families. Remove the one contributing family and its entire lead disappears. On `df61dc5_3`, C0/C1/C2 failed after 16/13/6 actions; C3 diverged from C0 at generation 6, summarized once and passed in 9. That is the case worth explaining. The other 56 tasks provide no differential TGC signal.
+
+The reason for weak separation is visible in the traces: the interventions change **history handling**, not the initial policy. Successful trajectories usually finish before much history exists. C1 changes **no** passing trajectory’s prompt; C2 and C3 do sometimes activate on passes, but usually change unsuccessful continuations into *different unsuccessful continuations*. This bounds the value of these context managers for **this model, protocol, endpoint and suite**. It does not show that all agent scaffolds are equivalent or that a stronger model will separate them.
+
+There is also a useful theoretical interpretation. Under the blueprint’s unrestricted black-box matrix model, **all 57 tasks are pivotal** on this matrix: on a tied row one can change the C0–C3 difference by one; on the sole C3-winning row one can remove its lead. A tie favors C0. The coupling argument of `docs/paper_spec_decaudit.md:49–53` therefore gives at least `57(1−2δ) = 51.3` expected **tasks opened** at `δ=.05`. That explains why task-occupancy savings are intrinsically hard here. It does **not** prove that 226–228 *cells* are necessary, nor does it apply unchanged to a system allowed to establish semantic equivalence by executing shared prefixes.
+
+**`p/m ≪ 1` is plausible, not identified.** The descriptive reset/request ratio is `2.689/72.076 ≈ 0.037`. Local fixtures, high prompt reuse, and 1.17M generated main tokens make a rollout-dominated regime plausible. But reset is per rollout, not necessarily the avoidable first-open cost \(p\); HTTP wall includes queueing, prefill and decode, not just marginal decode \(m\). High cache hit rate does not identify the value of any particular hit. Only a controlled residency/fixture intervention and critical-path instrumentation can estimate the proposition’s \(p/m\).
+
+**Scientific disposition:** this matrix defeats a practical claim of substantial CPPS savings for the primary proxy on C0–C3 dev. It does not falsify the risk theorem or common-offset cancellation: cancellation really occurs, but there is almost no provisional winner margin to certify, and the provisional winner is wrong. It also does not yet prove Stage 0 made a good prediction; no blind prediction and timed counterfactual were recorded. A promising positive result remains: counting distinct within-task **prompt-hash prefixes** in the Full ledger gives **1,162 potentially distinct main generations versus 2,100 independent calls**. The same calculation returns the observed 222/380 on the nine-task screen. That is a testable 57-task **work prediction**, not a measured forked run or time saving.
+
+## 3. Ranked research paths
+
+| Rank | Path | Assessment |
+|---|---|---|
+| **1** | **D — gated hybrid: clean systems control, then one precommitted scaffold roster** | Keep C0–C3 as the documented negative case. First determine how much fork benefit survives fair scheduling and equal initial cache. Then test **one** defensible second roster, with unchanged C0 as an anchor. This separates “can we avoid duplicate execution?” from “can we avoid acquiring labels?” Either question can yield a publishable negative answer. |
+| **2** | **A — two-roster study** | Best upside for the original statistical thesis, but only if “separated/common-offset regime” is a **prediction**, not the roster-selection criterion. Turn-1-distinct inputs prevent sharing an entire first generation; they do not preclude shared input KV, nor guarantee different actions, a 5–15 task margin, a correct proxy, or a Row win. Compare the selector with a trivial **roster-aware fixed rule**, not just a single fixed policy across two deliberately different rosters. |
+| **3** | **C — realization-boundary paper** | Most defensible fallback. A fair 57-task independent/forked comparison, predicted versus realized work, matched normal-mode utility, and a negative result about label auditing could make a scoped systems paper. On one model and one suite it is a characterization, not evidence for a general router or the two native mechanisms. |
+| **4** | **B — stronger model only** | Scientifically reasonable follow-up, poor next use of this credit. Neither 50–70% TGC nor 10–30-turn passing trajectories follows from these data. A stronger model might solve the same tasks *sooner*. It also changes decode speed, KV capacity, batching and possibly quantization/determinism. Even a higher pass rate does not imply pairwise disagreement. |
+
+Keep **roster I/II** distinct from blueprint **serving Regime A/B**. Routing roster I to Full and roster II to Row would be a Stage-0 success, **not** the prespecified native Row-versus-Atomic sign reversal \(X\). To attribute a Row advantage to offsets, compare real aligned residuals with an explicitly offline decorrelated control preserving each column’s cheap/full margins and error counts. Then time Row versus Atomic on the *real* matrix with matched post-P1 state. Do not describe the permutation as a second live workload.
+
+## 4. Exact next experiment: dev only, **at most $12**
+
+I would authorize **one capped pilot, not a promise to finish two censuses**. The all-in price and remaining balance are user estimates, not verified receipts. Use an allocation-level limit of **115 billed minutes at no more than $6/hour all-in**, plus at most **$0.50** other charges: **$12 maximum**. Shorten the minutes if the verified rate is higher; do not launch if the cap cannot cover the entire allocation, including startup and teardown. The current watchdog starts *after* server boot and is not this control (`scripts/modal_pilot.py:149–168,215–251`).
+
+| Allocation | Experiment and precommitted decision |
+|---|---|
+| **Before GPU: $0 H100** | Fix the four blockers above. Freeze image, prompts, raw-ID and state checks, eight-worker scheduler, intact-family order, tie ranks, `δ=.05`, `b_cells=16`, independent selector/audit seeds, and receipts. No new prompt variants after looking at results. Freeze a read-only dev-only bundle. |
+| **5 min: boot/integrity** | Prewarm kernels and OS fixture pages identically, not benchmark KV. Confirm idle server and successful flush; use server counters or a disjoint sentinel and reflush. Verify actual sibling Python **and DB** mutations are private and reset correctly. Any unknown label, token/state mismatch, failed flush or uncertain billing guard: **stop all work**. |
+| **30 min: three-condition fork comparison** | Use intact families `23cf851` and `df61dc5` as named diagnostic extremes, **not** a representative sample. Time the entire three-task block under (i) cold independent, (ii) cold fork, and (iii) fork immediately after independent. Reverse the order of the standalone cold-fork block versus the independent→warm-fork pair across families; flush before **every cold arm**, never mid-arm. No P1, cross-arm concurrency or cached label substitution. Equal worker/KV limits; independent can batch all ready cells, fork all ready branches. Reset worlds and keep DB/OS warmth matched. Record makespan, request intervals, first-touch hits, input/output tokens, replay and state/TGC digests. Now `I_cold−F_cold` estimates clean fork savings and `F_cold−F_after_I` estimates carryover under the defined treatment. Retain a *pilot* speed claim only if both blocks favor cold fork and pooled saving is ≥10%; otherwise retain work savings only. |
+| **65 min: one scaffold screen, then conditional expansion** | Four candidates: unchanged v3 C0; API-schema-first discovery; explicit decomposition/dependency planning; pre-action state-check plus post-action verification. Freeze the actual prompts/actions and bill any extra calls. Same weights, tools, horizons and generation caps; no deliberately weak candidate. Verify four different first-prompt hashes per task. Reuse the existing C0 column **for labels only**, after exact anchor reproduction on the screen. First six families by `SHA256("S2R1-ROSTER:"+family_id)` are `37a8675,4fab96f,68ee2c9,383cbac,d4e9306,df61dc5`: 18 tasks, 108 new Full/P1 cells for the three new candidates. Expand in the same fixed order, to at most 342 new cells total, only if ≥3 families contribute Full disagreement, P1 agreement is ≤85%, wrong margin on Full disagreements is ≤50%, and measured throughput permits it. A collapse means **stop** or separately fund the one pinned 4B-thinking/20-step fallback including load cost—not another round of prompt search. |
+| **10 min: live purchase-unit smoke test; 5 min: closeout** | Only if the screen passes, run a pre-drawn live audit on a complete, predeclared dev block, with P1/selector costs billed, physical grouping allowed but statistical reveals in logical draw order. Compare to separately held reference labels; never serve the audit answers from that file. If this does not fit, record **not measured**. Do not use the last minutes to substitute easier tasks or call offline replay a live stop. |
+
+The 65-minute block is deliberately a **futility screen**. A slower new scaffold, incomplete family block, or insufficient live timing means the credit bought a decision—not a positive result.
+
+**What would unlock `test_normal`?** Not a second roster with an attractive pooled margin. I would require:
+
+- A dated amendment that preserves the original failed screen; complete dev matrices; passing integrity and sealing controls. For an auditing roster: unique top-two margin **≥5/57**, disagreement from **≥3 families**, winner robust to deleting any one contributing family, and primary or single authorized fallback passing the proxy screen. For C0–C3, explicitly scope the hypothesis to **no-proxy Full** unless the original fallback question is resolved.
+- Family-held-out **dev predictions logged before observing that block’s new Full outcomes**, plus fresh physical comparisons against optimized Full, Row, Atomic, post-proxy completion, no-proxy polling and the roster-aware rule. As an expansion gate, require at least one correct live early return, a material replay reduction (e.g. ≥20% mean cells), and **≥10% measured end-to-end headroom including P1** on the auditing roster. A single lucky audit seed or savings only on erroneous returns does not qualify. Check headroom at the intended **cohort sizes**, not only on the pooled 57.
+- A sealed runner rehearsed on dev that cannot export per-task test records, disjoint family cohorts and mixture weights locked in advance, at least six independent cohorts, and a power check for the **0.01 TGC noninferiority tolerance**. Preserve the blueprint’s simultaneous comparison to best fixed, \(H\), and \(X\) thresholds; a full deployment claim still needs `U_B ≤ .80`, \(H\), and native \(X\) (`docs/paper_spec_decaudit.md:108–127`). If the budget cannot establish the dev prerequisites, **continue HOLD**.
+
+**Phase-2 budget:** At eight workers, scaling the observed controller work by `168/57` gives a *reference planning scale* of **2.17 H100-h for one independent Full census and 0.96 h for P1**, assuming the same per-cell workload and perfect occupancy. This is not a held-out runtime prediction. For two rosters, one P1+Full reference, two Full-only sweeps and three P1+policy sweeps per roster already give roughly **34 H100-h** at near-census cost. With post-P1 completion, paired residency/order controls, normal-mode comparisons, repeats and tails, I would provision **45–65 H100-h**, about **$225–390 at an assumed $5–6/h**, and reprice from the clean dev pilot. Scope down if that is unavailable. The remaining free credit is not a Phase-2 budget.
+
+## 5. Scores and rejection risks
+
+These are readiness judgments, not acceptance probabilities. The projected column assumes the held-out, prospective, matched-utility results actually succeed—not just a better dev margin.
+
+| Venue | Now | If recommended study succeeds on dev **and sealed held-out** |
+|---|---:|---:|
+| COLM 2027 | **3/10** | **7/10** |
+| MLSys 2028 | **3/10** | **8/10** |
+| NeurIPS 2027 | **2/10** | **6/10** |
+
+**Top three rejection risks:**
+
+1. **Wrong physical comparator.** A router can appear to win by beating an underparallelized Full arm, benefiting from someone else’s cache fill, or omitting P1 and selector costs. This is the largest immediate MLSys risk.
+2. **A fixed oracle that is fixed only on paper.** Transcript-only checks, unchecked isolation, unknown-to-zero conversion, stale checkpoints or per-task output escaping the seal undermine both the certificate and the held-out study.
+3. **A second regime found by searching for a win.** One model, one consequential dev family, an already-inspected grader, and a new roster selected after collapse leave little independent evidence. Precommit one roster, preserve failures, and give a simple roster-aware policy the opportunity to beat the learned selector.
+
+**Area-chair recommendation:** reject the present deployment-win claim; retain the dev matrix and the generation-sharing result. The paper worth pursuing is about **when to share execution, when to audit labels, and when neither statistical sophistication nor a cheap proxy can beat doing the work**.

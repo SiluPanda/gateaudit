@@ -1,0 +1,1222 @@
+{
+  "account_ledger_reconciliation": {
+    "attempt_id": "path_d_pilot_v1_20261126T234348Z_78f567ff",
+    "authority_code_sha256": "073bfbc96a0e59cb3349c4ec05b4360c86342433ea24f0789bee2e4ae1bdaad4",
+    "billing_attributed_app_id": "ap-jgx61zaVRHl8Um6KRw0yat",
+    "billing_authority_verified": true,
+    "billing_container_min_cost_usd_exact": "4.556265343864234",
+    "billing_post_commit_container_ns": 3480722187826,
+    "billing_posted_attributed_cost_exact": "4.57121996",
+    "billing_pre_cycle_month": "2026-11",
+    "billing_pre_expires_epoch": 1795737526.0,
+    "billing_pre_expires_utc": "2026-11-26T23:58:46Z",
+    "billing_pre_ledger_state_sha256": "101aa74521254be159f0609fc218712a48422c34b0c9e981ac16854a01ddb9bf",
+    "billing_pre_queried_utc": "2026-11-26T23:43:46Z",
+    "billing_pre_rates": {
+      "cpu_hour_cost": "0.04730",
+      "cpu_hour_cost_sandbox": "0.141900",
+      "egress_gib_cost": "0.04000",
+      "endpoints_deepseek_ai_deepseek_v4.1_flash_1017_cached_prompt_mtok_cost": "0.005",
+      "endpoints_deepseek_ai_deepseek_v4.1_flash_1017_completion_mtok_cost": "1.00",
+      "endpoints_deepseek_ai_deepseek_v4.1_flash_1017_eu_cached_prompt_mtok_cost": "0.0075",
+      "endpoints_deepseek_ai_deepseek_v4.1_flash_1017_eu_completion_mtok_cost": "1.50",
+      "endpoints_deepseek_ai_deepseek_v4.1_flash_1017_eu_prompt_mtok_cost": "0.375",
+      "endpoints_deepseek_ai_deepseek_v4.1_flash_1017_eu_reasoning_mtok_cost": "1.50",
+      "endpoints_deepseek_ai_deepseek_v4.1_flash_1017_prompt_mtok_cost": "0.25",
+      "endpoints_deepseek_ai_deepseek_v4.1_flash_1017_reasoning_mtok_cost": "1.00",
+      "endpoints_moonshotai_kimi_k3.1_pro_cached_prompt_mtok_cost": "0.20",
+      "endpoints_moonshotai_kimi_k3.1_pro_completion_mtok_cost": "10.00",
+      "endpoints_moonshotai_kimi_k3.1_pro_prompt_mtok_cost": "2.00",
+      "endpoints_moonshotai_kimi_k3.1_pro_reasoning_mtok_cost": "10.00",
+      "endpoints_moonshotai_kimi_k3_cached_prompt_mtok_cost": "0.30",
+      "endpoints_moonshotai_kimi_k3_completion_mtok_cost": "15.00",
+      "endpoints_moonshotai_kimi_k3_prompt_mtok_cost": "3.00",
+      "endpoints_moonshotai_kimi_k3_reasoning_mtok_cost": "15.00",
+      "endpoints_nvidia_glm_5.2_nvfp4_cached_prompt_mtok_cost": "1",
+      "endpoints_nvidia_glm_5.2_nvfp4_completion_mtok_cost": "1",
+      "endpoints_nvidia_glm_5.2_nvfp4_prompt_mtok_cost": "1",
+      "endpoints_nvidia_glm_5.2_nvfp4_reasoning_mtok_cost": "1",
+      "endpoints_qwen_qwen3.8_2.4t_a95b_cached_prompt_mtok_cost": "0.25",
+      "endpoints_qwen_qwen3.8_2.4t_a95b_completion_mtok_cost": "6.00",
+      "endpoints_qwen_qwen3.8_2.4t_a95b_prompt_mtok_cost": "2.00",
+      "endpoints_qwen_qwen3.8_2.4t_a95b_reasoning_mtok_cost": "6.00",
+      "endpoints_thinkingmachines_inkling_2_small_cached_prompt_mtok_cost": "0.03",
+      "endpoints_thinkingmachines_inkling_2_small_completion_mtok_cost": "1.00",
+      "endpoints_thinkingmachines_inkling_2_small_prompt_mtok_cost": "0.30",
+      "endpoints_thinkingmachines_inkling_2_small_reasoning_mtok_cost": "1.00",
+      "endpoints_thinkingmachines_inkling_nvfp4_cached_prompt_mtok_cost": "0.27",
+      "endpoints_thinkingmachines_inkling_nvfp4_completion_mtok_cost": "5",
+      "endpoints_thinkingmachines_inkling_nvfp4_prompt_mtok_cost": "1.20",
+      "endpoints_thinkingmachines_inkling_nvfp4_reasoning_mtok_cost": "5",
+      "endpoints_zai_org_glm_5.3_cached_prompt_mtok_cost": "0.26",
+      "endpoints_zai_org_glm_5.3_completion_mtok_cost": "4.40",
+      "endpoints_zai_org_glm_5.3_flash_cached_prompt_mtok_cost": "0.09",
+      "endpoints_zai_org_glm_5.3_flash_completion_mtok_cost": "1.50",
+      "endpoints_zai_org_glm_5.3_flash_prompt_mtok_cost": "0.45",
+      "endpoints_zai_org_glm_5.3_flash_reasoning_mtok_cost": "1.50",
+      "endpoints_zai_org_glm_5.3_prompt_mtok_cost": "1.40",
+      "endpoints_zai_org_glm_5.3_reasoning_mtok_cost": "4.40",
+      "gpu_hour_cost_a100_40gb": "2.10000",
+      "gpu_hour_cost_a100_80gb": "2.50000",
+      "gpu_hour_cost_a10g": "1.10000",
+      "gpu_hour_cost_b200": "6.25000",
+      "gpu_hour_cost_b300": "7.10000",
+      "gpu_hour_cost_h100": "3.95000",
+      "gpu_hour_cost_h200": "4.54000",
+      "gpu_hour_cost_l4": "0.80000",
+      "gpu_hour_cost_l40s": "1.95000",
+      "gpu_hour_cost_rtx6000": "3.03000",
+      "gpu_hour_cost_t4": "0.59000",
+      "mem_gib_hour_cost": "0.00800",
+      "mem_gib_hour_cost_sandbox": "0.024000",
+      "volume_storage_gib_month_cost": "0.09000"
+    },
+    "billing_pre_raw_summary": {
+      "adjustments": {
+        "credits": "-16.33000000",
+        "free_storage": "-0.09359099",
+        "network_egress_allowance": "-0.01216506",
+        "plan_cost": "0E-8",
+        "reservation_adjustment": "-0E-8"
+      },
+      "billed_cost": "0E-8",
+      "metered_cost": "16.43575605",
+      "metered_cost_breakdown": {
+        "deployed_apps": "0.03649725",
+        "ephemeral_apps": "16.29342248",
+        "llm_tokens": "0E-8",
+        "network_egress": "0.01216506",
+        "volumes": "0.09359099"
+      }
+    },
+    "billing_pre_raw_summary_sha256": "4904828f4f4e1c6c77442158695493bdb0faeb592253b4d3aa25997a5be706e7",
+    "billing_pre_snapshot_explicit": true,
+    "billing_status": "verified_zero_billed_attributed_credit_only",
+    "billing_unresolved_allocation_exposure_exact": "0",
+    "billing_verified_post_queried_utc": "2026-11-27T01:01:40Z",
+    "billing_verified_utc": "2026-11-27T01:01:46Z",
+    "billing_window_end_utc": "2026-11-27T00:41:56Z",
+    "billing_window_start_utc": "2026-11-26T23:43:55Z",
+    "caller_budget_cap_usd": 11.5,
+    "caller_budget_cap_usd_exact": "11.5",
+    "claimed_utc": "2026-11-26T23:43:56Z",
+    "cost_basis": "authority_verified_closed_hour_provider_billing",
+    "cumulative_budget_exceeded": false,
+    "cumulative_committed_before_usd": "0.2401",
+    "cumulative_committed_usd": 4.9402,
+    "effective_rate_usd_hr": 4.7124,
+    "effective_rate_usd_hr_exact": "4.7124",
+    "estimated_run_cost_usd": 4.7001,
+    "invoice_verified": false,
+    "modal_app_id": "ap-jgx61zaVRHl8Um6KRw0yat",
+    "mode": "path_d_pilot",
+    "note": "closed_hour_reconcile: billing_compliance=verified_zero_billed_attributed_credit_only",
+    "platform_timeout_s": 6840,
+    "projected_max_usd": 8.9536,
+    "reconciled_cost_usd": 4.7001,
+    "reconciled_cost_usd_exact": "4.70000021",
+    "reconciled_utc": "2026-11-27T01:01:46Z",
+    "remaining_free_credit_usd_exact": "13.67",
+    "reserved_utc": "2026-11-26T23:43:48Z",
+    "status": "completed_ok",
+    "ticket_token_sha16": "241f1b143abba1dc",
+    "unrounded_quote_usd_exact": "8.95356"
+  },
+  "admission_ticket": {
+    "attempt_id": "path_d_pilot_v1_20261126T234348Z_78f567ff",
+    "authority_code_sha256": "073bfbc96a0e59cb3349c4ec05b4360c86342433ea24f0789bee2e4ae1bdaad4",
+    "billing_pre_cycle_month": "2026-11",
+    "billing_pre_expires_epoch": 1795737526.0,
+    "billing_pre_expires_utc": "2026-11-26T23:58:46Z",
+    "billing_pre_ledger_state_sha256": "101aa74521254be159f0609fc218712a48422c34b0c9e981ac16854a01ddb9bf",
+    "billing_pre_queried_utc": "2026-11-26T23:43:46Z",
+    "billing_pre_raw_summary_sha256": "4904828f4f4e1c6c77442158695493bdb0faeb592253b4d3aa25997a5be706e7",
+    "billing_pre_snapshot_explicit": true,
+    "caller_budget_cap_usd_exact": "11.5",
+    "expires_epoch": 1795737526.0,
+    "issued_epoch": 1795736628.0,
+    "issued_utc": "2026-11-26T23:43:48Z",
+    "max_allocation_minutes": 114,
+    "mode": "path_d_pilot",
+    "platform_timeout_s": 6840,
+    "projected_max_usd": 8.9536,
+    "remaining_free_credit_usd_exact": "13.67",
+    "version": "gateaudit_admission_ticket_v2"
+  },
+  "alloc_start_utc": "2026-11-26T23:43:55Z",
+  "amendment_id": "S2-R1-PATH-D",
+  "attempt_id": "path_d_pilot_v1_20261126T234348Z_78f567ff",
+  "authority_code_sha256": "073bfbc96a0e59cb3349c4ec05b4360c86342433ea24f0789bee2e4ae1bdaad4",
+  "billing_attributed_app_cost_exact": "4.57122017",
+  "billing_attributed_app_cost_usd": 4.5713,
+  "billing_attributed_app_id": "ap-jgx61zaVRHl8Um6KRw0yat",
+  "billing_attributed_hours_utc": [
+    "2026-11-26T23:00:00Z",
+    "2026-11-27T00:00:00Z"
+  ],
+  "billing_attributed_qualifying_compute_cost_exact": "4.57121996",
+  "billing_attributed_qualifying_compute_cost_usd": 4.5713,
+  "billing_attributed_resources_by_hour": {
+    "2026-11-26T23:00:00Z": [
+      "CPU",
+      "H100",
+      "Memory",
+      "Network Egress"
+    ],
+    "2026-11-27T00:00:00Z": [
+      "CPU",
+      "H100",
+      "Memory"
+    ]
+  },
+  "billing_breakdown_delta_exact": "4.69865204",
+  "billing_breakdown_delta_usd": 4.6987,
+  "billing_compliance_passed": true,
+  "billing_compliance_reason": null,
+  "billing_compliance_status": "verified_zero_billed_attributed_credit_only",
+  "billing_compute_delta_exact": "4.69865183",
+  "billing_compute_delta_usd": 4.6987,
+  "billing_credits_delta_exact": "4.7",
+  "billing_credits_delta_usd": 4.7,
+  "billing_cycle_rollover_detected": false,
+  "billing_ephemeral_delta_exact": "4.6968853",
+  "billing_ephemeral_delta_usd": 4.6969,
+  "billing_exact_attribution_exposure_exact": "4.69865204",
+  "billing_metered_delta_exact": "4.70000021",
+  "billing_metered_delta_usd": 4.7001,
+  "billing_post_compute_lower_bound_exact": "21.02857156",
+  "billing_post_cycle_month": "2026-11",
+  "billing_post_metered_lower_bound_exact": "21.13575626",
+  "billing_post_run": {
+    "billed_cost_exact": "0",
+    "billed_cost_usd": 0.0,
+    "billing_cycle_month": "2026-11",
+    "compute_metered_exact": "21.02857156",
+    "compute_metered_lower_bound_exact": "21.02857156",
+    "compute_metered_usd": 21.02857156,
+    "credit_grant_exact": "30",
+    "credit_grant_usd": 30.0,
+    "credits_used_exact": "21.03",
+    "credits_used_usd": 21.03,
+    "deployed_apps_exact": "0.03826378",
+    "ephemeral_apps_exact": "20.99030778",
+    "free_storage_offset_exact": "0.09359099",
+    "metered_cost_exact": "21.13575626",
+    "metered_cost_lower_bound_exact": "21.13432782",
+    "metered_cost_usd": 21.13575626,
+    "network_egress_allowance_offset_exact": "0.01216527",
+    "plan_cost_exact": "0",
+    "plan_cost_usd": 0.0,
+    "queried_started_utc": "2026-11-27T01:01:40Z",
+    "queried_utc": "2026-11-27T01:01:43Z",
+    "rates_usd_per_hr": {
+      "container_all_in": 4.7124,
+      "container_all_in_exact": "4.7124",
+      "cpu_per_core": 0.0473,
+      "h100": 3.95,
+      "h100_exact": "3.95",
+      "mem_per_gib": 0.008
+    },
+    "raw_summary": {
+      "adjustments": {
+        "credits": "-21.03000000",
+        "free_storage": "-0.09359099",
+        "network_egress_allowance": "-0.01216527",
+        "plan_cost": "0E-8",
+        "reservation_adjustment": "-0E-8"
+      },
+      "billed_cost": "0E-8",
+      "metered_cost": "21.13575626",
+      "metered_cost_breakdown": {
+        "deployed_apps": "0.03826378",
+        "ephemeral_apps": "20.99030778",
+        "llm_tokens": "0E-8",
+        "network_egress": "0.01216527",
+        "volumes": "0.09359099"
+      }
+    }
+  },
+  "billing_post_run_configured_grant_exact": "30",
+  "billing_post_run_configured_grant_exceeded": false,
+  "billing_post_run_grant_usage_exact": "21.03",
+  "billing_post_run_unclamped_grant_headroom_exact": "8.97",
+  "billing_pre_baseline_breakdown_minus_metered_exact": "-0.00008027",
+  "billing_pre_baseline_metered_minus_breakdown_exact": "0.00008027",
+  "billing_pre_baseline_rounding_gap_direction": "metered_exceeds_breakdown",
+  "billing_pre_baseline_rounding_gap_exact": "-0.00008027",
+  "billing_pre_cycle_month": "2026-11",
+  "billing_provider_non_credit_exposure_exact": "4.69865204",
+  "billing_report_has_duplicate_rows": false,
+  "billing_resource_window_source": "attested_start_to_client_return",
+  "budget_ceiling_exceeded": false,
+  "client_observed_wall_ns": 3485934550041,
+  "client_observed_wall_s": 3485.934550041,
+  "cost_estimate_basis": "authority_verified_closed_hour_provider_billing",
+  "cumulative_exposure_after_exact": "4.94010021",
+  "dev_only_tar_extraction": {
+    "default_deny_policy": true,
+    "dev_only_allowlisted_extraction": true,
+    "dev_task_count": 57,
+    "dev_task_ids_sha256": "2d6840845aeb250a4779278b97d9077fa68ba13e2bc59712239a80e8c0e3578a",
+    "extracted_content_sha256": "af84d4ef8e05e14b6d6251b52d21a2fd3f3cee572be68681e063b463baae52b1",
+    "extracted_files": 1416,
+    "materialized_data_top_entries": [
+      "api_docs",
+      "base_dbs",
+      "datasets",
+      "tasks",
+      "version.txt"
+    ],
+    "materialized_dataset_files": [
+      "dev.txt"
+    ],
+    "skipped_non_dev_members": 15305
+  },
+  "driver_cmd": [
+    "/opt/appworld-venv/bin/python",
+    "/workspace/scripts/h100_driver.py",
+    "--mode",
+    "path_d_pilot",
+    "--model-dir",
+    "/cache/hf/qwen3-8b-b968826",
+    "--appworld-root",
+    "/tmp/appworld_local",
+    "--sglang-url",
+    "http://127.0.0.1:30000",
+    "--out-dir",
+    "/cache/results/path_d_pilot_v1_20261126T234348Z_78f567ff",
+    "--num-workers",
+    "8",
+    "--step-timeout-s",
+    "180.0",
+    "--task-timeout-s",
+    "1200.0",
+    "--full-max-gen-tokens",
+    "4096",
+    "--regime",
+    "A_same_oracle_deterministic",
+    "--image-tag",
+    "lmsysorg/sglang:v0.5.10.post1-cu130-runtime",
+    "--deadline-epoch",
+    "1795743295.978",
+    "--amendment-id",
+    "S2-R1-PATH-D",
+    "--anchor-phase1b-dir",
+    "/cache/results/phase1b_dev_v3",
+    "--dev-content-sha256",
+    "af84d4ef8e05e14b6d6251b52d21a2fd3f3cee572be68681e063b463baae52b1"
+  ],
+  "driver_elapsed_s": 3365.03,
+  "driver_pg_verified_dead": true,
+  "driver_rc": 0,
+  "driver_start_utc": "2026-11-26T23:45:48Z",
+  "driver_timed_out": false,
+  "estimated_run_cost_exact": "4.70000021",
+  "estimated_run_cost_usd": 4.7001,
+  "expected_summary_artifact": "path_d_summary.json",
+  "fatal_error": null,
+  "final_summary_present": true,
+  "full_max_gen_tokens": 4096,
+  "hardware": {
+    "appworld_version": "0.1.3.post1",
+    "container_cpu": 8.0,
+    "container_mem_mib": 49152,
+    "cuda_version": "13.0",
+    "driver_version": "620.70.06",
+    "gpu_mem_mib": 81559,
+    "gpu_name": "NVIDIA H100 80GB HBM3",
+    "image_tag": "lmsysorg/sglang:v0.5.10.post1-cu130-runtime",
+    "launch_script_regex_match": true,
+    "sglang_version": "0.5.10.post1",
+    "torch_version": "2.9.1+cu130",
+    "transformers_version": "4.51.3"
+  },
+  "local_invocation_meta": {
+    "account_reservation": {
+      "attempt_id": "path_d_pilot_v1_20261126T234348Z_78f567ff",
+      "authority_code_sha256": "073bfbc96a0e59cb3349c4ec05b4360c86342433ea24f0789bee2e4ae1bdaad4",
+      "billing_pre_cycle_month": "2026-11",
+      "billing_pre_expires_epoch": 1795737526.0,
+      "billing_pre_expires_utc": "2026-11-26T23:58:46Z",
+      "billing_pre_ledger_state_sha256": "101aa74521254be159f0609fc218712a48422c34b0c9e981ac16854a01ddb9bf",
+      "billing_pre_queried_utc": "2026-11-26T23:43:46Z",
+      "billing_pre_rates": {
+        "cpu_hour_cost": "0.04730",
+        "cpu_hour_cost_sandbox": "0.141900",
+        "egress_gib_cost": "0.04000",
+        "endpoints_deepseek_ai_deepseek_v4.1_flash_1017_cached_prompt_mtok_cost": "0.005",
+        "endpoints_deepseek_ai_deepseek_v4.1_flash_1017_completion_mtok_cost": "1.00",
+        "endpoints_deepseek_ai_deepseek_v4.1_flash_1017_eu_cached_prompt_mtok_cost": "0.0075",
+        "endpoints_deepseek_ai_deepseek_v4.1_flash_1017_eu_completion_mtok_cost": "1.50",
+        "endpoints_deepseek_ai_deepseek_v4.1_flash_1017_eu_prompt_mtok_cost": "0.375",
+        "endpoints_deepseek_ai_deepseek_v4.1_flash_1017_eu_reasoning_mtok_cost": "1.50",
+        "endpoints_deepseek_ai_deepseek_v4.1_flash_1017_prompt_mtok_cost": "0.25",
+        "endpoints_deepseek_ai_deepseek_v4.1_flash_1017_reasoning_mtok_cost": "1.00",
+        "endpoints_moonshotai_kimi_k3.1_pro_cached_prompt_mtok_cost": "0.20",
+        "endpoints_moonshotai_kimi_k3.1_pro_completion_mtok_cost": "10.00",
+        "endpoints_moonshotai_kimi_k3.1_pro_prompt_mtok_cost": "2.00",
+        "endpoints_moonshotai_kimi_k3.1_pro_reasoning_mtok_cost": "10.00",
+        "endpoints_moonshotai_kimi_k3_cached_prompt_mtok_cost": "0.30",
+        "endpoints_moonshotai_kimi_k3_completion_mtok_cost": "15.00",
+        "endpoints_moonshotai_kimi_k3_prompt_mtok_cost": "3.00",
+        "endpoints_moonshotai_kimi_k3_reasoning_mtok_cost": "15.00",
+        "endpoints_nvidia_glm_5.2_nvfp4_cached_prompt_mtok_cost": "1",
+        "endpoints_nvidia_glm_5.2_nvfp4_completion_mtok_cost": "1",
+        "endpoints_nvidia_glm_5.2_nvfp4_prompt_mtok_cost": "1",
+        "endpoints_nvidia_glm_5.2_nvfp4_reasoning_mtok_cost": "1",
+        "endpoints_qwen_qwen3.8_2.4t_a95b_cached_prompt_mtok_cost": "0.25",
+        "endpoints_qwen_qwen3.8_2.4t_a95b_completion_mtok_cost": "6.00",
+        "endpoints_qwen_qwen3.8_2.4t_a95b_prompt_mtok_cost": "2.00",
+        "endpoints_qwen_qwen3.8_2.4t_a95b_reasoning_mtok_cost": "6.00",
+        "endpoints_thinkingmachines_inkling_2_small_cached_prompt_mtok_cost": "0.03",
+        "endpoints_thinkingmachines_inkling_2_small_completion_mtok_cost": "1.00",
+        "endpoints_thinkingmachines_inkling_2_small_prompt_mtok_cost": "0.30",
+        "endpoints_thinkingmachines_inkling_2_small_reasoning_mtok_cost": "1.00",
+        "endpoints_thinkingmachines_inkling_nvfp4_cached_prompt_mtok_cost": "0.27",
+        "endpoints_thinkingmachines_inkling_nvfp4_completion_mtok_cost": "5",
+        "endpoints_thinkingmachines_inkling_nvfp4_prompt_mtok_cost": "1.20",
+        "endpoints_thinkingmachines_inkling_nvfp4_reasoning_mtok_cost": "5",
+        "endpoints_zai_org_glm_5.3_cached_prompt_mtok_cost": "0.26",
+        "endpoints_zai_org_glm_5.3_completion_mtok_cost": "4.40",
+        "endpoints_zai_org_glm_5.3_flash_cached_prompt_mtok_cost": "0.09",
+        "endpoints_zai_org_glm_5.3_flash_completion_mtok_cost": "1.50",
+        "endpoints_zai_org_glm_5.3_flash_prompt_mtok_cost": "0.45",
+        "endpoints_zai_org_glm_5.3_flash_reasoning_mtok_cost": "1.50",
+        "endpoints_zai_org_glm_5.3_prompt_mtok_cost": "1.40",
+        "endpoints_zai_org_glm_5.3_reasoning_mtok_cost": "4.40",
+        "gpu_hour_cost_a100_40gb": "2.10000",
+        "gpu_hour_cost_a100_80gb": "2.50000",
+        "gpu_hour_cost_a10g": "1.10000",
+        "gpu_hour_cost_b200": "6.25000",
+        "gpu_hour_cost_b300": "7.10000",
+        "gpu_hour_cost_h100": "3.95000",
+        "gpu_hour_cost_h200": "4.54000",
+        "gpu_hour_cost_l4": "0.80000",
+        "gpu_hour_cost_l40s": "1.95000",
+        "gpu_hour_cost_rtx6000": "3.03000",
+        "gpu_hour_cost_t4": "0.59000",
+        "mem_gib_hour_cost": "0.00800",
+        "mem_gib_hour_cost_sandbox": "0.024000",
+        "volume_storage_gib_month_cost": "0.09000"
+      },
+      "billing_pre_raw_summary": {
+        "adjustments": {
+          "credits": "-16.33000000",
+          "free_storage": "-0.09359099",
+          "network_egress_allowance": "-0.01216506",
+          "plan_cost": "0E-8",
+          "reservation_adjustment": "-0E-8"
+        },
+        "billed_cost": "0E-8",
+        "metered_cost": "16.43575605",
+        "metered_cost_breakdown": {
+          "deployed_apps": "0.03649725",
+          "ephemeral_apps": "16.29342248",
+          "llm_tokens": "0E-8",
+          "network_egress": "0.01216506",
+          "volumes": "0.09359099"
+        }
+      },
+      "billing_pre_raw_summary_sha256": "4904828f4f4e1c6c77442158695493bdb0faeb592253b4d3aa25997a5be706e7",
+      "billing_pre_snapshot_explicit": true,
+      "billing_status": "pending_run",
+      "caller_budget_cap_usd": 11.5,
+      "caller_budget_cap_usd_exact": "11.5",
+      "claimed_utc": null,
+      "cumulative_committed_before_usd": "0.2401",
+      "effective_rate_usd_hr": 4.7124,
+      "effective_rate_usd_hr_exact": "4.7124",
+      "estimated_run_cost_usd": null,
+      "invoice_verified": false,
+      "mode": "path_d_pilot",
+      "platform_timeout_s": 6840,
+      "projected_max_usd": 8.9536,
+      "reconciled_cost_usd": null,
+      "reconciled_utc": null,
+      "remaining_free_credit_usd_exact": "13.67",
+      "reserved_utc": "2026-11-26T23:43:48Z",
+      "status": "reserved",
+      "ticket_token_sha16": "241f1b143abba1dc",
+      "unrounded_quote_usd_exact": "8.95356"
+    },
+    "attempt_id": "path_d_pilot_v1_20261126T234348Z_78f567ff",
+    "authority_app": "gateaudit-spend-authority",
+    "authority_code_sha256": "073bfbc96a0e59cb3349c4ec05b4360c86342433ea24f0789bee2e4ae1bdaad4",
+    "billing_pre_launch": {
+      "billed_cost_exact": "0",
+      "billed_cost_usd": 0.0,
+      "billing_cycle_end_utc": "2026-12-01T00:00:00Z",
+      "billing_cycle_month": "2026-11",
+      "billing_cycle_seconds_remaining": 346572.3,
+      "compute_metered_exact": "16.32991973",
+      "compute_metered_usd": 16.32991973,
+      "configured_credit_grant_exceeded": false,
+      "credit_grant_exact": "30",
+      "credit_grant_provenance": "operator_configured_30usd_starter_monthly_grant_corroborated_at_query_time_by_exact_zero_billed_cost_and_full_credit_offset (Modal CLI exposes summary/rates/report only, not grant limit API)",
+      "credit_grant_usd": 30.0,
+      "credits_used_exact": "16.33",
+      "credits_used_usd": 16.33,
+      "metered_cost_exact": "16.43575605",
+      "metered_cost_usd": 16.43575605,
+      "plan_cost_exact": "0",
+      "plan_cost_usd": 0.0,
+      "queried_started_utc": "2026-11-26T23:43:46Z",
+      "queried_utc": "2026-11-26T23:43:47Z",
+      "rates_usd_per_hr": {
+        "container_all_in": 4.7124,
+        "container_all_in_exact": "4.7124",
+        "cpu_per_core": 0.0473,
+        "h100": 3.95,
+        "h100_exact": "3.95",
+        "mem_per_gib": 0.008
+      },
+      "raw_rates": {
+        "cpu_hour_cost": "0.04730",
+        "cpu_hour_cost_sandbox": "0.141900",
+        "egress_gib_cost": "0.04000",
+        "endpoints_deepseek_ai_deepseek_v4.1_flash_1017_cached_prompt_mtok_cost": "0.005",
+        "endpoints_deepseek_ai_deepseek_v4.1_flash_1017_completion_mtok_cost": "1.00",
+        "endpoints_deepseek_ai_deepseek_v4.1_flash_1017_eu_cached_prompt_mtok_cost": "0.0075",
+        "endpoints_deepseek_ai_deepseek_v4.1_flash_1017_eu_completion_mtok_cost": "1.50",
+        "endpoints_deepseek_ai_deepseek_v4.1_flash_1017_eu_prompt_mtok_cost": "0.375",
+        "endpoints_deepseek_ai_deepseek_v4.1_flash_1017_eu_reasoning_mtok_cost": "1.50",
+        "endpoints_deepseek_ai_deepseek_v4.1_flash_1017_prompt_mtok_cost": "0.25",
+        "endpoints_deepseek_ai_deepseek_v4.1_flash_1017_reasoning_mtok_cost": "1.00",
+        "endpoints_moonshotai_kimi_k3.1_pro_cached_prompt_mtok_cost": "0.20",
+        "endpoints_moonshotai_kimi_k3.1_pro_completion_mtok_cost": "10.00",
+        "endpoints_moonshotai_kimi_k3.1_pro_prompt_mtok_cost": "2.00",
+        "endpoints_moonshotai_kimi_k3.1_pro_reasoning_mtok_cost": "10.00",
+        "endpoints_moonshotai_kimi_k3_cached_prompt_mtok_cost": "0.30",
+        "endpoints_moonshotai_kimi_k3_completion_mtok_cost": "15.00",
+        "endpoints_moonshotai_kimi_k3_prompt_mtok_cost": "3.00",
+        "endpoints_moonshotai_kimi_k3_reasoning_mtok_cost": "15.00",
+        "endpoints_nvidia_glm_5.2_nvfp4_cached_prompt_mtok_cost": "1",
+        "endpoints_nvidia_glm_5.2_nvfp4_completion_mtok_cost": "1",
+        "endpoints_nvidia_glm_5.2_nvfp4_prompt_mtok_cost": "1",
+        "endpoints_nvidia_glm_5.2_nvfp4_reasoning_mtok_cost": "1",
+        "endpoints_qwen_qwen3.8_2.4t_a95b_cached_prompt_mtok_cost": "0.25",
+        "endpoints_qwen_qwen3.8_2.4t_a95b_completion_mtok_cost": "6.00",
+        "endpoints_qwen_qwen3.8_2.4t_a95b_prompt_mtok_cost": "2.00",
+        "endpoints_qwen_qwen3.8_2.4t_a95b_reasoning_mtok_cost": "6.00",
+        "endpoints_thinkingmachines_inkling_2_small_cached_prompt_mtok_cost": "0.03",
+        "endpoints_thinkingmachines_inkling_2_small_completion_mtok_cost": "1.00",
+        "endpoints_thinkingmachines_inkling_2_small_prompt_mtok_cost": "0.30",
+        "endpoints_thinkingmachines_inkling_2_small_reasoning_mtok_cost": "1.00",
+        "endpoints_thinkingmachines_inkling_nvfp4_cached_prompt_mtok_cost": "0.27",
+        "endpoints_thinkingmachines_inkling_nvfp4_completion_mtok_cost": "5",
+        "endpoints_thinkingmachines_inkling_nvfp4_prompt_mtok_cost": "1.20",
+        "endpoints_thinkingmachines_inkling_nvfp4_reasoning_mtok_cost": "5",
+        "endpoints_zai_org_glm_5.3_cached_prompt_mtok_cost": "0.26",
+        "endpoints_zai_org_glm_5.3_completion_mtok_cost": "4.40",
+        "endpoints_zai_org_glm_5.3_flash_cached_prompt_mtok_cost": "0.09",
+        "endpoints_zai_org_glm_5.3_flash_completion_mtok_cost": "1.50",
+        "endpoints_zai_org_glm_5.3_flash_prompt_mtok_cost": "0.45",
+        "endpoints_zai_org_glm_5.3_flash_reasoning_mtok_cost": "1.50",
+        "endpoints_zai_org_glm_5.3_prompt_mtok_cost": "1.40",
+        "endpoints_zai_org_glm_5.3_reasoning_mtok_cost": "4.40",
+        "gpu_hour_cost_a100_40gb": "2.10000",
+        "gpu_hour_cost_a100_80gb": "2.50000",
+        "gpu_hour_cost_a10g": "1.10000",
+        "gpu_hour_cost_b200": "6.25000",
+        "gpu_hour_cost_b300": "7.10000",
+        "gpu_hour_cost_h100": "3.95000",
+        "gpu_hour_cost_h200": "4.54000",
+        "gpu_hour_cost_l4": "0.80000",
+        "gpu_hour_cost_l40s": "1.95000",
+        "gpu_hour_cost_rtx6000": "3.03000",
+        "gpu_hour_cost_t4": "0.59000",
+        "mem_gib_hour_cost": "0.00800",
+        "mem_gib_hour_cost_sandbox": "0.024000",
+        "volume_storage_gib_month_cost": "0.09000"
+      },
+      "raw_summary": {
+        "adjustments": {
+          "credits": "-16.33000000",
+          "free_storage": "-0.09359099",
+          "network_egress_allowance": "-0.01216506",
+          "plan_cost": "0E-8",
+          "reservation_adjustment": "-0E-8"
+        },
+        "billed_cost": "0E-8",
+        "metered_cost": "16.43575605",
+        "metered_cost_breakdown": {
+          "deployed_apps": "0.03649725",
+          "ephemeral_apps": "16.29342248",
+          "llm_tokens": "0E-8",
+          "network_egress": "0.01216506",
+          "volumes": "0.09359099"
+        }
+      },
+      "remaining_free_credit_est_usd": 13.67,
+      "remaining_free_credit_exact": "13.67",
+      "unclamped_remaining_free_credit_exact": "13.67"
+    },
+    "effective_budget_cap_usd": 11.5,
+    "git_provenance": {
+      "dirty_files": [
+        {
+          "path": "gateaudit/appworld_pool.py",
+          "sha256_16": "36855c5d28e6bc50"
+        },
+        {
+          "path": "gateaudit/forking.py",
+          "sha256_16": "614a3cd6e5f6ea4a"
+        },
+        {
+          "path": "gateaudit/harnesses.py",
+          "sha256_16": "9b9c9b33721aad9d"
+        },
+        {
+          "path": "gateaudit/runner.py",
+          "sha256_16": "1300618916a52e10"
+        },
+        {
+          "path": "tests/test_harnesses.py",
+          "sha256_16": "90f80ba25610970b"
+        },
+        {
+          "path": "tests/test_runner.py",
+          "sha256_16": "af2e7e9caed2cc32"
+        },
+        {
+          "path": "docs/amendment_s2_r1_path_d.md",
+          "sha256_16": "be5855b5df0f07ff"
+        },
+        {
+          "path": "gateaudit/live_sglang.py",
+          "sha256_16": "cfbcb2026e1a562c"
+        },
+        {
+          "path": "gateaudit/spend_guard.py",
+          "sha256_16": "cefc195beb9c6498"
+        },
+        {
+          "path": "reviews/s2_r10_prompt.md",
+          "sha256_16": "56c135d1bf148331"
+        },
+        {
+          "path": "reviews/s2_r10_review.md",
+          "sha256_16": "05f98fdc7093cf8d"
+        },
+        {
+          "path": "reviews/s2_r11_prompt.md",
+          "sha256_16": "ee5e5d474c364238"
+        },
+        {
+          "path": "reviews/s2_r11_review.md",
+          "sha256_16": "623cfd9f0571dc2a"
+        },
+        {
+          "path": "reviews/s2_r12_prompt.md",
+          "sha256_16": "a7348d201c962c67"
+        },
+        {
+          "path": "reviews/s2_r12_review.md",
+          "sha256_16": "f5fa2ea99e59c8a9"
+        },
+        {
+          "path": "reviews/s2_r13_prompt.md",
+          "sha256_16": "4647565b40e29cc2"
+        },
+        {
+          "path": "reviews/s2_r13_review.md",
+          "sha256_16": "f1fcf4e10961f39b"
+        },
+        {
+          "path": "reviews/s2_r14_prompt.md",
+          "sha256_16": "ffc61e6ba84f4d1a"
+        },
+        {
+          "path": "reviews/s2_r14_review.md",
+          "sha256_16": "e6952c172071a5b8"
+        },
+        {
+          "path": "reviews/s2_r15_prompt.md",
+          "sha256_16": "7eaeb8297dad446f"
+        },
+        {
+          "path": "reviews/s2_r15_review.md",
+          "sha256_16": "343638125f42b08a"
+        },
+        {
+          "path": "reviews/s2_r16_prompt.md",
+          "sha256_16": "0953aaf3e3f7345c"
+        },
+        {
+          "path": "reviews/s2_r16_review.md",
+          "sha256_16": "cc5d890431b3b0a5"
+        },
+        {
+          "path": "reviews/s2_r17_prompt.md",
+          "sha256_16": "0fb72cafa94f5f3e"
+        },
+        {
+          "path": "reviews/s2_r17_review.md",
+          "sha256_16": "ac45bc0d6c0f11a2"
+        },
+        {
+          "path": "reviews/s2_r18_prompt.md",
+          "sha256_16": "2f577ef7101310f2"
+        },
+        {
+          "path": "reviews/s2_r18_review.md",
+          "sha256_16": "f9e670a7909c030e"
+        },
+        {
+          "path": "reviews/s2_r19_prompt.md",
+          "sha256_16": "ad39c2fd17c3bf58"
+        },
+        {
+          "path": "reviews/s2_r19_review.md",
+          "sha256_16": "275d4a4df2aab77b"
+        },
+        {
+          "path": "reviews/s2_r1_prompt.md",
+          "sha256_16": "86e77f3e4892323a"
+        },
+        {
+          "path": "reviews/s2_r1_review.md",
+          "sha256_16": "972bb3536b116146"
+        },
+        {
+          "path": "reviews/s2_r20_prompt.md",
+          "sha256_16": "58ddb14f4994a0dc"
+        },
+        {
+          "path": "reviews/s2_r20_review.md",
+          "sha256_16": "f476ad6888a91a4a"
+        },
+        {
+          "path": "reviews/s2_r21_prompt.md",
+          "sha256_16": "f925d8ed3e407bfc"
+        },
+        {
+          "path": "reviews/s2_r21_review.md",
+          "sha256_16": "a1af100dfda2068c"
+        },
+        {
+          "path": "reviews/s2_r22_prompt.md",
+          "sha256_16": "7bf10e1bbbd985af"
+        },
+        {
+          "path": "reviews/s2_r22_review.md",
+          "sha256_16": "e3b0c44298fc1c14"
+        },
+        {
+          "path": "reviews/s2_r23_prompt.md",
+          "sha256_16": "4712514b2760571b"
+        },
+        {
+          "path": "reviews/s2_r23_review.md",
+          "sha256_16": "39c91c4f013377ce"
+        },
+        {
+          "path": "reviews/s2_r24_prompt.md",
+          "sha256_16": "04413a5084ec5a98"
+        },
+        {
+          "path": "reviews/s2_r24_review.md",
+          "sha256_16": "8174d652420123af"
+        },
+        {
+          "path": "reviews/s2_r25_prompt.md",
+          "sha256_16": "caf55d3c920098a7"
+        },
+        {
+          "path": "reviews/s2_r25_review.md",
+          "sha256_16": "7c4e7439e21bcea3"
+        },
+        {
+          "path": "reviews/s2_r26_prompt.md",
+          "sha256_16": "6dee6d88743ec32e"
+        },
+        {
+          "path": "reviews/s2_r26_review.md",
+          "sha256_16": "d33bdc915e99d00a"
+        },
+        {
+          "path": "reviews/s2_r27_prompt.md",
+          "sha256_16": "3fcfb375cf0a33bf"
+        },
+        {
+          "path": "reviews/s2_r27_review.md",
+          "sha256_16": "e651089e5697681f"
+        },
+        {
+          "path": "reviews/s2_r28_prompt.md",
+          "sha256_16": "52f109a5e317b1eb"
+        },
+        {
+          "path": "reviews/s2_r28_review.md",
+          "sha256_16": "63171bc6a2d0fdee"
+        },
+        {
+          "path": "reviews/s2_r29_prompt.md",
+          "sha256_16": "cdf001f16febdef5"
+        },
+        {
+          "path": "reviews/s2_r29_review.md",
+          "sha256_16": "90eb94b74c0803bb"
+        },
+        {
+          "path": "reviews/s2_r2_prompt.md",
+          "sha256_16": "7a65574b4ce7cc6d"
+        },
+        {
+          "path": "reviews/s2_r2_review.md",
+          "sha256_16": "562db6beb340da24"
+        },
+        {
+          "path": "reviews/s2_r30_prompt.md",
+          "sha256_16": "dd6e09fd73bbe817"
+        },
+        {
+          "path": "reviews/s2_r30_review.md",
+          "sha256_16": "fdfbacae45530e7e"
+        },
+        {
+          "path": "reviews/s2_r31_prompt.md",
+          "sha256_16": "a8895ee9c10e354e"
+        },
+        {
+          "path": "reviews/s2_r31_review.md",
+          "sha256_16": "50d7e24695b5cc08"
+        },
+        {
+          "path": "reviews/s2_r32_prompt.md",
+          "sha256_16": "2b7fef1105297ff8"
+        },
+        {
+          "path": "reviews/s2_r32_review.md",
+          "sha256_16": "6cbbaf0132bd2238"
+        },
+        {
+          "path": "reviews/s2_r33_prompt.md",
+          "sha256_16": "af46667c9015db0e"
+        },
+        {
+          "path": "reviews/s2_r33_review.md",
+          "sha256_16": "ca329e8d968130d7"
+        },
+        {
+          "path": "reviews/s2_r34_prompt.md",
+          "sha256_16": "d453c5ca9cd1d93e"
+        },
+        {
+          "path": "reviews/s2_r34_review.md",
+          "sha256_16": "7e50b62479d09e59"
+        },
+        {
+          "path": "reviews/s2_r35_prompt.md",
+          "sha256_16": "fc049f0ea8967dff"
+        },
+        {
+          "path": "reviews/s2_r35_review.md",
+          "sha256_16": "b9a8dce13ce713c1"
+        },
+        {
+          "path": "reviews/s2_r36_prompt.md",
+          "sha256_16": "046d975db8fe5397"
+        },
+        {
+          "path": "reviews/s2_r36_review.md",
+          "sha256_16": "a7995744488b42e9"
+        },
+        {
+          "path": "reviews/s2_r3_prompt.md",
+          "sha256_16": "bc8191495df4bd2f"
+        },
+        {
+          "path": "reviews/s2_r3_review.md",
+          "sha256_16": "da5ce026d21cec12"
+        },
+        {
+          "path": "reviews/s2_r4_prompt.md",
+          "sha256_16": "28149eaa8d2fb785"
+        },
+        {
+          "path": "reviews/s2_r4_review.md",
+          "sha256_16": "1705964c356b62e7"
+        },
+        {
+          "path": "reviews/s2_r5_prompt.md",
+          "sha256_16": "e47a5f390f6e0700"
+        },
+        {
+          "path": "reviews/s2_r5_review.md",
+          "sha256_16": "d8c6f1a0b5a74841"
+        },
+        {
+          "path": "reviews/s2_r6_prompt.md",
+          "sha256_16": "f8c8a9e737ab58c9"
+        },
+        {
+          "path": "reviews/s2_r6_review.md",
+          "sha256_16": "d3b7dccf20a2b87c"
+        },
+        {
+          "path": "reviews/s2_r7_prompt.md",
+          "sha256_16": "34dec3fe2573a317"
+        },
+        {
+          "path": "reviews/s2_r7_review.md",
+          "sha256_16": "002d4da739f9dd33"
+        },
+        {
+          "path": "reviews/s2_r8_prompt.md",
+          "sha256_16": "dcc7d0f4df0a1fdc"
+        },
+        {
+          "path": "reviews/s2_r8_review.md",
+          "sha256_16": "0b1705c643fe3496"
+        },
+        {
+          "path": "reviews/s2_r9_prompt.md",
+          "sha256_16": "82725fb517582539"
+        },
+        {
+          "path": "reviews/s2_r9_review.md",
+          "sha256_16": "200bb59e341b855f"
+        },
+        {
+          "path": "scripts/analyze_phase1b_dev.py",
+          "sha256_16": "b4ed7e4789594b48"
+        },
+        {
+          "path": "scripts/h100_driver.py",
+          "sha256_16": "f7ad239d3c210e30"
+        },
+        {
+          "path": "scripts/modal_pilot.py",
+          "sha256_16": "f449af0b16d6f968"
+        },
+        {
+          "path": "scripts/modal_prestage.py",
+          "sha256_16": "8c19960ed013307f"
+        },
+        {
+          "path": "scripts/spend_authority.py",
+          "sha256_16": "8df279fa607a6bef"
+        },
+        {
+          "path": "tests/test_live_sglang.py",
+          "sha256_16": "a848284d69a78419"
+        }
+      ],
+      "git_head": "8dc13b41056146d9d7cc94a0f299a1bfb8aa09e0"
+    },
+    "local_manifest_hashes": {
+      "appworld_protocol_v3_sha256": "885dbb21904d1034200dcfbfa59f9c2b06584f2b4097c9f4a6c0e5e23f7c727c",
+      "c_full_roster_sha256": "16ce7defdee786c4825eab5b0ad7ff272d31f2408a90f004e38c67c2d79e0295",
+      "parser_sha256": "27126efbb637665962b9232ac11acd83188277f6620e4660d843ea7d2a4a98ea",
+      "phase1b_full_jsonl_sha256": "fedf4146eb7c34567c8272515b236b9e250bd32428867006871c6c44310c4c1a",
+      "phase1b_p1_jsonl_sha256": "4a03772fc04e5b1a6ab3811a8ebfe40fe972f5146d7aa03b8bd0cf66a9237644",
+      "s_full_roster_sha256": "a31b1f634881dc9356afddc4b467bb2db7c8a405cdb387e1e63c60deec359ffa",
+      "s_p1_roster_sha256": "9b2e0c545eb1fe4f6d6a3cee5bdd852f83dcdc6b3f1b106079604fae6295b2c5",
+      "s_prompt_protocol_sha256": "a7dcca78773f2c6e5cd9b0461bf68caeca885b593dec8e54c30906dad9b4fce7"
+    },
+    "platform_timeout_s": 6840,
+    "projected_max_usd": 8.9536,
+    "single_run_ceiling_usd": 9.0
+  },
+  "max_allocation_minutes": 114,
+  "modal_app_id": "ap-jgx61zaVRHl8Um6KRw0yat",
+  "mode": "path_d_pilot",
+  "model_attestation": {
+    "all_weights_and_metadata_sha256_verified": true,
+    "file_sha256": {
+      "config.json": "f7c4eadfbbf522470667b797a3c89be2524832d2d599797248dc304fff447c30",
+      "model-00001-of-00005.safetensors": "31d6a825ae35f11fb85b195b4c42c146c051e446433125a215336abdf95cbf5f",
+      "model-00002-of-00005.safetensors": "5991236cea6fe21f3d43cab0f0e84448734fbbe0789816202989f2ddc9d18282",
+      "model-00003-of-00005.safetensors": "c5185c4794be2d8a9784d5753c9922db38df478ce11f9ed0b415b7304d896836",
+      "model-00004-of-00005.safetensors": "b5ee7de71fbf17db3d5704e0c8f2bc7d005ca9e1d7ca2aeb19827b0cfcaa917a",
+      "model-00005-of-00005.safetensors": "20c2d6366ab85c90786ccdd829cd2b9e7d30ef3b2ebbb998280e7e4014b542ff",
+      "model.safetensors.index.json": "f9fdbcb91c23971c13ec5d5f2573d2349e8f61f2f049371ec699281748fdb1bc",
+      "tokenizer.json": "aeb13307a71acd8fe81861d94ad54ab689df773318809eed3cbe794b4492dae4",
+      "tokenizer_config.json": "d5d09f07b48c3086c508b30d1c9114bd1189145b74e982a265350c923acd8101"
+    },
+    "marker": "Qwen/Qwen3-8B@b968826d9c46dd6066d109eabc6255188de91218",
+    "shard_count": 5,
+    "template_sha256": "a55ee1b1660128b7098723e0abcd92caa0788061051c62d51cbe87d9cf1974d8",
+    "verify_s": 16.54
+  },
+  "num_workers": 8,
+  "ok": true,
+  "post_commit_container_ns": 3480722187826,
+  "post_commit_container_s": 3480.722187826,
+  "pre_boot_manifest_hashes": {
+    "appworld_protocol_v3_sha256": "885dbb21904d1034200dcfbfa59f9c2b06584f2b4097c9f4a6c0e5e23f7c727c",
+    "c_full_roster_sha256": "16ce7defdee786c4825eab5b0ad7ff272d31f2408a90f004e38c67c2d79e0295",
+    "dev_extracted_content_sha256": "af84d4ef8e05e14b6d6251b52d21a2fd3f3cee572be68681e063b463baae52b1",
+    "dev_ranked_families_sha256": "dccc70b8bba0bc321b878fde701f8c2ec508e7736318b6da86efc8a3de4f65d9",
+    "dev_task_ids_sha256": "2d6840845aeb250a4779278b97d9077fa68ba13e2bc59712239a80e8c0e3578a",
+    "parser_sha256": "27126efbb637665962b9232ac11acd83188277f6620e4660d843ea7d2a4a98ea",
+    "phase1b_full_jsonl_sha256": "fedf4146eb7c34567c8272515b236b9e250bd32428867006871c6c44310c4c1a",
+    "phase1b_p1_jsonl_sha256": "4a03772fc04e5b1a6ab3811a8ebfe40fe972f5146d7aa03b8bd0cf66a9237644",
+    "s_full_roster_sha256": "a31b1f634881dc9356afddc4b467bb2db7c8a405cdb387e1e63c60deec359ffa",
+    "s_p1_roster_sha256": "9b2e0c545eb1fe4f6d6a3cee5bdd852f83dcdc6b3f1b106079604fae6295b2c5",
+    "s_prompt_protocol_sha256": "a7dcca78773f2c6e5cd9b0461bf68caeca885b593dec8e54c30906dad9b4fce7",
+    "template_sha256": "a55ee1b1660128b7098723e0abcd92caa0788061051c62d51cbe87d9cf1974d8"
+  },
+  "pre_commit_container_ns": 3478938261918,
+  "pre_commit_container_s": 3478.938261918,
+  "pre_commit_utc": "2026-11-27T00:41:54Z",
+  "reconciled_utc": "2026-11-27T01:01:46Z",
+  "regime": "A_same_oracle_deterministic",
+  "run_finished_utc": "2026-11-27T00:41:56Z",
+  "run_started_utc": "2026-11-26T23:43:50Z",
+  "sglang_boot_s": 86.59,
+  "sglang_cmd": [
+    "/usr/bin/python",
+    "-m",
+    "sglang.launch_server",
+    "--model-path",
+    "/cache/hf/qwen3-8b-b968826",
+    "--dtype",
+    "bfloat16",
+    "--context-length",
+    "32768",
+    "--mem-fraction-static",
+    "0.82",
+    "--attention-backend",
+    "fa3",
+    "--host",
+    "127.0.0.1",
+    "--port",
+    "30000",
+    "--enable-deterministic-inference"
+  ],
+  "sglang_pg_verified_dead": true,
+  "summary": {
+    "elapsed_s": 3364.4,
+    "mode": "path_d_pilot",
+    "provenance": {
+      "amendment_id": "S2-R1-PATH-D",
+      "appworld_protocol_v3_sha256": "885dbb21904d1034200dcfbfa59f9c2b06584f2b4097c9f4a6c0e5e23f7c727c",
+      "b_cells": 16,
+      "c_roster_sha256": "16ce7defdee786c4825eab5b0ad7ff272d31f2408a90f004e38c67c2d79e0295",
+      "config_sha256": "5dee1c23df8a64d0d1e58f306fbd88981d68723d6d840d14e99661a3b77cf36d",
+      "delta": "0.05",
+      "dev_extracted_content_sha256": "af84d4ef8e05e14b6d6251b52d21a2fd3f3cee572be68681e063b463baae52b1",
+      "distinct_turn1_prompts_p1_verified_tasks": 57,
+      "distinct_turn1_prompts_verified_tasks": 57,
+      "model_id": "Qwen/Qwen3-8B",
+      "model_revision": "b968826d9c46dd6066d109eabc6255188de91218",
+      "num_workers": 8,
+      "parser_sha256": "27126efbb637665962b9232ac11acd83188277f6620e4660d843ea7d2a4a98ea",
+      "ranked_families": [
+        "37a8675",
+        "4fab96f",
+        "68ee2c9",
+        "383cbac",
+        "d4e9306",
+        "df61dc5",
+        "57c3486",
+        "50e1ac9",
+        "0d8a4ee",
+        "396c5a2",
+        "b119b1f",
+        "fac291d",
+        "6171bbc",
+        "4ec8de5",
+        "3ab5b8b",
+        "23cf851",
+        "530b157",
+        "6c2c621",
+        "6bdbc26"
+      ],
+      "s_full_prompt_protocol_sha256": "a7dcca78773f2c6e5cd9b0461bf68caeca885b593dec8e54c30906dad9b4fce7",
+      "s_full_roster_sha256": "a31b1f634881dc9356afddc4b467bb2db7c8a405cdb387e1e63c60deec359ffa",
+      "s_p1_prompt_protocol_sha256": "a7dcca78773f2c6e5cd9b0461bf68caeca885b593dec8e54c30906dad9b4fce7",
+      "s_p1_roster_sha256": "9b2e0c545eb1fe4f6d6a3cee5bdd852f83dcdc6b3f1b106079604fae6295b2c5",
+      "screen_families": [
+        "37a8675",
+        "4fab96f",
+        "68ee2c9",
+        "383cbac",
+        "d4e9306",
+        "df61dc5"
+      ],
+      "template_sha256": "a55ee1b1660128b7098723e0abcd92caa0788061051c62d51cbe87d9cf1974d8",
+      "tie_ranks": [
+        0,
+        1,
+        2,
+        3
+      ],
+      "tokenizer_id": "Qwen/Qwen3-8B@b968826d9c46dd6066d109eabc6255188de91218"
+    },
+    "stage_b": {
+      "elapsed_s": 66.71,
+      "flush_sentinel_proof": {
+        "cold_cached_tokens": 0,
+        "cold_comp_tokens": 2,
+        "cold_prompt_tokens": 60,
+        "final_flush_ok": true,
+        "post_flush_cached_tokens": 0,
+        "post_flush_comp_tokens": 2,
+        "post_flush_prompt_tokens": 60,
+        "sentinel_prompt_tokens": 60,
+        "verified_eviction": true,
+        "warm_cached_tokens": 59,
+        "warm_comp_tokens": 2,
+        "warm_prompt_tokens": 60
+      },
+      "isolation_and_reset_probe": {
+        "all_passed": true,
+        "backend": "appworld",
+        "checks": {
+          "canonical_digest_kind_verified": true,
+          "db_digest_detected_mutation_under_identical_transcript": true,
+          "distinct_sibling_pids": true,
+          "identical_controlled_tgc": true,
+          "identical_controlled_transcripts": true,
+          "identical_raw_unstripped_transcripts": true,
+          "reset_digest_matches_clean_sibling": true,
+          "same_pid_appworld_db_reset_verified": true,
+          "slot0_reset_pid_contract": true,
+          "statuses_ok": true
+        },
+        "controlled_outputs": {
+          "a": "ISO_STEP1_OK",
+          "b": "ISO_STEP1_OK",
+          "reset_slot0": "ISO_STEP1_OK"
+        },
+        "digest_kinds": {
+          "a": "appworld_db_state_v3",
+          "b": "appworld_db_state_v3",
+          "reset_slot0": "appworld_db_state_v3"
+        },
+        "digests": {
+          "a": "f9783e982bdc8d023d02c1fd1aa04d51643c1fd095118552595b4d61512802ee",
+          "b": "de7f5db5d4f6d3b8a243a4a2206432710e67bc2aea499875b431c782864bb3f9",
+          "reset_slot0": "de7f5db5d4f6d3b8a243a4a2206432710e67bc2aea499875b431c782864bb3f9"
+        },
+        "enforce_same_slot0_pid": false,
+        "expected_digest_kind": "appworld_db_state_v3",
+        "same_pid_appworld_db_reset": {
+          "d_before": "2ae9665ba3b1064f3521461f9ce02415b27c6f8b89fedb2a5e981dad284ed447",
+          "d_mutated": "c70a7168c605a58b0920fe649af10c39bf38af40e98bc402373de626fde3e58e",
+          "d_reset": "2ae9665ba3b1064f3521461f9ce02415b27c6f8b89fedb2a5e981dad284ed447",
+          "db_changed_on_mutation": true,
+          "db_restored_exact": true,
+          "mut_ok": true,
+          "pid_end": 659,
+          "pid_start": 659,
+          "rst_ok": true,
+          "same_pid": true
+        },
+        "slot0_reset_mechanism": "quarantined_and_respawned_clean_pid",
+        "task_id": "0d8a4ee_1",
+        "worker_pids": {
+          "a": 609,
+          "b": 612,
+          "reset_slot0": 645
+        }
+      },
+      "prewarm": {
+        "bytes_read": 138102510,
+        "dev_allowlisted_only": true,
+        "dev_task_count": 57,
+        "elapsed_s": 0.079,
+        "files_touched": 1382
+      }
+    },
+    "stage_c_pooled": {
+      "F_after_I_s": 371.966,
+      "F_cold_s": 396.194,
+      "I_cold_s": 495.942,
+      "both_blocks_favor_cold_fork": true,
+      "cache_carryover_s": 24.227,
+      "clean_fork_saving_pct": 0.2011,
+      "clean_fork_saving_pct_raw": 0.20112979367898287,
+      "clean_fork_saving_s": 99.749,
+      "retain_pilot_speed_claim": true
+    },
+    "stage_d_aborted_partial_family": null,
+    "stage_d_committed_families": 6,
+    "stage_d_expansion_stop_reason": "screen_gate_failed",
+    "stage_d_screen_6fam": {
+      "disagreeing_families": [
+        "d4e9306",
+        "df61dc5"
+      ],
+      "disagreeing_family_count": 2,
+      "families": [
+        "37a8675",
+        "4fab96f",
+        "68ee2c9",
+        "383cbac",
+        "d4e9306",
+        "df61dc5"
+      ],
+      "full_tgc_totals": {
+        "S0_anchor_v3": 4,
+        "S1_schema_first": 3,
+        "S2_decompose_plan": 2,
+        "S3_verify_guard": 2
+      },
+      "num_tasks": 18,
+      "p1_diagnostics": {
+        "all_candidates_agree_frac": 0.7777777777777778,
+        "cheap_winner_matches_full_winner": false,
+        "decision": "invoke_single_fallback",
+        "proxy_margin_error_rate_on_disagreements": 0.8461538461538461,
+        "proxy_margin_error_rate_on_full_tie_rows": 0.09473684210526316,
+        "total_disagreement_pairs": 13
+      },
+      "p1_tgc_totals": {
+        "S0_anchor_v3": 1,
+        "S1_schema_first": 3,
+        "S2_decompose_plan": 3,
+        "S3_verify_guard": 2
+      },
+      "p1_winner": "S1_schema_first",
+      "screen_gate_passed": false,
+      "task_ids": [
+        "37a8675_1",
+        "37a8675_2",
+        "37a8675_3",
+        "4fab96f_1",
+        "4fab96f_2",
+        "4fab96f_3",
+        "68ee2c9_1",
+        "68ee2c9_2",
+        "68ee2c9_3",
+        "383cbac_1",
+        "383cbac_2",
+        "383cbac_3",
+        "d4e9306_1",
+        "d4e9306_2",
+        "d4e9306_3",
+        "df61dc5_1",
+        "df61dc5_2",
+        "df61dc5_3"
+      ],
+      "top_two_margin": 1,
+      "true_winner": "S0_anchor_v3"
+    },
+    "stage_e": {
+      "reason": "stage_d_screen_gate_failed",
+      "status": "not_measured"
+    },
+    "telemetry": {
+      "length_truncated_calls": 11,
+      "total_cached_tokens": 13694259,
+      "total_calls": 1940,
+      "total_completion_tokens": 852296,
+      "total_prompt_tokens": 14988198,
+      "total_retractions": 0,
+      "total_wall_ms": 12375618.252113022,
+      "truncated_thinking_calls": 12
+    }
+  },
+  "summary_artifact_error": null,
+  "teardown_error": null,
+  "teardown_reserve_s": 180.0,
+  "teardown_s": 1.1,
+  "terminal_utc": "2026-11-27T00:41:54Z",
+  "ticket_claimed_by_this_container": true,
+  "unpack_s": 1.09,
+  "watchdog_driver_cap_s": 6547.19
+}

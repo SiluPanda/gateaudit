@@ -38,6 +38,7 @@ from types import MappingProxyType
 from typing import Any, Callable, Dict, Iterable, List, Mapping, Optional, Protocol, Sequence, Tuple
 
 from gateaudit.appworld_pool import (
+    APPWORLD_DB_STATE_DIGEST_VERSION,
     APPWORLD_TRANSCRIPT_DIGEST_VERSION,
     LOCAL_DB_ONLY_DIGEST_VERSION,
     LOCAL_STATE_DIGEST_VERSION,
@@ -1771,6 +1772,7 @@ def verify_fork_equivalence(
     valid_digest_kinds = (
         LOCAL_STATE_DIGEST_VERSION,
         LOCAL_DB_ONLY_DIGEST_VERSION,
+        APPWORLD_DB_STATE_DIGEST_VERSION,
         APPWORLD_TRANSCRIPT_DIGEST_VERSION,
     )
     indep_missing_fields = _missing_dataclass_fields(indep)
@@ -1796,15 +1798,21 @@ def verify_fork_equivalence(
 
     indep_sched = _safe_exact_summary_field(indep, "schedule_mode")
     forked_sched = _safe_exact_summary_field(forked, "schedule_mode")
-    if type(indep_sched) is not str or indep_sched != "independent_sequential":
+    if type(indep_sched) is not str or indep_sched not in (
+        "independent_sequential",
+        "independent_work_conserving_parallel",
+    ):
         inconclusive.append(
             f"independent summary has unexpected schedule_mode={_safe_val_repr(indep_sched)} "
-            f"(expected 'independent_sequential')"
+            f"(expected 'independent_sequential' or 'independent_work_conserving_parallel')"
         )
-    if type(forked_sched) is not str or forked_sched != "recursive_tree_fork_sequential_replay":
+    if type(forked_sched) is not str or forked_sched not in (
+        "recursive_tree_fork_sequential_replay",
+        "recursive_tree_fork_parallel_replay",
+    ):
         inconclusive.append(
             f"forked summary has unexpected schedule_mode={_safe_val_repr(forked_sched)} "
-            f"(expected 'recursive_tree_fork_sequential_replay')"
+            f"(expected 'recursive_tree_fork_sequential_replay' or 'recursive_tree_fork_parallel_replay')"
         )
 
     def _safe_snapshot_traces_map(m: Any) -> Optional[Dict[str, Any]]:
@@ -3242,6 +3250,8 @@ def verify_fork_equivalence(
         observed_kinds = {indep_traces[nm].eval_result.digest_kind for nm in indep.roster_names}
         if observed_kinds == {LOCAL_STATE_DIGEST_VERSION}:
             eq_scope = "canonical_python_db_state"
+        elif observed_kinds == {APPWORLD_DB_STATE_DIGEST_VERSION}:
+            eq_scope = "canonical_appworld_db_and_transcript"
         elif APPWORLD_TRANSCRIPT_DIGEST_VERSION in observed_kinds:
             eq_scope = "transcript_only_opt_out"
         else:

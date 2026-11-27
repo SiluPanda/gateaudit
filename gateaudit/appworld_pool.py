@@ -174,10 +174,28 @@ PROTECTED_SPLITS: frozenset[str] = frozenset({"test_normal", "test_challenge"})
 # - LOCAL_DB_ONLY_DIGEST_VERSION: SQLite DB (rows + schema/triggers/pragmas) + step/clock only (used when
 #   opaque objects, mutable sets, non-deterministic-hash frozensets, or process-global module/class/host
 #   mutations are present; process-global drift also triggers automatic worker subprocess respawn).
+# - APPWORLD_DB_STATE_DIGEST_VERSION: real AppWorld canonical typed, length-delimited, sorted
+#   SQLite snapshot across all 12 official app databases (including AUTOINCREMENT `sqlite_sequence`,
+#   `PRAGMA user_version`, and escaped `sqlite\_%` table filter) + transcript + TGC (excludes IPython globals).
 # - APPWORLD_TRANSCRIPT_DIGEST_VERSION: real AppWorld adapter transcript + TGC only (NOT internal state).
 LOCAL_STATE_DIGEST_VERSION = "local_sqlite_state_v2"
 LOCAL_DB_ONLY_DIGEST_VERSION = "local_sqlite_db_only_v2"
+APPWORLD_DB_STATE_DIGEST_VERSION = "appworld_db_state_v3"
 APPWORLD_TRANSCRIPT_DIGEST_VERSION = "appworld_transcript_v1"
+OFFICIAL_APPWORLD_APPS: FrozenSet[str] = frozenset({
+    "admin",
+    "amazon",
+    "api_docs",
+    "file_system",
+    "gmail",
+    "phone",
+    "simple_note",
+    "splitwise",
+    "spotify",
+    "supervisor",
+    "todoist",
+    "venmo",
+})
 
 # Clean baseline snapshots for detecting process-global module/class/runtime mutations (e.g.
 # `len.__self__.x = 1`, `api_sleep.__self__.x = 1`, `api_set.__func__.__globals__['math'].x = 1`,
@@ -2827,10 +2845,14 @@ class WorldEvalResult:
 # 1. Strict Split & Intact Family-Blocking Validation
 # ---------------------------------------------------------------------------
 
-def _validate_safe_identifier(value: Any, name: str) -> str:
+def _validate_safe_identifier(value: Any, name: str, *, redact: bool = False) -> str:
     if type(value) is not str or not value or value in (".", ".."):
+        if redact:
+            raise ValueError(f"{name} must be a non-empty strict str identifier (value redacted).")
         raise ValueError(f"{name} must be a non-empty strict str identifier, got {value!r}.")
     if any(ch in value for ch in ("/", "\\", "\x00")) or ".." in value:
+        if redact:
+            raise ValueError(f"{name} contains unsafe path characters (value redacted).")
         raise ValueError(f"{name} contains unsafe path characters: {value!r}.")
     return value
 
@@ -2860,30 +2882,22 @@ def _validate_task_descriptors(
     if not snap:
         raise ValueError("tasks must be non-empty.")
 
-    seen_tids: Set[str] = set()
-    splits_seen: Set[str] = set()
-    by_fam_variants: Dict[str, Set[int]] = {}
+    if expected_split is not None and (type(expected_split) is not str or expected_split not in OFFICIAL_SPLIT_COUNTS):
+        raise ValueError(
+            f"Unknown expected AppWorld split (value redacted); expected one of {sorted(OFFICIAL_SPLIT_COUNTS)}."
+        )
+    expected_is_prot = expected_split in PROTECTED_SPLITS if expected_split is not None else False
 
+    # Pass 1: Validate descriptor types & split consistency BEFORE formatting any task/family identifiers
+    # (fixes S2-R16 P1 #3: e.g. verify_split_counts("test_normal", [dev_descriptor_with_unsafe_id]) MUST
+    # never echo unsafe identifiers before failing on split mismatch or protected-context redaction!).
+    splits_seen: Set[str] = set()
     for idx, t in enumerate(snap):
         if not isinstance(t, TaskDescriptor):
             raise ValueError(f"tasks[{idx}] must be TaskDescriptor, got {type(t).__name__}.")
-        _validate_safe_identifier(t.task_id, f"tasks[{idx}].task_id")
-        _validate_safe_identifier(t.family_id, f"tasks[{idx}].family_id")
         if type(t.split) is not str or t.split not in OFFICIAL_SPLIT_COUNTS:
-            raise ValueError(f"tasks[{idx}] has unknown split {t.split!r}.")
-        if type(t.variant_index) is not int or t.variant_index not in (1, 2, 3):
-            raise ValueError(f"tasks[{idx}].variant_index must be strict int in {{1,2,3}}, got {t.variant_index!r}.")
-        expected_tid = f"{t.family_id}_{t.variant_index}"
-        if t.task_id != expected_tid:
-            raise ValueError(
-                f"tasks[{idx}] canonical ID mismatch: task_id={t.task_id!r} != {expected_tid!r} "
-                f"(possible swapped family_id or variant_index)."
-            )
-        if t.task_id in seen_tids:
-            raise ValueError(f"Duplicate task_id {t.task_id!r}.")
-        seen_tids.add(t.task_id)
+            raise ValueError(f"tasks[{idx}] has unknown split (value redacted).")
         splits_seen.add(t.split)
-        by_fam_variants.setdefault(t.family_id, set()).add(t.variant_index)
 
     if len(splits_seen) != 1:
         raise ValueError(f"Mixed split labels detected: {sorted(splits_seen)}.")
@@ -2891,9 +2905,42 @@ def _validate_task_descriptors(
     if expected_split is not None and only_split != expected_split:
         raise ValueError(f"Expected split {expected_split!r}, got {only_split!r}.")
 
+    seen_tids: Set[str] = set()
+    by_fam_variants: Dict[str, Set[int]] = {}
+    is_prot_desc = expected_is_prot or (only_split in PROTECTED_SPLITS)
+
+    for idx, t in enumerate(snap):
+        _validate_safe_identifier(t.task_id, f"tasks[{idx}].task_id", redact=is_prot_desc)
+        _validate_safe_identifier(t.family_id, f"tasks[{idx}].family_id", redact=is_prot_desc)
+        if type(t.variant_index) is not int or t.variant_index not in (1, 2, 3):
+            if is_prot_desc:
+                raise ValueError(f"tasks[{idx}].variant_index must be strict int in {{1,2,3}} (value redacted).")
+            raise ValueError(f"tasks[{idx}].variant_index must be strict int in {{1,2,3}}, got {t.variant_index!r}.")
+        expected_tid = f"{t.family_id}_{t.variant_index}"
+        if t.task_id != expected_tid:
+            if is_prot_desc:
+                raise ValueError(
+                    f"tasks[{idx}] canonical ID mismatch on protected split (task_id redacted)."
+                )
+            raise ValueError(
+                f"tasks[{idx}] canonical ID mismatch: task_id={t.task_id!r} != {expected_tid!r} "
+                f"(possible swapped family_id or variant_index)."
+            )
+        if t.task_id in seen_tids:
+            if is_prot_desc:
+                raise ValueError("Duplicate task_id on protected split (task_id redacted).")
+            raise ValueError(f"Duplicate task_id {t.task_id!r}.")
+        seen_tids.add(t.task_id)
+        by_fam_variants.setdefault(t.family_id, set()).add(t.variant_index)
+
     if require_complete_families:
+        is_prot_split = only_split in ("test_normal", "test_challenge")
         for fam, vset in sorted(by_fam_variants.items()):
             if vset != {1, 2, 3}:
+                if is_prot_split:
+                    raise ValueError(
+                        "Protected split scenario family has incomplete variant set (family_id redacted)."
+                    )
                 raise ValueError(
                     f"Scenario family {fam!r} has incomplete variant set {sorted(vset)} (expected [1, 2, 3])."
                 )
@@ -2922,7 +2969,9 @@ def verify_split_counts(
 ) -> Tuple[int, int]:
     """Verify exact official AppWorld task/family counts, canonical family integrity, and optional pinned manifest."""
     if type(split) is not str or split not in OFFICIAL_SPLIT_COUNTS:
-        raise ValueError(f"Unknown AppWorld split {split!r}; expected one of {sorted(OFFICIAL_SPLIT_COUNTS)}.")
+        raise ValueError(
+            f"Unknown AppWorld split (value redacted); expected one of {sorted(OFFICIAL_SPLIT_COUNTS)}."
+        )
     snap = _validate_task_descriptors(tasks, expected_split=split, require_complete_families=True)
     by_fam = group_tasks_by_family(snap)
     exp_tasks, exp_fams = OFFICIAL_SPLIT_COUNTS[split]
@@ -3443,6 +3492,236 @@ def compute_appworld_transcript_digest(task_id: str, outputs: Sequence[str], tgc
     return hashlib.sha256(payload.encode("utf-8")).hexdigest()
 
 
+def _hash_sqlite_row_canonical(row: Tuple[Any, ...]) -> bytes:
+    """
+    C-speed typed, length-delimited, NUL-safe & surrogate-safe 32-byte BLAKE2b row digest:
+      - None  -> b"N;"
+      - int   -> b"I" + ascii(int) + b";"
+      - float -> b"F" + big-endian IEEE-754 8 bytes
+      - str   -> b"S" + len + ":" + utf8 + ";" (or b"U" + len + ":" + surrogatepass_utf8 + ";" for lone surrogates)
+      - bytes -> b"B" + len + ":" + bytes + ";"
+    """
+    h = _ORIG_HASHLIB_BLAKE2B(digest_size=32)
+    h.update(f"R{len(row)}:".encode("ascii"))
+    for val in row:
+        if val is None:
+            h.update(b"N;")
+            continue
+        t = type(val)
+        if t is int:
+            h.update(b"I")
+            h.update(str(val).encode("ascii"))
+            h.update(b";")
+        elif t is str:
+            try:
+                b = val.encode("utf-8")
+                h.update(b"S")
+                h.update(str(len(b)).encode("ascii"))
+                h.update(b":")
+                h.update(b)
+                h.update(b";")
+            except UnicodeEncodeError:
+                b = val.encode("utf-8", "surrogatepass")
+                h.update(b"U")
+                h.update(str(len(b)).encode("ascii"))
+                h.update(b":")
+                h.update(b)
+                h.update(b";")
+        elif t is float:
+            h.update(b"F")
+            h.update(struct.pack("!d", val))
+        elif t is bytes:
+            h.update(b"B")
+            h.update(str(len(val)).encode("ascii"))
+            h.update(b":")
+            h.update(val)
+            h.update(b";")
+        elif t is bytearray or t is memoryview:
+            b = bytes(val)
+            h.update(b"B")
+            h.update(str(len(b)).encode("ascii"))
+            h.update(b":")
+            h.update(b)
+            h.update(b";")
+        else:
+            raise TypeError(f"Unsupported SQLite cell value type: {t.__name__}")
+    return h.digest()
+
+
+def compute_sqlite_connection_canonical_hash(conn: Any) -> str:
+    """
+    Canonical typed, length-delimited, row-order-independent SHA-256 hash of a quiescent SQLite
+    connection (schema + PRAGMA table_info + canonically sorted 32-byte BLAKE2b row digests +
+    AUTOINCREMENT `sqlite_sequence` state + `PRAGMA user_version`).
+    Note: `conn.in_transaction` verifies quiescence on the sampled SQLite connection (which for
+    AppWorld's process-local in-memory DBs is the active worker connection).
+    """
+    if getattr(conn, "in_transaction", False):
+        raise RuntimeError("Refusing to hash SQLite connection with an uncommitted open transaction.")
+    cur = conn.cursor()
+    try:
+        # Qualify EVERY schema/pragma/table/sequence read explicitly against `main` so same-named TEMP
+        # tables can NEVER shadow declared rows in `main` (fixes S2-R7 P0-4)!
+        master_rows = cur.execute(
+            "SELECT type, name, tbl_name, sql FROM main.sqlite_master "
+            r"WHERE name NOT LIKE 'sqlite\_%' ESCAPE '\' "
+            "ORDER BY type, name, tbl_name, sql"
+        ).fetchall()
+        schema_digests = [_hash_sqlite_row_canonical(row).hex() for row in master_rows]
+        table_names = sorted(str(row[1]) for row in master_rows if row[0] == "table")
+        table_hashes: List[List[Any]] = []
+        for tbl in table_names:
+            q_tbl = '"' + tbl.replace('"', '""') + '"'
+            col_info = cur.execute(f"PRAGMA main.table_info({q_tbl})").fetchall()
+            col_digests = [_hash_sqlite_row_canonical(row).hex() for row in col_info]
+            raw_rows = cur.execute(f"SELECT * FROM main.{q_tbl}").fetchall()
+            row_digests = [_hash_sqlite_row_canonical(row) for row in raw_rows]
+            row_digests.sort()
+            th = _ORIG_HASHLIB_SHA256()
+            th.update(f"T{len(row_digests)}:".encode("ascii"))
+            for rd in row_digests:
+                th.update(rd)
+            table_hashes.append([_encode_str_exact(tbl), col_digests, len(row_digests), th.hexdigest()])
+
+        # Capture behaviorally relevant AUTOINCREMENT sequence state in `main.sqlite_sequence`!
+        has_seq = cur.execute(
+            "SELECT 1 FROM main.sqlite_master WHERE type='table' AND name='sqlite_sequence'"
+        ).fetchone()
+        if has_seq is not None:
+            seq_rows = cur.execute("SELECT name, seq FROM main.sqlite_sequence ORDER BY name").fetchall()
+            seq_digests = [_hash_sqlite_row_canonical(row).hex() for row in seq_rows]
+        else:
+            seq_digests = []
+        uv_row = cur.execute("PRAGMA main.user_version").fetchone()
+        user_version = int(uv_row[0]) if uv_row is not None else 0
+    finally:
+        cur.close()
+    payload = _ORIG_JSON_DUMPS(
+        {
+            "version": APPWORLD_DB_STATE_DIGEST_VERSION,
+            "schema": schema_digests,
+            "tables": table_hashes,
+            "sqlite_sequence": seq_digests,
+            "user_version": user_version,
+        },
+        sort_keys=True,
+        separators=(",", ":"),
+    )
+    return _ORIG_HASHLIB_SHA256(payload.encode("utf-8")).hexdigest()
+
+
+def compute_appworld_db_only_digest(
+    active_world: Any,
+    *,
+    model_lib_mod: Any = None,
+    expected_apps: Optional[FrozenSet[str]] = None,
+) -> Tuple[str, List[List[str]]]:
+    """
+    Compute canonical pure-DB SHA-256 across the complete official AppWorld app database manifest
+    BEFORE `active_world.close()`. Raises RuntimeError on missing apps, app-manifest mismatch,
+    uncommitted transactions, or engine errors (never silently degrades).
+    """
+    ml = model_lib_mod
+    if ml is None:
+        import appworld.apps.model_lib as ml  # type: ignore
+
+    in_mem_home = getattr(active_world, "output_db_home_path_in_memory", None)
+    models_obj = getattr(active_world, "models", None)
+    requester_obj = getattr(active_world, "requester", None)
+    if not in_mem_home or models_obj is None or not hasattr(models_obj, "keys"):
+        raise RuntimeError("Active AppWorld lacks output_db_home_path_in_memory or models mapping.")
+    mod_apps = frozenset(str(k) for k in models_obj.keys())
+    req_raw = getattr(requester_obj, "apps", None) if requester_obj is not None else None
+    if req_raw is None:
+        raise RuntimeError("Active AppWorld lacks requester.apps manifest.")
+    req_apps = frozenset(str(a) for a in req_raw)
+    required = OFFICIAL_APPWORLD_APPS if expected_apps is None else expected_apps
+    if mod_apps != req_apps:
+        raise RuntimeError(
+            f"AppWorld models/requester app-manifest mismatch: models={sorted(mod_apps)} vs requester={sorted(req_apps)}."
+        )
+    missing_req = sorted(required - mod_apps)
+    if missing_req:
+        raise RuntimeError(f"AppWorld DB manifest missing required official apps: {missing_req}.")
+
+    app_db_digests: List[List[str]] = []
+    for app_name in sorted(mod_apps):
+        db_path = ml.db_home_to_app_path(in_mem_home, app_name)
+        eng = ml.get_db_engine(db_path)
+        raw_conn = eng.raw_connection()
+        try:
+            inner = getattr(raw_conn, "driver_connection", None) or getattr(raw_conn, "connection", raw_conn)
+            app_hash = compute_sqlite_connection_canonical_hash(inner)
+            app_db_digests.append([app_name, app_hash])
+        finally:
+            raw_conn.close()
+    db_only_payload = _ORIG_JSON_DUMPS(
+        {"version": APPWORLD_DB_STATE_DIGEST_VERSION, "app_dbs": app_db_digests},
+        sort_keys=True,
+        separators=(",", ":"),
+    )
+    return _ORIG_HASHLIB_SHA256(db_only_payload.encode("utf-8")).hexdigest(), app_db_digests
+
+
+def compute_appworld_db_state_digest_detailed(
+    active_world: Any,
+    task_id: str,
+    outputs: Sequence[str],
+    tgc_pass: int,
+    *,
+    model_lib_mod: Any = None,
+    expected_apps: Optional[FrozenSet[str]] = None,
+) -> Tuple[str, str, Optional[str]]:
+    """
+    Pure, zero-global-state canonical terminal SQLite DB-state + transcript digest (`appworld_db_state_v3`).
+    Returns `(digest, digest_kind, db_error_diagnostic_or_None)`.
+    """
+    try:
+        db_only_sha, app_db_digests = compute_appworld_db_only_digest(
+            active_world, model_lib_mod=model_lib_mod, expected_apps=expected_apps
+        )
+        payload = _ORIG_JSON_DUMPS(
+            {
+                "version": APPWORLD_DB_STATE_DIGEST_VERSION,
+                "task_id": _encode_str_exact(str(task_id)),
+                "tgc_pass": int(tgc_pass),
+                "db_only_sha256": db_only_sha,
+                "app_dbs": app_db_digests,
+                "outputs": [[len(str(o)), _encode_str_exact(str(o))] for o in outputs],
+            },
+            sort_keys=True,
+            separators=(",", ":"),
+        )
+        return _ORIG_HASHLIB_SHA256(payload.encode("utf-8")).hexdigest(), APPWORLD_DB_STATE_DIGEST_VERSION, None
+    except Exception as exc:
+        return (
+            compute_appworld_transcript_digest(task_id, outputs, tgc_pass),
+            APPWORLD_TRANSCRIPT_DIGEST_VERSION,
+            f"{type(exc).__name__}: {exc}",
+        )
+
+
+def compute_appworld_db_state_digest_with_kind(
+    active_world: Any,
+    task_id: str,
+    outputs: Sequence[str],
+    tgc_pass: int,
+    *,
+    model_lib_mod: Any = None,
+    expected_apps: Optional[FrozenSet[str]] = None,
+) -> Tuple[str, str]:
+    """Pure wrapper returning `(digest, digest_kind)` with zero module-global mutation."""
+    dig, kind, _err = compute_appworld_db_state_digest_detailed(
+        active_world,
+        task_id,
+        outputs,
+        tgc_pass,
+        model_lib_mod=model_lib_mod,
+        expected_apps=expected_apps,
+    )
+    return dig, kind
+
+
 _SET_MUTATING_METHOD_NAMES: FrozenSet[str] = frozenset({
     "pop",
     "add",
@@ -3616,6 +3895,13 @@ class _TrackedSQLiteConnection(sqlite3.Connection):
     def enable_load_extension(self, *args: Any, **kwargs: Any) -> Any:
         self._custom_hooks_registered = True
         return super().enable_load_extension(*args, **kwargs)
+
+
+class _LocalAgentStepError(Exception):
+    """Ordinary agent-code exception inside LocalSQLiteWorld compile/exec (distinct from backend/infra faults)."""
+
+
+_INFRA_STEP_EXCEPTIONS = (OSError, sqlite3.Error, MemoryError, SystemError, EOFError, ConnectionError)
 
 
 class LocalSQLiteWorld:
@@ -3857,7 +4143,7 @@ class LocalSQLiteWorld:
         self._refresh_db_struct_after_api()
         return f"CORRUPTED:{value}"
 
-    def execute(self, code: str) -> Tuple[str, float]:
+    def execute(self, code: str, *, wrap_agent_errors: bool = False) -> Tuple[str, float]:
         self._check_open()
         t0 = time.perf_counter()
         out_lines: List[str] = []
@@ -3973,7 +4259,12 @@ class LocalSQLiteWorld:
                 return True
             return False
 
-        code_obj = compile(code, f"<step_{self.step_count + 1}>", "exec")
+        try:
+            code_obj = compile(code, f"<step_{self.step_count + 1}>", "exec")
+        except Exception as exc:
+            if wrap_agent_errors and not isinstance(exc, _INFRA_STEP_EXCEPTIONS):
+                raise _LocalAgentStepError(traceback.format_exc()) from exc
+            raise
         guard_active = False
 
         _internal_db_probe_code = _snapshot_native_sqlite_db_prefix.__code__
@@ -4089,6 +4380,10 @@ class LocalSQLiteWorld:
             # Unified globals/locals namespace so `a=2; def f(): return 2*a; print(f())` works natively!
             guard_active = True
             exec(code_obj, self.namespace, self.namespace)
+        except Exception as exc:
+            if wrap_agent_errors and not isinstance(exc, _INFRA_STEP_EXCEPTIONS):
+                raise _LocalAgentStepError(traceback.format_exc()) from exc
+            raise
         finally:
             guard_active = False
             if mon_api is not None and mon_tool_id is not None:
@@ -5044,10 +5339,11 @@ def _worker_main(
                         eval_res = active_world.evaluate(suppress_errors=True)
                     finally:
                         eval_ms = (time.perf_counter() - te) * 1000.0
-                    tgc_pass = 1 if bool(eval_res.success) else 0
+                    tgc_pass = _extract_strict_eval_tgc_pass(eval_res)
                     collateral_intact = None
-                    digest = compute_appworld_transcript_digest(task_id, outputs, tgc_pass)
-                    digest_kind = APPWORLD_TRANSCRIPT_DIGEST_VERSION
+                    digest, digest_kind = compute_appworld_db_state_digest_with_kind(
+                        active_world, task_id, outputs, tgc_pass
+                    )
             except TimeoutError as exc:
                 status = "backend_timeout"
                 fatal_err = f"Backend execution TimeoutError: {exc}"
@@ -5068,8 +5364,26 @@ def _worker_main(
                 if active_world is not None:
                     try:
                         active_world.close()
+                    except TimeoutError:
+                        close_failed = True
+                        if status == "ok":
+                            status = "backend_timeout"
+                        tgc_pass = None
+                        collateral_intact = None
+                        digest = ""
+                        digest_kind = "none"
+                        close_tb = f"cleanup_close_timeout:\n{traceback.format_exc()}"
+                        fatal_err = close_tb if fatal_err is None else f"{fatal_err}\n{close_tb}"
                     except Exception:
                         close_failed = True
+                        if status == "ok":
+                            status = "worker_error"
+                        tgc_pass = None
+                        collateral_intact = None
+                        digest = ""
+                        digest_kind = "none"
+                        close_tb = f"cleanup_close_error:\n{traceback.format_exc()}"
+                        fatal_err = close_tb if fatal_err is None else f"{fatal_err}\n{close_tb}"
                     active_world = None
 
             t_finished = time.perf_counter()
@@ -5171,18 +5485,20 @@ def _worker_main(
                     "type": "step_result", "cmd": cmd, "req_id": req_id, "generation": generation,
                     "pid": os.getpid(), "task_id": task_id, "experiment_name": experiment_name,
                     "output": "", "tool_exec_ms": 0.0, "backend_timeout": False,
+                    "backend_error": True, "worker_dirty": True,
                     "error": "No matching active world session.",
                 })
                 continue
             t0 = time.perf_counter()
             try:
                 if backend == "local_sqlite":
-                    out, ms = active_world.execute(code)
+                    out, ms = active_world.execute(code, wrap_agent_errors=True)
                     active_session_outputs.append(out)
                     resp_q.put({
                         "type": "step_result", "cmd": cmd, "req_id": req_id, "generation": generation,
                         "pid": os.getpid(), "task_id": task_id, "experiment_name": experiment_name,
-                        "output": out, "tool_exec_ms": ms, "backend_timeout": False, "error": None,
+                        "output": out, "tool_exec_ms": ms, "backend_timeout": False,
+                        "backend_error": False, "worker_dirty": False, "error": None,
                     })
                 else:  # pragma: no cover
                     out = str(active_world.execute(code))
@@ -5191,22 +5507,39 @@ def _worker_main(
                     resp_q.put({
                         "type": "step_result", "cmd": cmd, "req_id": req_id, "generation": generation,
                         "pid": os.getpid(), "task_id": task_id, "experiment_name": experiment_name,
-                        "output": out, "tool_exec_ms": ms, "backend_timeout": False, "error": None,
+                        "output": out, "tool_exec_ms": ms, "backend_timeout": False,
+                        "backend_error": False, "worker_dirty": False, "error": None,
                     })
+            except _LocalAgentStepError as exc:
+                # Ordinary agent-code error inside local_sqlite simulator (mirrors AppWorld's in-sandbox traceback).
+                ms = (time.perf_counter() - t0) * 1000.0
+                resp_q.put({
+                    "type": "step_result", "cmd": cmd, "req_id": req_id, "generation": generation,
+                    "pid": os.getpid(), "task_id": task_id, "experiment_name": experiment_name,
+                    "output": "", "tool_exec_ms": ms, "backend_timeout": False,
+                    "backend_error": False, "worker_dirty": False,
+                    "error": str(exc),
+                })
             except TimeoutError as exc:
                 ms = (time.perf_counter() - t0) * 1000.0
                 resp_q.put({
                     "type": "step_result", "cmd": cmd, "req_id": req_id, "generation": generation,
                     "pid": os.getpid(), "task_id": task_id, "experiment_name": experiment_name,
                     "output": "", "tool_exec_ms": ms, "backend_timeout": True,
+                    "backend_error": False, "worker_dirty": True,
                     "error": f"Backend execution TimeoutError: {exc}",
                 })
             except Exception:
+                # Any exception escaping real AppWorld.execute() (ordinary AppWorld agent/tool errors are
+                # trapped inside AppWorld's sandbox and returned as normal strings!) OR any infrastructure
+                # exception escaping LocalSQLiteWorld.execute() (e.g. OSError, sqlite3.Error, closed world)
+                # is a fatal backend infrastructure fault (fixes S2-R15 P0-4)!
                 ms = (time.perf_counter() - t0) * 1000.0
                 resp_q.put({
                     "type": "step_result", "cmd": cmd, "req_id": req_id, "generation": generation,
                     "pid": os.getpid(), "task_id": task_id, "experiment_name": experiment_name,
                     "output": "", "tool_exec_ms": ms, "backend_timeout": False,
+                    "backend_error": True, "worker_dirty": True,
                     "error": traceback.format_exc(),
                 })
             continue
@@ -5244,10 +5577,11 @@ def _worker_main(
                         eval_res = active_world.evaluate(suppress_errors=True)
                     finally:
                         eval_ms = (time.perf_counter() - te) * 1000.0
-                    ev_tgc_pass = 1 if bool(eval_res.success) else 0
+                    ev_tgc_pass = _extract_strict_eval_tgc_pass(eval_res)
                     ev_collateral = None
-                    ev_digest = compute_appworld_transcript_digest(task_id, active_session_outputs, ev_tgc_pass)
-                    ev_digest_kind = APPWORLD_TRANSCRIPT_DIGEST_VERSION
+                    ev_digest, ev_digest_kind = compute_appworld_db_state_digest_with_kind(
+                        active_world, task_id, active_session_outputs, ev_tgc_pass
+                    )
             except TimeoutError:
                 ev_tgc_pass = None
                 ev_collateral = None
@@ -5270,8 +5604,23 @@ def _worker_main(
                 if active_world is not None:
                     try:
                         active_world.close()
+                    except TimeoutError:
+                        close_failed = True
+                        ev_tgc_pass = None
+                        ev_collateral = None
+                        ev_digest = ""
+                        ev_digest_kind = "none"
+                        ev_backend_timed_out = True
+                        close_tb = f"cleanup_close_timeout:\n{traceback.format_exc()}"
+                        ev_error = close_tb if ev_error is None else f"{ev_error}\n{close_tb}"
                     except Exception:
                         close_failed = True
+                        ev_tgc_pass = None
+                        ev_collateral = None
+                        ev_digest = ""
+                        ev_digest_kind = "none"
+                        close_tb = f"cleanup_close_error:\n{traceback.format_exc()}"
+                        ev_error = close_tb if ev_error is None else f"{ev_error}\n{close_tb}"
                     active_world = None
                 active_session_outputs = []
                 active_session_meta = None
@@ -5316,6 +5665,8 @@ class _WorkerSlot:
         fixture_root: pathlib.Path,
         work_root: pathlib.Path,
         appworld_data_root: Optional[pathlib.Path] = None,
+        auto_spawn: bool = True,
+        tmp_dir_owner: Any = None,
     ) -> None:
         self.slot_id = slot_id
         self.ctx = ctx
@@ -5323,6 +5674,8 @@ class _WorkerSlot:
         self.fixture_root = fixture_root
         self.work_root = work_root
         self.appworld_data_root = appworld_data_root
+        self._tmp_dir_owner: Any = tmp_dir_owner
+        self._retained_tmp_dir: Any = None
         self.generation = 0
         self.req_q: Any = None
         self.resp_q: Any = None
@@ -5330,7 +5683,10 @@ class _WorkerSlot:
         self.pid: int = -1
         self.startup_ms: float = 0.0
         self.quarantined: bool = False
-        self.spawn()
+        self._start_outcome_unknown: bool = False
+        self._last_teardown_error: Optional[str] = None
+        if auto_spawn:
+            self.spawn()
 
     def _close_queues(self) -> None:
         for q in (self.req_q, self.resp_q):
@@ -5344,6 +5700,23 @@ class _WorkerSlot:
         self.resp_q = None
 
     def spawn(self) -> None:
+        if self._start_outcome_unknown and not _proc_handle_published(self.proc):
+            self.quarantined = True
+            raise RuntimeError(
+                f"Worker slot {self.slot_id} previous process startup outcome is unknown "
+                f"(unpublished handle; {self._last_teardown_error}); "
+                f"refusing to spawn replacement and keeping slot quarantined."
+            )
+        if self.proc is not None:
+            alive_pre, alive_err = _safe_proc_is_alive(self.proc)
+            if alive_pre is not False:
+                self.quarantined = True
+                self._last_teardown_error = alive_err or "previous process is still alive"
+                raise RuntimeError(
+                    f"Worker slot {self.slot_id} previous process (pid={self.pid}) is still alive "
+                    f"or death unconfirmed ({self._last_teardown_error}); "
+                    f"refusing to spawn replacement and keeping slot quarantined."
+                )
         self.generation += 1
         t0 = time.perf_counter()
         try:
@@ -5362,7 +5735,26 @@ class _WorkerSlot:
                 ),
                 daemon=True,
             )
-            self.proc.start()
+            self._start_outcome_unknown = True
+            try:
+                self.proc.start()
+            except BaseException as start_exc:
+                if _proc_handle_published(self.proc):
+                    # Handle published before start() raised; kill() can signal & confirm death.
+                    self._start_outcome_unknown = False
+                else:
+                    # Native child creation may have occurred BEFORE Python published `proc._popen`!
+                    # `is_alive()` returns False on an unpublished handle, so NEVER classify this as
+                    # confirmed death — retain handle, queues, slot, and shared tmp_dir (fixes S2-R32 P0-2)!
+                    self._start_outcome_unknown = True
+                    self.quarantined = True
+                    self._last_teardown_error = (
+                        f"Process.start() interrupted/failed with unpublished handle "
+                        f"({type(start_exc).__name__}: {start_exc}); child startup outcome unknown"
+                    )
+                raise
+            else:
+                self._start_outcome_unknown = False
             msg = self.resp_q.get(timeout=30.0)
             if msg.get("type") == "boot_warmup" and msg.get("generation") == self.generation:
                 msg = self.resp_q.get(timeout=30.0)
@@ -5371,40 +5763,118 @@ class _WorkerSlot:
             self.pid = int(msg["pid"])
             self.startup_ms = (time.perf_counter() - t0) * 1000.0
         except BaseException:
-            self.kill()
+            dead_ok = False
+            try:
+                dead_ok = bool(self.kill())
+            except Exception as kexc:
+                self.quarantined = True
+                self._last_teardown_error = f"kill() raised {type(kexc).__name__}: {kexc}"
+                dead_ok = False
+            if not dead_ok:
+                _register_unterminated_worker_slots(
+                    [self], tmp_dir=self._tmp_dir_owner, cleanup_on_prune=False, prune=False
+                )
             raise
 
-    def kill(self) -> None:
+    def kill(self) -> bool:
+        """
+        Terminate and SIGKILL worker process, returning True ONLY when death is confirmed.
+        Any exception during signaling, joining, or liveness checking — OR an interrupted
+        `Process.start()` with an unpublished handle (`_start_outcome_unknown`) — is treated as
+        death unconfirmed: retains `self.proc`, keeps queues open, sets `self.quarantined = True`,
+        records `self._last_teardown_error`, and returns False (fixes S2-R16, S2-R24 & S2-R32 P0-2).
+        """
+        if self._start_outcome_unknown and not _proc_handle_published(self.proc):
+            self.quarantined = True
+            if not self._last_teardown_error:
+                self._last_teardown_error = (
+                    "Process.start() outcome unknown (unpublished handle); cannot confirm death"
+                )
+            return False
         if self.proc is not None:
-            if self.proc.is_alive():
-                self.proc.terminate()
-                self.proc.join(timeout=3.0)
-            if self.proc.is_alive():
-                self.proc.kill()
-                self.proc.join(timeout=2.0)
+            errs: List[str] = []
+            alive1, err1 = _safe_proc_is_alive(self.proc)
+            if err1 is not None:
+                errs.append(err1)
+            if alive1 is not False:
+                try:
+                    self.proc.terminate()
+                except Exception as exc:
+                    errs.append(f"terminate() failed: {type(exc).__name__}: {exc}")
+                try:
+                    self.proc.join(timeout=3.0)
+                except Exception as exc:
+                    errs.append(f"join(3.0) failed: {type(exc).__name__}: {exc}")
+            alive2, err2 = _safe_proc_is_alive(self.proc)
+            if err2 is not None:
+                errs.append(err2)
+            if alive2 is not False:
+                try:
+                    self.proc.kill()
+                except Exception as exc:
+                    errs.append(f"kill() failed: {type(exc).__name__}: {exc}")
+                try:
+                    self.proc.join(timeout=2.0)
+                except Exception as exc:
+                    errs.append(f"join(2.0) failed: {type(exc).__name__}: {exc}")
+            alive_final, err_final = _safe_proc_is_alive(self.proc)
+            if err_final is not None:
+                errs.append(err_final)
+            if alive_final is not False:
+                self.quarantined = True
+                self._last_teardown_error = (
+                    "; ".join(errs) if errs else "process remained alive after SIGKILL"
+                )
+                return False
             self.proc = None
+            self._start_outcome_unknown = False
+            self._last_teardown_error = None
         self._close_queues()
+        return True
 
     def respawn(self) -> float:
         t0 = time.perf_counter()
-        self.kill()
+        if not self.kill():
+            self.quarantined = True
+            err_detail = f" ({self._last_teardown_error})" if self._last_teardown_error else ""
+            raise RuntimeError(
+                f"Worker slot {self.slot_id} old process (pid={self.pid}) did not terminate after SIGKILL "
+                f"(death unconfirmed{err_detail}); retaining handle and quarantining slot instead of spawning a replacement."
+            )
         self.spawn()
         return (time.perf_counter() - t0) * 1000.0
 
-    def shutdown(self) -> None:
-        if self.proc is not None and self.proc.is_alive():
-            try:
-                self.req_q.put({"cmd": "shutdown", "req_id": -1})
-                msg = self.resp_q.get(timeout=5.0)
-                if msg.get("type") == "shutdown_ok":
-                    self.proc.join(timeout=5.0)
-            except Exception:
-                pass
-            if self.proc.is_alive():
-                self.kill()
-                return
+    def shutdown(self) -> bool:
+        """
+        Gracefully stop worker or SIGKILL it, returning True ONLY when death is confirmed.
+        Any exception during graceful shutdown, signaling, join, or liveness check — OR an
+        interrupted `Process.start()` with an unpublished handle — is treated as death unconfirmed,
+        retaining `self.proc`, queues, and `self.quarantined = True` (fixes S2-R24 & S2-R32 P0-2).
+        """
+        if self._start_outcome_unknown and not _proc_handle_published(self.proc):
+            return self.kill()
+        if self.proc is not None:
+            alive_pre, err_pre = _safe_proc_is_alive(self.proc)
+            if alive_pre is None:
+                self._last_teardown_error = err_pre
+                return self.kill()
+            if alive_pre is True:
+                try:
+                    if self.req_q is not None and self.resp_q is not None:
+                        self.req_q.put({"cmd": "shutdown", "req_id": -1})
+                        msg = self.resp_q.get(timeout=5.0)
+                        if isinstance(msg, dict) and msg.get("type") == "shutdown_ok":
+                            self.proc.join(timeout=5.0)
+                except Exception:
+                    pass
+                alive_after, _ = _safe_proc_is_alive(self.proc)
+                if alive_after is not False:
+                    return self.kill()
             self.proc = None
+            self._start_outcome_unknown = False
+            self._last_teardown_error = None
         self._close_queues()
+        return True
 
 
 def _verify_reply_envelope(
@@ -5439,12 +5909,343 @@ def _verify_reply_envelope(
 # overlap or contaminate a subsequent measured run!
 _PROCESS_CB_LOCK = threading.Lock()
 _PROCESS_OUTSTANDING_CALLBACKS: List[Tuple[threading.Thread, str, str, float]] = []
+_PROCESS_UNTERMINATED_WORKERS: List[_WorkerSlot] = []
+_ACTIVE_TEARDOWN_TMP_DIR_COUNTS: Dict[int, int] = {}
+_CLEANUP_OWNED_TMP_DIRS: Dict[int, Any] = {}
 
 
-def _register_process_outstanding_callback(entry: Tuple[threading.Thread, str, str, float]) -> None:
+class _TmpDirTeardownGuard:
+    """Protect a shared TemporaryDirectory from pruning while a multi-slot teardown batch is in progress."""
+
+    def __init__(self, tmp_dir: Any) -> None:
+        self._tmp_dir = tmp_dir
+        self._tid = id(tmp_dir) if tmp_dir is not None else None
+
+    def __enter__(self) -> "_TmpDirTeardownGuard":
+        if self._tid is not None:
+            with _PROCESS_CB_LOCK:
+                _ACTIVE_TEARDOWN_TMP_DIR_COUNTS[self._tid] = _ACTIVE_TEARDOWN_TMP_DIR_COUNTS.get(self._tid, 0) + 1
+        return self
+
+    def __exit__(self, *exc: Any) -> None:
+        if self._tid is not None:
+            with _PROCESS_CB_LOCK:
+                rem = _ACTIVE_TEARDOWN_TMP_DIR_COUNTS.get(self._tid, 0) - 1
+                if rem <= 0:
+                    _ACTIVE_TEARDOWN_TMP_DIR_COUNTS.pop(self._tid, None)
+                else:
+                    _ACTIVE_TEARDOWN_TMP_DIR_COUNTS[self._tid] = rem
+                _prune_unterminated_workers_locked()
+
+
+def _proc_handle_published(proc: Any) -> bool:
+    """
+    Return True iff `proc` exposes a published OS child handle (`_popen` non-None on stdlib
+    `multiprocessing.Process`, or non-None `pid` on mock/custom process objects without `_popen`).
+    Used to distinguish an interrupted `Process.start()` before handle publication from a
+    confirmed-dead child (fixes S2-R32 P0-2).
+    """
+    if proc is None:
+        return False
+    if hasattr(proc, "_popen"):
+        return getattr(proc, "_popen", None) is not None
+    try:
+        return getattr(proc, "pid", None) is not None
+    except Exception:
+        return False
+
+
+def _safe_proc_is_alive(proc: Any) -> Tuple[Optional[bool], Optional[str]]:
+    """
+    Check process liveness without propagating exceptions; returns:
+      (True, None)  -> process is alive
+      (False, None) -> process death confirmed
+      (None, err)   -> liveness check raised; MUST be treated as death unconfirmed!
+    """
+    if proc is None:
+        return False, None
+    try:
+        return bool(proc.is_alive()), None
+    except Exception as exc:
+        return None, f"is_alive() failed: {type(exc).__name__}: {exc}"
+
+
+def _prune_unterminated_workers_locked() -> None:
+    """
+    Drop confirmed-dead workers from the global survivor registry and clean up any orphaned tmp_dirs
+    they retained ONLY when NO surviving worker (including any unknown-startup unpublished-handle
+    slot) AND NO active teardown batch shares that directory (fixes S2-R25 P0-4 & S2-R32 P0-2).
+    """
+    alive: List[_WorkerSlot] = []
+    dead: List[_WorkerSlot] = []
+    for s in _PROCESS_UNTERMINATED_WORKERS:
+        if getattr(s, "_start_outcome_unknown", False) and not _proc_handle_published(s.proc):
+            alive.append(s)
+        elif s.proc is not None:
+            is_live, _ = _safe_proc_is_alive(s.proc)
+            if is_live is not False:
+                alive.append(s)
+            else:
+                if getattr(s, "_start_outcome_unknown", False):
+                    s._start_outcome_unknown = False
+                dead.append(s)
+        else:
+            dead.append(s)
+    _PROCESS_UNTERMINATED_WORKERS[:] = alive
+    still_retained_ids = {
+        id(getattr(s, "_retained_tmp_dir", None))
+        for s in alive
+        if getattr(s, "_retained_tmp_dir", None) is not None
+    }
+    protected_ids = {tid for tid, cnt in _ACTIVE_TEARDOWN_TMP_DIR_COUNTS.items() if cnt > 0}
+    for s in dead:
+        td = getattr(s, "_retained_tmp_dir", None)
+        cleanup_flag = bool(getattr(s, "_cleanup_tmp_dir_on_prune", False))
+        s._retained_tmp_dir = None
+        s._cleanup_tmp_dir_on_prune = False
+        s._tmp_dir_owner = None
+        if td is not None and cleanup_flag:
+            _CLEANUP_OWNED_TMP_DIRS[id(td)] = td
+    candidates_to_clean: Dict[int, Any] = {}
+    for td_id, td in list(_CLEANUP_OWNED_TMP_DIRS.items()):
+        if td_id not in still_retained_ids and td_id not in protected_ids:
+            _CLEANUP_OWNED_TMP_DIRS.pop(td_id, None)
+            candidates_to_clean[td_id] = td
+    for td_id, td in candidates_to_clean.items():
+        try:
+            td.cleanup()
+        except Exception:
+            pass
+
+
+def _register_unterminated_worker_slots(
+    slots: Sequence[_WorkerSlot],
+    *,
+    tmp_dir: Any = None,
+    cleanup_on_prune: bool = False,
+    prune: bool = True,
+) -> None:
+    """
+    Atomically retain the ENTIRE slot batch and its shared `tmp_dir` BEFORE marking `tmp_dir`
+    cleanup-owned and BEFORE performing ANY fallible `is_alive()` poll (fixes S2-R25 P0-4,
+    S2-R27 P0-2 & S2-R32 P0-2): even if `KeyboardInterrupt` fires on the very first liveness poll
+    or during `Process.start()` before handle publication, every live/unknown-startup slot in the
+    batch and its shared directory remain reachable and protected from cleanup!
+    """
+    with _PROCESS_CB_LOCK:
+        for slot in slots:
+            if slot.proc is not None or getattr(slot, "_start_outcome_unknown", False):
+                if tmp_dir is not None:
+                    slot._retained_tmp_dir = tmp_dir
+                if cleanup_on_prune:
+                    slot._cleanup_tmp_dir_on_prune = True
+                if not any(s is slot for s in _PROCESS_UNTERMINATED_WORKERS):
+                    _PROCESS_UNTERMINATED_WORKERS.append(slot)
+        if tmp_dir is not None and cleanup_on_prune:
+            _CLEANUP_OWNED_TMP_DIRS[id(tmp_dir)] = tmp_dir
+        if prune:
+            _prune_unterminated_workers_locked()
+
+
+def _register_unterminated_worker_slot(
+    slot: _WorkerSlot,
+    *,
+    tmp_dir: Any = None,
+    cleanup_on_prune: bool = False,
+) -> None:
+    """
+    Retain process handle AND temporary directory owner for any worker whose death is not confirmed
+    (whether still alive after SIGKILL OR because signaling/join/is_alive raised) so neither the OS
+    handle nor the working directory is silently dropped/finalized across GC (fixes S2-R20..S2-R27).
+    """
+    _register_unterminated_worker_slots([slot], tmp_dir=tmp_dir, cleanup_on_prune=cleanup_on_prune)
+
+
+def _extract_strict_eval_tgc_pass(eval_res: Any) -> int:
+    """
+    Strictly validate AppWorld evaluator `.success` against Python `bool` BEFORE converting to
+    binary int {0, 1} (fixes S2-R28 P0-6). Rejects missing `.success`, `None`, non-empty strings
+    such as `"false"`, ints, and floats as grading errors rather than coercing via `bool(...)`.
+    """
+    if eval_res is None or not hasattr(eval_res, "success"):
+        raise RuntimeError(
+            f"Malformed AppWorld evaluator result: missing `.success` attribute "
+            f"(got {type(eval_res).__name__})."
+        )
+    raw_success = eval_res.success
+    if type(raw_success) is not bool:
+        raise RuntimeError(
+            f"Malformed AppWorld evaluator result: `.success` must be strict bool, "
+            f"got {type(raw_success).__name__} ({raw_success!r})."
+        )
+    return 1 if raw_success else 0
+
+
+def _safe_proc_pid(slot: _WorkerSlot) -> Optional[int]:
+    """Best-effort PID lookup; never raises ValueError on a closed multiprocessing handle."""
+    proc = getattr(slot, "proc", None)
+    if proc is not None:
+        try:
+            return proc.pid
+        except Exception:
+            pass
+    return getattr(slot, "pid", None)
+
+
+def _teardown_slot_batch(
+    slots: Sequence[_WorkerSlot],
+    *,
+    tmp_dir: Any,
+    use_kill: bool,
+    on_unconfirmed: Optional[Callable[[List[_WorkerSlot]], None]] = None,
+) -> List[_WorkerSlot]:
+    """
+    Interrupt-safe, batch-protected worker teardown (fixes S2-R24 P0-5, S2-R25 P0-4, S2-R26 P0-4
+    & S2-R27 P0-2):
+      1. Retains EVERY slot in the batch and its shared `tmp_dir` with `prune=False` (ZERO fallible
+         `is_alive()` polls!) BEFORE stopping slot 0.
+      2. Processes every slot, catching ordinary teardown exceptions without skipping remaining slots.
+      3. In `finally` (even on `KeyboardInterrupt` during the very first poll or signal!), retains
+         every unconfirmed/unvisited slot with `prune=False` BEFORE exiting `_TmpDirTeardownGuard`.
+      4. Releases `tmp_dir` ONLY after every slot sharing it has confirmed death and zero active
+         teardown batches remain.
+    """
+    slot_list = list(slots)
+    confirmed_dead_ids: set[int] = set()
+    unconfirmed: List[_WorkerSlot] = list(slot_list)
+    with _TmpDirTeardownGuard(tmp_dir):
+        if slot_list:
+            _register_unterminated_worker_slots(
+                slot_list, tmp_dir=tmp_dir, cleanup_on_prune=True, prune=False
+            )
+        try:
+            for slot in slot_list:
+                dead_ok = False
+                try:
+                    dead_ok = bool(slot.kill() if use_kill else slot.shutdown())
+                except Exception as exc:
+                    slot.quarantined = True
+                    op_nm = "kill" if use_kill else "shutdown"
+                    slot._last_teardown_error = f"{op_nm}() raised {type(exc).__name__}: {exc}"
+                    dead_ok = False
+                if dead_ok:
+                    confirmed_dead_ids.add(id(slot))
+                    slot._tmp_dir_owner = None
+        finally:
+            unconfirmed = [s for s in slot_list if id(s) not in confirmed_dead_ids]
+            if unconfirmed:
+                _register_unterminated_worker_slots(
+                    unconfirmed, tmp_dir=tmp_dir, cleanup_on_prune=True, prune=False
+                )
+            elif tmp_dir is not None:
+                with _PROCESS_CB_LOCK:
+                    _CLEANUP_OWNED_TMP_DIRS[id(tmp_dir)] = tmp_dir
+            if on_unconfirmed is not None:
+                try:
+                    on_unconfirmed(unconfirmed)
+                except Exception:
+                    pass
+    return unconfirmed
+
+
+def get_unterminated_worker_slots() -> Tuple[_WorkerSlot, ...]:
+    """Return currently surviving worker slots retained across failed startup/shutdown unwinds."""
+    with _PROCESS_CB_LOCK:
+        _prune_unterminated_workers_locked()
+        return tuple(_PROCESS_UNTERMINATED_WORKERS)
+
+
+def _thread_confirmed_never_started(thr: threading.Thread, start_exc: BaseException) -> bool:
+    """
+    Return True ONLY when a failed `Thread.start()` is positively established to have failed
+    BEFORE spawning a native OS thread (CPython `RuntimeError` after clearing `_limbo`, with
+    `_started` unset, `ident` absent from `_active`, and `is_alive()` False).
+    ANY `KeyboardInterrupt` / `SystemExit` OR any thread present in `_limbo` / `_active` /
+    `_started` / `is_alive()` is treated as *startup outcome unknown* (fixes S2-R31 P0-3).
+    """
+    if not isinstance(start_exc, RuntimeError):
+        return False
+    try:
+        if thr.is_alive():
+            return False
+        started_ev = getattr(thr, "_started", None)
+        if started_ev is not None and started_ev.is_set():
+            return False
+        limbo_lock = getattr(threading, "_active_limbo_lock", None)
+        limbo_map = getattr(threading, "_limbo", None)
+        active_map = getattr(threading, "_active", None)
+        if limbo_lock is not None:
+            with limbo_lock:
+                if limbo_map is not None and thr in limbo_map:
+                    return False
+                if active_map is not None and thr.ident is not None and thr.ident in active_map:
+                    return False
+        elif limbo_map is not None and thr in limbo_map:
+            return False
+    except BaseException:
+        return False
+    return True
+
+
+def _cb_entry_is_pending(entry: Tuple[Any, ...]) -> bool:
+    """
+    Check whether an outstanding callback or cancellation helper entry must remain retained
+    (fixes S2-R31 P0-3):
+      - Standard 4-tuple `(thr, exp, tid, ts)`: retained while `thr.is_alive()` (or if `is_alive()` raises).
+      - Extended 6-tuple `(thr, exp, tid, ts, done_ev, start_outcome_unknown)`:
+        when `start_outcome_unknown` is True (e.g., `Thread.start()` was interrupted AFTER native
+        OS thread creation and BEFORE Python's `_started.set()` acknowledgement), `thr.is_alive()`
+        temporarily returns False even though the OS thread is about to execute! Therefore such an
+        entry remains pending through pruning and repeated `close()` until BOTH completion is
+        acknowledged (`done_ev.is_set()`) AND `not thr.is_alive()`.
+    """
+    thr = entry[0]
+    done_ev = entry[4] if len(entry) >= 5 else None
+    start_unknown = bool(entry[5]) if len(entry) >= 6 else False
+    try:
+        alive = bool(thr.is_alive())
+    except Exception:
+        return True
+    if alive:
+        return True
+    if start_unknown:
+        if done_ev is not None:
+            try:
+                return not bool(done_ev.is_set())
+            except Exception:
+                return True
+        return True
+    return False
+
+
+def _wait_cb_entry(entry: Tuple[Any, ...], timeout_s: float) -> None:
+    """Safely wait for a pending callback/cancel entry, including unknown-startup entries."""
+    if timeout_s <= 0.0:
+        return
+    thr = entry[0]
+    done_ev = entry[4] if len(entry) >= 5 else None
+    start_unknown = bool(entry[5]) if len(entry) >= 6 else False
+    deadline = time.perf_counter() + timeout_s
+    if start_unknown and done_ev is not None:
+        rem = deadline - time.perf_counter()
+        if rem > 0.0:
+            try:
+                done_ev.wait(timeout=rem)
+            except Exception:
+                pass
+    rem = deadline - time.perf_counter()
+    if rem > 0.0:
+        try:
+            thr.join(timeout=rem)
+        except RuntimeError:
+            # CPython raises RuntimeError("cannot join thread before it is started") pre-_started.
+            pass
+
+
+def _register_process_outstanding_callback(entry: Tuple[Any, ...]) -> None:
     with _PROCESS_CB_LOCK:
         _PROCESS_OUTSTANDING_CALLBACKS[:] = [
-            e for e in _PROCESS_OUTSTANDING_CALLBACKS if e[0].is_alive()
+            e for e in _PROCESS_OUTSTANDING_CALLBACKS if _cb_entry_is_pending(e)
         ]
         _PROCESS_OUTSTANDING_CALLBACKS.append(entry)
 
@@ -5506,6 +6307,7 @@ class IsolatedAppWorldPool:
         self._next_req_id = 1
         self._closed = False
         self.closed_with_outstanding_callbacks = 0
+        self.unterminated_worker_slots: Tuple[int, ...] = ()
         self.total_respawn_ms = 0.0
 
         self._ctx = mp.get_context("spawn")
@@ -5513,17 +6315,48 @@ class IsolatedAppWorldPool:
         t0 = self._clock()
         try:
             for i in range(num_workers):
-                self._slots.append(
-                    _WorkerSlot(i, self._ctx, backend, self.fixture_root, self.work_root, self.appworld_data_root)
+                slot = _WorkerSlot(
+                    i,
+                    self._ctx,
+                    backend,
+                    self.fixture_root,
+                    self.work_root,
+                    self.appworld_data_root,
+                    auto_spawn=False,
+                    tmp_dir_owner=self._tmp_dir,
                 )
+                self._slots.append(slot)
+                slot.spawn()
             self.pool_startup_wall_ms = (self._clock() - t0) * 1000.0
             self.worker_startup_ms: Tuple[float, ...] = tuple(s.startup_ms for s in self._slots)
-        except BaseException:
-            for s in self._slots:
-                s.kill()
-            self._slots.clear()
-            if self._tmp_dir is not None:
-                self._tmp_dir.cleanup()
+        except BaseException as init_exc:
+            # Pre-register ALL not-yet-confirmed-dead slots + shared TemporaryDirectory BEFORE
+            # tearing down slot 0 so even KeyboardInterrupt or closed-handle errors retain every
+            # unprocessed sibling and its directory (fixes S2-R24 P0-5, S2-R25 P0-4 & S2-R26 P0-4)!
+            def _record_init_unconfirmed(rem: List[_WorkerSlot]) -> None:
+                self._slots = rem
+                self.unterminated_worker_slots = tuple(s.slot_id for s in rem)
+                self._closed = True
+
+            surviving = _teardown_slot_batch(
+                self._slots,
+                tmp_dir=self._tmp_dir,
+                use_kill=True,
+                on_unconfirmed=_record_init_unconfirmed,
+            )
+            if surviving and isinstance(init_exc, Exception):
+                surv_desc = [
+                    (s.slot_id, _safe_proc_pid(s), s._last_teardown_error)
+                    for s in surviving
+                ]
+                unwind_err = RuntimeError(
+                    f"IsolatedAppWorldPool startup failed ({type(init_exc).__name__}: {init_exc}) and "
+                    f"worker handle(s) survived SIGKILL during unwind (unconfirmed death): {surv_desc}; "
+                    f"retained handles without deleting tmp_dir."
+                )
+                unwind_err.unterminated_worker_slots = self.unterminated_worker_slots  # type: ignore[attr-defined]
+                unwind_err.surviving_slots = tuple(surviving)  # type: ignore[attr-defined]
+                raise unwind_err from init_exc
             raise
 
     @property
@@ -5534,12 +6367,12 @@ class IsolatedAppWorldPool:
     def outstanding_callback_count(self) -> int:
         with self._lock:
             self._outstanding_callbacks = [
-                entry for entry in self._outstanding_callbacks if entry[0].is_alive()
+                entry for entry in self._outstanding_callbacks if _cb_entry_is_pending(entry)
             ]
             local_ids = {id(e[0]) for e in self._outstanding_callbacks}
         with _PROCESS_CB_LOCK:
             _PROCESS_OUTSTANDING_CALLBACKS[:] = [
-                entry for entry in _PROCESS_OUTSTANDING_CALLBACKS if entry[0].is_alive()
+                entry for entry in _PROCESS_OUTSTANDING_CALLBACKS if _cb_entry_is_pending(entry)
             ]
             all_ids = local_ids | {id(e[0]) for e in _PROCESS_OUTSTANDING_CALLBACKS}
         return len(all_ids)
@@ -5548,7 +6381,8 @@ class IsolatedAppWorldPool:
         """
         Wait up to `timeout_s` (defaults to `callback_drain_timeout_s`) for ANY timed-out
         interactive callback or cancellation threads (both on this pool AND process-wide from
-        prior closed pools) to finish before returning the count still alive.
+        prior closed pools, including unknown-startup entries) to finish before returning
+        the count still pending.
         """
         wait_budget = (
             _validate_positive_finite(timeout_s, "timeout_s")
@@ -5559,28 +6393,30 @@ class IsolatedAppWorldPool:
         while True:
             with self._lock:
                 self._outstanding_callbacks = [
-                    entry for entry in self._outstanding_callbacks if entry[0].is_alive()
+                    entry for entry in self._outstanding_callbacks if _cb_entry_is_pending(entry)
                 ]
-                pending_map: Dict[int, threading.Thread] = {
-                    id(e[0]): e[0] for e in self._outstanding_callbacks
+                pending_map: Dict[int, Tuple[Any, ...]] = {
+                    id(e[0]): e for e in self._outstanding_callbacks
                 }
             with _PROCESS_CB_LOCK:
                 _PROCESS_OUTSTANDING_CALLBACKS[:] = [
-                    entry for entry in _PROCESS_OUTSTANDING_CALLBACKS if entry[0].is_alive()
+                    entry for entry in _PROCESS_OUTSTANDING_CALLBACKS if _cb_entry_is_pending(entry)
                 ]
                 for e in _PROCESS_OUTSTANDING_CALLBACKS:
-                    pending_map[id(e[0])] = e[0]
+                    prev = pending_map.get(id(e[0]))
+                    if prev is None or len(e) > len(prev):
+                        pending_map[id(e[0])] = e
             pending = list(pending_map.values())
             if not pending:
                 return 0
             rem = deadline - time.perf_counter()
             if rem <= 0.0:
                 return self.outstanding_callback_count
-            for thr in pending:
+            for entry in pending:
                 rem_t = deadline - time.perf_counter()
                 if rem_t <= 0.0:
                     break
-                thr.join(timeout=rem_t)
+                _wait_cb_entry(entry, rem_t)
 
     def _ensure_no_outstanding_callbacks(self) -> None:
         """Drain any timed-out callback threads before starting a new measured run, or fail closed."""
@@ -5600,86 +6436,201 @@ class IsolatedAppWorldPool:
         self.close()
 
     def close(self) -> None:
-        with self._lock:
-            already_closed = self._closed
-            self._closed = True
-            active_closers = [] if already_closed else list(self._active_gate_closers)
-            active_cbs = [] if already_closed else list(self._active_cb_threads.values())
-            # Atomically publish already-started active callback threads into BOTH local and
-            # process-wide registries BEFORE releasing self._lock so no replacement pool can
-            # ever observe 0 outstanding callbacks while an active callback is still running!
-            if not already_closed:
-                now_close = time.perf_counter()
-                with _PROCESS_CB_LOCK:
-                    for cb_t, exp_nm, tid, _cb_hook in active_cbs:
-                        if cb_t.is_alive():
-                            cb_entry = (cb_t, exp_nm, tid, now_close)
-                            if not any(e[0] is cb_t for e in _PROCESS_OUTSTANDING_CALLBACKS):
-                                _PROCESS_OUTSTANDING_CALLBACKS.append(cb_entry)
-                            if not any(e[0] is cb_t for e in self._outstanding_callbacks):
-                                self._outstanding_callbacks.append(cb_entry)
-        if already_closed:
-            # Always synchronize with any concurrent slot teardown/respawn and ensure zero live children!
-            with self._lifecycle_lock:
-                for slot in self._slots:
-                    slot.shutdown()
-            return
-        try:
-            # Synchronously close every active interactive dispatch gate BEFORE tearing down workers
-            # so paused callbacks cannot enter LLM or summarizer backends after pool.close()!
-            for closer in active_closers:
-                try:
-                    closer()
-                except Exception:
-                    pass
-            # Invoke bounded cancellation hooks for any still-running callbacks registered above!
-            for cb_t, exp_nm, tid, cb_hook in active_cbs:
-                if cb_t.is_alive():
-                    if cb_hook is not None:
-                        def _run_close_cancel(hook: Callable[[], None] = cb_hook) -> None:
-                            try:
-                                hook()
-                            except Exception:
-                                pass
+        # Establish whole-pool teardown ownership BEFORE publishing `_closed = True`,
+        # retain EVERY started callback BEFORE any fallible `cb_t.is_alive()` poll, close ALL
+        # dispatch gates on both normal and `finally` cleanup paths, and allow repeated `close()`
+        # calls to finish closing/cancelling/draining any callbacks left from an interrupted close
+        # (fixes S2-R28 P0-4 & S2-R29 P0-2)!
+        surviving_slot_objs: List[_WorkerSlot] = []
+        with _TmpDirTeardownGuard(self._tmp_dir):
+            active_closers: List[Callable[[], None]] = []
+            active_cbs: List[Tuple[Any, ...]] = []
+            try:
+                # Pre-register ALL pool slots with `prune=False` BEFORE setting `_closed = True`
+                # or polling `cb_t.is_alive()` so every live sibling slot stays retained even
+                # if interrupted immediately or raced by a concurrent dirty-worker respawn!
+                with self._lifecycle_lock:
+                    if self._slots:
+                        _register_unterminated_worker_slots(
+                            self._slots, tmp_dir=self._tmp_dir, cleanup_on_prune=True, prune=False
+                        )
+                with self._lock:
+                    self._closed = True
+                    # ALWAYS snapshot any remaining active closers and active callbacks (even on
+                    # a repeated `close()` after an interrupted first `close()`) and register EVERY
+                    # started or unknown-startup callback into BOTH local and process-wide registries
+                    # BEFORE ANY fallible `cb_t.is_alive()` poll (fixes S2-R29 P0-2 & S2-R31 P0-3)!
+                    active_closers = list(self._active_gate_closers)
+                    active_cbs = list(self._active_cb_threads.values())
+                    if active_cbs:
+                        now_close = time.perf_counter()
+                        with _PROCESS_CB_LOCK:
+                            for cb_rec in active_cbs:
+                                cb_t, exp_nm, tid, _cb_hook = cb_rec[:4]
+                                cb_done_ev = cb_rec[4] if len(cb_rec) >= 5 else None
+                                cb_unk = bool(cb_rec[5][0]) if len(cb_rec) >= 6 else False
+                                cb_entry: Tuple[Any, ...] = (
+                                    (cb_t, exp_nm, tid, now_close, cb_done_ev, cb_unk)
+                                    if cb_done_ev is not None
+                                    else (cb_t, exp_nm, tid, now_close)
+                                )
+                                if not any(e[0] is cb_t for e in _PROCESS_OUTSTANDING_CALLBACKS):
+                                    _PROCESS_OUTSTANDING_CALLBACKS.append(cb_entry)
+                                if not any(e[0] is cb_t for e in self._outstanding_callbacks):
+                                    self._outstanding_callbacks.append(cb_entry)
+                # Synchronously close every active interactive dispatch gate BEFORE cancelling/draining
+                # or tearing down workers so paused callbacks cannot enter LLM/summarizer backends!
+                for closer in active_closers:
+                    try:
+                        closer()
+                    except Exception:
+                        pass
+                # Invoke bounded cancellation hooks for any still-running or unknown-startup callbacks!
+                for cb_rec in active_cbs:
+                    cb_t, exp_nm, tid, cb_hook = cb_rec[:4]
+                    cb_done_ev = cb_rec[4] if len(cb_rec) >= 5 else None
+                    cb_unk = bool(cb_rec[5][0]) if len(cb_rec) >= 6 else False
+                    cb_check_entry: Tuple[Any, ...] = (
+                        (cb_t, exp_nm, tid, 0.0, cb_done_ev, cb_unk)
+                        if cb_done_ev is not None
+                        else (cb_t, exp_nm, tid, 0.0)
+                    )
+                    if _cb_entry_is_pending(cb_check_entry):
+                        if cb_hook is not None:
+                            c_done = threading.Event()
 
-                        c_thr = threading.Thread(target=_run_close_cancel, daemon=True)
-                        c_entry = (c_thr, exp_nm, tid, time.perf_counter())
-                        with self._lock:
-                            with _PROCESS_CB_LOCK:
-                                _PROCESS_OUTSTANDING_CALLBACKS.append(c_entry)
-                                self._outstanding_callbacks.append(c_entry)
+                            def _run_close_cancel(
+                                hook: Callable[[], None] = cb_hook,
+                                done_ev: threading.Event = c_done,
+                            ) -> None:
                                 try:
-                                    c_thr.start()
-                                except BaseException:
-                                    _PROCESS_OUTSTANDING_CALLBACKS[:] = [
-                                        e for e in _PROCESS_OUTSTANDING_CALLBACKS if e[0] is not c_thr
-                                    ]
-                                    self._outstanding_callbacks[:] = [
-                                        e for e in self._outstanding_callbacks if e[0] is not c_thr
-                                    ]
-                                    raise
-                        c_thr.join(timeout=0.01)
-                        if not c_thr.is_alive():
+                                    hook()
+                                except Exception:
+                                    pass
+                                finally:
+                                    done_ev.set()
+
+                            c_thr = threading.Thread(target=_run_close_cancel, daemon=True)
+                            c_ts = time.perf_counter()
+                            c_entry: Tuple[Any, ...] = (c_thr, exp_nm, tid, c_ts, c_done, False)
                             with self._lock:
                                 with _PROCESS_CB_LOCK:
-                                    _PROCESS_OUTSTANDING_CALLBACKS[:] = [
-                                        e for e in _PROCESS_OUTSTANDING_CALLBACKS if e[0] is not c_thr
-                                    ]
-                                    self._outstanding_callbacks[:] = [
-                                        e for e in self._outstanding_callbacks if e[0] is not c_thr
-                                    ]
-            # Drain for the full callback_drain_timeout_s (not truncated to 0.2s!) so normal
-            # timed-out callbacks finish before close() returns; any truly hung callback stays
-            # tracked in _PROCESS_OUTSTANDING_CALLBACKS so a reopened pool MUST drain or refuse!
-            self.closed_with_outstanding_callbacks = self.drain_outstanding_callbacks(
-                self._callback_drain_timeout_s
+                                    _PROCESS_OUTSTANDING_CALLBACKS.append(c_entry)
+                                    self._outstanding_callbacks.append(c_entry)
+                                    try:
+                                        c_thr.start()
+                                    except BaseException as c_start_exc:
+                                        # Never interpret `is_alive()==False` after interrupted start() as
+                                        # proof of non-start (CPython may have spawned OS thread pre-_started;
+                                        # fixes S2-R31 P0-3)! Remove ONLY when non-start is positively
+                                        # confirmed (`_thread_confirmed_never_started`) or completion is
+                                        # acknowledged; otherwise retain unknown-startup entry!
+                                        if _thread_confirmed_never_started(c_thr, c_start_exc):
+                                            _PROCESS_OUTSTANDING_CALLBACKS[:] = [
+                                                e for e in _PROCESS_OUTSTANDING_CALLBACKS if e[0] is not c_thr
+                                            ]
+                                            self._outstanding_callbacks[:] = [
+                                                e for e in self._outstanding_callbacks if e[0] is not c_thr
+                                            ]
+                                        else:
+                                            c_unk_entry = (c_thr, exp_nm, tid, c_ts, c_done, True)
+                                            _PROCESS_OUTSTANDING_CALLBACKS[:] = [
+                                                (c_unk_entry if e[0] is c_thr else e)
+                                                for e in _PROCESS_OUTSTANDING_CALLBACKS
+                                            ]
+                                            self._outstanding_callbacks[:] = [
+                                                (c_unk_entry if e[0] is c_thr else e)
+                                                for e in self._outstanding_callbacks
+                                            ]
+                                            if not _cb_entry_is_pending(c_unk_entry):
+                                                _PROCESS_OUTSTANDING_CALLBACKS[:] = [
+                                                    e for e in _PROCESS_OUTSTANDING_CALLBACKS if e[0] is not c_thr
+                                                ]
+                                                self._outstanding_callbacks[:] = [
+                                                    e for e in self._outstanding_callbacks if e[0] is not c_thr
+                                                ]
+                                        raise
+                            c_thr.join(timeout=0.01)
+                            if not _cb_entry_is_pending(c_entry):
+                                with self._lock:
+                                    with _PROCESS_CB_LOCK:
+                                        _PROCESS_OUTSTANDING_CALLBACKS[:] = [
+                                            e for e in _PROCESS_OUTSTANDING_CALLBACKS if e[0] is not c_thr
+                                        ]
+                                        self._outstanding_callbacks[:] = [
+                                            e for e in self._outstanding_callbacks if e[0] is not c_thr
+                                        ]
+                # Drain for the full callback_drain_timeout_s (not truncated to 0.2s!) so normal
+                # timed-out callbacks finish before close() returns; any truly hung or unknown-startup
+                # callback stays tracked in BOTH registries so a reopened pool MUST drain or refuse!
+                self.closed_with_outstanding_callbacks = self.drain_outstanding_callbacks(
+                    self._callback_drain_timeout_s
+                )
+                with self._lock:
+                    for k_cb in list(self._active_cb_threads.keys()):
+                        rec_k = self._active_cb_threads[k_cb]
+                        chk_k: Tuple[Any, ...] = (
+                            (rec_k[0], rec_k[1], rec_k[2], 0.0, rec_k[4], bool(rec_k[5][0]))
+                            if len(rec_k) >= 6
+                            else (rec_k[0], rec_k[1], rec_k[2], 0.0)
+                        )
+                        if not _cb_entry_is_pending(chk_k):
+                            self._active_cb_threads.pop(k_cb, None)
+            finally:
+                # Guarantee on EVERY exit (including `KeyboardInterrupt` before/during liveness poll!)
+                # that all started or unknown-startup callbacks are retained in both registries AND all
+                # dispatch gates are closed BEFORE worker teardown (fixes S2-R29 P0-2 & S2-R31 P0-3)!
+                rem_closers: List[Callable[[], None]] = []
+                with self._lock:
+                    rem_closers = list(self._active_gate_closers)
+                    rem_cbs = list(self._active_cb_threads.values())
+                    if rem_cbs:
+                        now_fin = time.perf_counter()
+                        with _PROCESS_CB_LOCK:
+                            for cb_rec in rem_cbs:
+                                cb_t, exp_nm, tid, _cb_hook = cb_rec[:4]
+                                cb_done_ev = cb_rec[4] if len(cb_rec) >= 5 else None
+                                cb_unk = bool(cb_rec[5][0]) if len(cb_rec) >= 6 else False
+                                cb_entry_f: Tuple[Any, ...] = (
+                                    (cb_t, exp_nm, tid, now_fin, cb_done_ev, cb_unk)
+                                    if cb_done_ev is not None
+                                    else (cb_t, exp_nm, tid, now_fin)
+                                )
+                                if not any(e[0] is cb_t for e in _PROCESS_OUTSTANDING_CALLBACKS):
+                                    _PROCESS_OUTSTANDING_CALLBACKS.append(cb_entry_f)
+                                if not any(e[0] is cb_t for e in self._outstanding_callbacks):
+                                    self._outstanding_callbacks.append(cb_entry_f)
+                seen_closers: set[int] = set()
+                for closer in list(active_closers) + rem_closers:
+                    cid = id(closer)
+                    if cid in seen_closers:
+                        continue
+                    seen_closers.add(cid)
+                    try:
+                        closer()
+                    except Exception:
+                        pass
+
+                def _record_close_unconfirmed(rem: List[_WorkerSlot]) -> None:
+                    self.unterminated_worker_slots = tuple(s.slot_id for s in rem)
+
+                with self._lifecycle_lock:
+                    surviving_slot_objs = _teardown_slot_batch(
+                        self._slots,
+                        tmp_dir=self._tmp_dir,
+                        use_kill=False,
+                        on_unconfirmed=_record_close_unconfirmed,
+                    )
+        if surviving_slot_objs:
+            surviving_slots = [s.slot_id for s in surviving_slot_objs]
+            surviving_desc = [
+                (s.slot_id, _safe_proc_pid(s), s._last_teardown_error)
+                for s in surviving_slot_objs
+            ]
+            raise RuntimeError(
+                f"IsolatedAppWorldPool.close() could not confirm worker death on slot(s) "
+                f"{surviving_slots} ({surviving_desc}); surviving handle(s) retained."
             )
-        finally:
-            with self._lifecycle_lock:
-                for slot in self._slots:
-                    slot.shutdown()
-                if self._tmp_dir is not None:
-                    self._tmp_dir.cleanup()
 
     def _alloc_req_id(self) -> int:
         with self._lock:
@@ -5687,22 +6638,67 @@ class IsolatedAppWorldPool:
             self._next_req_id += 1
             return rid
 
-    def _safe_respawn_slot(self, slot: _WorkerSlot) -> None:
-        """Respawn slot safely under lifecycle lock; never resurrects a child after close()."""
+    def _safe_respawn_slot(self, slot: _WorkerSlot) -> Tuple[bool, Optional[str]]:
+        """
+        Respawn slot safely under lifecycle lock; never resurrects a child after close().
+        Returns `(ok, error_reason)` so callers handling `worker_dirty` NEVER accept a scored
+        outcome when teardown/SIGKILL failed to confirm worker death or replacement failed
+        (fixes S2-R18 P0-4, S2-R24 P0-5, & S2-R28 P0-4)!
+        """
         with self._lifecycle_lock:
             if self._closed:
-                slot.shutdown()
+                # Retain ALL pool slots with `cleanup_on_prune=False, prune=False` — NEVER mark the
+                # shared `self._tmp_dir` cleanup-owned from a single-slot respawn path while sibling
+                # workers may still be alive (fixes S2-R28 P0-4)!
+                _register_unterminated_worker_slots(
+                    self._slots, tmp_dir=self._tmp_dir, cleanup_on_prune=False, prune=False
+                )
+                dead_ok = slot.shutdown()
                 slot.quarantined = True
-                return
+                if not dead_ok:
+                    _register_unterminated_worker_slots(
+                        self._slots, tmp_dir=self._tmp_dir, cleanup_on_prune=False, prune=False
+                    )
+                    err_det = f" ({slot._last_teardown_error})" if slot._last_teardown_error else ""
+                    return (
+                        False,
+                        f"worker slot {slot.slot_id} (pid={_safe_proc_pid(slot)}) death unconfirmed during pool close{err_det}",
+                    )
+                return True, None
             try:
                 self.total_respawn_ms += slot.respawn()
                 slot.quarantined = False
-            except Exception:
-                slot.kill()
+            except Exception as exc:
+                dead_ok = slot.kill()
                 slot.quarantined = True
+                if not dead_ok:
+                    _register_unterminated_worker_slots(
+                        self._slots, tmp_dir=self._tmp_dir, cleanup_on_prune=False, prune=False
+                    )
+                    err_det = f" ({slot._last_teardown_error})" if slot._last_teardown_error else ""
+                    return (
+                        False,
+                        f"worker slot {slot.slot_id} (pid={_safe_proc_pid(slot)}) death unconfirmed and could not be replaced{err_det}: {exc}",
+                    )
+                return False, f"worker slot {slot.slot_id} respawn failed (slot quarantined): {exc}"
             if self._closed:
-                slot.shutdown()
+                # Keep shared-directory cleanup ownership exclusively with whole-pool teardown
+                # (fixes S2-R29 P0-2)!
+                _register_unterminated_worker_slots(
+                    self._slots, tmp_dir=self._tmp_dir, cleanup_on_prune=False, prune=False
+                )
+                dead_ok = slot.shutdown()
                 slot.quarantined = True
+                if not dead_ok:
+                    _register_unterminated_worker_slots(
+                        self._slots, tmp_dir=self._tmp_dir, cleanup_on_prune=False, prune=False
+                    )
+                    err_det = f" ({slot._last_teardown_error})" if slot._last_teardown_error else ""
+                    return (
+                        False,
+                        f"worker slot {slot.slot_id} (pid={_safe_proc_pid(slot)}) death unconfirmed during concurrent close{err_det}",
+                    )
+            return True, None
 
     def _reserve_slot_and_key(self, slot_idx: Optional[int], key: Tuple[str, str]) -> int:
         # Drain any timed-out callbacks first, then atomically re-check under lock so a queued
@@ -5711,13 +6707,15 @@ class IsolatedAppWorldPool:
         with self._lock:
             if self._closed:
                 raise PoolClosedError("IsolatedAppWorldPool is closed.")
-            self._outstanding_callbacks = [e for e in self._outstanding_callbacks if e[0].is_alive()]
+            self._outstanding_callbacks = [e for e in self._outstanding_callbacks if _cb_entry_is_pending(e)]
             with _PROCESS_CB_LOCK:
-                _PROCESS_OUTSTANDING_CALLBACKS[:] = [e for e in _PROCESS_OUTSTANDING_CALLBACKS if e[0].is_alive()]
+                _PROCESS_OUTSTANDING_CALLBACKS[:] = [
+                    e for e in _PROCESS_OUTSTANDING_CALLBACKS if _cb_entry_is_pending(e)
+                ]
                 live_cb = len(self._outstanding_callbacks) + len(_PROCESS_OUTSTANDING_CALLBACKS)
             if live_cb > 0:
                 raise PoolUnavailableError(
-                    "Refusing to reserve worker slot while timed-out callback thread(s) remain running."
+                    "Refusing to reserve worker slot while timed-out or unknown-startup callback thread(s) remain pending."
                 )
             if key in self._active_keys:
                 raise ValueError(f"Active (experiment_name, task_id) collision for {key!r}.")
@@ -5739,34 +6737,43 @@ class IsolatedAppWorldPool:
                 chosen = free[0]
             self._leased_slots.add(chosen)
             self._active_keys.add(key)
-            # Re-verify process-wide timed-out callback registry AFTER leasing (strict lock order:
-            # self._lock -> _PROCESS_CB_LOCK) so preemption before/at lease acquisition cannot slip
-            # past a concurrent cross-pool timeout registration!
-            self._outstanding_callbacks = [e for e in self._outstanding_callbacks if e[0].is_alive()]
+            # Re-verify process-wide pending callback registry AFTER leasing (strict lock order:
+            # self._lock -> _PROCESS_CB_LOCK) using `_cb_entry_is_pending` so unknown-startup
+            # callbacks published between drain and reservation are NEVER pruned (fixes S2-R33 P0-3)!
+            self._outstanding_callbacks = [e for e in self._outstanding_callbacks if _cb_entry_is_pending(e)]
             with _PROCESS_CB_LOCK:
-                _PROCESS_OUTSTANDING_CALLBACKS[:] = [e for e in _PROCESS_OUTSTANDING_CALLBACKS if e[0].is_alive()]
+                _PROCESS_OUTSTANDING_CALLBACKS[:] = [
+                    e for e in _PROCESS_OUTSTANDING_CALLBACKS if _cb_entry_is_pending(e)
+                ]
                 live_after = len(self._outstanding_callbacks) + len(_PROCESS_OUTSTANDING_CALLBACKS)
             if live_after > 0:
                 self._leased_slots.discard(chosen)
                 self._active_keys.discard(key)
                 raise PoolUnavailableError(
-                    "Refusing to reserve worker slot while timed-out callback thread(s) remain running."
+                    "Refusing to reserve worker slot while timed-out or unknown-startup callback thread(s) remain pending."
                 )
             return chosen
 
     def _send_if_no_outstanding_callbacks(self, slot: _WorkerSlot, req: Dict[str, Any]) -> None:
         """
-        Atomically verify no process-wide timed-out callbacks are alive and enqueue `req` onto
-        `slot.req_q` under `_PROCESS_CB_LOCK` (never acquiring `self._lock` inside `_PROCESS_CB_LOCK`,
-        eliminating any dispatch window between slot reservation and worker enqueue!).
+        Atomically verify pool is open and NO local OR process-wide timed-out or unknown-startup
+        callbacks remain pending (using `_cb_entry_is_pending`, strict lock order `self._lock ->
+        _PROCESS_CB_LOCK`, fixes S2-R33 P0-3 & S2-R34 P0-5!) and enqueue `req` onto `slot.req_q`.
+        Cleanup operations (`abort_session`) bypass this gate so active sessions can always unwind.
         """
-        with _PROCESS_CB_LOCK:
-            _PROCESS_OUTSTANDING_CALLBACKS[:] = [e for e in _PROCESS_OUTSTANDING_CALLBACKS if e[0].is_alive()]
-            if _PROCESS_OUTSTANDING_CALLBACKS:
-                raise PoolUnavailableError(
-                    "Refusing to dispatch worker request while timed-out callback thread(s) remain running."
-                )
-            slot.req_q.put(req)
+        with self._lock:
+            if self._closed or slot.req_q is None:
+                raise PoolClosedError("IsolatedAppWorldPool is closed.")
+            self._outstanding_callbacks = [e for e in self._outstanding_callbacks if _cb_entry_is_pending(e)]
+            with _PROCESS_CB_LOCK:
+                _PROCESS_OUTSTANDING_CALLBACKS[:] = [
+                    e for e in _PROCESS_OUTSTANDING_CALLBACKS if _cb_entry_is_pending(e)
+                ]
+                if self._outstanding_callbacks or _PROCESS_OUTSTANDING_CALLBACKS:
+                    raise PoolUnavailableError(
+                        "Refusing to dispatch worker request while timed-out or unknown-startup callback thread(s) remain pending."
+                    )
+                slot.req_q.put(req)
 
     def _release_slot_and_key(self, slot_idx: int, key: Tuple[str, str]) -> None:
         with self._lock:
@@ -5971,19 +6978,33 @@ class IsolatedAppWorldPool:
                     _verify_reply_envelope(msg, "episode_result", "run_episode", rid, gen, exp, tid)
                     tm = msg["timing"]
                     st = str(msg["status"])
+                    err_ep = msg["error"]
+                    del in_flight[slot_idx]
+                    try:
+                        if msg.get("worker_dirty"):
+                            respawn_ok, respawn_err = self._safe_respawn_slot(slot)
+                            if not respawn_ok:
+                                st = "worker_error"
+                                err_ep = (
+                                    f"{err_ep}; dirty worker teardown/respawn failed: {respawn_err}"
+                                    if err_ep
+                                    else f"dirty worker teardown/respawn failed: {respawn_err}"
+                                )
+                    finally:
+                        self._release_slot_and_key(slot_idx, (exp, tid))
                     results[ep_idx] = WorldEvalResult(
                         task_id=tid,
                         experiment_name=exp,
                         status=st,
                         tgc_pass=msg["tgc_pass"] if st == "ok" else None,
-                        collateral_intact=msg["collateral_intact"],
-                        digest=str(msg["digest"]),
-                        digest_kind=str(msg["digest_kind"]),
+                        collateral_intact=msg["collateral_intact"] if st == "ok" else None,
+                        digest=str(msg["digest"]) if st == "ok" else "",
+                        digest_kind=str(msg["digest_kind"]) if st == "ok" else "none",
                         attempted_steps=int(msg["attempted_steps"]),
                         completed_steps=int(msg["completed_steps"]),
                         recoverable_step_errors=tuple(msg["recoverable_step_errors"]),
                         timed_out=(st in ("timeout", "backend_timeout")),
-                        error=msg["error"],
+                        error=err_ep,
                         timing=WorldTimingBreakdown(
                             fixture_load_ms=tm["fixture_load_ms"],
                             db_clone_reset_ms=tm["db_clone_reset_ms"],
@@ -5994,12 +7015,6 @@ class IsolatedAppWorldPool:
                         ),
                         worker_pid=int(msg["pid"]),
                     )
-                    del in_flight[slot_idx]
-                    try:
-                        if msg.get("worker_dirty"):
-                            self._safe_respawn_slot(slot)
-                    finally:
-                        self._release_slot_and_key(slot_idx, (exp, tid))
                     progressed = True
 
                 # 3. Now handle timeouts & transport failures cleanly (respawning after ready replies drained)
@@ -6163,6 +7178,8 @@ class IsolatedAppWorldPool:
                 # so the session returns promptly AT turn_deadline rather than waiting for a hung callback!
                 cb_result: List[Any] = []
                 cb_exc: List[BaseException] = []
+                cb_done = threading.Event()
+                cb_start_unknown = [False]
 
                 def _run_cb() -> None:
                     try:
@@ -6172,6 +7189,8 @@ class IsolatedAppWorldPool:
                             cb_result.append(step_callback(step_idx, last_output))
                     except BaseException as exc:  # noqa: BLE001
                         cb_exc.append(exc)
+                    finally:
+                        cb_done.set()
 
                 if on_callback_timeout is not None:
                     arm_deadline = getattr(on_callback_timeout, "arm_turn_deadline", None)
@@ -6201,11 +7220,79 @@ class IsolatedAppWorldPool:
                                 except Exception:
                                     pass
                         raise PoolClosedError("IsolatedAppWorldPool is closed.")
-                    self._active_cb_threads[cb_tid] = (cb_thread, experiment_name, task_id, on_callback_timeout)
+                    # Enforce `_cb_entry_is_pending` atomically before EVERY new measured callback
+                    # admission in existing sessions as well as new sessions (fixes S2-R34 P0-5)!
+                    self._outstanding_callbacks = [
+                        e for e in self._outstanding_callbacks if _cb_entry_is_pending(e)
+                    ]
+                    with _PROCESS_CB_LOCK:
+                        _PROCESS_OUTSTANDING_CALLBACKS[:] = [
+                            e for e in _PROCESS_OUTSTANDING_CALLBACKS if _cb_entry_is_pending(e)
+                        ]
+                        has_pending_cb = bool(self._outstanding_callbacks or _PROCESS_OUTSTANDING_CALLBACKS)
+                    if has_pending_cb:
+                        if on_callback_timeout is not None:
+                            gate_closer_cb = getattr(on_callback_timeout, "close_gate", None)
+                            if callable(gate_closer_cb):
+                                try:
+                                    gate_closer_cb()
+                                except Exception:
+                                    pass
+                        if callable(session_gate_closer):
+                            try:
+                                session_gate_closer()
+                            except Exception:
+                                pass
+                        raise PoolUnavailableError(
+                            "Refusing to start interactive step callback while timed-out or unknown-startup callback thread(s) remain pending."
+                        )
+                    self._active_cb_threads[cb_tid] = (
+                        cb_thread,
+                        experiment_name,
+                        task_id,
+                        on_callback_timeout,
+                        cb_done,
+                        cb_start_unknown,
+                    )
                     try:
                         cb_thread.start()
-                    except BaseException:
-                        self._active_cb_threads.pop(cb_tid, None)
+                    except BaseException as cb_start_exc:
+                        # Treat ANY exception during Thread.start() as *startup outcome unknown*
+                        # unless non-start is positively confirmed (`_thread_confirmed_never_started`,
+                        # fixes S2-R30 P0-2 & S2-R31 P0-3): NEVER infer non-start from
+                        # `is_alive() == False` immediately after an interrupted start()!
+                        if on_callback_timeout is not None:
+                            _gc_start = getattr(on_callback_timeout, "close_gate", None)
+                            if callable(_gc_start):
+                                try:
+                                    _gc_start()
+                                except Exception:
+                                    pass
+                        if callable(session_gate_closer):
+                            try:
+                                session_gate_closer()
+                            except Exception:
+                                pass
+                        if _thread_confirmed_never_started(cb_thread, cb_start_exc):
+                            self._active_cb_threads.pop(cb_tid, None)
+                        else:
+                            cb_start_unknown[0] = True
+                            _st_entry = (
+                                cb_thread,
+                                experiment_name,
+                                task_id,
+                                time.perf_counter(),
+                                cb_done,
+                                True,
+                            )
+                            if not _cb_entry_is_pending(_st_entry):
+                                self._active_cb_threads.pop(cb_tid, None)
+                            else:
+                                with _PROCESS_CB_LOCK:
+                                    if not any(e[0] is cb_thread for e in _PROCESS_OUTSTANDING_CALLBACKS):
+                                        _PROCESS_OUTSTANDING_CALLBACKS.append(_st_entry)
+                                    if not any(e[0] is cb_thread for e in self._outstanding_callbacks):
+                                        self._outstanding_callbacks.append(_st_entry)
                         raise
                 try:
                     cb_thread.join(timeout=rem_cb_s)
@@ -6242,23 +7329,62 @@ class IsolatedAppWorldPool:
                         if still_running and on_callback_timeout is not None:
                             # Bound cancellation hook on a daemon thread so a blocking cancel_active()
                             # can NEVER prevent the timeout receipt from returning promptly on deadline!
+                            cancel_done = threading.Event()
+
                             def _run_cancel() -> None:
                                 try:
                                     on_callback_timeout()
                                 except Exception:
                                     pass
+                                finally:
+                                    cancel_done.set()
 
                             cancel_thr = threading.Thread(target=_run_cancel, daemon=True)
-                            cancel_entry = (cancel_thr, experiment_name, task_id, time.perf_counter())
+                            c_ts_to = time.perf_counter()
+                            cancel_entry: Tuple[Any, ...] = (
+                                cancel_thr,
+                                experiment_name,
+                                task_id,
+                                c_ts_to,
+                                cancel_done,
+                                False,
+                            )
                             # Atomically register cancel_thr in BOTH global and local registries BEFORE
                             # starting it so no replacement pool can ever overlap with a live cancel hook!
                             with self._lock:
                                 with _PROCESS_CB_LOCK:
                                     _PROCESS_OUTSTANDING_CALLBACKS.append(cancel_entry)
                                     self._outstanding_callbacks.append(cancel_entry)
-                                    cancel_thr.start()
+                                    try:
+                                        cancel_thr.start()
+                                    except BaseException as ct_start_exc:
+                                        if _thread_confirmed_never_started(cancel_thr, ct_start_exc):
+                                            _PROCESS_OUTSTANDING_CALLBACKS[:] = [
+                                                e for e in _PROCESS_OUTSTANDING_CALLBACKS if e[0] is not cancel_thr
+                                            ]
+                                            self._outstanding_callbacks[:] = [
+                                                e for e in self._outstanding_callbacks if e[0] is not cancel_thr
+                                            ]
+                                        else:
+                                            c_unk_to = (
+                                                cancel_thr,
+                                                experiment_name,
+                                                task_id,
+                                                c_ts_to,
+                                                cancel_done,
+                                                True,
+                                            )
+                                            _PROCESS_OUTSTANDING_CALLBACKS[:] = [
+                                                (c_unk_to if e[0] is cancel_thr else e)
+                                                for e in _PROCESS_OUTSTANDING_CALLBACKS
+                                            ]
+                                            self._outstanding_callbacks[:] = [
+                                                (c_unk_to if e[0] is cancel_thr else e)
+                                                for e in self._outstanding_callbacks
+                                            ]
+                                        raise
                             cancel_thr.join(timeout=0.01)
-                            if not cancel_thr.is_alive():
+                            if not _cb_entry_is_pending(cancel_entry):
                                 with self._lock:
                                     with _PROCESS_CB_LOCK:
                                         _PROCESS_OUTSTANDING_CALLBACKS[:] = [
@@ -6282,11 +7408,17 @@ class IsolatedAppWorldPool:
                         )
                 finally:
                     with self._lock:
-                        self._active_cb_threads.pop(cb_tid, None)
-                        # If ANY exception (e.g. a raising custom clock) interrupted waiting while
-                        # cb_thread is STILL alive, close any dispatch gate AND register cb_thread
-                        # as outstanding in BOTH registries so no concurrent run can ever overlap!
-                        if cb_thread.is_alive():
+                        _fin_entry: Tuple[Any, ...] = (
+                            cb_thread,
+                            experiment_name,
+                            task_id,
+                            time.perf_counter(),
+                            cb_done,
+                            bool(cb_start_unknown[0]),
+                        )
+                        if not _cb_entry_is_pending(_fin_entry):
+                            self._active_cb_threads.pop(cb_tid, None)
+                        else:
                             if on_callback_timeout is not None:
                                 _gc_fin = getattr(on_callback_timeout, "close_gate", None)
                                 if callable(_gc_fin):
@@ -6294,7 +7426,11 @@ class IsolatedAppWorldPool:
                                         _gc_fin()
                                     except Exception:
                                         pass
-                            _fin_entry = (cb_thread, experiment_name, task_id, time.perf_counter())
+                            if callable(session_gate_closer):
+                                try:
+                                    session_gate_closer()
+                                except Exception:
+                                    pass
                             with _PROCESS_CB_LOCK:
                                 if not any(e[0] is cb_thread for e in _PROCESS_OUTSTANDING_CALLBACKS):
                                     _PROCESS_OUTSTANDING_CALLBACKS.append(_fin_entry)
@@ -6311,11 +7447,14 @@ class IsolatedAppWorldPool:
                 rid_step = self._alloc_req_id()
                 if self._closed or slot.req_q is None:
                     raise PoolClosedError("IsolatedAppWorldPool was closed during interactive session.")
+                self._send_if_no_outstanding_callbacks(
+                    slot,
+                    {
+                        "cmd": "step_session", "req_id": rid_step,
+                        "task_id": task_id, "experiment_name": experiment_name, "code": code,
+                    },
+                )
                 reply_pending = True
-                slot.req_q.put({
-                    "cmd": "step_session", "req_id": rid_step,
-                    "task_id": task_id, "experiment_name": experiment_name, "code": code,
-                })
                 st_step, s_msg = self._recv_before_deadline(slot, turn_deadline)
                 if st_step != "ok":
                     bad_pid = slot.pid
@@ -6342,7 +7481,20 @@ class IsolatedAppWorldPool:
                         WorldTimingBreakdown(fixture_ms, reset_ms, tool_ms, None, None, (self._clock() - t_wall_start) * 1000.0),
                         int(s_msg["pid"]),
                     )
+                if s_msg.get("backend_error") or (self.backend == "appworld" and s_msg["error"] is not None):
+                    # Escaping backend execution exception (e.g. OSError, SQLite/kernel fault, ANY exception
+                    # escaping real AppWorld.execute()) MUST abort the session immediately, quarantine/respawn
+                    # the worker, and emit NO TGC label (fixes S2-R15 P0-4)!
+                    force_abort_respawn = True
+                    return WorldEvalResult(
+                        task_id, experiment_name, "worker_error", None, None, "", "none",
+                        attempted, completed, tuple(rec_errors), False,
+                        f"AppWorld backend execution fault on step {step_idx}: {s_msg['error']}",
+                        WorldTimingBreakdown(fixture_ms, reset_ms, tool_ms, None, None, (self._clock() - t_wall_start) * 1000.0),
+                        int(s_msg["pid"]),
+                    )
                 if s_msg["error"] is not None:
+                    # Ordinary agent-code step error in local_sqlite simulator (not an escaping backend fault).
                     rec_errors.append(f"step_{step_idx}: {s_msg['error']}")
                     last_output = f"ERROR: {s_msg['error']}"
                     last_step_ok = False
@@ -6366,11 +7518,14 @@ class IsolatedAppWorldPool:
             rid_eval = self._alloc_req_id()
             if self._closed or slot.req_q is None:
                 raise PoolClosedError("IsolatedAppWorldPool was closed during interactive session.")
+            self._send_if_no_outstanding_callbacks(
+                slot,
+                {
+                    "cmd": "eval_and_close_session", "req_id": rid_eval,
+                    "task_id": task_id, "experiment_name": experiment_name,
+                },
+            )
             reply_pending = True
-            slot.req_q.put({
-                "cmd": "eval_and_close_session", "req_id": rid_eval,
-                "task_id": task_id, "experiment_name": experiment_name,
-            })
             st_eval, e_msg = self._recv_before_deadline(slot, eval_deadline)
             session_open = False
             if st_eval != "ok":
@@ -6386,24 +7541,33 @@ class IsolatedAppWorldPool:
                 )
             _verify_reply_envelope(e_msg, "eval_result", "eval_and_close_session", rid_eval, gen, experiment_name, task_id)
             reply_pending = False
+            respawn_err: Optional[str] = None
             if e_msg.get("worker_dirty"):
-                self._safe_respawn_slot(slot)
+                respawn_ok, respawn_err = self._safe_respawn_slot(slot)
+                if respawn_ok:
+                    respawn_err = None
             wall_ms = (self._clock() - t_wall_start) * 1000.0
             err = e_msg["error"]
             eval_b_to = bool(e_msg.get("backend_timed_out", False))
-            st_final = "ok" if err is None else ("backend_timeout" if eval_b_to else "worker_error")
+            if respawn_err is not None:
+                # An unkillable / failed-respawn dirty worker MUST invalidate the cell BEFORE returning
+                # so Stage D NEVER accepts a scored label from a compromised worker slot (fixes S2-R18 P0-4)!
+                err = f"{err}; dirty worker teardown/respawn failed: {respawn_err}" if err else f"dirty worker teardown/respawn failed: {respawn_err}"
+                st_final = "worker_error"
+            else:
+                st_final = "ok" if err is None else ("backend_timeout" if eval_b_to else "worker_error")
             return WorldEvalResult(
                 task_id=task_id,
                 experiment_name=experiment_name,
                 status=st_final,
                 tgc_pass=e_msg["tgc_pass"] if st_final == "ok" else None,
-                collateral_intact=e_msg["collateral_intact"],
-                digest=str(e_msg["digest"]),
-                digest_kind=str(e_msg["digest_kind"]),
+                collateral_intact=e_msg["collateral_intact"] if st_final == "ok" else None,
+                digest=str(e_msg["digest"]) if st_final == "ok" else "",
+                digest_kind=str(e_msg["digest_kind"]) if st_final == "ok" else "none",
                 attempted_steps=attempted,
                 completed_steps=completed,
                 recoverable_step_errors=tuple(rec_errors),
-                timed_out=eval_b_to,
+                timed_out=eval_b_to if st_final != "worker_error" else False,
                 error=err,
                 timing=WorldTimingBreakdown(
                     fixture_load_ms=fixture_ms,
@@ -6438,6 +7602,13 @@ class IsolatedAppWorldPool:
                         self._safe_respawn_slot(slot)
             finally:
                 if callable(session_gate_closer):
+                    # Always close this session's dispatch gate on exit BEFORE discarding it
+                    # (a finished session can never legitimately dispatch after returning/raising;
+                    # fixes S2-R30 P0-2)!
+                    try:
+                        session_gate_closer()
+                    except Exception:
+                        pass
                     with self._lock:
                         self._active_gate_closers.discard(session_gate_closer)
                 self._release_slot_and_key(slot_index, key)

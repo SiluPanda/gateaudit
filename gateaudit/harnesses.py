@@ -14,6 +14,7 @@ Four explicitly distinct harnesses sharing identical protected system/task promp
 """
 from __future__ import annotations
 
+from collections.abc import Sequence as _AbcSequence
 from dataclasses import asdict, dataclass, fields, replace
 import functools
 import hashlib
@@ -47,10 +48,13 @@ PINNED_SUMMARIZER_PROMPT = (
 
 def _validate_token_ids(raw_ids: Sequence[Any], context: str = "token_ids") -> Tuple[int, ...]:
     """
-    Validate strict nonnegative integer token IDs (rejects bool, float, str, negative ints).
+    Validate strict nonnegative integer token IDs (rejects bool, float, str, negative ints, None,
+    dicts, and non-sequences).
     When given an exact `list`, atomically freezes via C-level `tuple(raw_ids)` FIRST so a
     concurrent slice replacement (`raw[:] = ...`) can never yield a torn hybrid tuple!
     """
+    if isinstance(raw_ids, (str, bytes, bytearray)) or not isinstance(raw_ids, (list, tuple, _AbcSequence)):
+        raise ValueError(f"{context} must be a sequence of nonnegative ints, got {type(raw_ids).__name__}.")
     seq = tuple(raw_ids) if type(raw_ids) is list else raw_ids
     out: List[int] = []
     for idx, x in enumerate(seq):
@@ -64,6 +68,7 @@ class ChatTemplateTokenizer(Protocol):
     tokenizer_id: str
     template_sha256: str
     is_mock: bool
+    vocab_size: int
 
     def render_and_tokenize(
         self, messages: Sequence[Tuple[str, str]], enable_thinking: bool
@@ -139,6 +144,7 @@ class MockTestTokenizer:
         self.tokenizer_id = tokenizer_id
         self.template_sha256 = hashlib.sha256(b"qwen3_b968826_faithful_v1").hexdigest()
         self.is_mock = True
+        self.vocab_size = 256
 
     def encode_text(self, text: str) -> Tuple[int, ...]:
         if type(text) is not str:
@@ -167,6 +173,7 @@ class HuggingFaceChatTokenizerAdapter:
         revision: str,
         *,
         allow_unpinned_revision: bool = False,
+        vocab_size: Optional[int] = None,
     ) -> None:
         if type(model_id) is not str or not model_id or type(revision) is not str or not revision:
             raise ValueError("model_id and revision must be non-empty strict str.")
@@ -181,6 +188,22 @@ class HuggingFaceChatTokenizerAdapter:
         tpl = getattr(hf_tokenizer, "chat_template", None)
         if not isinstance(tpl, str) or not tpl.strip():
             raise ValueError("hf_tokenizer must expose a non-empty string `chat_template`.")
+        if vocab_size is not None:
+            if type(vocab_size) is not int or vocab_size < 1:
+                raise ValueError(f"vocab_size must be positive strict int, got {vocab_size!r}.")
+            eff_vocab = vocab_size
+        else:
+            cand_sizes = []
+            try:
+                cand_sizes.append(int(len(hf_tokenizer)))
+            except Exception:
+                pass
+            raw_vs = getattr(hf_tokenizer, "vocab_size", None)
+            if type(raw_vs) is int and raw_vs > 0:
+                cand_sizes.append(raw_vs)
+            eff_vocab = max(cand_sizes) if cand_sizes else 0
+            if eff_vocab < 1:
+                raise ValueError("hf_tokenizer must expose a positive integer vocabulary size (len or vocab_size).")
         self._tok = hf_tokenizer
         self._frozen_template = tpl
         self.model_id = model_id
@@ -188,6 +211,7 @@ class HuggingFaceChatTokenizerAdapter:
         self.tokenizer_id = f"{model_id}@{revision}"
         self.template_sha256 = hashlib.sha256(tpl.encode("utf-8")).hexdigest()
         self.is_mock = False
+        self.vocab_size = eff_vocab
 
     def _verify_chat_template_unmutated(self) -> None:
         cur_tpl = getattr(self._tok, "chat_template", None)
@@ -591,8 +615,8 @@ class HarnessContextBuilder:
         self._in_flight_sum_entries: List[Tuple[int, List[float]]] = []
         self._dispatch_gate: Optional[Tuple[Any, ...]] = None
 
-    def summarizer_usage_snapshot(self) -> Dict[str, Any]:
-        """Thread-safe snapshot of summarizer call accounting (including any in-flight call)."""
+    def summarizer_usage_snapshot(self, *, include_compaction_events: bool = False) -> Dict[str, Any]:
+        """Thread-safe single-cutoff snapshot of summarizer call accounting and compaction events."""
         with self._summ_lock:
             pending = list(self._in_flight_sum_entries)
             pending_cnt = len(pending)
@@ -609,7 +633,7 @@ class HarnessContextBuilder:
                 else 0.0
             )
             unknown = self.has_unknown_summarizer_usage or (outstanding > 0)
-            return {
+            out: Dict[str, Any] = {
                 "calls": issued,
                 "issued": issued,
                 "completed": completed,
@@ -624,7 +648,11 @@ class HarnessContextBuilder:
                 "wall_ms": self.total_summarizer_wall_ms + in_flight_ms,
                 "observed_wall_ms": self.total_summarizer_observed_wall_ms + in_flight_ms,
                 "reported_wall_ms": self.total_summarizer_reported_wall_ms,
+                "compaction_events_count": len(self.compaction_events),
             }
+            if include_compaction_events:
+                out["compaction_events"] = tuple(self.compaction_events)
+            return out
 
     def record_turn(self, step_index: int, assistant_text: str, tool_output: str) -> None:
         if self._terminated:
@@ -1027,6 +1055,15 @@ class HarnessContextBuilder:
                         f"{self.config.max_summarizer_input_tokens}."
                     )
 
+                comp_tok_hash: Optional[str] = None
+                if s_cids is not None:
+                    h_ct = hashlib.sha256()
+                    h_ct.update(len(s_cids).to_bytes(8, "little"))
+                    for tok_i in s_cids:
+                        hb = format(tok_i, "x").encode("ascii")
+                        h_ct.update(len(hb).to_bytes(4, "little"))
+                        h_ct.update(hb)
+                    comp_tok_hash = h_ct.hexdigest()
                 with self._summ_lock:
                     next_wall_ms = self.total_summarizer_wall_ms + billed_wall_ms
                     next_obs_ms = self.total_summarizer_observed_wall_ms + elapsed_sum_ms
@@ -1048,6 +1085,19 @@ class HarnessContextBuilder:
                         raise ValueError(
                             "Aggregate summarizer wall_ms overflowed finite float64 range."
                         )
+                    ev_id = f"{self.task_id}:{self.config.name}:step_{step_index}:compact_{len(self.compaction_events) + 1}"
+                    comp_event = CompactionEvent(
+                        event_id=ev_id,
+                        step_index=step_index,
+                        compacted_turn_indices=tuple(t.step_index for t in actual_compacted),
+                        prompt_tokens=s_pt,
+                        completion_tokens=s_ct,
+                        wall_ms=billed_wall_ms,
+                        is_mock=s_mock,
+                        observed_wall_ms=elapsed_sum_ms,
+                        reported_wall_ms=rep_wall_ms,
+                        completion_token_hash=comp_tok_hash,
+                    )
                     self.total_summarizer_calls_completed += 1
                     self.completed_summarizer_prompt_tokens += s_pt
                     self.completed_summarizer_completion_tokens += s_ct
@@ -1059,33 +1109,13 @@ class HarnessContextBuilder:
                     self.total_summarizer_observed_wall_ms = next_obs_ms
                     self.total_summarizer_reported_wall_ms = next_rep_ms
                     self._active_summarizer_started_ts = None
-                comp_tok_hash: Optional[str] = None
-                if s_cids is not None:
-                    h_ct = hashlib.sha256()
-                    h_ct.update(len(s_cids).to_bytes(8, "little"))
-                    for tok_i in s_cids:
-                        hb = format(tok_i, "x").encode("ascii")
-                        h_ct.update(len(hb).to_bytes(4, "little"))
-                        h_ct.update(hb)
-                    comp_tok_hash = h_ct.hexdigest()
-                ev_id = f"{self.task_id}:{self.config.name}:step_{step_index}:compact_{len(self.compaction_events) + 1}"
-                comp_event = CompactionEvent(
-                    event_id=ev_id,
-                    step_index=step_index,
-                    compacted_turn_indices=tuple(t.step_index for t in actual_compacted),
-                    prompt_tokens=s_pt,
-                    completion_tokens=s_ct,
-                    wall_ms=billed_wall_ms,
-                    is_mock=s_mock,
-                    observed_wall_ms=elapsed_sum_ms,
-                    reported_wall_ms=rep_wall_ms,
-                    completion_token_hash=comp_tok_hash,
-                )
+                    # Publish compaction_event atomically WITH completion counters inside `_summ_lock`
+                    # so synchronized exit snapshots NEVER mix cutoffs (fixes S2-R28 Dim 3 / P1 #2)!
+                    self.compaction_events.append(comp_event)
                 # Advance _compacted_count ONLY by turns actually summarized (unsummarized turns are retained!)
                 self._summary_text = s_text
                 self._compacted_count += len(actual_compacted)
                 intervention_active = True
-                self.compaction_events.append(comp_event)
                 remaining_after_compact = self._turns[self._compacted_count :]
                 msgs = self._build_raw_messages(remaining_after_compact, summary_text=self._summary_text)
         else:  # pragma: no cover

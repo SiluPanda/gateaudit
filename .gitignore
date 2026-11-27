@@ -6,6 +6,9 @@ __pycache__/
 dist/
 build/
 data/
-runs/
+runs/*
+!runs/modal_h100/
+runs/modal_h100/*.log
 *.jsonl
+!runs/modal_h100/**/*.jsonl
 reviews/*.log

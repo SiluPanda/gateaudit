@@ -1,0 +1,69 @@
+{
+  "driver_elapsed_s": 23.93,
+  "driver_rc": 0,
+  "driver_timed_out": false,
+  "hardware": {
+    "appworld_transformers": "0.1.3.post1 4.51.3",
+    "driver_version": "620.70.06",
+    "gpu_mem_mib": 81559,
+    "gpu_name": "NVIDIA H100 80GB HBM3",
+    "image_tag": "lmsysorg/sglang:v0.5.10.post1-cu130-runtime",
+    "launch_script_regex_match": true,
+    "sglang_torch_cuda": "0.5.10.post1 2.9.1+cu130 13.0"
+  },
+  "mode": "preflight",
+  "regime": "A_same_oracle_deterministic",
+  "sglang_boot_s": 85.09,
+  "summary": {
+    "batch_cached_tokens": 0,
+    "batch_wall_ms": 6222.68,
+    "cold_action_extracted": false,
+    "cold_cached_tokens": 0,
+    "cold_completion_tokens": 128,
+    "cold_prompt_tokens": 318,
+    "cold_text_preview": "<think>\nOkay, let's tackle this task. The user wants to send a phone message to their parents and siblings who don't have a Venmo account, saying \"Please get on Venmo.\" \n\nFirst, I need to figure out which app to use. The available apps include 'phone', which is probably for sending messages. The 'su",
+    "cold_think_truncated": true,
+    "cold_wall_ms": 6615.64,
+    "cold_warm_token_identical": true,
+    "dev_family0_tasks": [
+      "0d8a4ee_1",
+      "0d8a4ee_2",
+      "0d8a4ee_3"
+    ],
+    "elapsed_s": 22.36,
+    "flush_cache_ok": true,
+    "harness_roster_sha256": "a917c6288d5319fb8202ca0eb4561db9c74bd7ff40c049474c8c2d2f1881a8f3",
+    "mode": "preflight",
+    "model_id": "Qwen/Qwen3-8B",
+    "model_revision": "b968826d9c46dd6066d109eabc6255188de91218",
+    "raw_generate_keys": [
+      "meta_info",
+      "output_ids",
+      "text"
+    ],
+    "raw_meta_info_keys": [
+      "cached_tokens",
+      "cached_tokens_details",
+      "completion_tokens",
+      "dp_rank",
+      "e2e_latency",
+      "finish_reason",
+      "id",
+      "prompt_tokens",
+      "reasoning_tokens",
+      "response_sent_to_client_ts",
+      "total_retractions",
+      "weight_version"
+    ],
+    "raw_output_ids_present": true,
+    "serial_mixed_batch_token_identical": true,
+    "template_sha256": "a55ee1b1660128b7098723e0abcd92caa0788061051c62d51cbe87d9cf1974d8",
+    "tokenizer_id": "Qwen/Qwen3-8B@b968826d9c46dd6066d109eabc6255188de91218",
+    "warm_cached_tokens": 317,
+    "warm_completion_tokens": 128,
+    "warm_prompt_tokens": 318,
+    "warm_wall_ms": 1114.72
+  },
+  "total_container_s": 117.25,
+  "unpack_s": 0.78
+}

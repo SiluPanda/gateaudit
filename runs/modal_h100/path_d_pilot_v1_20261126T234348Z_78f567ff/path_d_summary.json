@@ -1,0 +1,224 @@
+{
+  "elapsed_s": 3364.4,
+  "mode": "path_d_pilot",
+  "provenance": {
+    "amendment_id": "S2-R1-PATH-D",
+    "appworld_protocol_v3_sha256": "885dbb21904d1034200dcfbfa59f9c2b06584f2b4097c9f4a6c0e5e23f7c727c",
+    "b_cells": 16,
+    "c_roster_sha256": "16ce7defdee786c4825eab5b0ad7ff272d31f2408a90f004e38c67c2d79e0295",
+    "config_sha256": "5dee1c23df8a64d0d1e58f306fbd88981d68723d6d840d14e99661a3b77cf36d",
+    "delta": "0.05",
+    "dev_extracted_content_sha256": "af84d4ef8e05e14b6d6251b52d21a2fd3f3cee572be68681e063b463baae52b1",
+    "distinct_turn1_prompts_p1_verified_tasks": 57,
+    "distinct_turn1_prompts_verified_tasks": 57,
+    "model_id": "Qwen/Qwen3-8B",
+    "model_revision": "b968826d9c46dd6066d109eabc6255188de91218",
+    "num_workers": 8,
+    "parser_sha256": "27126efbb637665962b9232ac11acd83188277f6620e4660d843ea7d2a4a98ea",
+    "ranked_families": [
+      "37a8675",
+      "4fab96f",
+      "68ee2c9",
+      "383cbac",
+      "d4e9306",
+      "df61dc5",
+      "57c3486",
+      "50e1ac9",
+      "0d8a4ee",
+      "396c5a2",
+      "b119b1f",
+      "fac291d",
+      "6171bbc",
+      "4ec8de5",
+      "3ab5b8b",
+      "23cf851",
+      "530b157",
+      "6c2c621",
+      "6bdbc26"
+    ],
+    "s_full_prompt_protocol_sha256": "a7dcca78773f2c6e5cd9b0461bf68caeca885b593dec8e54c30906dad9b4fce7",
+    "s_full_roster_sha256": "a31b1f634881dc9356afddc4b467bb2db7c8a405cdb387e1e63c60deec359ffa",
+    "s_p1_prompt_protocol_sha256": "a7dcca78773f2c6e5cd9b0461bf68caeca885b593dec8e54c30906dad9b4fce7",
+    "s_p1_roster_sha256": "9b2e0c545eb1fe4f6d6a3cee5bdd852f83dcdc6b3f1b106079604fae6295b2c5",
+    "screen_families": [
+      "37a8675",
+      "4fab96f",
+      "68ee2c9",
+      "383cbac",
+      "d4e9306",
+      "df61dc5"
+    ],
+    "template_sha256": "a55ee1b1660128b7098723e0abcd92caa0788061051c62d51cbe87d9cf1974d8",
+    "tie_ranks": [
+      0,
+      1,
+      2,
+      3
+    ],
+    "tokenizer_id": "Qwen/Qwen3-8B@b968826d9c46dd6066d109eabc6255188de91218"
+  },
+  "stage_b": {
+    "elapsed_s": 66.71,
+    "flush_sentinel_proof": {
+      "cold_cached_tokens": 0,
+      "cold_comp_tokens": 2,
+      "cold_prompt_tokens": 60,
+      "final_flush_ok": true,
+      "post_flush_cached_tokens": 0,
+      "post_flush_comp_tokens": 2,
+      "post_flush_prompt_tokens": 60,
+      "sentinel_prompt_tokens": 60,
+      "verified_eviction": true,
+      "warm_cached_tokens": 59,
+      "warm_comp_tokens": 2,
+      "warm_prompt_tokens": 60
+    },
+    "isolation_and_reset_probe": {
+      "all_passed": true,
+      "backend": "appworld",
+      "checks": {
+        "canonical_digest_kind_verified": true,
+        "db_digest_detected_mutation_under_identical_transcript": true,
+        "distinct_sibling_pids": true,
+        "identical_controlled_tgc": true,
+        "identical_controlled_transcripts": true,
+        "identical_raw_unstripped_transcripts": true,
+        "reset_digest_matches_clean_sibling": true,
+        "same_pid_appworld_db_reset_verified": true,
+        "slot0_reset_pid_contract": true,
+        "statuses_ok": true
+      },
+      "controlled_outputs": {
+        "a": "ISO_STEP1_OK",
+        "b": "ISO_STEP1_OK",
+        "reset_slot0": "ISO_STEP1_OK"
+      },
+      "digest_kinds": {
+        "a": "appworld_db_state_v3",
+        "b": "appworld_db_state_v3",
+        "reset_slot0": "appworld_db_state_v3"
+      },
+      "digests": {
+        "a": "f9783e982bdc8d023d02c1fd1aa04d51643c1fd095118552595b4d61512802ee",
+        "b": "de7f5db5d4f6d3b8a243a4a2206432710e67bc2aea499875b431c782864bb3f9",
+        "reset_slot0": "de7f5db5d4f6d3b8a243a4a2206432710e67bc2aea499875b431c782864bb3f9"
+      },
+      "enforce_same_slot0_pid": false,
+      "expected_digest_kind": "appworld_db_state_v3",
+      "same_pid_appworld_db_reset": {
+        "d_before": "2ae9665ba3b1064f3521461f9ce02415b27c6f8b89fedb2a5e981dad284ed447",
+        "d_mutated": "c70a7168c605a58b0920fe649af10c39bf38af40e98bc402373de626fde3e58e",
+        "d_reset": "2ae9665ba3b1064f3521461f9ce02415b27c6f8b89fedb2a5e981dad284ed447",
+        "db_changed_on_mutation": true,
+        "db_restored_exact": true,
+        "mut_ok": true,
+        "pid_end": 659,
+        "pid_start": 659,
+        "rst_ok": true,
+        "same_pid": true
+      },
+      "slot0_reset_mechanism": "quarantined_and_respawned_clean_pid",
+      "task_id": "0d8a4ee_1",
+      "worker_pids": {
+        "a": 609,
+        "b": 612,
+        "reset_slot0": 645
+      }
+    },
+    "prewarm": {
+      "bytes_read": 138102510,
+      "dev_allowlisted_only": true,
+      "dev_task_count": 57,
+      "elapsed_s": 0.079,
+      "files_touched": 1382
+    }
+  },
+  "stage_c_pooled": {
+    "F_after_I_s": 371.966,
+    "F_cold_s": 396.194,
+    "I_cold_s": 495.942,
+    "both_blocks_favor_cold_fork": true,
+    "cache_carryover_s": 24.227,
+    "clean_fork_saving_pct": 0.2011,
+    "clean_fork_saving_pct_raw": 0.20112979367898287,
+    "clean_fork_saving_s": 99.749,
+    "retain_pilot_speed_claim": true
+  },
+  "stage_d_aborted_partial_family": null,
+  "stage_d_committed_families": 6,
+  "stage_d_expansion_stop_reason": "screen_gate_failed",
+  "stage_d_screen_6fam": {
+    "disagreeing_families": [
+      "d4e9306",
+      "df61dc5"
+    ],
+    "disagreeing_family_count": 2,
+    "families": [
+      "37a8675",
+      "4fab96f",
+      "68ee2c9",
+      "383cbac",
+      "d4e9306",
+      "df61dc5"
+    ],
+    "full_tgc_totals": {
+      "S0_anchor_v3": 4,
+      "S1_schema_first": 3,
+      "S2_decompose_plan": 2,
+      "S3_verify_guard": 2
+    },
+    "num_tasks": 18,
+    "p1_diagnostics": {
+      "all_candidates_agree_frac": 0.7777777777777778,
+      "cheap_winner_matches_full_winner": false,
+      "decision": "invoke_single_fallback",
+      "proxy_margin_error_rate_on_disagreements": 0.8461538461538461,
+      "proxy_margin_error_rate_on_full_tie_rows": 0.09473684210526316,
+      "total_disagreement_pairs": 13
+    },
+    "p1_tgc_totals": {
+      "S0_anchor_v3": 1,
+      "S1_schema_first": 3,
+      "S2_decompose_plan": 3,
+      "S3_verify_guard": 2
+    },
+    "p1_winner": "S1_schema_first",
+    "screen_gate_passed": false,
+    "task_ids": [
+      "37a8675_1",
+      "37a8675_2",
+      "37a8675_3",
+      "4fab96f_1",
+      "4fab96f_2",
+      "4fab96f_3",
+      "68ee2c9_1",
+      "68ee2c9_2",
+      "68ee2c9_3",
+      "383cbac_1",
+      "383cbac_2",
+      "383cbac_3",
+      "d4e9306_1",
+      "d4e9306_2",
+      "d4e9306_3",
+      "df61dc5_1",
+      "df61dc5_2",
+      "df61dc5_3"
+    ],
+    "top_two_margin": 1,
+    "true_winner": "S0_anchor_v3"
+  },
+  "stage_e": {
+    "reason": "stage_d_screen_gate_failed",
+    "status": "not_measured"
+  },
+  "telemetry": {
+    "length_truncated_calls": 11,
+    "total_cached_tokens": 13694259,
+    "total_calls": 1940,
+    "total_completion_tokens": 852296,
+    "total_prompt_tokens": 14988198,
+    "total_retractions": 0,
+    "total_wall_ms": 12375618.252113022,
+    "truncated_thinking_calls": 12
+  }
+}

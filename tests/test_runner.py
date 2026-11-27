@@ -580,7 +580,8 @@ def test_s1_r9_runner_entropy_protected_challenge_phase2_auth_hex_and_full_censu
             return out, (0.0 if self.timing_provenance == "measured_wall" else ms)
 
     res_mix = run_same_matrix_residency_intervention(
-        "dev_mixclk", dev_c[:3], 2, [0, 1], "fixed_lazy_row", MixedClockBackend([(1, 0)] * 3, [(1, 0)] * 3, cm),
+        "dev_mixclk", dev_c[:3], 2, [0, 1], "fixed_lazy_row",
+        MixedClockBackend([(1, 0)] * 3, [(1, 0)] * 3, cm, harness_roster_sha256=ROSTER_SHA),
         harness_roster_sha256=ROSTER_SHA, warm_residency=0.95, cold_residency=0.0, b_cells=2,
     )
     assert res_mix.invariance_verified is False and res_mix.warm_to_cold_delta_ms is None

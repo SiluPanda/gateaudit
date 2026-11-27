@@ -1,0 +1,634 @@
+[
+  {
+    "object_id": "ap-51feEerOCDz6zBEYX7jzhS",
+    "description": "gateaudit-prestage-cpu",
+    "environment": "main",
+    "interval_start": "2026-11-25T08:00:00",
+    "resource": "Memory",
+    "cost": "0.00215670"
+  },
+  {
+    "object_id": "ap-51feEerOCDz6zBEYX7jzhS",
+    "description": "gateaudit-prestage-cpu",
+    "environment": "main",
+    "interval_start": "2026-11-25T08:00:00",
+    "resource": "CPU",
+    "cost": "0.00392278"
+  },
+  {
+    "object_id": "ap-51feEerOCDz6zBEYX7jzhS",
+    "description": "gateaudit-prestage-cpu",
+    "environment": "main",
+    "interval_start": "2026-11-25T08:00:00",
+    "resource": "Network Egress",
+    "cost": "0.00001243"
+  },
+  {
+    "object_id": "ap-6ZEP68UYtpbBbTk4Bjt2MP",
+    "description": "gateaudit-prestage-cpu",
+    "environment": "main",
+    "interval_start": "2026-11-25T08:00:00",
+    "resource": "Memory",
+    "cost": "0.00291557"
+  },
+  {
+    "object_id": "ap-6ZEP68UYtpbBbTk4Bjt2MP",
+    "description": "gateaudit-prestage-cpu",
+    "environment": "main",
+    "interval_start": "2026-11-25T08:00:00",
+    "resource": "CPU",
+    "cost": "0.00430958"
+  },
+  {
+    "object_id": "ap-CylLjNzcGDBllQFje0ZabR",
+    "description": "gateaudit-prestage-cpu",
+    "environment": "main",
+    "interval_start": "2026-11-25T08:00:00",
+    "resource": "Memory",
+    "cost": "0.00455446"
+  },
+  {
+    "object_id": "ap-CylLjNzcGDBllQFje0ZabR",
+    "description": "gateaudit-prestage-cpu",
+    "environment": "main",
+    "interval_start": "2026-11-25T08:00:00",
+    "resource": "CPU",
+    "cost": "0.00679961"
+  },
+  {
+    "object_id": "ap-CylLjNzcGDBllQFje0ZabR",
+    "description": "gateaudit-prestage-cpu",
+    "environment": "main",
+    "interval_start": "2026-11-25T08:00:00",
+    "resource": "Network Egress",
+    "cost": "0.00000201"
+  },
+  {
+    "object_id": "ap-IYNQa7o4EM0PoowXdreg9q",
+    "description": "gateaudit-prestage-cpu",
+    "environment": "main",
+    "interval_start": "2026-11-25T08:00:00",
+    "resource": "Memory",
+    "cost": "0.00021334"
+  },
+  {
+    "object_id": "ap-IYNQa7o4EM0PoowXdreg9q",
+    "description": "gateaudit-prestage-cpu",
+    "environment": "main",
+    "interval_start": "2026-11-25T08:00:00",
+    "resource": "CPU",
+    "cost": "0.00031534"
+  },
+  {
+    "object_id": "ap-KXea7tWr8Bd0XKJGcqrOLT",
+    "description": "gateaudit-h100-pilot",
+    "environment": "main",
+    "interval_start": "2026-11-25T08:00:00",
+    "resource": "Memory",
+    "cost": "0.01177703"
+  },
+  {
+    "object_id": "ap-KXea7tWr8Bd0XKJGcqrOLT",
+    "description": "gateaudit-h100-pilot",
+    "environment": "main",
+    "interval_start": "2026-11-25T08:00:00",
+    "resource": "CPU",
+    "cost": "0.01252799"
+  },
+  {
+    "object_id": "ap-KXea7tWr8Bd0XKJGcqrOLT",
+    "description": "gateaudit-h100-pilot",
+    "environment": "main",
+    "interval_start": "2026-11-25T08:00:00",
+    "resource": "H100",
+    "cost": "0.12069446"
+  },
+  {
+    "object_id": "ap-KXea7tWr8Bd0XKJGcqrOLT",
+    "description": "gateaudit-h100-pilot",
+    "environment": "main",
+    "interval_start": "2026-11-25T08:00:00",
+    "resource": "Network Egress",
+    "cost": "0.00001062"
+  },
+  {
+    "object_id": "ap-i8AgjT3wBAj8sTqzdiMGcr",
+    "description": "gateaudit-prestage-cpu",
+    "environment": "main",
+    "interval_start": "2026-11-25T08:00:00",
+    "resource": "Memory",
+    "cost": "0.00416087"
+  },
+  {
+    "object_id": "ap-i8AgjT3wBAj8sTqzdiMGcr",
+    "description": "gateaudit-prestage-cpu",
+    "environment": "main",
+    "interval_start": "2026-11-25T08:00:00",
+    "resource": "CPU",
+    "cost": "0.00780576"
+  },
+  {
+    "object_id": "ap-i8AgjT3wBAj8sTqzdiMGcr",
+    "description": "gateaudit-prestage-cpu",
+    "environment": "main",
+    "interval_start": "2026-11-25T08:00:00",
+    "resource": "Network Egress",
+    "cost": "0.01211040"
+  },
+  {
+    "object_id": "ap-jUA5RhGxGMPrwa0OMmHZiy",
+    "description": "gateaudit-h100-pilot",
+    "environment": "main",
+    "interval_start": "2026-11-25T08:00:00",
+    "resource": "Memory",
+    "cost": "0.00041674"
+  },
+  {
+    "object_id": "ap-jUA5RhGxGMPrwa0OMmHZiy",
+    "description": "gateaudit-h100-pilot",
+    "environment": "main",
+    "interval_start": "2026-11-25T08:00:00",
+    "resource": "CPU",
+    "cost": "0.00247261"
+  },
+  {
+    "object_id": "ap-079twonxg45PfTV0kfs3rl",
+    "description": "gateaudit-h100-pilot",
+    "environment": "main",
+    "interval_start": "2026-11-25T09:00:00",
+    "resource": "Memory",
+    "cost": "0.12684075"
+  },
+  {
+    "object_id": "ap-079twonxg45PfTV0kfs3rl",
+    "description": "gateaudit-h100-pilot",
+    "environment": "main",
+    "interval_start": "2026-11-25T09:00:00",
+    "resource": "CPU",
+    "cost": "0.12504360"
+  },
+  {
+    "object_id": "ap-079twonxg45PfTV0kfs3rl",
+    "description": "gateaudit-h100-pilot",
+    "environment": "main",
+    "interval_start": "2026-11-25T09:00:00",
+    "resource": "H100",
+    "cost": "1.30474212"
+  },
+  {
+    "object_id": "ap-079twonxg45PfTV0kfs3rl",
+    "description": "gateaudit-h100-pilot",
+    "environment": "main",
+    "interval_start": "2026-11-25T09:00:00",
+    "resource": "Network Egress",
+    "cost": "3E-8"
+  },
+  {
+    "object_id": "ap-36yrzKx8mYP1og6Xa1Pyrj",
+    "description": "gateaudit-h100-pilot",
+    "environment": "main",
+    "interval_start": "2026-11-25T09:00:00",
+    "resource": "Memory",
+    "cost": "0.00121243"
+  },
+  {
+    "object_id": "ap-36yrzKx8mYP1og6Xa1Pyrj",
+    "description": "gateaudit-h100-pilot",
+    "environment": "main",
+    "interval_start": "2026-11-25T09:00:00",
+    "resource": "CPU",
+    "cost": "0.00179212"
+  },
+  {
+    "object_id": "ap-KXea7tWr8Bd0XKJGcqrOLT",
+    "description": "gateaudit-h100-pilot",
+    "environment": "main",
+    "interval_start": "2026-11-25T09:00:00",
+    "resource": "Memory",
+    "cost": "0.00145579"
+  },
+  {
+    "object_id": "ap-KXea7tWr8Bd0XKJGcqrOLT",
+    "description": "gateaudit-h100-pilot",
+    "environment": "main",
+    "interval_start": "2026-11-25T09:00:00",
+    "resource": "CPU",
+    "cost": "0.00143456"
+  },
+  {
+    "object_id": "ap-KXea7tWr8Bd0XKJGcqrOLT",
+    "description": "gateaudit-h100-pilot",
+    "environment": "main",
+    "interval_start": "2026-11-25T09:00:00",
+    "resource": "H100",
+    "cost": "0.01497490"
+  },
+  {
+    "object_id": "ap-TUX27SOsWsXqQYSUp19mtb",
+    "description": "gateaudit-h100-pilot",
+    "environment": "main",
+    "interval_start": "2026-11-25T09:00:00",
+    "resource": "Memory",
+    "cost": "0.00257078"
+  },
+  {
+    "object_id": "ap-TUX27SOsWsXqQYSUp19mtb",
+    "description": "gateaudit-h100-pilot",
+    "environment": "main",
+    "interval_start": "2026-11-25T09:00:00",
+    "resource": "CPU",
+    "cost": "0.00379994"
+  },
+  {
+    "object_id": "ap-W5OMzNh0qRolaJLxlUTipY",
+    "description": "gateaudit-h100-pilot",
+    "environment": "main",
+    "interval_start": "2026-11-25T09:00:00",
+    "resource": "Memory",
+    "cost": "0.01084063"
+  },
+  {
+    "object_id": "ap-W5OMzNh0qRolaJLxlUTipY",
+    "description": "gateaudit-h100-pilot",
+    "environment": "main",
+    "interval_start": "2026-11-25T09:00:00",
+    "resource": "CPU",
+    "cost": "0.01602381"
+  },
+  {
+    "object_id": "ap-eaLYDw4EeRUzVAXIytPAAD",
+    "description": "gateaudit-h100-pilot",
+    "environment": "main",
+    "interval_start": "2026-11-25T09:00:00",
+    "resource": "Memory",
+    "cost": "0.00384002"
+  },
+  {
+    "object_id": "ap-eaLYDw4EeRUzVAXIytPAAD",
+    "description": "gateaudit-h100-pilot",
+    "environment": "main",
+    "interval_start": "2026-11-25T09:00:00",
+    "resource": "CPU",
+    "cost": "0.00567603"
+  },
+  {
+    "object_id": "ap-qUuHlSwI6VPWgqIowmPq35",
+    "description": "gateaudit-h100-pilot",
+    "environment": "main",
+    "interval_start": "2026-11-25T09:00:00",
+    "resource": "Memory",
+    "cost": "0.00960941"
+  },
+  {
+    "object_id": "ap-qUuHlSwI6VPWgqIowmPq35",
+    "description": "gateaudit-h100-pilot",
+    "environment": "main",
+    "interval_start": "2026-11-25T09:00:00",
+    "resource": "CPU",
+    "cost": "0.01420969"
+  },
+  {
+    "object_id": "ap-qhko5tVv3kAbXNyBJ2XLQQ",
+    "description": "gateaudit-h100-pilot",
+    "environment": "main",
+    "interval_start": "2026-11-25T09:00:00",
+    "resource": "Memory",
+    "cost": "0.00014243"
+  },
+  {
+    "object_id": "ap-qhko5tVv3kAbXNyBJ2XLQQ",
+    "description": "gateaudit-h100-pilot",
+    "environment": "main",
+    "interval_start": "2026-11-25T09:00:00",
+    "resource": "CPU",
+    "cost": "0.00021054"
+  },
+  {
+    "object_id": "ap-tg4STCnNnHDKfkNd4ux47F",
+    "description": "gateaudit-h100-pilot",
+    "environment": "main",
+    "interval_start": "2026-11-25T09:00:00",
+    "resource": "Memory",
+    "cost": "0.01661706"
+  },
+  {
+    "object_id": "ap-tg4STCnNnHDKfkNd4ux47F",
+    "description": "gateaudit-h100-pilot",
+    "environment": "main",
+    "interval_start": "2026-11-25T09:00:00",
+    "resource": "CPU",
+    "cost": "0.01637473"
+  },
+  {
+    "object_id": "ap-tg4STCnNnHDKfkNd4ux47F",
+    "description": "gateaudit-h100-pilot",
+    "environment": "main",
+    "interval_start": "2026-11-25T09:00:00",
+    "resource": "H100",
+    "cost": "0.17093074"
+  },
+  {
+    "object_id": "ap-tg4STCnNnHDKfkNd4ux47F",
+    "description": "gateaudit-h100-pilot",
+    "environment": "main",
+    "interval_start": "2026-11-25T09:00:00",
+    "resource": "Network Egress",
+    "cost": "3E-8"
+  },
+  {
+    "object_id": "ap-KMZeHxK0KO689naagYJmIl",
+    "description": "gateaudit-h100-pilot",
+    "environment": "main",
+    "interval_start": "2026-11-25T14:00:00",
+    "resource": "Memory",
+    "cost": "0.13230667"
+  },
+  {
+    "object_id": "ap-KMZeHxK0KO689naagYJmIl",
+    "description": "gateaudit-h100-pilot",
+    "environment": "main",
+    "interval_start": "2026-11-25T14:00:00",
+    "resource": "CPU",
+    "cost": "0.13037720"
+  },
+  {
+    "object_id": "ap-KMZeHxK0KO689naagYJmIl",
+    "description": "gateaudit-h100-pilot",
+    "environment": "main",
+    "interval_start": "2026-11-25T14:00:00",
+    "resource": "H100",
+    "cost": "1.36096704"
+  },
+  {
+    "object_id": "ap-KMZeHxK0KO689naagYJmIl",
+    "description": "gateaudit-h100-pilot",
+    "environment": "main",
+    "interval_start": "2026-11-25T14:00:00",
+    "resource": "Network Egress",
+    "cost": "3E-8"
+  },
+  {
+    "object_id": "ap-CIQUji1bsicZf45VsYedBC",
+    "description": "gateaudit-h100-pilot",
+    "environment": "main",
+    "interval_start": "2026-11-25T15:00:00",
+    "resource": "Memory",
+    "cost": "0.02666678"
+  },
+  {
+    "object_id": "ap-CIQUji1bsicZf45VsYedBC",
+    "description": "gateaudit-h100-pilot",
+    "environment": "main",
+    "interval_start": "2026-11-25T15:00:00",
+    "resource": "CPU",
+    "cost": "0.02627788"
+  },
+  {
+    "object_id": "ap-CIQUji1bsicZf45VsYedBC",
+    "description": "gateaudit-h100-pilot",
+    "environment": "main",
+    "interval_start": "2026-11-25T15:00:00",
+    "resource": "H100",
+    "cost": "0.27430667"
+  },
+  {
+    "object_id": "ap-CIQUji1bsicZf45VsYedBC",
+    "description": "gateaudit-h100-pilot",
+    "environment": "main",
+    "interval_start": "2026-11-25T15:00:00",
+    "resource": "Network Egress",
+    "cost": "3E-8"
+  },
+  {
+    "object_id": "ap-GHFRVhsaUvbeRDlqsVZaRW",
+    "description": "gateaudit-h100-pilot",
+    "environment": "main",
+    "interval_start": "2026-11-25T15:00:00",
+    "resource": "Memory",
+    "cost": "0.02066166"
+  },
+  {
+    "object_id": "ap-GHFRVhsaUvbeRDlqsVZaRW",
+    "description": "gateaudit-h100-pilot",
+    "environment": "main",
+    "interval_start": "2026-11-25T15:00:00",
+    "resource": "CPU",
+    "cost": "0.02036034"
+  },
+  {
+    "object_id": "ap-GHFRVhsaUvbeRDlqsVZaRW",
+    "description": "gateaudit-h100-pilot",
+    "environment": "main",
+    "interval_start": "2026-11-25T15:00:00",
+    "resource": "H100",
+    "cost": "0.21253528"
+  },
+  {
+    "object_id": "ap-GHFRVhsaUvbeRDlqsVZaRW",
+    "description": "gateaudit-h100-pilot",
+    "environment": "main",
+    "interval_start": "2026-11-25T15:00:00",
+    "resource": "Network Egress",
+    "cost": "3E-8"
+  },
+  {
+    "object_id": "ap-KMZeHxK0KO689naagYJmIl",
+    "description": "gateaudit-h100-pilot",
+    "environment": "main",
+    "interval_start": "2026-11-25T15:00:00",
+    "resource": "Memory",
+    "cost": "0.20206527"
+  },
+  {
+    "object_id": "ap-KMZeHxK0KO689naagYJmIl",
+    "description": "gateaudit-h100-pilot",
+    "environment": "main",
+    "interval_start": "2026-11-25T15:00:00",
+    "resource": "CPU",
+    "cost": "0.19911849"
+  },
+  {
+    "object_id": "ap-KMZeHxK0KO689naagYJmIl",
+    "description": "gateaudit-h100-pilot",
+    "environment": "main",
+    "interval_start": "2026-11-25T15:00:00",
+    "resource": "H100",
+    "cost": "2.07853602"
+  },
+  {
+    "object_id": "ap-Oop6yQuxVojjj8se98BQno",
+    "description": "gateaudit-h100-pilot",
+    "environment": "main",
+    "interval_start": "2026-11-25T15:00:00",
+    "resource": "Memory",
+    "cost": "0.06357431"
+  },
+  {
+    "object_id": "ap-Oop6yQuxVojjj8se98BQno",
+    "description": "gateaudit-h100-pilot",
+    "environment": "main",
+    "interval_start": "2026-11-25T15:00:00",
+    "resource": "CPU",
+    "cost": "0.06264718"
+  },
+  {
+    "object_id": "ap-Oop6yQuxVojjj8se98BQno",
+    "description": "gateaudit-h100-pilot",
+    "environment": "main",
+    "interval_start": "2026-11-25T15:00:00",
+    "resource": "H100",
+    "cost": "0.65395446"
+  },
+  {
+    "object_id": "ap-Oop6yQuxVojjj8se98BQno",
+    "description": "gateaudit-h100-pilot",
+    "environment": "main",
+    "interval_start": "2026-11-25T15:00:00",
+    "resource": "Network Egress",
+    "cost": "3E-8"
+  },
+  {
+    "object_id": "ap-aBs5iMD55jjcGjqM8nBooO",
+    "description": "gateaudit-h100-pilot",
+    "environment": "main",
+    "interval_start": "2026-11-25T15:00:00",
+    "resource": "Memory",
+    "cost": "0.01902509"
+  },
+  {
+    "object_id": "ap-aBs5iMD55jjcGjqM8nBooO",
+    "description": "gateaudit-h100-pilot",
+    "environment": "main",
+    "interval_start": "2026-11-25T15:00:00",
+    "resource": "CPU",
+    "cost": "0.01874764"
+  },
+  {
+    "object_id": "ap-aBs5iMD55jjcGjqM8nBooO",
+    "description": "gateaudit-h100-pilot",
+    "environment": "main",
+    "interval_start": "2026-11-25T15:00:00",
+    "resource": "H100",
+    "cost": "0.19570076"
+  },
+  {
+    "object_id": "ap-aBs5iMD55jjcGjqM8nBooO",
+    "description": "gateaudit-h100-pilot",
+    "environment": "main",
+    "interval_start": "2026-11-25T15:00:00",
+    "resource": "Network Egress",
+    "cost": "3E-8"
+  },
+  {
+    "object_id": "ap-uDn9T6niR0NCPOMhnE8RNl",
+    "description": "gateaudit-h100-pilot",
+    "environment": "main",
+    "interval_start": "2026-11-25T15:00:00",
+    "resource": "Memory",
+    "cost": "0.01193154"
+  },
+  {
+    "object_id": "ap-uDn9T6niR0NCPOMhnE8RNl",
+    "description": "gateaudit-h100-pilot",
+    "environment": "main",
+    "interval_start": "2026-11-25T15:00:00",
+    "resource": "CPU",
+    "cost": "0.01175754"
+  },
+  {
+    "object_id": "ap-uDn9T6niR0NCPOMhnE8RNl",
+    "description": "gateaudit-h100-pilot",
+    "environment": "main",
+    "interval_start": "2026-11-25T15:00:00",
+    "resource": "H100",
+    "cost": "0.12273333"
+  },
+  {
+    "object_id": "ap-uDn9T6niR0NCPOMhnE8RNl",
+    "description": "gateaudit-h100-pilot",
+    "environment": "main",
+    "interval_start": "2026-11-25T15:00:00",
+    "resource": "Network Egress",
+    "cost": "3E-8"
+  },
+  {
+    "object_id": "ap-CIQUji1bsicZf45VsYedBC",
+    "description": "gateaudit-h100-pilot",
+    "environment": "main",
+    "interval_start": "2026-11-25T16:00:00",
+    "resource": "Memory",
+    "cost": "0.24917326"
+  },
+  {
+    "object_id": "ap-CIQUji1bsicZf45VsYedBC",
+    "description": "gateaudit-h100-pilot",
+    "environment": "main",
+    "interval_start": "2026-11-25T16:00:00",
+    "resource": "CPU",
+    "cost": "0.24564075"
+  },
+  {
+    "object_id": "ap-CIQUji1bsicZf45VsYedBC",
+    "description": "gateaudit-h100-pilot",
+    "environment": "main",
+    "interval_start": "2026-11-25T16:00:00",
+    "resource": "H100",
+    "cost": "2.56311038"
+  },
+  {
+    "object_id": "ap-TBNDxKwDS6B7lQHAmmE3Ny",
+    "description": "gateaudit-h100-pilot",
+    "environment": "main",
+    "interval_start": "2026-11-25T16:00:00",
+    "resource": "Memory",
+    "cost": "0.12245341"
+  },
+  {
+    "object_id": "ap-TBNDxKwDS6B7lQHAmmE3Ny",
+    "description": "gateaudit-h100-pilot",
+    "environment": "main",
+    "interval_start": "2026-11-25T16:00:00",
+    "resource": "CPU",
+    "cost": "0.12083059"
+  },
+  {
+    "object_id": "ap-TBNDxKwDS6B7lQHAmmE3Ny",
+    "description": "gateaudit-h100-pilot",
+    "environment": "main",
+    "interval_start": "2026-11-25T16:00:00",
+    "resource": "H100",
+    "cost": "1.25961193"
+  },
+  {
+    "object_id": "ap-TBNDxKwDS6B7lQHAmmE3Ny",
+    "description": "gateaudit-h100-pilot",
+    "environment": "main",
+    "interval_start": "2026-11-25T16:00:00",
+    "resource": "Network Egress",
+    "cost": "3E-8"
+  },
+  {
+    "object_id": "ap-TBNDxKwDS6B7lQHAmmE3Ny",
+    "description": "gateaudit-h100-pilot",
+    "environment": "main",
+    "interval_start": "2026-11-25T17:00:00",
+    "resource": "Memory",
+    "cost": "0.23814149"
+  },
+  {
+    "object_id": "ap-TBNDxKwDS6B7lQHAmmE3Ny",
+    "description": "gateaudit-h100-pilot",
+    "environment": "main",
+    "interval_start": "2026-11-25T17:00:00",
+    "resource": "CPU",
+    "cost": "0.23466859"
+  },
+  {
+    "object_id": "ap-TBNDxKwDS6B7lQHAmmE3Ny",
+    "description": "gateaudit-h100-pilot",
+    "environment": "main",
+    "interval_start": "2026-11-25T17:00:00",
+    "resource": "H100",
+    "cost": "2.44963248"
+  }
+]
