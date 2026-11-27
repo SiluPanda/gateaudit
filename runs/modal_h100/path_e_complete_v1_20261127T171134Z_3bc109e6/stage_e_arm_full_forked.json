@@ -1,0 +1,154 @@
+{
+  "controller_wall_ms": 1302450.52,
+  "elapsed_s": 1302.76,
+  "execution_wall_ms": 1302449.97,
+  "flush_sentinel_proof": {
+    "cold_cached_tokens": 0,
+    "cold_comp_tokens": 2,
+    "cold_prompt_tokens": 60,
+    "final_flush_ok": true,
+    "post_flush_cached_tokens": 0,
+    "post_flush_comp_tokens": 2,
+    "post_flush_prompt_tokens": 60,
+    "sentinel_prompt_tokens": 60,
+    "verified_eviction": true,
+    "warm_cached_tokens": 59,
+    "warm_comp_tokens": 2,
+    "warm_prompt_tokens": 60
+  },
+  "full_tgc_matrix": [
+    [
+      0,
+      0,
+      0,
+      0
+    ],
+    [
+      0,
+      0,
+      0,
+      1
+    ],
+    [
+      0,
+      0,
+      1,
+      1
+    ],
+    [
+      0,
+      0,
+      0,
+      0
+    ],
+    [
+      0,
+      0,
+      0,
+      0
+    ],
+    [
+      0,
+      0,
+      0,
+      0
+    ],
+    [
+      0,
+      0,
+      0,
+      0
+    ],
+    [
+      0,
+      0,
+      0,
+      0
+    ],
+    [
+      0,
+      0,
+      0,
+      0
+    ],
+    [
+      0,
+      1,
+      1,
+      0
+    ],
+    [
+      1,
+      0,
+      1,
+      0
+    ],
+    [
+      0,
+      0,
+      0,
+      0
+    ],
+    [
+      1,
+      1,
+      1,
+      1
+    ],
+    [
+      0,
+      0,
+      0,
+      0
+    ],
+    [
+      1,
+      1,
+      1,
+      1
+    ],
+    [
+      1,
+      1,
+      1,
+      1
+    ],
+    [
+      1,
+      0,
+      1,
+      0
+    ],
+    [
+      1,
+      1,
+      0,
+      1
+    ]
+  ],
+  "full_tgc_totals": [
+    6,
+    5,
+    7,
+    6
+  ],
+  "paid_cells": 72,
+  "paid_tasks": 18,
+  "paid_waves": 5,
+  "policy_arm": "fixed_full_no_proxy",
+  "r0_vs_phase1b_c0_checked": 18,
+  "r0_vs_phase1b_c0_matched": 18,
+  "residency_diagnostics": {
+    "direct_full_first_touch_residency": 0.11448467966573816,
+    "p1_arrival_first_touch_residency": null,
+    "p1_committed": false,
+    "p1_executed": false,
+    "post_p1_exec_first_touch_residency": null,
+    "post_p1_watermark_probe_residency": null,
+    "post_p1_watermark_probe_succeeded": null
+  },
+  "route_commit_sha256": "05ddbafa253053973eb5df58b9dc8ba83f83ea61639b1d7f789f97003acc9e68",
+  "status": "measured",
+  "winner_index": 2,
+  "winner_name": "R2_decompose_plan"
+}

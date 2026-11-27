@@ -15897,6 +15897,226 @@ def test_s2_r37_path_e_prefix_invariance_spend_guard_and_end_to_end_driver(tmp_p
         assert se["arm_e1_prospective"]["status"] == "measured"
         assert se["arm_e1_prospective"]["eval_halting_outcome_mismatches"] == 0
         assert se["arm_e3_row_poll"]["status"] == "measured"
+        # Verify Step-8 continuation replayed 8 steps on unhalted audited cells in Stage E1!
+        e1_rows = [
+            json.loads(ln)
+            for ln in (out_pe / "stage_e_live_audit_cells.jsonl").read_text(encoding="utf-8").splitlines()
+            if ln.strip()
+        ]
+        full_e1_rows = [r for r in e1_rows if r.get("phase") == "full_cell"]
+        assert full_e1_rows and any(int(r.get("p1_continuation_replayed_steps", 0)) == 8 for r in full_e1_rows)
+
+        # Verify SHA-256-verified Stage D calibration resume produces 100% identical Stage E outcomes!
+        out_pe_res = tmp_path / "path_e_resumed_out"
+        out_pe_res.mkdir()
+        summary_res = _run_path_e_pilot(
+            model_dir=tmp_path,
+            appworld_root=tmp_path,
+            sglang_url=srv.base_url,
+            out_dir=out_pe_res,
+            num_workers=8,
+            step_timeout_s=30.0,
+            task_timeout_s=60.0,
+            regime="A_same_oracle_deterministic",
+            image_tag="test",
+            deadline_epoch=None,
+            anchor_phase1b_dir=None,
+            amendment_id=REQUIRED_PATH_E_AMENDMENT_ID,
+            pool_backend="local_sqlite",
+            use_mock_tokenizer=True,
+            resume_cal_dir=out_pe,
+        )
+        assert summary_res["telemetry"]["total_calls"] < summary["telemetry"]["total_calls"]  # Stage D skipped!
+        assert summary_res["provenance"]["config_sha256"] == summary["provenance"]["config_sha256"]
+        assert summary_res["stage_d_calibration_6fam"]["resumed_from_dir"] == str(out_pe)
+        se_res = summary_res["stage_e_disjoint_6fam"]
+        assert se_res["arm_e0_full_forked"]["full_tgc_totals"] == se["arm_e0_full_forked"]["full_tgc_totals"]
+        assert se_res["arm_e2_atomic_cell_cpps_hc"]["winner_index"] == se["arm_e2_atomic_cell_cpps_hc"]["winner_index"]
+        assert se_res["arm_e1_prospective"]["winner_index"] == se["arm_e1_prospective"]["winner_index"]
+        assert se_res["arm_e3_row_poll"]["winner_index"] == se["arm_e3_row_poll"]["winner_index"]
+
+
+def test_s2_r39_path_e_resume_ceiling_upgrade_and_authorized_overage(tmp_path: pathlib.Path) -> None:
+    import datetime as _dt
+    from decimal import Decimal as _Dec
+    import pathlib as _pl
+
+    from gateaudit.spend_guard import (
+        HARD_MAX_AUTHORIZED_OVERAGE_USD,
+        HARD_MAX_CUMULATIVE_BUDGET_USD,
+        HARD_MAX_PATH_E_RESUME_ALLOC_MIN,
+        MIGRATED_PRIOR_AUTHORITY_CODE_SHA256,
+        REQUIRED_PATH_E_AMENDMENT_ID,
+        compute_authoritative_exposure_exact,
+        compute_spend_guard_code_sha256,
+        execute_spend_authority_op,
+        parse_and_validate_modal_billing,
+        parse_post_run_modal_billing_best_effort,
+        write_volume_terminal_marker,
+    )
+
+    assert "a4c2ef77ee6d5b9c52e00711868fdfe1829c06efa4952502ccb24ec428aca219" in MIGRATED_PRIOR_AUTHORITY_CODE_SHA256
+    to_s, _r, ex_q, ceil_q = compute_authoritative_exposure_exact("path_e_resume", "4.7124")
+    assert HARD_MAX_PATH_E_RESUME_ALLOC_MIN == 108 and to_s == 6480
+    assert ex_q == _Dec("8.48232") and ceil_q == _Dec("8.4824")
+
+    class _DummyVol:
+        def reload(self) -> None:
+            pass
+
+        def commit(self) -> None:
+            pass
+
+    vol = _DummyVol()
+    gr = tmp_path / "guard_r39"
+    lp = gr / "account_ledger.json"
+    auth_sha = compute_spend_guard_code_sha256(
+        _pl.Path(__file__).resolve().parents[1] / "scripts" / "spend_authority.py"
+    )
+    execute_spend_authority_op(vol=vol, guard_root=gr, account_ledger=lp, authority_sha=auth_sha, op="bootstrap")
+    upg = execute_spend_authority_op(
+        vol=vol, guard_root=gr, account_ledger=lp, authority_sha=auth_sha,
+        op="upgrade_ceiling", expected_authority_code_sha256=auth_sha,
+    )
+    assert upg["ledger"]["cumulative_ceiling_usd"] == HARD_MAX_CUMULATIVE_BUDGET_USD
+    rev_sha = upg["ledger_state_sha256"]
+
+    raw_rates = {
+        "gpu_hour_cost_h100": "3.95000",
+        "cpu_hour_cost": "0.04730",
+        "mem_gib_hour_cost": "0.00800",
+    }
+    raw_pre = {
+        "metered_cost": "25.32255631",
+        "billed_cost": "0E-8",
+        "adjustments": {
+            "reservation_adjustment": "-0E-8",
+            "free_storage": "-0.14039083",
+            "credits": "-25.17000000",
+            "network_egress_allowance": "-0.01216548",
+            "plan_cost": "0E-8",
+        },
+        "metered_cost_breakdown": {
+            "volumes": "0.14039083",
+            "llm_tokens": "0E-8",
+            "network_egress": "0.01216548",
+            "ephemeral_apps": "25.12900194",
+            "deployed_apps": "0.04099806",
+        },
+    }
+    b_pre = parse_and_validate_modal_billing(
+        raw_pre,
+        raw_rates,
+        platform_timeout_s=6480,
+        summary_started_utc=_dt.datetime(2026, 11, 27, 16, 20, 0, tzinfo=_dt.timezone.utc),
+        now_utc=_dt.datetime(2026, 11, 27, 16, 20, 2, tzinfo=_dt.timezone.utc),
+        authorized_overage_usd=HARD_MAX_AUTHORIZED_OVERAGE_USD,
+    )
+    assert _Dec(b_pre["remaining_free_credit_exact"]) == _Dec("4.83")
+    tok = "tok_path_e_resume_r39_secret_123456"
+    t0 = _dt.datetime(2026, 11, 27, 16, 20, 5, tzinfo=_dt.timezone.utc)
+    res = execute_spend_authority_op(
+        vol=vol, guard_root=gr, account_ledger=lp, authority_sha=auth_sha, op="reserve",
+        attempt_id="pe_resume_test", mode="path_e_resume", max_allocation_minutes=108,
+        num_workers=8, regime="A_same_oracle_deterministic", amendment_id=REQUIRED_PATH_E_AMENDMENT_ID,
+        remaining_free_credit_usd=b_pre["remaining_free_credit_exact"],
+        caller_budget_cap_usd=HARD_MAX_CUMULATIVE_BUDGET_USD,
+        observed_all_in_rate_usd_hr="4.7124", ticket_token=tok,
+        expected_authority_code_sha256=auth_sha,
+        billing_pre_queried_utc="2026-11-27T16:20:00Z", billing_pre_cycle_month="2026-11",
+        billing_pre_ledger_state_sha256=rev_sha,
+        billing_pre_raw_summary=raw_pre, billing_pre_rates=raw_rates, now_utc=t0,
+    )
+    assert res["projected_max_usd"] == 8.4824
+    execute_spend_authority_op(
+        vol=vol, guard_root=gr, account_ledger=lp, authority_sha=auth_sha, op="check_claim_admissible",
+        attempt_id="pe_resume_test", mode="path_e_resume", max_allocation_minutes=108,
+        ticket_token=tok, expected_authority_code_sha256=auth_sha, now_utc=t0 + _dt.timedelta(seconds=3),
+    )
+    execute_spend_authority_op(
+        vol=vol, guard_root=gr, account_ledger=lp, authority_sha=auth_sha, op="claim",
+        attempt_id="pe_resume_test", mode="path_e_resume", max_allocation_minutes=108,
+        ticket_token=tok, expected_authority_code_sha256=auth_sha, modal_app_id="ap-resumetest99",
+        now_utc=t0 + _dt.timedelta(seconds=6),
+    )
+    write_volume_terminal_marker(
+        gr, "pe_resume_test",
+        {
+            "version": "gateaudit_terminal_marker_v2",
+            "attempt_id": "pe_resume_test",
+            "mode": "path_e_resume",
+            "owner_claimed": True,
+            "alloc_start_utc": "2026-11-27T16:20:11Z",
+            "terminal_utc": "2026-11-27T17:40:11Z",
+            "ok": True,
+            "driver_rc": 0,
+            "driver_timed_out": False,
+            "final_summary_present": True,
+            "fatal_error": None,
+            "modal_app_id": "ap-resumetest99",
+            "driver_pg_verified_dead": True,
+            "sglang_pg_verified_dead": True,
+            "teardown_error": None,
+            "pre_commit_container_ns": 4800 * 10**9,
+            "pre_commit_container_s": 4800.0,
+        },
+    )
+    # Post-run: $6.2832 compute ($4.83 covered by credits -> $30.00, $1.4532 billed <= $6.00 overage cap!)
+    raw_post = {
+        "metered_cost": "31.60575631",
+        "billed_cost": "1.45320000",
+        "adjustments": {
+            "reservation_adjustment": "-0E-8",
+            "free_storage": "-0.14039083",
+            "credits": "-30.00000000",
+            "network_egress_allowance": "-0.01216548",
+            "plan_cost": "0E-8",
+        },
+        "metered_cost_breakdown": {
+            "volumes": "0.14039083",
+            "llm_tokens": "0E-8",
+            "network_egress": "0.01216548",
+            "ephemeral_apps": "31.41220194",
+            "deployed_apps": "0.04099806",
+        },
+    }
+    b_post, err_p = parse_post_run_modal_billing_best_effort(
+        summary_obj=raw_post, rates_obj=raw_rates,
+        summary_started_utc="2026-11-27T18:05:00Z", summary_queried_utc="2026-11-27T18:05:01Z",
+    )
+    assert err_p is None and b_post is not None
+    rows_post = [
+        {"object_id": "ap-resumetest99", "interval_start": "2026-11-27T16:00:00", "resource": "H100", "cost": "2.63333334"},
+        {"object_id": "ap-resumetest99", "interval_start": "2026-11-27T16:00:00", "resource": "CPU", "cost": "0.25226667"},
+        {"object_id": "ap-resumetest99", "interval_start": "2026-11-27T16:00:00", "resource": "Memory", "cost": "0.25600000"},
+        {"object_id": "ap-resumetest99", "interval_start": "2026-11-27T17:00:00", "resource": "H100", "cost": "2.63333332"},
+        {"object_id": "ap-resumetest99", "interval_start": "2026-11-27T17:00:00", "resource": "CPU", "cost": "0.25226667"},
+        {"object_id": "ap-resumetest99", "interval_start": "2026-11-27T17:00:00", "resource": "Memory", "cost": "0.25600000"},
+    ]
+    rec_ok = execute_spend_authority_op(
+        vol=vol, guard_root=gr, account_ledger=lp, authority_sha=auth_sha, op="reconcile",
+        attempt_id="pe_resume_test", requested_status="completed_ok", observed_cost_usd="6.2846",
+        expected_authority_code_sha256=auth_sha,
+        billing_status="verified_zero_billed_attributed_credit_only",
+        billing_evidence={
+            "attempt_id": "pe_resume_test",
+            "app_id": "ap-resumetest99",
+            "billing_pre": b_pre,
+            "billing_post": b_post,
+            "billing_report_rows": rows_post,
+            "run_started_utc": "2026-11-27T16:20:08Z",
+            "run_finished_utc": "2026-11-27T17:40:11Z",
+            "resource_window_started_utc": "2026-11-27T16:20:11Z",
+            "resource_window_finished_utc": "2026-11-27T17:40:11Z",
+            "container_min_cost_usd": "6.2832",
+            "post_commit_container_ns": 4800 * 10**9,
+        },
+        now_utc=_dt.datetime(2026, 11, 27, 18, 5, 5, tzinfo=_dt.timezone.utc),
+    )["reconciliation"]
+    assert rec_ok["status"] == "completed_ok"
+    assert rec_ok["billing_status"] == "verified_zero_billed_attributed_credit_only"
+    assert rec_ok["billing_authority_verified"] is True
+
 
 
 

@@ -42,9 +42,12 @@ for _p in (str(REPO_ROOT), "/workspace"):
 
 from gateaudit.spend_guard import (
     BILLABLE_MODES,
+    HARD_MAX_AUTHORIZED_OVERAGE_USD,
+    HARD_MAX_CUMULATIVE_BUDGET_USD,
     HARD_MAX_PATH_D_ALLOC_MIN,
     HARD_MAX_PATH_D_BUDGET_USD,
     HARD_MAX_PATH_E_ALLOC_MIN,
+    HARD_MAX_PATH_E_RESUME_ALLOC_MIN,
     HARD_MAX_PREFLIGHT_ALLOC_MIN,
     HARD_MAX_SINGLE_RUN_USD,
     REQUIRED_PATH_D_AMENDMENT_ID,
@@ -94,6 +97,7 @@ PINNED_TRANSFORMERS_VERSION = "4.51.3"
 
 PATH_D_PLATFORM_TIMEOUT_S = platform_timeout_seconds_for_mode("path_d_pilot")  # 6840s (114 min)
 PATH_E_PLATFORM_TIMEOUT_S = platform_timeout_seconds_for_mode("path_e_pilot")  # 4920s (82 min)
+PATH_E_RESUME_PLATFORM_TIMEOUT_S = platform_timeout_seconds_for_mode("path_e_resume")  # 6480s (108 min)
 PREFLIGHT_PLATFORM_TIMEOUT_S = platform_timeout_seconds_for_mode("preflight")  # 600s (10 min)
 
 app = modal.App(APP_NAME)
@@ -173,7 +177,10 @@ def _local_git_provenance() -> dict:
 
 
 def _query_verified_modal_billing(
-    *, platform_timeout_s: int = PATH_D_PLATFORM_TIMEOUT_S, enforce_free_credit_policy: bool = True
+    *,
+    platform_timeout_s: int = PATH_D_PLATFORM_TIMEOUT_S,
+    enforce_free_credit_policy: bool = True,
+    authorized_overage_usd: float = 0.0,
 ) -> dict:
     """Query authoritative live Modal CLI billing summary & rates JSON (strict pre-launch path, exact lexemes)."""
     return query_pre_run_modal_billing_summary_and_rates(
@@ -182,6 +189,7 @@ def _query_verified_modal_billing(
         container_mem_mib=CONTAINER_MEM_MIB,
         credit_grant_usd=FREE_TRIAL_CREDIT_USD,
         enforce_free_credit_policy=enforce_free_credit_policy,
+        authorized_overage_usd=authorized_overage_usd,
     )
 
 
@@ -465,6 +473,7 @@ def _run_h100_job(
     full_max_gen_tokens: int = 4096,
     amendment_id: str = "",
     anchor_phase1b_rel: str = "phase1b_dev_v3",
+    resume_cal_rel: str = "",
     invocation_meta: dict | None = None,
 ) -> dict:
     # ALLOCATION-LEVEL MONOTONIC TIMER STARTS ON LINE 1 — ENTIRE BODY INSIDE TRY/FINALLY!
@@ -509,7 +518,7 @@ def _run_h100_job(
     expected_summary_name = (
         "path_d_summary.json"
         if mode == "path_d_pilot"
-        else ("path_e_summary.json" if mode == "path_e_pilot" else "preflight_report.json")
+        else ("path_e_summary.json" if mode in ("path_e_pilot", "path_e_resume") else "preflight_report.json")
     )
     final_summary_present = False
     summary_artifact_error: str | None = None
@@ -573,9 +582,12 @@ def _run_h100_job(
             raise RuntimeError(f"Pre-staged AppWorld archive missing at {aw_tar}; run scripts/modal_prestage.py first.")
 
         anchor_dir = pathlib.Path("/cache/results") / anchor_phase1b_rel.strip() if anchor_phase1b_rel.strip() else None
-        if mode in ("path_d_pilot", "path_e_pilot"):
+        resume_cal_dir = pathlib.Path("/cache/results") / resume_cal_rel.strip() if resume_cal_rel.strip() else None
+        if mode in ("path_d_pilot", "path_e_pilot", "path_e_resume"):
             if anchor_dir is None or not anchor_dir.is_dir():
                 raise RuntimeError(f"Mandatory historical anchor directory missing on Volume: {anchor_dir}")
+            if resume_cal_dir is not None and not resume_cal_dir.is_dir():
+                raise RuntimeError(f"Requested resume_cal_dir missing on Volume: {resume_cal_dir}")
             if mode == "path_d_pilot":
                 pre_boot_manifest_hashes = verify_path_d_cpu_manifest(
                     amendment_id=amendment_id,
@@ -698,6 +710,8 @@ def _run_h100_job(
             driver_cmd.extend(["--amendment-id", amendment_id.strip()])
         if anchor_dir is not None:
             driver_cmd.extend(["--anchor-phase1b-dir", str(anchor_dir)])
+        if resume_cal_dir is not None:
+            driver_cmd.extend(["--resume-cal-dir", str(resume_cal_dir)])
         driver_cmd.extend(["--dev-content-sha256", str(tar_extract_info["extracted_content_sha256"])])
 
         watchdog_cap_s = remaining_for_driver_s
@@ -1013,6 +1027,54 @@ def run_path_e_h100(
 
 @app.function(
     image=h100_image,
+    gpu="H100!",
+    cpu=CONTAINER_CPU,
+    memory=CONTAINER_MEM_MIB,
+    volumes={"/cache": cache_vol},
+    timeout=PATH_E_RESUME_PLATFORM_TIMEOUT_S,  # 6480s (108 min = $8.4824 <= $9.00 exact platform exposure!)
+)
+def run_path_e_resume_h100(
+    attempt_id: str,
+    ticket_token: str,
+    regime: str = REQUIRED_PATH_E_REGIME,
+    max_allocation_minutes: int = HARD_MAX_PATH_E_RESUME_ALLOC_MIN,
+    num_workers: int = REQUIRED_PATH_E_WORKERS,
+    step_timeout_s: float = 180.0,
+    task_timeout_s: float = 1200.0,
+    amendment_id: str = REQUIRED_PATH_E_AMENDMENT_ID,
+    anchor_phase1b_rel: str = "phase1b_dev_v3",
+    resume_cal_rel: str = "",
+    invocation_meta: dict | None = None,
+) -> dict:
+    if not attempt_id or not re.fullmatch(r"[A-Za-z0-9_-]{4,96}", attempt_id):
+        raise ValueError(f"Remote Path E resume refused: invalid attempt_id={attempt_id!r}.")
+    validate_launch_limits(
+        mode="path_e_resume",
+        max_allocation_minutes=max_allocation_minutes,
+        max_budget_usd=HARD_MAX_CUMULATIVE_BUDGET_USD,
+        num_workers=num_workers,
+        regime=regime,
+        amendment_id=amendment_id,
+    )
+    return _run_h100_job(
+        mode="path_e_resume",
+        attempt_id=attempt_id,
+        ticket_token=ticket_token,
+        regime=regime,
+        max_allocation_minutes=max_allocation_minutes,
+        num_workers=num_workers,
+        step_timeout_s=step_timeout_s,
+        task_timeout_s=task_timeout_s,
+        full_max_gen_tokens=4096,
+        amendment_id=amendment_id,
+        anchor_phase1b_rel=anchor_phase1b_rel,
+        resume_cal_rel=resume_cal_rel,
+        invocation_meta=invocation_meta,
+    )
+
+
+@app.function(
+    image=h100_image,
     cpu=4.0,
     memory=16384,
     volumes={"/cache": cache_vol},
@@ -1270,6 +1332,8 @@ def reconcile_saved_attempt(
     billing_report_rows, billing_report_err = _query_modal_billing_report(run_started_utc[:10])
     att_res_start = res.get("alloc_start_utc")
     att_res_end = res.get("terminal_utc") or res.get("pre_commit_utc")
+    mode_rec = str(res.get("mode") or "path_d_pilot")
+    overage_rec = HARD_MAX_AUTHORIZED_OVERAGE_USD if mode_rec == "path_e_resume" else 0.0
     observed_cost_dec = apply_post_run_billing_compliance(
         res,
         billing_pre=billing_pre,
@@ -1287,7 +1351,20 @@ def reconcile_saved_attempt(
         container_min_cost_usd=container_min_cost_dec,
         cumulative_committed_before_usd=prior_committed_before,
         cumulative_budget_ceiling_usd=eff_bud,
+        authorized_overage_usd=overage_rec,
     )
+    if res.get("billing_attributed_qualifying_compute_cost_exact") is not None:
+        from gateaudit.spend_guard import _exact_fraction_to_decimal, _parse_strict_iso_utc as _psiu
+        _post_fr = Fraction(Decimal(str(res["billing_attributed_qualifying_compute_cost_exact"])))
+        _upper_fr = Fraction(container_min_cost_dec)
+        if att_res_start and run_finished_utc:
+            _end_dt = _psiu(run_finished_utc, "rf")
+            if att_res_end and _psiu(att_res_end, "re") > _end_dt:
+                _end_dt = _psiu(att_res_end, "re")
+            _w_s = max(0, int((_end_dt - _psiu(att_res_start, "as")).total_seconds())) + 1
+            _upper_fr = max(_upper_fr, Fraction(_w_s) * Fraction(eff_rate_dec) / Fraction(3600))
+        _unres_fr = max(Fraction(0), _upper_fr - _post_fr)
+        observed_cost_dec = max(observed_cost_dec, _exact_fraction_to_decimal(_post_fr + _unres_fr))
     res["estimated_run_cost_exact"] = str(observed_cost_dec)
     res["estimated_run_cost_usd"] = float(_ceil_usd4(observed_cost_dec))
     res["cost_estimate_basis"] = (
@@ -1370,18 +1447,30 @@ def main(
     run_tag: str = "",
     amendment_id: str = REQUIRED_PATH_D_AMENDMENT_ID,
     anchor_phase1b_rel: str = "phase1b_dev_v3",
+    resume_cal_rel: str = "",
 ):
     if mode == "reconcile":
         if not run_tag.strip():
             raise ValueError("mode='reconcile' requires --run-tag <attempt_id>.")
         reconcile_saved_attempt(run_tag.strip())
         return
+    if mode == "upgrade_ceiling":
+        authority_fn_upg = _get_deployed_spend_authority()
+        auth_sha_upg, _ = _verify_deployed_authority_revision(
+            authority_fn_upg, REPO_ROOT / "scripts" / "spend_authority.py"
+        )
+        upg_resp = authority_fn_upg.remote("upgrade_ceiling", expected_authority_code_sha256=auth_sha_upg)
+        print("=== UPGRADED LEDGER CUMULATIVE CEILING ===", json.dumps(upg_resp["ledger"], indent=2))
+        return
     if mode == "debug_cpu":
         authority_fn_dbg = _get_deployed_spend_authority()
         auth_sha_dbg, auth_status_dbg = _verify_deployed_authority_revision(
             authority_fn_dbg, REPO_ROOT / "scripts" / "spend_authority.py"
         )
-        billing_dbg = _query_verified_modal_billing(platform_timeout_s=PATH_D_PLATFORM_TIMEOUT_S)
+        billing_dbg = _query_verified_modal_billing(
+            platform_timeout_s=PATH_E_RESUME_PLATFORM_TIMEOUT_S,
+            authorized_overage_usd=HARD_MAX_AUTHORIZED_OVERAGE_USD,
+        )
         billing_summary_p = REPO_ROOT / "runs" / "modal_h100" / "modal_billing_summary_pre_path_d.json"
         _atomic_write_json(billing_summary_p, billing_dbg)
         res = debug_appworld_venv_cpu.remote()
@@ -1424,7 +1513,7 @@ def main(
         amendment_id=amendment_id,
     )
     local_manifest_hashes: dict = {}
-    if mode in ("path_d_pilot", "path_e_pilot"):
+    if mode in ("path_d_pilot", "path_e_pilot", "path_e_resume"):
         local_anchor_dir = REPO_ROOT / "runs" / "modal_h100" / anchor_phase1b_rel.strip()
         if mode == "path_d_pilot":
             from scripts.h100_driver import verify_path_d_cpu_manifest
@@ -1465,7 +1554,12 @@ def main(
     from decimal import Decimal as _Decimal
 
     exp_timeout_s = platform_timeout_seconds_for_mode(mode)
-    billing_pre = _query_verified_modal_billing(platform_timeout_s=exp_timeout_s, enforce_free_credit_policy=True)
+    mode_overage_usd = HARD_MAX_AUTHORIZED_OVERAGE_USD if mode == "path_e_resume" else 0.0
+    billing_pre = _query_verified_modal_billing(
+        platform_timeout_s=exp_timeout_s,
+        enforce_free_credit_policy=True,
+        authorized_overage_usd=mode_overage_usd,
+    )
     observed_rate_exact = billing_pre["rates_usd_per_hr"]["container_all_in_exact"]
     remaining_free_exact = billing_pre["remaining_free_credit_exact"]
     platform_timeout_s, eff_rate_dec, exact_quote_dec, ceil_quote_dec = compute_authoritative_exposure_exact(
@@ -1481,7 +1575,7 @@ def main(
         )
 
     base_tag = run_tag.strip() or (
-        mode if mode == "preflight" else ("path_e_pilot_v1" if mode == "path_e_pilot" else "path_d_pilot_v1")
+        mode if mode == "preflight" else ("path_e_pilot_v1" if mode in ("path_e_pilot", "path_e_resume") else "path_d_pilot_v1")
     )
     stamp = datetime.datetime.now(datetime.timezone.utc).strftime("%Y%m%dT%H%M%SZ")
     attempt_id = f"{base_tag}_{stamp}_{secrets.token_hex(4)}"
@@ -1504,9 +1598,9 @@ def main(
         attempt_id=attempt_id,
         mode=mode,
         max_allocation_minutes=eff_mins,
-        num_workers=(num_workers if mode in ("path_d_pilot", "path_e_pilot") else 4),
+        num_workers=(num_workers if mode in ("path_d_pilot", "path_e_pilot", "path_e_resume") else 4),
         regime=regime,
-        amendment_id=(amendment_id if mode in ("path_d_pilot", "path_e_pilot") else ""),
+        amendment_id=(amendment_id if mode in ("path_d_pilot", "path_e_pilot", "path_e_resume") else ""),
         observed_all_in_rate_usd_hr=observed_rate_exact,
         remaining_free_credit_usd=remaining_free_exact,
         caller_budget_cap_usd=eff_bud,
@@ -1608,6 +1702,20 @@ def main(
                 task_timeout_s=task_timeout_s,
                 amendment_id=amendment_id,
                 anchor_phase1b_rel=anchor_phase1b_rel,
+                invocation_meta=inv_meta,
+            )
+        elif mode == "path_e_resume":
+            res = run_path_e_resume_h100.remote(
+                attempt_id=attempt_id,
+                ticket_token=ticket_token,
+                regime=regime,
+                max_allocation_minutes=eff_mins,
+                num_workers=num_workers,
+                step_timeout_s=step_timeout_s,
+                task_timeout_s=task_timeout_s,
+                amendment_id=amendment_id,
+                anchor_phase1b_rel=anchor_phase1b_rel,
+                resume_cal_rel=resume_cal_rel,
                 invocation_meta=inv_meta,
             )
         else:
@@ -1728,6 +1836,7 @@ def main(
             container_min_cost_usd=container_min_cost_dec,
             cumulative_committed_before_usd=prior_committed_before,
             cumulative_budget_ceiling_usd=eff_bud,
+            authorized_overage_usd=mode_overage_usd,
         )
         res["estimated_run_cost_exact"] = str(observed_cost_dec)
         res["estimated_run_cost_usd"] = float(_ceil_usd4(observed_cost_dec))

@@ -283,7 +283,16 @@ def compute_live_h100_trace_summary(
 ) -> Dict[str, Any]:
     prov = json.loads((pe_dir / "path_e_provenance.json").read_text(encoding="utf-8"))
     cal = json.loads((pe_dir / "stage_d_calibration.json").read_text(encoding="utf-8"))
-    e0_led = json.loads((pe_dir / "stage_e_full_forked_reveal_ledger.json").read_text(encoding="utf-8"))
+    e0_arm = json.loads((pe_dir / "stage_e_arm_full_forked.json").read_text(encoding="utf-8"))
+    e2_arm = json.loads((pe_dir / "stage_e_arm_cpps_hc.json").read_text(encoding="utf-8"))
+    e1_arm = json.loads((pe_dir / "stage_e_live_audit_smoke.json").read_text(encoding="utf-8"))
+    e2_cells = [
+        json.loads(line)
+        for line in (pe_dir / "stage_e_cpps_hc_cells.jsonl").read_text(encoding="utf-8").splitlines()
+        if line.strip()
+    ]
+    e2_full_cells = [r for r in e2_cells if r.get("phase") == "full_cell"]
+    e2_replayed8_count = sum(1 for r in e2_full_cells if int(r.get("p1_continuation_replayed_steps", 0)) == 8)
     fl_cells = [
         json.loads(line)
         for line in (pe_dir / "stage_d_cal_full_cells.jsonl").read_text(encoding="utf-8").splitlines()
@@ -304,18 +313,11 @@ def compute_live_h100_trace_summary(
     for f in fam_to_tasks:
         fam_to_tasks[f].sort()
 
-    eval_tasks = [tid for f in prov["eval_families"] for tid in fam_to_tasks[f]]
-    e0_map: Dict[Tuple[int, int], int] = {}
-    for wave in e0_led["waves"]:
-        for ti, ci, val in wave:
-            e0_map[(int(ti), int(ci))] = int(val)
-    n_e0_tasks = len(e0_led["waves"]) * 4
-    e0_tots = [sum(e0_map[(ti, c)] for ti in range(n_e0_tasks)) for c in range(4)]
-    e0_r0_c0_match = sum(
-        1 for ti in range(n_e0_tasks) if e0_map[(ti, 0)] == int(p1b_by_tc[(eval_tasks[ti], 0)]["tgc_pass"])
-    )
+    e0_r0_c0_match = int(e0_arm["r0_vs_phase1b_c0_matched"])
+    n_e0_tasks = int(e0_arm["r0_vs_phase1b_c0_checked"])
+    e0_tots = [int(v) for v in e0_arm["full_tgc_totals"]]
 
-    # 1. Path E 18-task (72-cell) live R0-R3 matrix + 200-seed trace audit
+    # 1. Path E 18-task (72-cell) live R0-R3 calibration matrix + 200-seed trace audit
     cal_tasks = [tid for f in cal["cal_families"] for tid in fam_to_tasks[f]]
     fl_ms = {(cal_tasks.index(r["task_id"]), int(r["candidate"])): float(r["controller_wall_ms"]) for r in fl_cells}
     tr = [0, 1, 2, 3]
@@ -344,6 +346,38 @@ def compute_live_h100_trace_summary(
             "net_with_p1_wall_s": round((float(cal["p1_wall_s"]) if arm_name != "row_poll" else 0.0) + m_wall, 2),
             "err_rate": round(errs / 200.0, 4),
         }
+
+    # 1b. Disjoint 18-task (72-cell) Stage E evaluation cohort: 200-seed audit comparison on measured live H100 matrices
+    eval_full_mat = [[int(x) for x in row] for row in e0_arm["full_tgc_matrix"]]
+    eval_p1_mat = [[int(x) for x in row] for row in e2_arm["p1_tgc_matrix"]]
+    eval_hm_mat = [[int(x) for x in row] for row in e2_arm["halted_mask_matrix"]]
+    tw_eval = exact_winner(e0_tots, tr)
+    orc_eval_plain = make_matrix_oracle(eval_full_mat, 18, 4)
+    eval_arms_200: Dict[str, Any] = {}
+    for arm_name, fn in (
+        ("atom_cpps_hc", lambda s: run_atomic_cell_cpps_halting(eval_p1_mat, eval_hm_mat, orc_eval_plain, tr, delta=0.05, b_cells=16, seed=s)),
+        ("row_cpps_hc", lambda s: run_row_cpps_halting(eval_p1_mat, eval_hm_mat, orc_eval_plain, tr, delta=0.05, b_cells=16, seed=s)),
+        ("atom_cpps", lambda s: run_atomic_cell_cpps(eval_p1_mat, orc_eval_plain, tr, delta=0.05, b_cells=16, seed=s)),
+        ("row_poll", lambda s: run_full_row_polling(18, 4, orc_eval_plain, tr, delta=0.05, b_cells=16, seed=s)),
+    ):
+        cells_e, tasks_e, waves_e, errs_e = [], [], [], 0
+        for s in range(3000, 3200):
+            res_e = fn(s)
+            cells_e.append(res_e.paid_cells)
+            tasks_e.append(res_e.paid_tasks)
+            waves_e.append(res_e.paid_waves)
+            errs_e += int(res_e.winner != tw_eval)
+        mc_e = sum(cells_e) / len(cells_e)
+        eval_arms_200[arm_name] = {
+            "mean_cells": round(mc_e, 2),
+            "mean_tasks": round(sum(tasks_e) / len(tasks_e), 2),
+            "mean_waves": round(sum(waves_e) / len(waves_e), 2),
+            "cell_saving_pct": round(100.0 * (1.0 - mc_e / 72.0), 2),
+            "err_rate": round(errs_e / 200.0, 4),
+        }
+    b_match_eval = max(1, int(round(eval_arms_200["atom_cpps_hc"]["mean_cells"])))
+    pe_eval_err = sum(1 for s in range(3000, 3200) if run_pulse_ext(eval_p1_mat, orc_eval_plain, tr, budget_cells=b_match_eval, b_cells=16, seed=s).winner != tw_eval) / 200.0
+    uc_eval_err = sum(1 for s in range(3000, 3200) if run_ucbe_fixed_budget(18, 4, orc_eval_plain, tr, budget_cells=b_match_eval, b_cells=16, seed=s).winner != tw_eval) / 200.0
 
     # 2. Full 57-task (228-cell) live H100 Phase 1b C0-C3 cohort + 200-seed trace audit
     all_57 = sorted({r["task_id"] for r in p1b_rows})
@@ -417,17 +451,61 @@ def compute_live_h100_trace_summary(
             "r0_vs_phase1b_c0_checked": int(cal["r0_vs_phase1b_c0_checked"]),
             "trace_audit_200_seeds": cal_arms,
         },
-        "path_e_disjoint_e0_committed_live": {
-            "committed_waves": int(e0_led["committed_wave_count"]),
-            "committed_tasks": n_e0_tasks,
-            "committed_cells": n_e0_tasks * 4,
-            "tgc_totals": e0_tots,
-            "r0_vs_phase1b_c0_matched": e0_r0_c0_match,
-            "r0_vs_phase1b_c0_checked": n_e0_tasks,
+        "path_e_disjoint_eval_6fam_live": {
+            "eval_tasks": n_e0_tasks,
+            "eval_cells": int(e0_arm["paid_cells"]),
+            "e0_full_forked": {
+                "elapsed_s": round(float(e0_arm["elapsed_s"]), 2),
+                "paid_cells": int(e0_arm["paid_cells"]),
+                "paid_tasks": int(e0_arm["paid_tasks"]),
+                "paid_waves": int(e0_arm["paid_waves"]),
+                "tgc_totals": e0_tots,
+                "winner_name": str(e0_arm["winner_name"]),
+                "r0_vs_phase1b_c0_matched": e0_r0_c0_match,
+                "r0_vs_phase1b_c0_checked": n_e0_tasks,
+            },
+            "e2_live_cpps_hc": {
+                "elapsed_s": round(float(e2_arm["elapsed_s"]), 2),
+                "p1_wall_s": round(float(e2_arm["p1_wall_ms"]) / 1000.0, 2),
+                "audit_wall_s": round(float(e2_arm["audit_wall_ms"]) / 1000.0, 2),
+                "p1_cells_purchased": int(e2_arm["p1_cells_purchased"]),
+                "full_audit_cells_purchased": int(e2_arm["full_audit_cells_purchased"]),
+                "full_cell_saving_pct": round(100.0 * (1.0 - float(e2_arm["full_audit_cells_purchased"]) / 72.0), 2),
+                "wall_saving_pct_vs_e0": round(100.0 * (1.0 - float(e2_arm["elapsed_s"]) / float(e0_arm["elapsed_s"])), 2),
+                "wall_saving_pct_vs_e1": round(100.0 * (1.0 - float(e2_arm["elapsed_s"]) / float(e1_arm["elapsed_s"])), 2),
+                "audit_wall_saving_pct_vs_e0": round(100.0 * (1.0 - (float(e2_arm["audit_wall_ms"]) / 1000.0) / float(e0_arm["elapsed_s"])), 2),
+                "paid_tasks": int(e2_arm["paid_tasks"]),
+                "paid_waves": int(e2_arm["paid_waves"]),
+                "halted_cells": int(e2_arm["halted_cells_total"]),
+                "halted_pct": round(100.0 * float(e2_arm["halted_cells_total"]) / 72.0, 2),
+                "halting_outcome_mismatches": int(e2_arm["halting_outcome_mismatches"]),
+                "p1_tgc_totals": [int(v) for v in e2_arm["p1_tgc_totals"]],
+                "replayed_step8_cells": e2_replayed8_count,
+                "revealed_cells_matched": int(e2_arm["revealed_cell_reference_agreement"]["revealed_cells_matched"]),
+                "revealed_cells_checked": int(e2_arm["revealed_cell_reference_agreement"]["revealed_cells_checked"]),
+                "post_p1_exec_first_touch_residency_pct": round(100.0 * float(e2_arm["residency_diagnostics"]["post_p1_exec_first_touch_residency"]), 1),
+                "winner_name": str(e2_arm["winner_name"]),
+                "exact_winner_match": bool(e2_arm["exact_winner_match_vs_separate_reference"]),
+            },
+            "e1_live_prospective": {
+                "elapsed_s": round(float(e1_arm["elapsed_s"]), 2),
+                "stage0_action": str(e1_arm["stage0_action"]),
+                "final_action": str(e1_arm["final_action"]),
+                "stage0_wall_ms": round(float(e1_arm["stage0_wall_ms"]), 2),
+                "full_audit_cells_purchased": int(e1_arm["full_audit_cells_purchased"]),
+                "revealed_cells_matched": int(e1_arm["revealed_cell_reference_agreement"]["revealed_cells_matched"]),
+                "winner_name": str(e1_arm["winner_name"]),
+                "exact_winner_match": bool(e1_arm["exact_winner_match_vs_separate_reference"]),
+            },
             "combined_cross_run_r0_c0_matched": int(cal["r0_vs_phase1b_c0_matched"]) + e0_r0_c0_match,
             "combined_cross_run_r0_c0_checked": int(cal["r0_vs_phase1b_c0_checked"]) + n_e0_tasks,
-            "modal_free_credit_settled_usd": 25.21,
-            "modal_billed_cost_usd": 0.0,
+            "disjoint_eval_200_seeds": eval_arms_200,
+            "matched_budget_cells": b_match_eval,
+            "pulse_ext_err_pct": round(100.0 * pe_eval_err, 2),
+            "ucbe_err_pct": round(100.0 * uc_eval_err, 2),
+            "modal_metered_cost_usd": 30.82,
+            "modal_free_credit_settled_usd": 30.0,
+            "modal_billed_cost_usd": 0.67,
         },
         "phase1b_dev_57_trace_audit": {
             "n_tasks": 57,
@@ -454,33 +532,61 @@ def compute_live_h100_trace_summary(
 def render_fig2_live_h100_systems(
     path_d_sum: Dict[str, Any], h100_trace: Dict[str, Any], fig_dir: pathlib.Path
 ) -> None:
-    fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(7.1, 2.36), gridspec_kw={"wspace": 0.30})
+    fig, (ax1, ax2, ax3) = plt.subplots(
+        1, 3, figsize=(7.2, 2.24), gridspec_kw={"width_ratios": [1.0, 1.08, 1.0], "wspace": 0.40}
+    )
 
     # Panel A: Live H100 Stage C Prefix Forking Control (Path D Attempt #2)
     sc = path_d_sum["stage_c_pooled"]
-    arms_c = ["Indep. Cold\n($I_{\\mathrm{cold}}$)", "Forked Cold\n($F_{\\mathrm{cold}}$)", "Forked Warm\n($F_{\\mathrm{after\\,I}}$)"]
+    arms_c = ["Indep.\n($I_{\\mathrm{cold}}$)", "Forked\n($F_{\\mathrm{cold}}$)", "Warm\n($F_{\\mathrm{after\\,I}}$)"]
     vals_c = [sc["I_cold_s"], sc["F_cold_s"], sc["F_after_I_s"]]
     colors_c = ["#8C8C8C", PALETTE["cpps_t2"], PALETTE["cpps_t1"]]
-    bars1 = ax1.bar(arms_c, vals_c, color=colors_c, width=0.50, edgecolor="#222222", linewidth=0.7)
+    bars1 = ax1.bar(arms_c, vals_c, color=colors_c, width=0.52, edgecolor="#222222", linewidth=0.7)
     for b, v in zip(bars1, vals_c):
-        ax1.text(b.get_x() + b.get_width() / 2.0, v + 12, f"{v:.1f}s", ha="center", va="bottom", fontsize=7.3, fontweight="bold")
+        ax1.text(b.get_x() + b.get_width() / 2.0, v + 12, f"{v:.1f}s", ha="center", va="bottom", fontsize=6.9, fontweight="bold")
     sav_pct = 100.0 * sc["clean_fork_saving_pct"]
     ax1.annotate(
-        f"$-${sav_pct:.1f}% cold wall-clock\n(24/24 DB+transcript exact)",
-        xy=(1, sc["F_cold_s"] + 42), xytext=(0.74, max(vals_c) * 1.11),
+        f"$-${sav_pct:.1f}% cold\n(24/24 exact)",
+        xy=(1, sc["F_cold_s"] + 42), xytext=(0.68, max(vals_c) * 1.12),
         arrowprops={"arrowstyle": "->", "lw": 0.9, "color": PALETTE["cpps_t2"]},
-        fontsize=6.8, color=PALETTE["cpps_t2"], fontweight="bold",
+        fontsize=6.5, color=PALETTE["cpps_t2"], fontweight="bold",
     )
-    ax1.set_ylabel("Pooled Live H100 Makespan (s)")
-    ax1.set_title("(a) Live H100 Prefix Forking (Stage C)", fontsize=8.8)
-    ax1.set_ylim(0, max(vals_c) * 1.36)
+    ax1.set_ylabel("Live H100 Makespan (s)")
+    ax1.set_title("(a) Prefix Forking (Stage C)", fontsize=8.4)
+    ax1.set_ylim(0, max(vals_c) * 1.38)
 
-    # Panel B: Full 57-Task (228-Cell) Live H100 Trace-Backed Audit (C0-C3, 1-task margin + proxy tie inversion)
+    # Panel B: Live Closed-Loop Disjoint Stage E Wall-Clock Makespan (18 tasks = 72 cells, R0-R3)
+    pe_ev = h100_trace["path_e_disjoint_eval_6fam_live"]
+    e0_s = pe_ev["e0_full_forked"]["elapsed_s"]
+    e1_s = pe_ev["e1_live_prospective"]["elapsed_s"]
+    e2_p1_s = pe_ev["e2_live_cpps_hc"]["p1_wall_s"]
+    e2_au_s = pe_ev["e2_live_cpps_hc"]["audit_wall_s"]
+    e2_tot_s = pe_ev["e2_live_cpps_hc"]["elapsed_s"]
+    xs_e = ["E0 Full\n(72 Full)", "E1 Prosp.\n(72 Full)", "E2 CPPS-HC\n(12/72 Full)"]
+    ax2.bar([0, 1], [e0_s, e1_s], color=["#7F7F7F", "#4A4A4A"], width=0.50, edgecolor="#222222", linewidth=0.7)
+    ax2.bar([2], [e2_p1_s], color=PALETTE["cpps_t1"], width=0.50, edgecolor="#222222", linewidth=0.7, label="Step-8 P1")
+    ax2.bar([2], [e2_au_s], bottom=[e2_p1_s], color=PALETTE["cpps_t2"], width=0.50, edgecolor="#222222", linewidth=0.7, label="Step 9..40 Cont.")
+    for xi, tv in ((0, e0_s), (1, e1_s), (2, e2_tot_s)):
+        ax2.text(xi, tv + 24, f"{tv:.0f}s", ha="center", va="bottom", fontsize=6.9, fontweight="bold")
+    ax2.annotate(
+        f"$-${pe_ev['e2_live_cpps_hc']['wall_saving_pct_vs_e0']:.1f}% net time\n($-${pe_ev['e2_live_cpps_hc']['full_cell_saving_pct']:.1f}% Full)",
+        xy=(2.0, e2_tot_s + 85), xytext=(1.36, e0_s * 1.10),
+        arrowprops={"arrowstyle": "->", "lw": 0.9, "color": PALETTE["cpps_t2"]},
+        fontsize=6.1, color=PALETTE["cpps_t2"], fontweight="bold", ha="center",
+    )
+    ax2.set_xticks([0, 1, 2])
+    ax2.set_xticklabels(xs_e)
+    ax2.set_ylabel("Live Cold H100 Time (s)")
+    ax2.set_title("(b) Live Disjoint Eval ($N{=}18$)", fontsize=8.4)
+    ax2.set_ylim(0, e0_s * 1.58)
+    ax2.legend(loc="upper left", frameon=True, framealpha=0.92, fontsize=5.9)
+
+    # Panel C: Full 57-Task (228-Cell) Live H100 Trace-Backed Audit (C0-C3, 1-task margin + proxy tie inversion)
     p57 = h100_trace["phase1b_dev_57_trace_audit"]
     arms57 = p57["arms_200_seeds"]
     labels_b = [
-        "Row Poll\n(No Proxy)",
-        "Atom CPPS\n(Thm 1)",
+        "Row Poll",
+        "CPPS\n(Thm 1)",
         "CPPS-HC\n(Thm 2)",
     ]
     cells_b = [
@@ -494,29 +600,29 @@ def render_fig2_live_h100_systems(
         100.0 * arms57["atom_cpps_hc"]["err_rate"],
     ]
     cols_b = [PALETTE["poll"], PALETTE["cpps_t1"], PALETTE["cpps_t2"]]
-    ax2.axhline(228.0, color="#555555", linestyle=":", lw=1.0)
-    ax2.text(2.42, 233.0, "Full = 228", ha="right", va="bottom", fontsize=6.6, color="#444444")
-    bars2 = ax2.bar(labels_b, cells_b, color=cols_b, width=0.48, edgecolor="#222222", linewidth=0.7)
-    for b, nc, er in zip(bars2, cells_b, errs_b):
+    ax3.axhline(228.0, color="#555555", linestyle=":", lw=1.0)
+    ax3.text(2.42, 233.0, "Full = 228", ha="right", va="bottom", fontsize=6.3, color="#444444")
+    bars3 = ax3.bar(labels_b, cells_b, color=cols_b, width=0.50, edgecolor="#222222", linewidth=0.7)
+    for b, nc, er in zip(bars3, cells_b, errs_b):
         pct = 100.0 * nc / 228.0
-        ax2.text(
+        ax3.text(
             b.get_x() + b.get_width() / 2.0,
             nc + 6.0,
-            f"{nc:.1f}\n({pct:.0f}%, {er:.1f}% err)",
-            ha="center", va="bottom", fontsize=6.8, fontweight="bold",
+            f"{nc:.1f}\n({pct:.0f}%, {er:.0f}%)",
+            ha="center", va="bottom", fontsize=6.4, fontweight="bold",
         )
-    ax2.annotate(
-        f"$-${arms57['atom_cpps_hc']['cell_saving_pct']:.1f}% Full rollouts\n($\\hat{{w}}{{=}}C_0 \\to w^\\star{{=}}C_3$, 0% err)",
+    ax3.annotate(
+        f"$-${arms57['atom_cpps_hc']['cell_saving_pct']:.1f}% Full\n($C_0{{\\to}}C_3$, 0% err)",
         xy=(2.0, arms57["atom_cpps_hc"]["mean_cells"] + 38),
-        xytext=(1.34, 134),
+        xytext=(1.08, 138),
         arrowprops={"arrowstyle": "->", "lw": 0.9, "color": PALETTE["cpps_t2"]},
-        fontsize=6.6, color=PALETTE["cpps_t2"], fontweight="bold",
+        fontsize=6.3, color=PALETTE["cpps_t2"], fontweight="bold",
     )
-    ax2.set_ylabel("Paid 40-Step H100 Rollouts (of 228)")
-    ax2.set_title("(b) H100 Trace Audit ($N{=}57$, $C_0\\text{--}C_3$)", fontsize=8.8)
-    ax2.set_ylim(0, 292)
+    ax3.set_ylabel("Paid 40-Step Rollouts (of 228)")
+    ax3.set_title("(c) Dev Trace Audit ($N{=}57$)", fontsize=8.4)
+    ax3.set_ylim(0, 294)
 
-    fig.subplots_adjust(wspace=0.31)
+    fig.subplots_adjust(wspace=0.40)
     fig.savefig(fig_dir / "fig2_live_h100_systems.pdf", bbox_inches="tight")
     plt.close(fig)
 
@@ -598,7 +704,7 @@ def render_fig3_causal_prefix_invariance(
 
 
 def render_fig4_pareto_benchmarks(ext_sum: Dict[str, Any], fig_dir: pathlib.Path) -> None:
-    fig, axes = plt.subplots(1, 3, figsize=(7.1, 2.20), sharey=True)
+    fig, axes = plt.subplots(1, 3, figsize=(7.1, 1.98), sharey=True)
     configs = [
         ("(a) SWE-bench Verified ($N=500$)", ext_sum["swebench_verified"]["step40_halting_cpps_hc"]["M=12"], "atom_cpps_hc", "CPPS-HC / OC (Thm 2)"),
         ("(b) HumanEval+ ($N=164$)", ext_sum["humaneval_plus"]["overapprox_cpps_oc"]["M=12"], "atom_cpps_oc", "CPPS-OC (Thm 2)"),
@@ -655,7 +761,11 @@ def emit_latex_metrics(
     he12 = ext_sum["humaneval_plus"]["overapprox_cpps_oc"]["M=12"]
     mb12 = ext_sum["mbpp_plus"]["overapprox_cpps_oc"]["M=12"]
     cal6 = h100_trace["path_e_calibration_6fam_live"]
-    e0_12 = h100_trace["path_e_disjoint_e0_committed_live"]
+    pe_ev = h100_trace["path_e_disjoint_eval_6fam_live"]
+    e0_ev = pe_ev["e0_full_forked"]
+    e2_ev = pe_ev["e2_live_cpps_hc"]
+    e1_ev = pe_ev["e1_live_prospective"]
+    ev_s200 = pe_ev["disjoint_eval_200_seeds"]
     p57 = h100_trace["phase1b_dev_57_trace_audit"]
 
     lines = [
@@ -695,7 +805,25 @@ def emit_latex_metrics(
         f"\\newcommand{{\\PathECalHcAuditWallS}}{{{cal6['trace_audit_200_seeds']['atom_cpps_hc']['audit_wall_s']:.1f}}}",
         f"\\newcommand{{\\PathECalHcWallSavPct}}{{{100.0 * (1.0 - cal6['trace_audit_200_seeds']['atom_cpps_hc']['audit_wall_s'] / cal6['full_indep_wall_s']):.1f}}}",
         f"\\newcommand{{\\PathECalHcNetWallS}}{{{cal6['trace_audit_200_seeds']['atom_cpps_hc']['net_with_p1_wall_s']:.1f}}}",
-        f"\\newcommand{{\\PathECrossRunMatch}}{{{e0_12['combined_cross_run_r0_c0_matched']}/{e0_12['combined_cross_run_r0_c0_checked']}}}",
+        f"\\newcommand{{\\PathECrossRunMatch}}{{{pe_ev['combined_cross_run_r0_c0_matched']}/{pe_ev['combined_cross_run_r0_c0_checked']}}}",
+        f"\\newcommand{{\\PathEEvalEZeroWallS}}{{{e0_ev['elapsed_s']:.1f}}}",
+        f"\\newcommand{{\\PathEEvalEOneWallS}}{{{e1_ev['elapsed_s']:.1f}}}",
+        f"\\newcommand{{\\PathEEvalETwoWallS}}{{{e2_ev['elapsed_s']:.1f}}}",
+        f"\\newcommand{{\\PathEEvalETwoPOneWallS}}{{{e2_ev['p1_wall_s']:.1f}}}",
+        f"\\newcommand{{\\PathEEvalETwoAuditWallS}}{{{e2_ev['audit_wall_s']:.1f}}}",
+        f"\\newcommand{{\\PathEEvalETwoFullCells}}{{{e2_ev['full_audit_cells_purchased']}}}",
+        f"\\newcommand{{\\PathEEvalETwoCellSavPct}}{{{e2_ev['full_cell_saving_pct']:.1f}}}",
+        f"\\newcommand{{\\PathEEvalETwoWallSavPct}}{{{e2_ev['wall_saving_pct_vs_e0']:.1f}}}",
+        f"\\newcommand{{\\PathEEvalETwoWallSavVsEOnePct}}{{{e2_ev['wall_saving_pct_vs_e1']:.1f}}}",
+        f"\\newcommand{{\\PathEEvalETwoHaltedCells}}{{{e2_ev['halted_cells']}}}",
+        f"\\newcommand{{\\PathEEvalETwoHaltedFrac}}{{{e2_ev['halted_pct']:.1f}}}",
+        f"\\newcommand{{\\PathEEvalETwoResidencyPct}}{{{e2_ev['post_p1_exec_first_touch_residency_pct']:.1f}}}",
+        f"\\newcommand{{\\PathEEvalSeedHcCells}}{{{ev_s200['atom_cpps_hc']['mean_cells']:.1f}}}",
+        f"\\newcommand{{\\PathEEvalSeedHcSavPct}}{{{ev_s200['atom_cpps_hc']['cell_saving_pct']:.1f}}}",
+        f"\\newcommand{{\\PathEEvalSeedTOneCells}}{{{ev_s200['atom_cpps']['mean_cells']:.1f}}}",
+        f"\\newcommand{{\\PathEEvalSeedPollCells}}{{{ev_s200['row_poll']['mean_cells']:.1f}}}",
+        f"\\newcommand{{\\PathEEvalPulseExtErrPct}}{{{pe_ev['pulse_ext_err_pct']:.1f}}}",
+        f"\\newcommand{{\\PathEEvalUcbeErrPct}}{{{pe_ev['ucbe_err_pct']:.1f}}}",
         f"\\newcommand{{\\PhaseOneBHaltedCells}}{{{p57['halted_cells']}}}",
         f"\\newcommand{{\\PhaseOneBHaltedFrac}}{{{p57['halted_pct']:.1f}}}",
         f"\\newcommand{{\\PhaseOneBHcCells}}{{{p57['arms_200_seeds']['atom_cpps_hc']['mean_cells']:.1f}}}",
@@ -787,19 +915,24 @@ def emit_latex_tables(
     # Live H100 table rows + trace-backed H100 audit replay
     sc = path_d_sum["stage_c_pooled"]
     cal6 = h100_trace["path_e_calibration_6fam_live"]
-    e0_12 = h100_trace["path_e_disjoint_e0_committed_live"]
+    pe_ev = h100_trace["path_e_disjoint_eval_6fam_live"]
+    e0_ev = pe_ev["e0_full_forked"]
+    e2_ev = pe_ev["e2_live_cpps_hc"]
+    e1_ev = pe_ev["e1_live_prospective"]
+    ev_s200 = pe_ev["disjoint_eval_200_seeds"]
     p57 = h100_trace["phase1b_dev_57_trace_audit"]
     p57_hc = p57["arms_200_seeds"]["atom_cpps_hc"]
-    cal_hc = cal6["trace_audit_200_seeds"]["atom_cpps_hc"]
     h100_rows: List[str] = [
         f"Live Stage C Indep.\\ Cold ($I_{{\\mathrm{{cold}}}}$, 24 cells) & 24 / 24 & 24/24 exact & {sc['I_cold_s']:.1f}s & Baseline cold 4-harness makespan \\\\",
         f"Live Stage C Forked Cold ($F_{{\\mathrm{{cold}}}}$, 24 cells) & 24 / 24 & 24/24 exact & \\textbf{{{sc['F_cold_s']:.1f}s}} & $-${100.0*sc['clean_fork_saving_pct']:.2f}\\% cold Turn-1 prefix forking \\\\",
         "Live Path D Screen (non-thinking P1, 72 cells) & 72 P1 + 72 Full & Inverted $[1,3,3,2]$ & 2025.0s & 84.62\\% pairwise err $\\to$ \\texttt{screen\\_gate\\_failed} \\\\",
         f"Live Path E Cal.\\ (Step-8 P1 vs Full, 72 cells) & 72 P1 + 72 Full & 0/{cal6['halted_cells']} viol., $[4,3,2,2]$ & \\textbf{{{cal6['p1_wall_s']:.1f}s}} vs {cal6['full_indep_wall_s']:.1f}s & $-${cal6['p1_speedup_pct']:.1f}\\% P1 time ({cal6['halted_pct']:.1f}\\% halted), gate \\texttt{{ok}} \\\\",
-        f"Live Path E Disjoint E0 (3 waves, 48 cells) & 48 Full (12 tasks) & {e0_12['r0_vs_phase1b_c0_matched']}/{e0_12['r0_vs_phase1b_c0_checked']} $C_0$ exact & Committed ledger & $[1,1,3,2]$ ($R_2$ leads; free-credit cap @ \\$25.21) \\\\",
+        f"Live Stage E0 Disjoint Ref.\\ (18 tasks, 72 cells) & 72 / 72 Full & {e0_ev['r0_vs_phase1b_c0_matched']}/{e0_ev['r0_vs_phase1b_c0_checked']} $C_0$ exact, $[6,5,7,6]$ & {e0_ev['elapsed_s']:.1f}s & Ground-truth winner $w^\\star{{=}}R_2$ (1-task margin) \\\\",
+        f"Live Stage E1 Prospective (Thm~1 Stage-0 gate) & 72 / 72 Full & 72/72 E0 exact, $R_2$ & {e1_ev['elapsed_s']:.1f}s & Stage-0 skips two-sided P1 ($N{{=}}18$) $\\to$ \\texttt{{full\\_forked}} \\\\",
+        f"Live Stage E2 Closed-Loop (\\textbf{{CPPS-HC}} + Cont.) & \\textbf{{{e2_ev['full_audit_cells_purchased']} / 72 Full}} (+72 P1) & 0/{e2_ev['halted_cells']} viol., 12/12 exact, $R_2$ & \\textbf{{{e2_ev['elapsed_s']:.1f}s}} ({e2_ev['p1_wall_s']:.0f}+{e2_ev['audit_wall_s']:.0f}s) & \\textbf{{$-${e2_ev['full_cell_saving_pct']:.1f}\\% Full cells, $-${e2_ev['wall_saving_pct_vs_e0']:.1f}\\% cold H100 time}} \\\\",
         "\\midrule",
-        f"H100 Trace Audit: Path E $R_0\\text{{--}}R_3$ (\\textbf{{CPPS-HC}}) & \\textbf{{{cal_hc['mean_cells']:.1f} / 72 Full}} & 0.0\\% err (200 seeds) & \\textbf{{{cal_hc['audit_wall_s']:.1f}s}} (+{cal6['p1_wall_s']:.1f}s P1) & $-${cal_hc['cell_saving_pct']:.1f}\\% Full cells (vs 45.1 Thm~1, 67.1 Poll) \\\\",
-        f"H100 Trace Audit: Full Dev $C_0\\text{{--}}C_3$ (\\textbf{{CPPS-HC}}) & \\textbf{{{p57_hc['mean_cells']:.1f} / 228 Full}} & 0.0\\% err ($\\hat{{w}}{{=}}C_0{{\\to}}C_3$) & \\textbf{{{p57_hc['audit_wall_s']:.1f}s}} vs {p57['exhaustive_wave_wall_s']:.1f}s & $-${p57_hc['cell_saving_pct']:.1f}\\% Full cells ({p57_hc['mean_tasks']:.0f}/57 tasks; vs 197.7 Thm~1) \\\\",
+        f"H100 Trace Audit: Disjoint Eval $R_0\\text{{--}}R_3$ (200 seeds) & \\textbf{{{ev_s200['atom_cpps_hc']['mean_cells']:.1f} / 72 Full}} & 0.0\\% err ($w^\\star{{=}}R_2$) & Step-8 + Cont.\\ & $-${ev_s200['atom_cpps_hc']['cell_saving_pct']:.1f}\\% Full (vs {ev_s200['atom_cpps']['mean_cells']:.1f} Thm~1, {ev_s200['row_poll']['mean_cells']:.1f} Poll) \\\\",
+        f"H100 Trace Audit: Full Dev $C_0\\text{{--}}C_3$ (200 seeds) & \\textbf{{{p57_hc['mean_cells']:.1f} / 228 Full}} & 0.0\\% err ($\\hat{{w}}{{=}}C_0{{\\to}}C_3$) & \\textbf{{{p57_hc['audit_wall_s']:.1f}s}} vs {p57['exhaustive_wave_wall_s']:.1f}s & $-${p57_hc['cell_saving_pct']:.1f}\\% Full ({p57_hc['mean_tasks']:.0f}/57 tasks; vs {p57['arms_200_seeds']['atom_cpps']['mean_cells']:.1f} Thm~1) \\\\",
     ]
 
     tex_out = "\n".join([
@@ -845,7 +978,7 @@ def main() -> int:
     ap.add_argument(
         "--path-e-dir",
         type=pathlib.Path,
-        default=REPO_ROOT / "runs" / "modal_h100" / "path_e_pilot_v1_20261127T092035Z_6f28ec88",
+        default=REPO_ROOT / "runs" / "modal_h100" / "path_e_complete_v1_20261127T171134Z_3bc109e6",
         help="Path to live Path E artifact directory",
     )
     args = ap.parse_args()

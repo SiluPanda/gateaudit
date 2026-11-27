@@ -2209,6 +2209,7 @@ def run_single_live_cell(
     step_timeout_s: float = 120.0,
     task_timeout_s: Optional[float] = 600.0,
     first_touch_out: Optional[Dict[str, int]] = None,
+    prefix_trace: Optional[BranchExecutionTrace] = None,
 ) -> BranchExecutionTrace:
     scoped_llm = (
         llm.scoped_client(arm_tag=experiment_prefix, task_id=task.task_id, branch_name=harness.name)
@@ -2216,6 +2217,18 @@ def run_single_live_cell(
         else llm
     )
     builder = HarnessContextBuilder(harness, task.task_id, task.instruction, tokenizer, summarizer=summarizer)
+    can_replay_prefix = (
+        prefix_trace is not None
+        and harness.strategy != "working_memory"
+        and summarizer is None
+        and len(prefix_trace.compaction_events) == 0
+        and len(prefix_trace.assistant_outputs) > 0
+        and len(prefix_trace.prompt_token_hashes) == len(prefix_trace.assistant_outputs)
+        and len(prefix_trace.completion_token_hashes) == len(prefix_trace.assistant_outputs)
+    )
+    replay_diverged = [False]
+    replay_verified_steps = [0]
+    replay_wall_ms = [0.0]
     prompt_hashes: List[str] = []
     prompt_counts: List[int] = []
     comp_hashes: List[str] = []
@@ -2267,6 +2280,41 @@ def run_single_live_cell(
                 term_sum_overflow = rp.summarizer_overflow_input_tokens
             return None
         p_hash = _hash_tokens(rp.token_ids)
+        s_zero = step_idx - 1
+        if (
+            can_replay_prefix
+            and prefix_trace is not None
+            and not replay_diverged[0]
+            and 0 <= s_zero < len(prefix_trace.assistant_outputs)
+        ):
+            if p_hash == prefix_trace.prompt_token_hashes[s_zero]:
+                t_rep0 = time.perf_counter()
+                rep_asst = prefix_trace.assistant_outputs[s_zero]
+                rep_c_hash = prefix_trace.completion_token_hashes[s_zero]
+                rep_c_cnt = (
+                    int(prefix_trace.completion_token_counts[s_zero])
+                    if s_zero < len(prefix_trace.completion_token_counts)
+                    else 0
+                )
+                rep_action = extract_python_action(rep_asst)
+                rep_ms = (time.perf_counter() - t_rep0) * 1000.0
+                with tel_lock:
+                    if ownership_sealed:
+                        return None
+                    prompt_hashes.append(p_hash)
+                    prompt_counts.append(len(rp.token_ids))
+                    comp_hashes.append(rep_c_hash)
+                    comp_counts.append(rep_c_cnt)
+                    asst_outputs.append(rep_asst)
+                    last_asst[0] = rep_asst
+                    replay_verified_steps[0] += 1
+                    replay_wall_ms[0] += rep_ms
+                    if rep_action is None:
+                        term_reason = "agent_done"
+                    else:
+                        last_action[0] = rep_action
+                return rep_action
+            replay_diverged[0] = True
         with tel_lock:
             # Seal independent-cell admission under `tel_lock` so a callback paused in
             # `build_next_prompt()` CANNOT issue a post-snapshot call after abnormal exit
@@ -2461,11 +2509,11 @@ def run_single_live_cell(
         summarizer_completion_tokens=sum_snap["completion_tokens"],
         summarizer_wall_ms=float(sum_snap["wall_ms"]),
         compaction_events=snap_compaction_events,
-        fork_step=None,
-        fork_replay_issued=0,
-        fork_replay_completed=0,
-        fork_replay_verified=0,
-        fork_replay_ms=0.0,
+        fork_step=(replay_verified_steps[0] if replay_verified_steps[0] > 0 else None),
+        fork_replay_issued=replay_verified_steps[0],
+        fork_replay_completed=replay_verified_steps[0],
+        fork_replay_verified=replay_verified_steps[0],
+        fork_replay_ms=replay_wall_ms[0],
         llm_calls_issued=snap_issued,
         llm_calls_completed=snap_completed,
         llm_calls_failed=snap_failed,
@@ -4426,15 +4474,38 @@ class SGLangAppWorldBackend(CohortExecutionBackend):
         reference_outcomes: Optional[Mapping[Tuple[int, int], int]] = None,
         phase2_auth: Optional[Phase2ReleaseAuthorization] = None,
         p1_halting_gated: bool = False,
+        enable_p1_continuation: bool = False,
         backend_revision: str = f"live_sglang_qwen3_{PINNED_QWEN3_REVISION[:8]}",
     ) -> None:
         if type(p1_halting_gated) is not bool:
             raise ValueError(f"p1_halting_gated must be strict bool, got {p1_halting_gated!r}.")
+        if type(enable_p1_continuation) is not bool:
+            raise ValueError(f"enable_p1_continuation must be strict bool, got {enable_p1_continuation!r}.")
         self._pool = pool
         self._tok = tokenizer
         self._llm = llm_client
         self._full_harnesses = tuple(full_harnesses) if full_harnesses is not None else make_default_full_harnesses()
         self._p1_harnesses = tuple(p1_harnesses) if p1_harnesses is not None else make_default_p1_harnesses()
+        if enable_p1_continuation:
+            if len(self._full_harnesses) != len(self._p1_harnesses):
+                raise ValueError("enable_p1_continuation requires equal-length p1 and full harness rosters.")
+            for h_p, h_f in zip(self._p1_harnesses, self._full_harnesses):
+                if h_p.strategy == "working_memory" or h_f.strategy == "working_memory":
+                    raise ValueError("enable_p1_continuation forbids working_memory summarizer harnesses.")
+                if (
+                    h_p.system_prompt != h_f.system_prompt
+                    or h_p.strategy != h_f.strategy
+                    or h_p.max_context_tokens != h_f.max_context_tokens
+                    or h_p.max_generation_tokens != h_f.max_generation_tokens
+                    or h_p.enable_thinking != h_f.enable_thinking
+                    or h_p.temperature != h_f.temperature
+                    or h_p.top_p != h_f.top_p
+                    or h_p.decode_seed != h_f.decode_seed
+                    or h_p.max_steps > h_f.max_steps
+                ):
+                    raise ValueError(
+                        f"enable_p1_continuation requires causal prefix-identical p1/full harnesses on {h_f.name!r}."
+                    )
         self.harness_roster_sha256: str = compute_harness_roster_sha256(self._full_harnesses)
         self._step_timeout_s = float(step_timeout_s)
         self._task_timeout_s = float(task_timeout_s)
@@ -4450,6 +4521,8 @@ class SGLangAppWorldBackend(CohortExecutionBackend):
         )
         self._phase2_auth = phase2_auth
         self._p1_halting_gated: bool = p1_halting_gated
+        self._enable_p1_continuation: bool = enable_p1_continuation
+        self._last_p1_traces: Dict[Tuple[int, int], BranchExecutionTrace] = {}
         self.supported_regimes = frozenset({regime})
         self.timing_provenance = "measured_wall"
         self.backend_revision = str(backend_revision)
@@ -4981,6 +5054,7 @@ class SGLangAppWorldBackend(CohortExecutionBackend):
             self._ordered_reveal_ledger.clear()
             self._committed_p1 = False
             self._last_p1_halted_mask = None
+            self._last_p1_traces.clear()
             self._committed_checkpoint_bytes = 0
             self._committed_checkpoint_sha256 = None
             self._failed_wave_physical_work.clear()
@@ -5027,6 +5101,8 @@ class SGLangAppWorldBackend(CohortExecutionBackend):
         coords: Sequence[Tuple[int, int]],
         harnesses: Sequence[HarnessConfig],
         exp_prefix: str,
+        *,
+        prefix_traces_by_coord: Optional[Mapping[Tuple[int, int], BranchExecutionTrace]] = None,
     ) -> List[Tuple[int, int, BranchExecutionTrace, Dict[str, int]]]:
         if not coords:
             return []
@@ -5104,6 +5180,7 @@ class SGLangAppWorldBackend(CohortExecutionBackend):
                     step_timeout_s=self._step_timeout_s,
                     task_timeout_s=self._task_timeout_s,
                     first_touch_out=ft,
+                    prefix_trace=(prefix_traces_by_coord.get((i, c)) if prefix_traces_by_coord is not None else None),
                 )
                 _require_strict_ok_binary_outcome(
                     tr, expected_digest_kind=self._expected_digest_kind, redact_task_id=self._is_protected_run
@@ -5585,6 +5662,8 @@ class SGLangAppWorldBackend(CohortExecutionBackend):
                 p1_commit_published = True
                 self._committed_p1 = True
                 self._last_p1_halted_mask = tuple(tuple(r) for r in halted_grid)
+                if self._enable_p1_continuation:
+                    self._last_p1_traces = {(i_r, c_r): tr_r for (i_r, c_r, tr_r, _ft_r) in results}
                 self._p1_executed_for_active_cohort = True
                 self._p1_arrival_residency = post_p1_res
                 if post_p1_size is not None:
@@ -5718,7 +5797,27 @@ class SGLangAppWorldBackend(CohortExecutionBackend):
         self._require_bound_tasks(tasks)
         t0 = time.monotonic()
         out: Dict[Tuple[int, int], int] = {}
-        results = self._run_cells_work_conserving(tasks, batch, self._full_harnesses, f"full_r{self._run_seq}")
+        with self._lock:
+            p1_prefix_map: Optional[Dict[Tuple[int, int], BranchExecutionTrace]] = (
+                dict(self._last_p1_traces)
+                if (self._enable_p1_continuation and self._p1_executed_for_active_cohort and self._last_p1_traces)
+                else None
+            )
+        if p1_prefix_map is not None:
+            results = self._run_cells_work_conserving(
+                tasks,
+                batch,
+                self._full_harnesses,
+                f"full_r{self._run_seq}",
+                prefix_traces_by_coord=p1_prefix_map,
+            )
+        else:
+            results = self._run_cells_work_conserving(
+                tasks,
+                batch,
+                self._full_harnesses,
+                f"full_r{self._run_seq}",
+            )
 
         # Stage the COMPLETE wave and snapshot pre-wave in-memory state BEFORE committing so ANY
         # interruption across staging, `stat()`, checkpoint appends, atomic rename, OR post-rename
@@ -5803,6 +5902,7 @@ class SGLangAppWorldBackend(CohortExecutionBackend):
                     "first_touch_prompt_tokens": ft.get("prompt_tokens", 0),
                     "first_touch_cached_tokens": ft.get("cached_tokens", 0),
                     "summarizer_calls": tr.summarizer_calls,
+                    "p1_continuation_replayed_steps": int(tr.fork_replay_verified),
                     "llm_wall_ms": tr.llm_simulated_or_wall_ms,
                 })
             for p_t, k_t, pref_t in staged_ft:

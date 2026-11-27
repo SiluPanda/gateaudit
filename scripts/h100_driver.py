@@ -2488,6 +2488,7 @@ def run_stage_e_live_smoke(
     selector_seed_stage1: int = PATH_D_SELECTOR_SEED + 1,
     audit_seed: int = PATH_D_AUDIT_SEED,
     p1_halting_gated: bool = False,
+    enable_p1_continuation: bool = False,
 ) -> Dict[str, Any]:
     """
     Execute Stage E live purchase-unit smoke test and ALWAYS persist `stage_e_live_audit_smoke.json`
@@ -2512,6 +2513,7 @@ def run_stage_e_live_smoke(
         expected_digest_kind=expected_digest_kind,
         reference_outcomes=dict(ref_outcomes),
         p1_halting_gated=p1_halting_gated,
+        enable_p1_continuation=enable_p1_continuation,
     )
     rev_path_e = out_dir / "stage_e_ordered_reveal_ledger.json"
     chk_path_e = out_dir / "stage_e_live_audit_cells.jsonl"
@@ -3117,6 +3119,8 @@ def _run_path_e_pilot(
     pool_backend: str = "appworld",
     use_mock_tokenizer: bool = False,
     dev_extracted_content_sha256: Optional[str] = None,
+    resume_cal_dir: Optional[pathlib.Path] = None,
+    enable_p1_continuation: bool = True,
 ) -> Dict[str, Any]:
     """
     Execute the precommitted `S2-R2-PATH-E` Causal Prefix-Invariant Step-K (`K=8`) Dev Pilot (`dev` ONLY):
@@ -3280,6 +3284,8 @@ def _run_path_e_pilot(
         "cal_families": list(cal_fams),
         "eval_families": list(eval_fams),
         "turn1_prefix_structure_verified_tasks": len(t1_prefix_map),
+        "enable_p1_continuation": bool(enable_p1_continuation),
+        "resumed_stage_d_from": (str(resume_cal_dir) if resume_cal_dir is not None else None),
     }
     _write_json(out_dir / "path_e_provenance.json", provenance)
     print(
@@ -3348,172 +3354,253 @@ def _run_path_e_pilot(
         # =====================================================================
         # STAGE D: Strictly Disjoint 6-Family Calibration (`ranked_fams[:6]`)
         # =====================================================================
-        print(f"[path_e] === Stage D: Calibration on {len(cal_fams)} Intact Families ({len(cal_tasks)} Tasks) ===", flush=True)
-        t_d = time.monotonic()
-        flush_d_p1 = client.verify_flush_with_sentinel(tok)
-        eff_to_d1 = min(task_timeout_s, max(30.0, _remaining_s() - 30.0))
-        t_cal_p1_0 = time.monotonic()
-        cal_p1_m = run_parallel_independent_cohort(
-            pool=pool,
-            tasks=cal_tasks,
-            harnesses=r_p1_h,
-            tokenizer=tok,
-            llm=client,
-            experiment_prefix="pe_cal_p1",
-            step_timeout_s=step_timeout_s,
-            task_timeout_s=eff_to_d1,
-            expected_digest_kind=expected_digest_kind,
-        )
-        cal_p1_wall_s = time.monotonic() - t_cal_p1_0
-
-        flush_d_full = client.verify_flush_with_sentinel(tok)
-        eff_to_d2 = min(task_timeout_s, max(30.0, _remaining_s() - 30.0))
-        t_cal_full_0 = time.monotonic()
-        cal_full_m = run_parallel_independent_cohort(
-            pool=pool,
-            tasks=cal_tasks,
-            harnesses=r_full_h,
-            tokenizer=tok,
-            llm=client,
-            experiment_prefix="pe_cal_full",
-            step_timeout_s=step_timeout_s,
-            task_timeout_s=eff_to_d2,
-            expected_digest_kind=expected_digest_kind,
-        )
-        cal_full_wall_s = time.monotonic() - t_cal_full_0
-
-        cal_p1_grid: List[List[int]] = []
-        cal_halted_grid: List[List[int]] = []
-        cal_full_grid: List[List[int]] = []
-        cal_p1_cell_s: List[float] = []
-        cal_full_cell_s: List[float] = []
-        halted_checked = 0
-        halted_outcome_mismatches = 0
-        halted_prefix_mismatches = 0
-        r0_cal_anchor_checked = 0
-        r0_cal_anchor_matched = 0
-
-        for i_t, td in enumerate(cal_tasks):
-            row_p1: List[int] = []
-            row_hm: List[int] = []
-            row_full: List[int] = []
-            for c_idx in range(4):
-                tr_p1 = cal_p1_m.summaries_by_task_id[td.task_id].traces[r_p1_h[c_idx].name]
-                tr_full = cal_full_m.summaries_by_task_id[td.task_id].traces[r_full_h[c_idx].name]
-                raw_p1 = _require_strict_ok_binary_outcome(tr_p1, expected_digest_kind=expected_digest_kind)
-                val_full = _require_strict_ok_binary_outcome(tr_full, expected_digest_kind=expected_digest_kind)
-                is_h = int(
-                    tr_p1.llm_calls_completed <= r_p1_h[c_idx].max_steps
-                    and tr_p1.terminal_reason != "step_limit_reached"
-                )
-                gated_p1 = raw_p1 if is_h else 0
-                row_p1.append(gated_p1)
-                row_hm.append(is_h)
-                row_full.append(val_full)
-                cal_p1_cell_s.append(float(tr_p1.eval_result.timing.controller_wall_ms) / 1000.0)
-                cal_full_cell_s.append(float(tr_full.eval_result.timing.controller_wall_ms) / 1000.0)
-                n_k = len(tr_p1.prompt_token_hashes)
-                if (
-                    list(tr_p1.prompt_token_hashes) != list(tr_full.prompt_token_hashes[:n_k])
-                    or list(tr_p1.completion_token_hashes) != list(tr_full.completion_token_hashes[:n_k])
-                ):
-                    halted_prefix_mismatches += 1
-                if is_h:
-                    halted_checked += 1
-                    if raw_p1 != val_full:
-                        halted_outcome_mismatches += 1
-                _append_jsonl(
-                    out_dir / "stage_d_cal_p1_cells.jsonl",
-                    {
-                        "candidate": c_idx,
-                        "raw_tgc_pass": raw_p1,
-                        "halted_at_proxy_cap": bool(is_h),
-                        **_summarize_trace(tr_p1, phase="cal_p1", config_sha256=config_sha),
-                        "tgc_pass": gated_p1,
-                    },
-                )
-                _append_jsonl(
-                    out_dir / "stage_d_cal_full_cells.jsonl",
-                    {
-                        "candidate": c_idx,
-                        **_summarize_trace(tr_full, phase="cal_full", config_sha256=config_sha),
-                    },
-                )
-            if td.task_id in c0_ref_full:
-                r0_cal_anchor_checked += 1
-                if row_full[0] == int(c0_ref_full[td.task_id]["tgc_pass"]):
-                    r0_cal_anchor_matched += 1
-            cal_p1_grid.append(row_p1)
-            cal_halted_grid.append(row_hm)
-            cal_full_grid.append(row_full)
-
-        if halted_outcome_mismatches > 0:
-            raise RuntimeError(
-                f"Theorem 2(a) halting invariance violated on calibration split: {halted_outcome_mismatches} "
-                f"of {halted_checked} halted cells disagreed with Full!"
+        if resume_cal_dir is not None:
+            print(
+                f"[path_e] === Stage D: Resuming SHA-256-Verified Calibration from {resume_cal_dir} ===",
+                flush=True,
             )
-
-        cal_p1_totals = [sum(cal_p1_grid[i][c] for i in range(len(cal_tasks))) for c in range(4)]
-        cal_full_totals = [sum(cal_full_grid[i][c] for i in range(len(cal_tasks))) for c in range(4)]
-        cal_halted_totals = [sum(cal_halted_grid[i][c] for i in range(len(cal_tasks))) for c in range(4)]
-        cal_diag = ProxyFallbackTracker().evaluate_and_record(cal_p1_grid, cal_full_grid, PATH_D_TIE_RANKS)
-        if cal_diag.decision == "ok":
-            tm = fit_transition_model_from_dev(cal_p1_grid, cal_full_grid)
-            mean_p1_ms = 1000.0 * (sum(cal_p1_cell_s) / max(1, len(cal_p1_cell_s)))
-            mean_full_ms = 1000.0 * (sum(cal_full_cell_s) / max(1, len(cal_full_cell_s)))
-            cm = ServingCostModel(
-                p1_proxy_ms_per_task=max(100.0, mean_p1_ms * 4.0 / max(1, num_workers)),
-                cold_task_setup_ms=2700.0,
-                private_reset_ms=2700.0,
-                marginal_cell_ms=max(100.0, mean_full_ms),
-                wave_barrier_ms=250.0,
-                batch_concurrency_factor=float(max(1, num_workers)),
+            t_d_res = time.monotonic()
+            prov_prev_p = resume_cal_dir / "path_e_provenance.json"
+            cal_prev_p = resume_cal_dir / "stage_d_calibration.json"
+            p1_prev_p = resume_cal_dir / "stage_d_cal_p1_cells.jsonl"
+            full_prev_p = resume_cal_dir / "stage_d_cal_full_cells.jsonl"
+            for req_p in (prov_prev_p, cal_prev_p, p1_prev_p, full_prev_p):
+                if not req_p.is_file():
+                    raise RuntimeError(f"PATH E RESUME REFUSED: missing calibration artifact {req_p}")
+            prov_prev = json.loads(prov_prev_p.read_text(encoding="utf-8"))
+            if prov_prev.get("config_sha256") != config_sha:
+                raise RuntimeError(
+                    f"PATH E RESUME REFUSED: calibration config_sha256={prov_prev.get('config_sha256')!r} "
+                    f"!= current {config_sha!r}."
+                )
+            raw_cal_p1_map = _load_checkpoint_map(p1_prev_p, ("task_id", "candidate"), expected_config_sha256=config_sha)
+            raw_cal_full_map = _load_checkpoint_map(full_prev_p, ("task_id", "candidate"), expected_config_sha256=config_sha)
+            if len(raw_cal_p1_map) != 4 * len(cal_tasks) or len(raw_cal_full_map) != 4 * len(cal_tasks):
+                raise RuntimeError(
+                    f"PATH E RESUME REFUSED: expected {4 * len(cal_tasks)} P1/Full calibration cells, got "
+                    f"({len(raw_cal_p1_map)}, {len(raw_cal_full_map)})."
+                )
+            loaded_cal = json.loads(cal_prev_p.read_text(encoding="utf-8"))
+            if loaded_cal.get("cal_families") != list(cal_fams) or int(loaded_cal.get("halting_outcome_mismatches", 1)) != 0:
+                raise RuntimeError("PATH E RESUME REFUSED: calibration split mismatch or nonzero halting mismatches.")
+            cal_p1_grid = [[int(x) for x in r] for r in loaded_cal["p1_tgc_matrix"]]
+            cal_halted_grid = [[int(x) for x in r] for r in loaded_cal["halted_mask_matrix"]]
+            cal_full_grid = [[int(x) for x in r] for r in loaded_cal["full_tgc_matrix"]]
+            cal_p1_cell_s = [
+                float(raw_cal_p1_map[(td.task_id, c_idx)]["controller_wall_ms"]) / 1000.0
+                for td in cal_tasks
+                for c_idx in range(4)
+            ]
+            cal_full_cell_s = [
+                float(raw_cal_full_map[(td.task_id, c_idx)]["controller_wall_ms"]) / 1000.0
+                for td in cal_tasks
+                for c_idx in range(4)
+            ]
+            cal_p1_wall_s = float(loaded_cal["p1_wall_s"])
+            cal_full_wall_s = float(loaded_cal["full_indep_wall_s"])
+            cal_p1_totals = [sum(cal_p1_grid[i][c] for i in range(len(cal_tasks))) for c in range(4)]
+            cal_full_totals = [sum(cal_full_grid[i][c] for i in range(len(cal_tasks))) for c in range(4)]
+            cal_halted_totals = [sum(cal_halted_grid[i][c] for i in range(len(cal_tasks))) for c in range(4)]
+            cal_diag = ProxyFallbackTracker().evaluate_and_record(cal_p1_grid, cal_full_grid, PATH_D_TIE_RANKS)
+            if cal_diag.decision == "ok":
+                tm = fit_transition_model_from_dev(cal_p1_grid, cal_full_grid)
+                mean_p1_ms = 1000.0 * (sum(cal_p1_cell_s) / max(1, len(cal_p1_cell_s)))
+                mean_full_ms = 1000.0 * (sum(cal_full_cell_s) / max(1, len(cal_full_cell_s)))
+                cm = ServingCostModel(
+                    p1_proxy_ms_per_task=max(100.0, mean_p1_ms * 4.0 / max(1, num_workers)),
+                    cold_task_setup_ms=2700.0,
+                    private_reset_ms=2700.0,
+                    marginal_cell_ms=max(100.0, mean_full_ms),
+                    wave_barrier_ms=250.0,
+                    batch_concurrency_factor=float(max(1, num_workers)),
+                )
+                sel_e = ProspectiveSelectorModel(transition_model=tm, cost_model=cm)
+                eval_policy_arm = "prospective"
+                cal_source = f"strictly_disjoint_cal_{len(cal_fams)}_families"
+            else:
+                sel_e = None
+                eval_policy_arm = "fixed_lazy_row"
+                cal_source = f"fallback_fixed_lazy_row_{cal_diag.decision}"
+            (out_dir / "stage_d_cal_p1_cells.jsonl").write_bytes(p1_prev_p.read_bytes())
+            (out_dir / "stage_d_cal_full_cells.jsonl").write_bytes(full_prev_p.read_bytes())
+            stage_d_cal = dict(loaded_cal)
+            stage_d_cal["resumed_from_dir"] = str(resume_cal_dir)
+            stage_d_cal["resume_verified_config_sha256"] = config_sha
+            stage_d_cal["resume_verify_elapsed_s"] = round(time.monotonic() - t_d_res, 3)
+            _write_json(out_dir / "stage_d_calibration.json", stage_d_cal)
+            print(
+                f"[path_e] Stage D Calibration RESUMED & VERIFIED in {stage_d_cal['resume_verify_elapsed_s']}s "
+                f"(saved {loaded_cal.get('elapsed_s')}s GPU): P1={cal_p1_totals}, Full={cal_full_totals}, "
+                f"halted={sum(cal_halted_totals)}/{4*len(cal_tasks)} -> {eval_policy_arm}",
+                flush=True,
             )
-            sel_e: Optional[ProspectiveSelectorModel] = ProspectiveSelectorModel(transition_model=tm, cost_model=cm)
-            eval_policy_arm = "prospective"
-            cal_source = f"strictly_disjoint_cal_{len(cal_fams)}_families"
         else:
-            sel_e = None
-            eval_policy_arm = "fixed_lazy_row"
-            cal_source = f"fallback_fixed_lazy_row_{cal_diag.decision}"
+            print(f"[path_e] === Stage D: Calibration on {len(cal_fams)} Intact Families ({len(cal_tasks)} Tasks) ===", flush=True)
+            t_d = time.monotonic()
+            flush_d_p1 = client.verify_flush_with_sentinel(tok)
+            eff_to_d1 = min(task_timeout_s, max(30.0, _remaining_s() - 30.0))
+            t_cal_p1_0 = time.monotonic()
+            cal_p1_m = run_parallel_independent_cohort(
+                pool=pool,
+                tasks=cal_tasks,
+                harnesses=r_p1_h,
+                tokenizer=tok,
+                llm=client,
+                experiment_prefix="pe_cal_p1",
+                step_timeout_s=step_timeout_s,
+                task_timeout_s=eff_to_d1,
+                expected_digest_kind=expected_digest_kind,
+            )
+            cal_p1_wall_s = time.monotonic() - t_cal_p1_0
 
-        stage_d_cal = {
-            "elapsed_s": round(time.monotonic() - t_d, 2),
-            "cal_families": list(cal_fams),
-            "cal_task_count": len(cal_tasks),
-            "p1_wall_s": round(cal_p1_wall_s, 3),
-            "full_indep_wall_s": round(cal_full_wall_s, 3),
-            "p1_tgc_totals": cal_p1_totals,
-            "full_tgc_totals": cal_full_totals,
-            "halted_cell_totals_by_cand": cal_halted_totals,
-            "halted_fraction": round(sum(cal_halted_totals) / max(1, 4 * len(cal_tasks)), 4),
-            "halting_invariance_checked_cells": halted_checked,
-            "halting_outcome_mismatches": halted_outcome_mismatches,
-            "halting_token_prefix_mismatches": halted_prefix_mismatches,
-            "r0_vs_phase1b_c0_checked": r0_cal_anchor_checked,
-            "r0_vs_phase1b_c0_matched": r0_cal_anchor_matched,
-            "proxy_gate_decision": cal_diag.decision,
-            "proxy_margin_error_rate_on_disagreements": (
-                round(float(cal_diag.proxy_margin_error_rate_on_disagreements), 4)
-                if cal_diag.proxy_margin_error_rate_on_disagreements is not None
-                else None
-            ),
-            "proxy_winner_matches_full": bool(cal_diag.cheap_winner_matches_full_winner),
-            "selected_stage_e_policy_arm": eval_policy_arm,
-            "flush_proofs": {"p1": flush_d_p1, "full": flush_d_full},
-            "p1_arm_summary": _summarize_cohort_arm(cal_p1_m, "cal_6fam", "P1_step8"),
-            "full_arm_summary": _summarize_cohort_arm(cal_full_m, "cal_6fam", "Full_indep"),
-            "p1_tgc_matrix": cal_p1_grid,
-            "halted_mask_matrix": cal_halted_grid,
-            "full_tgc_matrix": cal_full_grid,
-        }
-        _write_json(out_dir / "stage_d_calibration.json", stage_d_cal)
-        print(
-            f"[path_e] Stage D Calibration DONE in {stage_d_cal['elapsed_s']}s: "
-            f"P1_step8={cal_p1_totals}, Full={cal_full_totals}, halted={sum(cal_halted_totals)}/{4*len(cal_tasks)}, "
-            f"halting_mismatches={halted_outcome_mismatches}, decision={cal_diag.decision} -> {eval_policy_arm}",
-            flush=True,
-        )
+            flush_d_full = client.verify_flush_with_sentinel(tok)
+            eff_to_d2 = min(task_timeout_s, max(30.0, _remaining_s() - 30.0))
+            t_cal_full_0 = time.monotonic()
+            cal_full_m = run_parallel_independent_cohort(
+                pool=pool,
+                tasks=cal_tasks,
+                harnesses=r_full_h,
+                tokenizer=tok,
+                llm=client,
+                experiment_prefix="pe_cal_full",
+                step_timeout_s=step_timeout_s,
+                task_timeout_s=eff_to_d2,
+                expected_digest_kind=expected_digest_kind,
+            )
+            cal_full_wall_s = time.monotonic() - t_cal_full_0
+
+            cal_p1_grid = []
+            cal_halted_grid = []
+            cal_full_grid = []
+            cal_p1_cell_s = []
+            cal_full_cell_s = []
+            halted_checked = 0
+            halted_outcome_mismatches = 0
+            halted_prefix_mismatches = 0
+            r0_cal_anchor_checked = 0
+            r0_cal_anchor_matched = 0
+
+            for i_t, td in enumerate(cal_tasks):
+                row_p1: List[int] = []
+                row_hm: List[int] = []
+                row_full: List[int] = []
+                for c_idx in range(4):
+                    tr_p1 = cal_p1_m.summaries_by_task_id[td.task_id].traces[r_p1_h[c_idx].name]
+                    tr_full = cal_full_m.summaries_by_task_id[td.task_id].traces[r_full_h[c_idx].name]
+                    raw_p1 = _require_strict_ok_binary_outcome(tr_p1, expected_digest_kind=expected_digest_kind)
+                    val_full = _require_strict_ok_binary_outcome(tr_full, expected_digest_kind=expected_digest_kind)
+                    is_h = int(
+                        tr_p1.llm_calls_completed <= r_p1_h[c_idx].max_steps
+                        and tr_p1.terminal_reason != "step_limit_reached"
+                    )
+                    gated_p1 = raw_p1 if is_h else 0
+                    row_p1.append(gated_p1)
+                    row_hm.append(is_h)
+                    row_full.append(val_full)
+                    cal_p1_cell_s.append(float(tr_p1.eval_result.timing.controller_wall_ms) / 1000.0)
+                    cal_full_cell_s.append(float(tr_full.eval_result.timing.controller_wall_ms) / 1000.0)
+                    n_k = len(tr_p1.prompt_token_hashes)
+                    if (
+                        list(tr_p1.prompt_token_hashes) != list(tr_full.prompt_token_hashes[:n_k])
+                        or list(tr_p1.completion_token_hashes) != list(tr_full.completion_token_hashes[:n_k])
+                    ):
+                        halted_prefix_mismatches += 1
+                    if is_h:
+                        halted_checked += 1
+                        if raw_p1 != val_full:
+                            halted_outcome_mismatches += 1
+                    _append_jsonl(
+                        out_dir / "stage_d_cal_p1_cells.jsonl",
+                        {
+                            "candidate": c_idx,
+                            "raw_tgc_pass": raw_p1,
+                            "halted_at_proxy_cap": bool(is_h),
+                            **_summarize_trace(tr_p1, phase="cal_p1", config_sha256=config_sha),
+                            "tgc_pass": gated_p1,
+                        },
+                    )
+                    _append_jsonl(
+                        out_dir / "stage_d_cal_full_cells.jsonl",
+                        {
+                            "candidate": c_idx,
+                            **_summarize_trace(tr_full, phase="cal_full", config_sha256=config_sha),
+                        },
+                    )
+                if td.task_id in c0_ref_full:
+                    r0_cal_anchor_checked += 1
+                    if row_full[0] == int(c0_ref_full[td.task_id]["tgc_pass"]):
+                        r0_cal_anchor_matched += 1
+                cal_p1_grid.append(row_p1)
+                cal_halted_grid.append(row_hm)
+                cal_full_grid.append(row_full)
+
+            if halted_outcome_mismatches > 0:
+                raise RuntimeError(
+                    f"Theorem 2(a) halting invariance violated on calibration split: {halted_outcome_mismatches} "
+                    f"of {halted_checked} halted cells disagreed with Full!"
+                )
+
+            cal_p1_totals = [sum(cal_p1_grid[i][c] for i in range(len(cal_tasks))) for c in range(4)]
+            cal_full_totals = [sum(cal_full_grid[i][c] for i in range(len(cal_tasks))) for c in range(4)]
+            cal_halted_totals = [sum(cal_halted_grid[i][c] for i in range(len(cal_tasks))) for c in range(4)]
+            cal_diag = ProxyFallbackTracker().evaluate_and_record(cal_p1_grid, cal_full_grid, PATH_D_TIE_RANKS)
+            if cal_diag.decision == "ok":
+                tm = fit_transition_model_from_dev(cal_p1_grid, cal_full_grid)
+                mean_p1_ms = 1000.0 * (sum(cal_p1_cell_s) / max(1, len(cal_p1_cell_s)))
+                mean_full_ms = 1000.0 * (sum(cal_full_cell_s) / max(1, len(cal_full_cell_s)))
+                cm = ServingCostModel(
+                    p1_proxy_ms_per_task=max(100.0, mean_p1_ms * 4.0 / max(1, num_workers)),
+                    cold_task_setup_ms=2700.0,
+                    private_reset_ms=2700.0,
+                    marginal_cell_ms=max(100.0, mean_full_ms),
+                    wave_barrier_ms=250.0,
+                    batch_concurrency_factor=float(max(1, num_workers)),
+                )
+                sel_e = ProspectiveSelectorModel(transition_model=tm, cost_model=cm)
+                eval_policy_arm = "prospective"
+                cal_source = f"strictly_disjoint_cal_{len(cal_fams)}_families"
+            else:
+                sel_e = None
+                eval_policy_arm = "fixed_lazy_row"
+                cal_source = f"fallback_fixed_lazy_row_{cal_diag.decision}"
+
+            stage_d_cal = {
+                "elapsed_s": round(time.monotonic() - t_d, 2),
+                "cal_families": list(cal_fams),
+                "cal_task_count": len(cal_tasks),
+                "p1_wall_s": round(cal_p1_wall_s, 3),
+                "full_indep_wall_s": round(cal_full_wall_s, 3),
+                "p1_tgc_totals": cal_p1_totals,
+                "full_tgc_totals": cal_full_totals,
+                "halted_cell_totals_by_cand": cal_halted_totals,
+                "halted_fraction": round(sum(cal_halted_totals) / max(1, 4 * len(cal_tasks)), 4),
+                "halting_invariance_checked_cells": halted_checked,
+                "halting_outcome_mismatches": halted_outcome_mismatches,
+                "halting_token_prefix_mismatches": halted_prefix_mismatches,
+                "r0_vs_phase1b_c0_checked": r0_cal_anchor_checked,
+                "r0_vs_phase1b_c0_matched": r0_cal_anchor_matched,
+                "proxy_gate_decision": cal_diag.decision,
+                "proxy_margin_error_rate_on_disagreements": (
+                    round(float(cal_diag.proxy_margin_error_rate_on_disagreements), 4)
+                    if cal_diag.proxy_margin_error_rate_on_disagreements is not None
+                    else None
+                ),
+                "proxy_winner_matches_full": bool(cal_diag.cheap_winner_matches_full_winner),
+                "selected_stage_e_policy_arm": eval_policy_arm,
+                "flush_proofs": {"p1": flush_d_p1, "full": flush_d_full},
+                "p1_arm_summary": _summarize_cohort_arm(cal_p1_m, "cal_6fam", "P1_step8"),
+                "full_arm_summary": _summarize_cohort_arm(cal_full_m, "cal_6fam", "Full_indep"),
+                "p1_tgc_matrix": cal_p1_grid,
+                "halted_mask_matrix": cal_halted_grid,
+                "full_tgc_matrix": cal_full_grid,
+            }
+            _write_json(out_dir / "stage_d_calibration.json", stage_d_cal)
+            print(
+                f"[path_e] Stage D Calibration DONE in {stage_d_cal['elapsed_s']}s: "
+                f"P1_step8={cal_p1_totals}, Full={cal_full_totals}, halted={sum(cal_halted_totals)}/{4*len(cal_tasks)}, "
+                f"halting_mismatches={halted_outcome_mismatches}, decision={cal_diag.decision} -> {eval_policy_arm}",
+                flush=True,
+            )
 
         # =====================================================================
         # STAGE E: Disjoint 6-Family Live Evaluation (`ranked_fams[6:12]`, 18 Tasks = 72 Cells)
@@ -3653,6 +3740,7 @@ def _run_path_e_pilot(
                 expected_digest_kind=expected_digest_kind,
                 reference_outcomes=dict(ref_outcomes),
                 p1_halting_gated=True,
+                enable_p1_continuation=enable_p1_continuation,
             )
             backend_e2.begin_cohort_run(f"dev_path_e_eval_{eval_tag}_cpps_hc", eval_tasks, expected_num_candidates=4)
             t_e2_ctrl0 = time.monotonic()
@@ -3798,7 +3886,8 @@ def _run_path_e_pilot(
         obs_eval_p1_s = (
             float(arm_e2["p1_wall_ms"]) / 1000.0 if arm_e2.get("status") == "measured" else est_eval_p1_s
         )
-        req_e1_s = max(900.0, 1.15 * (obs_eval_p1_s + e0_elapsed_s) + 120.0)
+        est_e1_audit_s = est_unhalted_full_s if enable_p1_continuation else e0_elapsed_s
+        req_e1_s = max(900.0, 1.15 * (obs_eval_p1_s + est_e1_audit_s) + 120.0)
         rem_before_e1 = _remaining_s()
         if rem_before_e1 < req_e1_s and deadline_mono is not None:
             arm_e1: Dict[str, Any] = {
@@ -3832,6 +3921,7 @@ def _run_path_e_pilot(
                 expected_digest_kind=expected_digest_kind,
                 cohort_id=f"dev_path_e_eval_{eval_tag}_prospective",
                 p1_halting_gated=True,
+                enable_p1_continuation=enable_p1_continuation,
             )
             # Verify Theorem 2(a) halting invariance on all committed evaluation P1 cells!
             e1_rev_st, e1_rev_rec, _ = inspect_stage_e_reveal_commit_record_disk(
@@ -3983,7 +4073,7 @@ def main() -> int:
     ap = argparse.ArgumentParser(description="GateAudit Step-2 H100 Experiment Driver (dev only)")
     ap.add_argument(
         "--mode",
-        choices=["preflight", "phase1a_screen", "phase1b_dev", "path_d_pilot", "path_e_pilot"],
+        choices=["preflight", "phase1a_screen", "phase1b_dev", "path_d_pilot", "path_e_pilot", "path_e_resume"],
         required=True,
     )
     ap.add_argument("--model-dir", type=pathlib.Path, required=True)
@@ -4000,6 +4090,7 @@ def main() -> int:
     ap.add_argument("--deadline-epoch", type=float, default=None)
     ap.add_argument("--gate-receipt", type=pathlib.Path, default=None)
     ap.add_argument("--anchor-phase1b-dir", type=pathlib.Path, default=None)
+    ap.add_argument("--resume-cal-dir", type=pathlib.Path, default=None)
     ap.add_argument("--amendment-id", type=str, default="")
     ap.add_argument("--pool-backend", choices=["appworld", "local_sqlite"], default="appworld")
     ap.add_argument("--use-mock-tokenizer", action="store_true")
@@ -4058,7 +4149,7 @@ def main() -> int:
             use_mock_tokenizer=args.use_mock_tokenizer,
             dev_extracted_content_sha256=(args.dev_content_sha256.strip() or None),
         )
-    elif args.mode == "path_e_pilot":
+    elif args.mode in ("path_e_pilot", "path_e_resume"):
         if not args.amendment_id.strip():
             raise SystemExit("PATH E REFUSED: --amendment-id is required.")
         _run_path_e_pilot(
@@ -4077,6 +4168,7 @@ def main() -> int:
             pool_backend=args.pool_backend,
             use_mock_tokenizer=args.use_mock_tokenizer,
             dev_extracted_content_sha256=(args.dev_content_sha256.strip() or None),
+            resume_cal_dir=args.resume_cal_dir,
         )
     return 0
 

@@ -1,0 +1,282 @@
+{
+  "audit_wall_ms": 494025.59,
+  "controller_wall_ms": 1013484.32,
+  "early_certificate": false,
+  "elapsed_s": 1013.78,
+  "exact_winner_match_vs_separate_reference": true,
+  "flush_sentinel_proof": {
+    "cold_cached_tokens": 0,
+    "cold_comp_tokens": 2,
+    "cold_prompt_tokens": 60,
+    "final_flush_ok": true,
+    "post_flush_cached_tokens": 0,
+    "post_flush_comp_tokens": 2,
+    "post_flush_prompt_tokens": 60,
+    "sentinel_prompt_tokens": 60,
+    "verified_eviction": true,
+    "warm_cached_tokens": 59,
+    "warm_comp_tokens": 2,
+    "warm_prompt_tokens": 60
+  },
+  "full_audit_cells_purchased": 12,
+  "globally_determined": true,
+  "halted_cell_totals_by_cand": [
+    15,
+    13,
+    16,
+    14
+  ],
+  "halted_cells_total": 58,
+  "halted_mask_matrix": [
+    [
+      0,
+      0,
+      1,
+      0
+    ],
+    [
+      0,
+      1,
+      0,
+      1
+    ],
+    [
+      1,
+      0,
+      1,
+      1
+    ],
+    [
+      1,
+      1,
+      1,
+      1
+    ],
+    [
+      1,
+      1,
+      1,
+      1
+    ],
+    [
+      1,
+      1,
+      1,
+      1
+    ],
+    [
+      0,
+      0,
+      1,
+      1
+    ],
+    [
+      1,
+      0,
+      1,
+      0
+    ],
+    [
+      1,
+      1,
+      1,
+      0
+    ],
+    [
+      1,
+      0,
+      1,
+      1
+    ],
+    [
+      1,
+      1,
+      1,
+      0
+    ],
+    [
+      1,
+      1,
+      0,
+      1
+    ],
+    [
+      1,
+      1,
+      1,
+      1
+    ],
+    [
+      1,
+      1,
+      1,
+      1
+    ],
+    [
+      1,
+      1,
+      1,
+      1
+    ],
+    [
+      1,
+      1,
+      1,
+      1
+    ],
+    [
+      1,
+      1,
+      1,
+      1
+    ],
+    [
+      1,
+      1,
+      1,
+      1
+    ]
+  ],
+  "halting_outcome_mismatches": 0,
+  "p1_cells_purchased": 72,
+  "p1_tgc_matrix": [
+    [
+      0,
+      0,
+      0,
+      0
+    ],
+    [
+      0,
+      0,
+      0,
+      1
+    ],
+    [
+      0,
+      0,
+      1,
+      1
+    ],
+    [
+      0,
+      0,
+      0,
+      0
+    ],
+    [
+      0,
+      0,
+      0,
+      0
+    ],
+    [
+      0,
+      0,
+      0,
+      0
+    ],
+    [
+      0,
+      0,
+      0,
+      0
+    ],
+    [
+      0,
+      0,
+      0,
+      0
+    ],
+    [
+      0,
+      0,
+      0,
+      0
+    ],
+    [
+      0,
+      0,
+      1,
+      0
+    ],
+    [
+      1,
+      0,
+      1,
+      0
+    ],
+    [
+      0,
+      0,
+      0,
+      0
+    ],
+    [
+      1,
+      1,
+      1,
+      1
+    ],
+    [
+      0,
+      0,
+      0,
+      0
+    ],
+    [
+      1,
+      1,
+      1,
+      1
+    ],
+    [
+      1,
+      1,
+      1,
+      1
+    ],
+    [
+      1,
+      0,
+      1,
+      0
+    ],
+    [
+      1,
+      1,
+      0,
+      1
+    ]
+  ],
+  "p1_tgc_totals": [
+    6,
+    4,
+    7,
+    6
+  ],
+  "p1_wall_ms": 519456.94,
+  "paid_tasks": 8,
+  "paid_waves": 1,
+  "policy_arm": "atomic_cell_cpps_hc",
+  "residency_diagnostics": {
+    "direct_full_first_touch_residency": null,
+    "p1_arrival_first_touch_residency": 0.11493036211699165,
+    "p1_committed": true,
+    "p1_executed": true,
+    "post_p1_exec_first_touch_residency": 0.42114832026677074,
+    "post_p1_watermark_probe_residency": 0.008105369807497468,
+    "post_p1_watermark_probe_succeeded": true
+  },
+  "revealed_cell_reference_agreement": {
+    "all_matched": true,
+    "available": true,
+    "mismatched_cells": 0,
+    "revealed_cells_checked": 12,
+    "revealed_cells_matched": 12
+  },
+  "status": "measured",
+  "winner_index": 2,
+  "winner_name": "R2_decompose_plan",
+  "winner_reference_tgc": 0.3888888888888889
+}

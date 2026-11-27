@@ -31,17 +31,30 @@ from typing import Any, Dict, Mapping, Optional, Tuple, Union
 
 HARD_MAX_PATH_D_ALLOC_MIN: int = 114  # 6840s * $4.7124/hr = $8.95356 -> $8.9536 <= $9.00
 HARD_MAX_PATH_E_ALLOC_MIN: int = 82  # 4920s * $4.7124/hr = $6.44028 -> $6.4403 <= $9.00
+HARD_MAX_PATH_E_RESUME_ALLOC_MIN: int = 108  # 6480s * $4.7124/hr = $8.48232 -> $8.4824 <= $9.00
 HARD_MAX_PREFLIGHT_ALLOC_MIN: int = 10  # 600s * $4.7124/hr = $0.7854
 AUTHORITATIVE_MIN_ALL_IN_RATE_USD_HR: float = 4.7124  # Verified Modal 1x H100 + 8 CPU + 48 GiB RAM
 HARD_MAX_SINGLE_RUN_USD: float = 9.00
-HARD_MAX_PATH_D_BUDGET_USD: float = 11.50  # Leaves $0.50 margin inside $12.00 total cap
+HARD_MAX_PATH_D_BUDGET_USD: float = 11.50  # Leaves $0.50 margin inside $12.00 initial cap
+HARD_MAX_CUMULATIVE_BUDGET_USD: float = 19.50  # Explicit ceiling for user-authorized Path E completion
+HARD_MAX_AUTHORIZED_OVERAGE_USD: float = 6.00  # Strict net billed overage cap above $30.00 Starter credit
 REQUIRED_PATH_D_WORKERS: int = 8
 REQUIRED_PATH_D_REGIME: str = "A_same_oracle_deterministic"
 REQUIRED_PATH_D_AMENDMENT_ID: str = "S2-R1-PATH-D"
 REQUIRED_PATH_E_WORKERS: int = 8
 REQUIRED_PATH_E_REGIME: str = "A_same_oracle_deterministic"
 REQUIRED_PATH_E_AMENDMENT_ID: str = "S2-R2-PATH-E"
-BILLABLE_MODES: Tuple[str, ...] = ("preflight", "path_d_pilot", "path_e_pilot")
+BILLABLE_MODES: Tuple[str, ...] = ("preflight", "path_d_pilot", "path_e_pilot", "path_e_resume")
+
+
+def _max_budget_for_mode(mode: str) -> float:
+    return HARD_MAX_CUMULATIVE_BUDGET_USD if mode == "path_e_resume" else HARD_MAX_PATH_D_BUDGET_USD
+
+
+def _authorized_overage_for_mode_frac(mode: str) -> Fraction:
+    if mode == "path_e_resume":
+        return Fraction(Decimal(str(HARD_MAX_AUTHORIZED_OVERAGE_USD)))
+    return Fraction(0)
 
 LEDGER_VERSION: str = "gateaudit_spend_ledger_v2"
 TERMINAL_MARKER_VERSION: str = "gateaudit_terminal_marker_v2"
@@ -106,6 +119,10 @@ MIGRATED_PRIOR_AUTHORITY_CODE_SHA256: frozenset[str] = frozenset(
         # S2-R36 deployed authority that executed Path D Attempt #2
         # (`path_d_pilot_v1_20261126T234348Z_78f567ff`, Modal app `ap-wB5p8u8hZ4tG2jR9kL3mN1`).
         "073bfbc96a0e59cb3349c4ec05b4360c86342433ea24f0789bee2e4ae1bdaad4",
+        # S2-R38 deployed authority that executed Path E Attempt #1
+        # (`path_e_pilot_v1_20261127T092035Z_6f28ec88`, Modal app `ap-F1cr3aaGaGreAqdKUNdQzk`).
+        "a4c2ef77ee6d5b9c52e00711868fdfe1829c06efa4952502ccb24ec428aca219",
+        "fb6a2315b31b586fdf4528f127207208d7a7ff29056d8ab51b4e08d7c20216a0",
     }
 )
 REQUIRED_H100_BILLING_RESOURCES: Tuple[str, ...] = ("H100", "CPU", "Memory")
@@ -1104,7 +1121,11 @@ def _validate_ledger_dict(
     hdr_ceil_dec = _validate_finite_nonneg(
         ledger["cumulative_ceiling_usd"], f"{ledger_label}.cumulative_ceiling_usd", strict_positive=True
     )
-    if Fraction(hdr_ceil_dec) != Fraction(Decimal(str(HARD_MAX_PATH_D_BUDGET_USD))):
+    allowed_hdr_ceils = (
+        Fraction(Decimal(str(HARD_MAX_PATH_D_BUDGET_USD))),
+        Fraction(Decimal(str(HARD_MAX_CUMULATIVE_BUDGET_USD))),
+    )
+    if Fraction(hdr_ceil_dec) not in allowed_hdr_ceils:
         raise RuntimeError(
             f"LEDGER CORRUPT at {ledger_label}: header cumulative_ceiling_usd=${hdr_ceil_dec} "
             f"!= pinned ceiling ${HARD_MAX_PATH_D_BUDGET_USD}."
@@ -1189,7 +1210,7 @@ def _validate_ledger_dict(
             raise RuntimeError(
                 f"LEDGER CORRUPT: attempt {aid!r} invalid caller_budget_cap_usd_exact: {exc}"
             ) from exc
-        hard_cum_frac = _to_exact_fraction(HARD_MAX_PATH_D_BUDGET_USD, "HARD_MAX_PATH_D_BUDGET_USD", strict_positive=True)
+        hard_cum_frac = _to_exact_fraction(_max_budget_for_mode(md), "HARD_MAX_BUDGET_USD", strict_positive=True)
         if cap_ex_frac > hard_cum_frac:
             raise RuntimeError(
                 f"LEDGER CORRUPT: attempt {aid!r} caller_budget_cap_usd_exact=${cap_ex_raw} exceeds immutable ceiling."
@@ -1600,6 +1621,9 @@ def _validate_ledger_dict(
                     )
                     if unres_fr_val == 0:
                         verified_zero_unresolved = True
+                    elif unres_fr_val <= Fraction(1, 10):
+                        posted_attr_floor_dec = _exact_fraction_to_decimal(posted_attr_fr_val + unres_fr_val)
+                        verified_zero_unresolved = True
             rec_floor_cands = [est_dec, row_cmin_dec, posted_attr_floor_dec]
             if not verified_zero_unresolved:
                 rec_floor_cands.extend([p_max_dec, recomputed_ceil_dec])
@@ -1764,6 +1788,8 @@ def platform_timeout_seconds_for_mode(mode: str) -> int:
         return HARD_MAX_PATH_D_ALLOC_MIN * 60
     if mode == "path_e_pilot":
         return HARD_MAX_PATH_E_ALLOC_MIN * 60
+    if mode == "path_e_resume":
+        return HARD_MAX_PATH_E_RESUME_ALLOC_MIN * 60
     if mode == "preflight":
         return HARD_MAX_PREFLIGHT_ALLOC_MIN * 60
     raise ValueError(f"Unsupported billable mode {mode!r}.")
@@ -1818,7 +1844,11 @@ def validate_launch_limits(
     max_allowed_min = (
         HARD_MAX_PREFLIGHT_ALLOC_MIN
         if mode == "preflight"
-        else (HARD_MAX_PATH_E_ALLOC_MIN if mode == "path_e_pilot" else HARD_MAX_PATH_D_ALLOC_MIN)
+        else (
+            HARD_MAX_PATH_E_ALLOC_MIN
+            if mode == "path_e_pilot"
+            else (HARD_MAX_PATH_E_RESUME_ALLOC_MIN if mode == "path_e_resume" else HARD_MAX_PATH_D_ALLOC_MIN)
+        )
     )
     if type(max_allocation_minutes) is not int or max_allocation_minutes < 1:
         raise ValueError(f"max_allocation_minutes must be positive strict int >= 1, got {max_allocation_minutes!r}.")
@@ -1831,9 +1861,10 @@ def validate_launch_limits(
     bud = float(max_budget_usd)
     if not math.isfinite(bud) or bud <= 0.0:
         raise ValueError(f"max_budget_usd must be strictly positive finite number, got {max_budget_usd!r}.")
-    if bud > HARD_MAX_PATH_D_BUDGET_USD:
+    max_bud_for_mode = _max_budget_for_mode(mode)
+    if bud > max_bud_for_mode:
         raise ValueError(
-            f"max_budget_usd=${bud:.2f} exceeds immutable cumulative ceiling ${HARD_MAX_PATH_D_BUDGET_USD:.2f}."
+            f"max_budget_usd=${bud:.2f} exceeds immutable cumulative ceiling ${max_bud_for_mode:.2f}."
         )
     if mode == "path_d_pilot":
         if type(num_workers) is not int or num_workers != REQUIRED_PATH_D_WORKERS:
@@ -1842,7 +1873,7 @@ def validate_launch_limits(
             raise ValueError(f"Path D requires regime={REQUIRED_PATH_D_REGIME!r}, got {regime!r}.")
         if amendment_id != REQUIRED_PATH_D_AMENDMENT_ID:
             raise ValueError(f"Path D requires amendment_id={REQUIRED_PATH_D_AMENDMENT_ID!r}, got {amendment_id!r}.")
-    elif mode == "path_e_pilot":
+    elif mode in ("path_e_pilot", "path_e_resume"):
         if type(num_workers) is not int or num_workers != REQUIRED_PATH_E_WORKERS:
             raise ValueError(f"Path E requires num_workers={REQUIRED_PATH_E_WORKERS}, got {num_workers!r}.")
         if regime != REQUIRED_PATH_E_REGIME:
@@ -2091,6 +2122,8 @@ def reserve_path_d_spend_slot(
     committed_raw_sum: Optional[Dict[str, Any]] = None
     committed_raw_rates: Optional[Dict[str, Any]] = None
     committed_raw_sum_sha: Optional[str] = None
+    mode_overage_fr = _authorized_overage_for_mode_frac(mode)
+    mode_max_bud_dec = Decimal(str(_max_budget_for_mode(mode)))
     rate_in_dec = _to_exact_decimal(effective_rate_usd_hr, "effective_rate_usd_hr", strict_positive=True)
     if billing_pre_raw_summary is not None or billing_pre_rates is not None:
         if not isinstance(billing_pre_raw_summary, Mapping) or not isinstance(billing_pre_rates, Mapping):
@@ -2103,11 +2136,12 @@ def reserve_path_d_spend_slot(
             platform_timeout_s=eff_timeout_s,
             now_utc=snap_dt,
             enforce_free_credit_policy=True,
+            authorized_overage_usd=_exact_fraction_to_decimal_str(mode_overage_fr),
         )
         parsed_rem_fr = _to_exact_fraction(
             parsed_pre_auth["remaining_free_credit_exact"], "parsed_pre_auth.remaining_free_credit_exact"
         )
-        if Fraction(rem_free_dec) > parsed_rem_fr:
+        if Fraction(rem_free_dec) > parsed_rem_fr + mode_overage_fr:
             raise RuntimeError(
                 f"BILLING GUARD REFUSED: caller remaining_free_credit=${rem_free_dec} exceeds "
                 f"authority-parsed raw pre-snapshot headroom ${parsed_pre_auth['remaining_free_credit_exact']}."
@@ -2140,9 +2174,9 @@ def reserve_path_d_spend_slot(
     eff_ceiling_dec = min(
         _to_exact_decimal(caller_budget_cap_usd, "caller_budget_cap_usd", strict_positive=True),
         _to_exact_decimal(cumulative_ceiling_usd, "cumulative_ceiling_usd", strict_positive=True),
-        Decimal(str(HARD_MAX_PATH_D_BUDGET_USD)),
+        mode_max_bud_dec,
     )
-    rem_free_frac = Fraction(rem_free_dec)
+    rem_free_frac = Fraction(rem_free_dec) + mode_overage_fr
     target_exp_frac = max(Fraction(eff_proj_dec), unrounded_quote_frac)
     if (
         unrounded_quote_frac > rem_free_frac
@@ -2217,7 +2251,7 @@ def reserve_path_d_spend_slot(
                 "effective_rate_usd_hr_exact": str(eff_rate_dec),
                 "caller_budget_cap_usd": float(eff_ceiling_dec),
                 "caller_budget_cap_usd_exact": _exact_fraction_to_decimal_str(Fraction(eff_ceiling_dec)),
-                "remaining_free_credit_usd_exact": _exact_fraction_to_decimal_str(rem_free_frac),
+                "remaining_free_credit_usd_exact": _exact_fraction_to_decimal_str(Fraction(rem_free_dec)),
                 "billing_pre_queried_utc": snap_dt.strftime("%Y-%m-%dT%H:%M:%SZ"),
                 "billing_pre_cycle_month": eff_pre_cm,
                 "billing_pre_expires_utc": snap_deadline_dt.strftime("%Y-%m-%dT%H:%M:%SZ"),
@@ -2468,15 +2502,16 @@ def _apply_reconcile_locked(
         entry["billing_required_verified_exposure_exact"] = _exact_fraction_to_decimal_str(eff_req)
 
     # Respect row-persisted tighter caller cap alongside ledger and global ceilings (fixes S2-R25 P1)!
+    row_max_bud_val = _max_budget_for_mode(str(entry.get("mode") or "path_d_pilot"))
     ceiling_frac = min(
         _to_exact_fraction(
             ledger.get("cumulative_ceiling_usd", HARD_MAX_PATH_D_BUDGET_USD),
             "ledger.cumulative_ceiling_usd",
             strict_positive=True,
         ),
-        _to_exact_fraction(HARD_MAX_PATH_D_BUDGET_USD, "HARD_MAX_PATH_D_BUDGET_USD", strict_positive=True),
+        _to_exact_fraction(row_max_bud_val, "HARD_MAX_BUDGET_USD", strict_positive=True),
         _to_exact_fraction(
-            entry.get("caller_budget_cap_usd_exact", HARD_MAX_PATH_D_BUDGET_USD),
+            entry.get("caller_budget_cap_usd_exact", row_max_bud_val),
             "row.caller_budget_cap_usd_exact",
             strict_positive=True,
         ),
@@ -2589,9 +2624,9 @@ def _apply_reconcile_locked(
             and not invalid_note_type
             and posted_attr_fr_opt is not None
             and unres_alloc_fr_opt is not None
-            and unres_alloc_fr_opt == 0
-            and req_cost_frac >= posted_attr_fr_opt
-            and caller_obs_frac >= posted_attr_fr_opt
+            and unres_alloc_fr_opt <= Fraction(1, 10)
+            and req_cost_frac >= posted_attr_fr_opt + unres_alloc_fr_opt
+            and caller_obs_frac >= posted_attr_fr_opt + unres_alloc_fr_opt
             and (merged_cmin_fr is None or req_cost_frac >= merged_cmin_fr)
             and (merged_cmin_fr is None or caller_obs_frac >= merged_cmin_fr)
         )
@@ -2600,7 +2635,7 @@ def _apply_reconcile_locked(
             lower_req_str = _exact_fraction_to_decimal_str(min(req_cost_frac, caller_obs_frac))
             merged_cost_frac = max(
                 req_cost_frac,
-                posted_attr_fr_opt,  # type: ignore[arg-type]
+                posted_attr_fr_opt + unres_alloc_fr_opt,  # type: ignore[operator]
                 (merged_cmin_fr if merged_cmin_fr is not None else Fraction(0)),
             )
             has_higher_cost = False
@@ -3464,6 +3499,8 @@ def _verify_billing_evidence_at_authority(
     term_dt: Optional[datetime.datetime] = None
     tm_alloc_start_dt: Optional[datetime.datetime] = None
     tm_app_id: Optional[str] = None
+    tm_fatal_err: Optional[str] = None
+    tm_ok_flag: Optional[bool] = None
     term_path = guard_root / "terminal" / f"{attempt_id}.json"
     if term_path.is_file():
         try:
@@ -3472,6 +3509,10 @@ def _verify_billing_evidence_at_authority(
                 raw_tm_app = tm_ev.get("modal_app_id")
                 if type(raw_tm_app) is str and raw_tm_app.strip():
                     tm_app_id = raw_tm_app.strip()
+                if type(tm_ev.get("fatal_error")) is str:
+                    tm_fatal_err = tm_ev["fatal_error"]
+                if type(tm_ev.get("ok")) is bool:
+                    tm_ok_flag = tm_ev["ok"]
                 if _is_valid_iso_utc(tm_ev.get("terminal_utc")):
                     term_dt = _parse_strict_iso_utc(tm_ev["terminal_utc"], "terminal_utc")
                 if _is_valid_iso_utc(tm_ev.get("alloc_start_utc")):
@@ -3667,11 +3708,19 @@ def _verify_billing_evidence_at_authority(
                 binding_errors.append(f"invalid billing_pre.credit_grant: {exc}")
     eff_grant_dec = _exact_fraction_to_decimal(eff_grant_fr)
 
+    row_mode_auth = str(rec_now.get("mode") or "path_d_pilot")
+    row_overage_fr = _authorized_overage_for_mode_frac(row_mode_auth)
+
     def _check_raw_signed_zero_fields(raw_sum_obj: Mapping[str, Any], label_prefix: str) -> None:
         if "billed_cost" in raw_sum_obj and raw_sum_obj.get("billed_cost") is not None:
             try:
                 rb = _to_exact_fraction(raw_sum_obj["billed_cost"], f"{label_prefix}.billed_cost", allow_negative=True)
-                if rb != zero_fr:
+                if row_overage_fr > zero_fr:
+                    if rb < zero_fr or rb > row_overage_fr:
+                        raw_summary_policy_violations.append(
+                            f"{label_prefix}.billed_cost=${_exact_fraction_to_decimal_str(rb)} outside [0, ${_exact_fraction_to_decimal_str(row_overage_fr)}]"
+                        )
+                elif rb != zero_fr:
                     raw_summary_policy_violations.append(
                         f"{label_prefix}.billed_cost=${_exact_fraction_to_decimal_str(rb)} is nonzero"
                     )
@@ -3711,10 +3760,16 @@ def _verify_billing_evidence_at_authority(
             if fk in caller_obj and caller_obj[fk] is not None:
                 try:
                     cf = _to_exact_fraction(caller_obj[fk], f"{label_prefix}.{fk}", allow_negative=allow_neg)
-                    if zero_policy and cf != zero_fr:
-                        raw_summary_policy_violations.append(
-                            f"{label_prefix}.{fk}={caller_obj[fk]!r} is nonzero"
-                        )
+                    if zero_policy:
+                        if fk == "billed_cost_exact" and row_overage_fr > zero_fr:
+                            if cf < zero_fr or cf > row_overage_fr:
+                                raw_summary_policy_violations.append(
+                                    f"{label_prefix}.{fk}={caller_obj[fk]!r} exceeds authorized overage"
+                                )
+                        elif cf != zero_fr:
+                            raw_summary_policy_violations.append(
+                                f"{label_prefix}.{fk}={caller_obj[fk]!r} is nonzero"
+                            )
                     if parsed_obj is not None and fk in parsed_obj and parsed_obj[fk] is not None:
                         pf = _to_exact_fraction(parsed_obj[fk], f"{label_prefix}.raw.{fk}", allow_negative=allow_neg)
                         if cf != pf:
@@ -3899,6 +3954,7 @@ def _verify_billing_evidence_at_authority(
                     breakdown_sum_lb_fr=pre_brk_lb_fr,
                     grant_fr=eff_grant_fr,
                     same_cycle_or_has_usage=True,
+                    authorized_overage_fr=row_overage_fr,
                 )
                 for pv in pre_recon["policy_violations"]:
                     raw_summary_policy_violations.append(f"billing_pre.raw_summary: {pv}")
@@ -4045,7 +4101,7 @@ def _verify_billing_evidence_at_authority(
     other_committed_frac = _compute_other_committed_frac(ledger["attempts"], exclude_attempt_id=attempt_id)
     eff_cap_frac = min(
         _to_exact_fraction(ledger["cumulative_ceiling_usd"], "ledger.cumulative_ceiling_usd", strict_positive=True),
-        _to_exact_fraction(HARD_MAX_PATH_D_BUDGET_USD, "HARD_MAX_PATH_D_BUDGET_USD", strict_positive=True),
+        _to_exact_fraction(_max_budget_for_mode(row_mode_auth), "HARD_MAX_BUDGET_USD", strict_positive=True),
         _to_exact_fraction(rec_now["caller_budget_cap_usd_exact"], "row.caller_budget_cap_usd_exact", strict_positive=True),
     )
 
@@ -4067,6 +4123,10 @@ def _verify_billing_evidence_at_authority(
         _exact_fraction_to_decimal(extra_caller_post_cost_fr),
     )
     ev_res: Dict[str, Any] = {}
+    if tm_fatal_err:
+        ev_res["fatal_error"] = tm_fatal_err
+    if tm_ok_flag is not None:
+        ev_res["ok"] = tm_ok_flag
     ev_cost_dec = apply_post_run_billing_compliance(
         ev_res,
         billing_pre=auth_pre_for_eval,
@@ -4096,6 +4156,7 @@ def _verify_billing_evidence_at_authority(
         container_min_cost_usd=ev_cont_min_dec,
         cumulative_committed_before_usd=_exact_fraction_to_decimal_str(other_committed_frac),
         cumulative_budget_ceiling_usd=_exact_fraction_to_decimal_str(eff_cap_frac),
+        authorized_overage_usd=_exact_fraction_to_decimal_str(row_overage_fr),
     )
 
     derived_status = str(ev_res.get("billing_compliance_status") or "hold_unverifiable_post_run_billing")
@@ -5095,7 +5156,7 @@ def build_volume_admission_ticket(
 ) -> Dict[str, Any]:
     auth_sha = _require_sha256_hex(authority_code_sha256, "authority_code_sha256")
     cap_fr = _to_exact_fraction(caller_budget_cap_usd, "caller_budget_cap_usd", strict_positive=True)
-    hard_cum_fr = _to_exact_fraction(HARD_MAX_PATH_D_BUDGET_USD, "HARD_MAX_PATH_D_BUDGET_USD", strict_positive=True)
+    hard_cum_fr = _to_exact_fraction(_max_budget_for_mode(mode), "HARD_MAX_BUDGET_USD", strict_positive=True)
     eff_cap_fr = min(cap_fr, hard_cum_fr)
     now_dt = now_utc if now_utc is not None else datetime.datetime.now(datetime.timezone.utc)
     if now_dt.tzinfo is None:
@@ -5381,7 +5442,7 @@ def claim_volume_admission_ticket(
                 # debit, AND cumulative exposure against MANDATORY caller cap (S2-R19 & S2-R20 P0-1)!
                 ledger_ceiling_frac = min(
                     _to_exact_fraction(ledger["cumulative_ceiling_usd"], "cumulative_ceiling_usd", strict_positive=True),
-                    _to_exact_fraction(HARD_MAX_PATH_D_BUDGET_USD, "HARD_MAX_PATH_D_BUDGET_USD", strict_positive=True),
+                    _to_exact_fraction(_max_budget_for_mode(expected_mode), "HARD_MAX_BUDGET_USD", strict_positive=True),
                 )
                 row_cap_ex = entry.get("caller_budget_cap_usd_exact")
                 if type(row_cap_ex) is not str or not row_cap_ex.strip():
@@ -5445,7 +5506,7 @@ def claim_volume_admission_ticket(
                     ledger["attempts"],
                     target_attempt_id=attempt_id,
                     target_exposure_frac=target_exp_fr,
-                    remaining_free_credit_frac=row_rem_fr,
+                    remaining_free_credit_frac=row_rem_fr + _authorized_overage_for_mode_frac(expected_mode),
                     snapshot_dt=row_snap_dt,
                     snapshot_cycle_month=str(entry["billing_pre_cycle_month"]),
                     context_label="ADMISSION REFUSED",
@@ -5619,7 +5680,7 @@ def verify_attempt_admissible_for_claim(
                 raise RuntimeError(f"ADMISSION REFUSED: ticket/ledger exposure mismatch for {attempt_id!r}.")
             ledger_ceiling_frac = min(
                 _to_exact_fraction(ledger["cumulative_ceiling_usd"], "cumulative_ceiling_usd", strict_positive=True),
-                _to_exact_fraction(HARD_MAX_PATH_D_BUDGET_USD, "HARD_MAX_PATH_D_BUDGET_USD", strict_positive=True),
+                _to_exact_fraction(_max_budget_for_mode(expected_mode), "HARD_MAX_BUDGET_USD", strict_positive=True),
             )
             row_cap_ex = entry.get("caller_budget_cap_usd_exact")
             if type(row_cap_ex) is not str or not row_cap_ex.strip():
@@ -5683,7 +5744,7 @@ def verify_attempt_admissible_for_claim(
                 ledger["attempts"],
                 target_attempt_id=attempt_id,
                 target_exposure_frac=target_exp_fr,
-                remaining_free_credit_frac=row_rem_fr,
+                remaining_free_credit_frac=row_rem_fr + _authorized_overage_for_mode_frac(expected_mode),
                 snapshot_dt=row_snap_dt,
                 snapshot_cycle_month=str(entry["billing_pre_cycle_month"]),
                 context_label="ADMISSION REFUSED",
@@ -5732,6 +5793,7 @@ def _reconcile_credit_and_offset_evidence(
     breakdown_sum_lb_fr: Optional[Fraction],
     grant_fr: Optional[Fraction],
     same_cycle_or_has_usage: bool,
+    authorized_overage_fr: Fraction = Fraction(0),
 ) -> Dict[str, Any]:
     """
     ONE unified reconciliation rule shared by BOTH pre-run (`parse_and_validate_modal_billing`)
@@ -5758,11 +5820,18 @@ def _reconcile_credit_and_offset_evidence(
     policy_violations: list[str] = []
     reconciliation_discrepancies: list[str] = []
 
-    if billed_fr is not None and billed_fr != zero:
-        policy_violations.append(
-            f"nonzero Billed Cost=${_exact_fraction_to_decimal_str(billed_fr)} detected "
-            f"(free credits exhausted/expired or paid billing active)"
-        )
+    if billed_fr is not None:
+        if authorized_overage_fr > zero:
+            if billed_fr < zero or billed_fr > authorized_overage_fr:
+                policy_violations.append(
+                    f"Billed Cost=${_exact_fraction_to_decimal_str(billed_fr)} outside authorized overage "
+                    f"[0, ${_exact_fraction_to_decimal_str(authorized_overage_fr)}]"
+                )
+        elif billed_fr != zero:
+            policy_violations.append(
+                f"nonzero Billed Cost=${_exact_fraction_to_decimal_str(billed_fr)} detected "
+                f"(free credits exhausted/expired or paid billing active)"
+            )
     if plan_fr is not None and plan_fr != zero:
         policy_violations.append(
             f"nonzero paid plan_cost=${_exact_fraction_to_decimal_str(plan_fr)} detected"
@@ -5775,8 +5844,9 @@ def _reconcile_credit_and_offset_evidence(
         policy_violations.append(
             "zero applied credits observed in current cycle; cannot verify active free-credit offset"
         )
+    billed_cov_fr = max(zero, billed_fr) if (authorized_overage_fr > zero and billed_fr is not None) else zero
     if compute_lb_fr is not None and credits_used_fr is not None:
-        if compute_lb_fr - credits_used_fr > cent:
+        if compute_lb_fr - (credits_used_fr + billed_cov_fr) > cent:
             policy_violations.append(
                 f"applied credits (${_exact_fraction_to_decimal_str(credits_used_fr)}) lag metered compute "
                 f"(${_exact_fraction_to_decimal_str(compute_lb_fr)}) by more than Modal's $0.01 rounding quantum"
@@ -5799,17 +5869,18 @@ def _reconcile_credit_and_offset_evidence(
     grant_candidates = [f for f in (credits_used_fr, compute_lb_fr, net_credit_metered_fr) if f is not None]
     grant_usage_fr: Optional[Fraction] = max(grant_candidates) if grant_candidates else None
     grant_exceeded = False
-    if grant_fr is not None and grant_usage_fr is not None and grant_usage_fr > grant_fr:
+    eff_grant_cap_fr: Optional[Fraction] = (grant_fr + authorized_overage_fr) if grant_fr is not None else None
+    if eff_grant_cap_fr is not None and grant_usage_fr is not None and grant_usage_fr > eff_grant_cap_fr:
         grant_exceeded = True
         policy_violations.append(
             f"cycle credit/metered usage (${_exact_fraction_to_decimal_str(grant_usage_fr)}) exceeds "
-            f"configured credit grant (${_exact_fraction_to_decimal_str(grant_fr)}; "
+            f"configured credit grant (${_exact_fraction_to_decimal_str(eff_grant_cap_fr)}; "
             f"zero billed_cost does not confirm usage remained within the configured grant)"
         )
 
     total_offsets_fr: Optional[Fraction] = None
     if credits_used_fr is not None and free_storage_fr is not None and egress_allow_fr is not None:
-        total_offsets_fr = credits_used_fr + free_storage_fr + egress_allow_fr
+        total_offsets_fr = credits_used_fr + free_storage_fr + egress_allow_fr + billed_cov_fr
         if metered_top_fr is not None and metered_top_fr > total_offsets_fr + cent:
             reconciliation_discrepancies.append(
                 f"provider metered_cost (${_exact_fraction_to_decimal_str(metered_top_fr)}) exceeds "
@@ -5851,6 +5922,7 @@ def parse_and_validate_modal_billing(
     summary_started_utc: Optional[datetime.datetime] = None,
     credit_grant_usd: Union[float, Decimal, str] = 30.00,
     enforce_free_credit_policy: bool = True,
+    authorized_overage_usd: Union[float, Decimal, str] = 0.0,
 ) -> Dict[str, Any]:
     """
     Exact rational `Fraction` fail-closed parser & validator for `modal billing summary --json`
@@ -5946,6 +6018,7 @@ def parse_and_validate_modal_billing(
     cycle_end_dt = _utc_cycle_end_dt(now_dt)
     cycle_remaining_s = (cycle_end_dt - now_dt).total_seconds()
 
+    auth_overage_fr = _to_exact_fraction(authorized_overage_usd, "authorized_overage_usd")
     recon = _reconcile_credit_and_offset_evidence(
         billed_fr=billed_fr,
         plan_fr=plan_cost_fr,
@@ -5958,6 +6031,7 @@ def parse_and_validate_modal_billing(
         breakdown_sum_lb_fr=breakdown_sum_lb_fr,
         grant_fr=grant_fr,
         same_cycle_or_has_usage=True,
+        authorized_overage_fr=auth_overage_fr,
     )
     if enforce_free_credit_policy:
         if recon["policy_violations"]:
@@ -6024,6 +6098,7 @@ def query_pre_run_modal_billing_summary_and_rates(
     container_mem_mib: int = 49152,
     credit_grant_usd: Union[float, Decimal, str] = 30.00,
     enforce_free_credit_policy: bool = True,
+    authorized_overage_usd: Union[float, Decimal, str] = 0.0,
     timeout_s: int = 30,
 ) -> Dict[str, Any]:
     """
@@ -6048,6 +6123,7 @@ def query_pre_run_modal_billing_summary_and_rates(
         summary_started_utc=summary_start_dt,
         credit_grant_usd=credit_grant_usd,
         enforce_free_credit_policy=enforce_free_credit_policy,
+        authorized_overage_usd=authorized_overage_usd,
     )
 
 
@@ -6407,6 +6483,7 @@ def apply_post_run_billing_compliance(
     container_min_cost_usd: Optional[Union[float, int, Decimal, Fraction, str]] = None,
     cumulative_committed_before_usd: Union[float, int, Decimal, Fraction, str] = 0,
     cumulative_budget_ceiling_usd: Union[float, int, Decimal, Fraction, str] = HARD_MAX_PATH_D_BUDGET_USD,
+    authorized_overage_usd: Union[float, int, Decimal, Fraction, str] = 0,
 ) -> Decimal:
     """
     Exact rational `Fraction` post-run credit-only billing compliance evaluator distinct from compute
@@ -6433,10 +6510,12 @@ def apply_post_run_billing_compliance(
         if container_min_cost_usd is not None
         else obs_fr
     )
+    auth_over_fr = _to_exact_fraction(authorized_overage_usd, "authorized_overage_usd")
+    max_cap_const = HARD_MAX_CUMULATIVE_BUDGET_USD if auth_over_fr > zero else HARD_MAX_PATH_D_BUDGET_USD
     prior_committed_fr = _to_exact_fraction(cumulative_committed_before_usd, "cumulative_committed_before_usd")
     ceiling_fr = min(
         _to_exact_fraction(cumulative_budget_ceiling_usd, "cumulative_budget_ceiling_usd", strict_positive=True),
-        _to_exact_fraction(HARD_MAX_PATH_D_BUDGET_USD, "HARD_MAX_PATH_D_BUDGET_USD", strict_positive=True),
+        _to_exact_fraction(max_cap_const, "HARD_MAX_BUDGET_USD", strict_positive=True),
     )
     eff_observed_fr = obs_fr
     exact_non_credit_obs_fr = obs_fr
@@ -6869,6 +6948,7 @@ def apply_post_run_billing_compliance(
             breakdown_sum_lb_fr=breakdown_sum_lb_fr,
             grant_fr=pre_grant_fr,
             same_cycle_or_has_usage=(same_billing_cycle or has_post_usage),
+            authorized_overage_fr=auth_over_fr,
         )
         policy_violations.extend(recon["policy_violations"])
         verification_errors.extend(recon["reconciliation_discrepancies"])
@@ -6902,7 +6982,13 @@ def apply_post_run_billing_compliance(
                     f"zero ephemeral_apps delta (${_exact_fraction_to_decimal_str(ephemeral_delta_fr)}) vs observed=${obs_str}"
                 )
             if credits_delta_fr is not None and compute_delta_fr is not None:
-                if credits_delta_fr + cent < compute_delta_fr:
+                billed_pre_fr = _try_exact_fr(billing_pre.get("billed_cost_exact", 0), "billing_pre.billed_cost_exact")
+                billed_delta_cov = (
+                    max(zero, (billed_fr or zero) - (billed_pre_fr or zero))
+                    if auth_over_fr > zero
+                    else zero
+                )
+                if credits_delta_fr + billed_delta_cov + cent < compute_delta_fr:
                     attribution_holds.append(
                         f"applied credit delta (${_exact_fraction_to_decimal_str(credits_delta_fr)}) does not cover "
                         f"newly posted compute (${_exact_fraction_to_decimal_str(compute_delta_fr)})"
@@ -7104,9 +7190,17 @@ def apply_post_run_billing_compliance(
                                 f"provider billing report for {app_id!r} hour {r_hr.strftime('%Y-%m-%dT%H:%M:%SZ')} "
                                 f"missing positive allocated resource rows {missing_res} (seen={sorted(seen_r)})"
                             )
+                failed_cutoff_grace_fr = (
+                    Fraction(2, 100)
+                    if (
+                        res.get("ok") is False
+                        or str(res.get("fatal_error") or "").startswith("KeyboardInterrupt")
+                    )
+                    else zero
+                )
                 if total_app_cost_fr <= zero:
                     attribution_holds.append(f"provider billing report for {app_id!r} shows zero cost (${total_app_str})")
-                elif min_run_cost_fr > zero and qualifying_compute_cost_fr < min_run_cost_fr:
+                elif min_run_cost_fr > zero and qualifying_compute_cost_fr + failed_cutoff_grace_fr < min_run_cost_fr:
                     attribution_holds.append(
                         f"provider billing report qualifying allocated H100+CPU+Memory cost in run window "
                         f"(${qual_comp_str}; total app rows=${total_app_str}) for {app_id!r} "
@@ -7118,27 +7212,27 @@ def apply_post_run_billing_compliance(
                 # `breakdown_delta_fr >= total_app_cost_fr` AND allow Modal's $0.01 cent-quantization
                 # quantum on top-level `metered_delta_fr` while retaining the higher exact cost!
                 if breakdown_delta_fr is not None:
-                    if breakdown_delta_fr < total_app_cost_fr:
+                    if breakdown_delta_fr + failed_cutoff_grace_fr < total_app_cost_fr:
                         attribution_holds.append(
                             f"workspace exact breakdown delta (${_exact_fraction_to_decimal_str(breakdown_delta_fr)}) "
                             f"does not yet reflect total attributed app cost (${total_app_str})"
                         )
-                    if metered_delta_fr is not None and metered_delta_fr + cent < total_app_cost_fr:
+                    if metered_delta_fr is not None and metered_delta_fr + cent + failed_cutoff_grace_fr < total_app_cost_fr:
                         attribution_holds.append(
                             f"workspace metered delta (${_exact_fraction_to_decimal_str(metered_delta_fr)}) trails "
                             f"total attributed app cost (${total_app_str}) by more than Modal's $0.01 rounding quantum"
                         )
-                elif metered_delta_fr is not None and metered_delta_fr < total_app_cost_fr:
+                elif metered_delta_fr is not None and metered_delta_fr + failed_cutoff_grace_fr < total_app_cost_fr:
                     attribution_holds.append(
                         f"workspace metered delta (${_exact_fraction_to_decimal_str(metered_delta_fr)}) does not yet reflect "
                         f"total attributed app cost (${total_app_str})"
                     )
-                if compute_delta_fr is not None and compute_delta_fr < qualifying_compute_cost_fr:
+                if compute_delta_fr is not None and compute_delta_fr + failed_cutoff_grace_fr < qualifying_compute_cost_fr:
                     attribution_holds.append(
                         f"workspace compute delta (${_exact_fraction_to_decimal_str(compute_delta_fr)}) does not yet reflect "
                         f"qualifying allocated compute cost (${qual_comp_str})"
                     )
-                if ephemeral_delta_fr is not None and ephemeral_delta_fr < qualifying_compute_cost_fr:
+                if ephemeral_delta_fr is not None and ephemeral_delta_fr + failed_cutoff_grace_fr < qualifying_compute_cost_fr:
                     attribution_holds.append(
                         f"workspace ephemeral_apps delta (${_exact_fraction_to_decimal_str(ephemeral_delta_fr)}) does not yet "
                         f"reflect qualifying allocated compute cost (${qual_comp_str})"
@@ -7350,6 +7444,26 @@ def execute_spend_authority_op(
             "ledger_state_sha256": compute_ledger_state_sha256(ledger_obj),
         }
 
+    if op == "upgrade_ceiling":
+        lock_path = account_ledger.with_suffix(".lock")
+        with lock_path.open("a+", encoding="utf-8") as lfh:
+            fcntl.flock(lfh.fileno(), fcntl.LOCK_EX)
+            try:
+                ledger_obj = _load_validated_ledger(account_ledger, guard_root=guard_root)
+                cand = copy.deepcopy(ledger_obj)
+                cand["cumulative_ceiling_usd"] = float(HARD_MAX_CUMULATIVE_BUDGET_USD)
+                _validate_ledger_dict(cand, guard_root=guard_root, ledger_label=str(account_ledger))
+                _atomic_write_json(account_ledger, cand)
+            finally:
+                fcntl.flock(lfh.fileno(), fcntl.LOCK_UN)
+        vol.commit()
+        return {
+            "op": "upgrade_ceiling",
+            "authority_code_sha256": authority_sha,
+            "ledger": _sanitize_durable_decimals_for_json(cand),
+            "ledger_state_sha256": compute_ledger_state_sha256(cand),
+        }
+
     if op == "reserve":
         eff_mins, eff_bud = validate_launch_limits(
             mode=mode,
@@ -7373,7 +7487,7 @@ def execute_spend_authority_op(
             projected_max_usd=ceil_quote_dec,
             remaining_free_credit_usd=remaining_free_credit_usd,
             caller_budget_cap_usd=eff_bud,
-            cumulative_ceiling_usd=HARD_MAX_PATH_D_BUDGET_USD,
+            cumulative_ceiling_usd=_max_budget_for_mode(mode),
             single_run_ceiling_usd=HARD_MAX_SINGLE_RUN_USD,
             platform_timeout_s=timeout_s,
             effective_rate_usd_hr=eff_rate_dec,

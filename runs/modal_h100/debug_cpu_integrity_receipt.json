@@ -3,21 +3,21 @@
   "billing_summary_receipt": {
     "billed_cost_usd": 0.0,
     "container_all_in_rate_usd_hr": 4.7124,
-    "credits_used_usd": 20.83,
-    "metered_cost_usd": 20.9825561,
+    "credits_used_usd": 25.17,
+    "metered_cost_usd": 25.32255631,
     "path": "runs/modal_h100/modal_billing_summary_pre_path_d.json",
-    "queried_utc": "2026-11-27T09:16:37Z",
-    "remaining_free_credit_est_usd": 9.17
+    "queried_utc": "2026-11-27T16:58:28Z",
+    "remaining_free_credit_est_usd": 4.8289
   },
   "c3_summarizer_calls": 4,
   "calls_saved": 14,
   "deployed_spend_authority": {
     "app_name": "gateaudit-spend-authority",
     "fn_name": "handle_spend_op",
-    "ledger_attempts_count": 2,
+    "ledger_attempts_count": 3,
     "ledger_bootstrapped_utc": "2026-11-25T22:28:06Z",
     "ledger_version": "gateaudit_spend_ledger_v2",
-    "verified_authority_code_sha256": "a4c2ef77ee6d5b9c52e00711868fdfe1829c06efa4952502ccb24ec428aca219"
+    "verified_authority_code_sha256": "fb6a2315b31b586fdf4528f127207208d7a7ff29056d8ab51b4e08d7c20216a0"
   },
   "dev_only_tar_extraction": {
     "default_deny_policy": true,
@@ -45,81 +45,45 @@
   "git_provenance": {
     "dirty_files": [
       {
-        "path": ".gitignore",
-        "sha256_16": "03c25bd1a339242a"
-      },
-      {
-        "path": "gateaudit/__init__.py",
-        "sha256_16": "9aab87e4cd9ddd0e"
-      },
-      {
-        "path": "gateaudit/certifier.py",
-        "sha256_16": "a7261edf4f1dd2b8"
-      },
-      {
         "path": "gateaudit/live_sglang.py",
-        "sha256_16": "0d9dc0818096e55a"
+        "sha256_16": "6ba5d3dd853a0a7f"
       },
       {
         "path": "gateaudit/spend_guard.py",
-        "sha256_16": "be1b8331544909be"
+        "sha256_16": "2d7f6b4105a7a0e2"
       },
       {
         "path": "runs/modal_h100/modal_billing_summary_pre_path_d.json",
-        "sha256_16": "372ef98cd2896636"
+        "sha256_16": "db9bf7d228a91039"
+      },
+      {
+        "path": "runs/modal_h100/path_e_pilot_v1_20261127T092035Z_6f28ec88_result.json",
+        "sha256_16": "80758c88073666d1"
       },
       {
         "path": "scripts/h100_driver.py",
-        "sha256_16": "7f89b838f1e3a872"
+        "sha256_16": "a564509d0fd583b1"
       },
       {
         "path": "scripts/modal_pilot.py",
-        "sha256_16": "573be7873c52ab6d"
-      },
-      {
-        "path": "tests/test_certifier.py",
-        "sha256_16": "a601eaa5b2af1aab"
+        "sha256_16": "9a32cba8e49dd885"
       },
       {
         "path": "tests/test_live_sglang.py",
-        "sha256_16": "4b8907e31ea753a8"
+        "sha256_16": "4652a9bb20f67db5"
       },
       {
-        "path": "docs/amendment_s2_r2_path_e.md",
-        "sha256_16": "4f19d6403c37b620"
-      },
-      {
-        "path": "reviews/s2_r37_prompt.md",
-        "sha256_16": "6e18032f7e1fce6d"
-      },
-      {
-        "path": "reviews/s2_r37_review.md",
-        "sha256_16": "b6d0763a52e0af8b"
-      },
-      {
-        "path": "reviews/s2_r38_prompt.md",
-        "sha256_16": "46e2e46dc03b35e8"
-      },
-      {
-        "path": "reviews/s2_r38_review.md",
-        "sha256_16": "dc601f218ef13e57"
-      },
-      {
-        "path": "scripts/generate_neurips_artifacts.py",
-        "sha256_16": "285a0bb1dadfd677"
-      },
-      {
-        "path": "scripts/run_external_benchmarks.py",
-        "sha256_16": "2733945a8d3d3787"
+        "path": "runs/modal_h100/path_e_pilot_v1_20261127T092035Z_6f28ec88_post_hour_reconciled.json",
+        "sha256_16": "80758c88073666d1"
       }
     ],
-    "git_head": "bb22809f5ac49ec1d74e4bcab922dfc315cf580b"
+    "git_head": "bb3f7d45914ec507b9dfbe2f65ff7bf77ae8435a"
   },
   "iso_passed": true,
   "manifest_parser_sha256": "27126efbb637665962b9232ac11acd83188277f6620e4660d843ea7d2a4a98ea",
   "manifest_s_full_roster_sha256": "a31b1f634881dc9356afddc4b467bb2db7c8a405cdb387e1e63c60deec359ffa",
   "max_fork_replay_verified": 5,
-  "modal_app_id": "ap-WuaWo1xvmkw9Pce1aOwfoZ",
+  "modal_app_id": "ap-gobu9MVPT2JL8NB3Zq1ARx",
   "model_attestation": {
     "all_weights_and_metadata_sha256_verified": true,
     "file_sha256": {
@@ -136,14 +100,14 @@
     "marker": "Qwen/Qwen3-8B@b968826d9c46dd6066d109eabc6255188de91218",
     "shard_count": 5,
     "template_sha256": "a55ee1b1660128b7098723e0abcd92caa0788061051c62d51cbe87d9cf1974d8",
-    "verify_s": 23.82
+    "verify_s": 28.34
   },
   "model_vocab_size": 151936,
   "probe_scope_note": "Real AppWorld 0.1.3.post1 + pinned Qwen3-8B weights/tokenizer on CPU; scripted mock HTTP server (not live SGLang/H100).",
   "raw_transcripts_identical": true,
   "same_pid_reset": true,
   "tokenizer_len": 151669,
-  "verified_utc": "2026-11-27T09:19:29Z",
+  "verified_utc": "2026-11-27T17:01:57Z",
   "volume_manifest_hashes": {
     "appworld_protocol_v3_sha256": "885dbb21904d1034200dcfbfa59f9c2b06584f2b4097c9f4a6c0e5e23f7c727c",
     "c_full_roster_sha256": "16ce7defdee786c4825eab5b0ad7ff272d31f2408a90f004e38c67c2d79e0295",

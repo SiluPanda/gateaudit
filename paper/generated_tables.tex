@@ -29,10 +29,12 @@ Live Stage C Indep.\ Cold ($I_{\mathrm{cold}}$, 24 cells) & 24 / 24 & 24/24 exac
 Live Stage C Forked Cold ($F_{\mathrm{cold}}$, 24 cells) & 24 / 24 & 24/24 exact & \textbf{396.2s} & $-$20.11\% cold Turn-1 prefix forking \\
 Live Path D Screen (non-thinking P1, 72 cells) & 72 P1 + 72 Full & Inverted $[1,3,3,2]$ & 2025.0s & 84.62\% pairwise err $\to$ \texttt{screen\_gate\_failed} \\
 Live Path E Cal.\ (Step-8 P1 vs Full, 72 cells) & 72 P1 + 72 Full & 0/45 viol., $[4,3,2,2]$ & \textbf{662.0s} vs 1384.8s & $-$52.2\% P1 time (62.5\% halted), gate \texttt{ok} \\
-Live Path E Disjoint E0 (3 waves, 48 cells) & 48 Full (12 tasks) & 12/12 $C_0$ exact & Committed ledger & $[1,1,3,2]$ ($R_2$ leads; free-credit cap @ \$25.21) \\
+Live Stage E0 Disjoint Ref.\ (18 tasks, 72 cells) & 72 / 72 Full & 18/18 $C_0$ exact, $[6,5,7,6]$ & 1302.8s & Ground-truth winner $w^\star{=}R_2$ (1-task margin) \\
+Live Stage E1 Prospective (Thm~1 Stage-0 gate) & 72 / 72 Full & 72/72 E0 exact, $R_2$ & 1264.6s & Stage-0 skips two-sided P1 ($N{=}18$) $\to$ \texttt{full\_forked} \\
+Live Stage E2 Closed-Loop (\textbf{CPPS-HC} + Cont.) & \textbf{12 / 72 Full} (+72 P1) & 0/58 viol., 12/12 exact, $R_2$ & \textbf{1013.8s} (519+494s) & \textbf{$-$83.3\% Full cells, $-$22.2\% cold H100 time} \\
 \midrule
-H100 Trace Audit: Path E $R_0\text{--}R_3$ (\textbf{CPPS-HC}) & \textbf{17.3 / 72 Full} & 0.0\% err (200 seeds) & \textbf{909.3s} (+662.0s P1) & $-$76.0\% Full cells (vs 45.1 Thm~1, 67.1 Poll) \\
-H100 Trace Audit: Full Dev $C_0\text{--}C_3$ (\textbf{CPPS-HC}) & \textbf{47.0 / 228 Full} & 0.0\% err ($\hat{w}{=}C_0{\to}C_3$) & \textbf{2594.2s} vs 3908.1s & $-$79.4\% Full cells (13/57 tasks; vs 197.7 Thm~1) \\
+H100 Trace Audit: Disjoint Eval $R_0\text{--}R_3$ (200 seeds) & \textbf{12.0 / 72 Full} & 0.0\% err ($w^\star{=}R_2$) & Step-8 + Cont.\ & $-$83.3\% Full (vs 43.8 Thm~1, 70.5 Poll) \\
+H100 Trace Audit: Full Dev $C_0\text{--}C_3$ (200 seeds) & \textbf{47.0 / 228 Full} & 0.0\% err ($\hat{w}{=}C_0{\to}C_3$) & \textbf{2594.2s} vs 3908.1s & $-$79.4\% Full (13/57 tasks; vs 197.7 Thm~1) \\
 \bottomrule
 \end{tabular}%
 }

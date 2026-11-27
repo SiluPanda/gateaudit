@@ -1,0 +1,71 @@
+{
+  "committed_checkpoint_bytes": 41029,
+  "committed_checkpoint_sha256": "1db2ec2ca7e1006ce30c5cdc96f52cfeeaf6710805fecf4bf1cb2f52b6593fe3",
+  "committed_wave_count": 1,
+  "p1_committed": true,
+  "schema_version": "stage_e_reveal_commit_v2",
+  "waves": [
+    [
+      [
+        0,
+        0,
+        0
+      ],
+      [
+        6,
+        1,
+        0
+      ],
+      [
+        8,
+        3,
+        0
+      ],
+      [
+        10,
+        3,
+        0
+      ],
+      [
+        2,
+        1,
+        0
+      ],
+      [
+        0,
+        1,
+        0
+      ],
+      [
+        7,
+        3,
+        0
+      ],
+      [
+        7,
+        1,
+        0
+      ],
+      [
+        1,
+        0,
+        0
+      ],
+      [
+        9,
+        1,
+        1
+      ],
+      [
+        6,
+        0,
+        0
+      ],
+      [
+        0,
+        3,
+        0
+      ]
+    ]
+  ]
+}
