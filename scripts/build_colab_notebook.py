@@ -141,7 +141,7 @@ if not pathlib.Path(uv_bin).is_file():
             break
 print(f"[uv] Using {uv_bin}: {_run([uv_bin, '--version']).stdout.strip()}")
 _run(["apt-get", "update", "-qq"])
-_run(["apt-get", "install", "-y", "-qq", "--no-install-recommends", "libnuma1"])
+_run(["apt-get", "install", "-y", "-qq", "--no-install-recommends", "libnuma1", "ninja-build"])
 
 # 2. Isolated CPython 3.12 venv for SGLang (/opt/sglang-venv)
 sgl_venv = pathlib.Path("/opt/sglang-venv")
@@ -252,7 +252,11 @@ finally:
 '''
 
     c4_sglang = r'''# Step 4: Launch local deterministic SGLang server on port 30000 & verify /health
-import os, pathlib, subprocess, time, urllib.request
+import os, pathlib, shutil, subprocess, time, urllib.request
+
+if not shutil.which("ninja") and not pathlib.Path("/opt/sglang-venv/bin/ninja").is_file():
+    subprocess.run(["apt-get", "update", "-qq"], check=True)
+    subprocess.run(["apt-get", "install", "-y", "-qq", "--no-install-recommends", "ninja-build"], check=True)
 
 gpu_info = subprocess.check_output(
     ["nvidia-smi", "--query-gpu=name,memory.total,compute_cap", "--format=csv,noheader,nounits"], text=True
@@ -268,8 +272,8 @@ else:
     candidate_backends = ["flashinfer", "triton"]
 
 # Adapt KV pool sizing to 80GB (H100) vs 40GB+ (A100/G4) vs 23GB (L4)
-mem_frac = "0.82" if g_mem_mib >= 70000 else ("0.85" if g_mem_mib >= 38000 else "0.88")
-extra_sgl_args = ["--max-running-requests", "4"] if g_mem_mib < 30000 else []
+mem_frac = "0.82" if g_mem_mib >= 70000 else ("0.85" if g_mem_mib >= 38000 else "0.85")
+extra_sgl_args = ["--max-running-requests", "4", "--cuda-graph-max-bs", "4"] if g_mem_mib < 30000 else []
 
 sgl_log = pathlib.Path("/content/sglang_server.log")
 sgl_proc = None
@@ -292,7 +296,12 @@ for attn_be in candidate_backends:
         *extra_sgl_args,
     ]
     print(f"[SGLang] Launching on {g_name} ({g_mem_mib} MiB, sm_{g_cc_s}) with backend={attn_be}, mem_frac={mem_frac} ...")
-    env_sgl = dict(os.environ, SGLANG_DISABLE_CUDNN_CHECK="1", PYTHONUNBUFFERED="1")
+    env_sgl = dict(
+        os.environ,
+        SGLANG_DISABLE_CUDNN_CHECK="1",
+        PYTHONUNBUFFERED="1",
+        PATH=f"/opt/sglang-venv/bin:/usr/local/cuda/bin:{os.environ.get('PATH', '')}",
+    )
     fh = sgl_log.open("w", encoding="utf-8")
     sgl_proc = subprocess.Popen(cmd, stdout=fh, stderr=subprocess.STDOUT, env=env_sgl, start_new_session=True)
     t0 = time.time()
