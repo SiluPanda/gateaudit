@@ -268,11 +268,22 @@ g_name, g_mem_s, g_cc_s = [x.strip() for x in gpu_info.split(",")]
 g_mem_mib = int(float(g_mem_s))
 g_cc = float(g_cc_s)
 
-# SGLang deterministic inference with RadixCache supports fa3 (sm_90) and triton (sm_80/sm_89+)
+# SGLang deterministic inference with RadixCache supports fa3 (sm_90) and triton (sm_80/sm_89/sm_120)
 if abs(g_cc - 9.0) < 0.05:
     candidate_backends = ["fa3", "triton", "flashinfer"]
 else:
     candidate_backends = ["triton", "flashinfer"]
+
+# On RTX Blackwell (sm_120, e.g. Colab G4 RTX PRO 6000), sgl-kernel's bundled DeepGEMM targets sm_90a/sm_100a;
+# setting MIN_DEEPGEMM_DIM=1000000000 routes deterministic matmul_persistent() cleanly to Triton persistent GEMM.
+if g_cc >= 11.0:
+    import re as _re
+    for _bio in pathlib.Path("/opt/sglang-venv").rglob("batch_invariant_ops.py"):
+        _bt = _bio.read_text(encoding="utf-8")
+        _bt_new = _re.sub(r"^(\s*MIN_DEEPGEMM_DIM\s*(?::\s*int\s*)?=\s*)\d+", r"\g<1>1000000000", _bt, flags=_re.M)
+        if _bt_new != _bt:
+            _bio.write_text(_bt_new, encoding="utf-8")
+            print(f"[G4 sm_120] Routed deterministic matmul_persistent() to Triton in {_bio}")
 
 # Adapt KV pool sizing to 80GB+ (H100/G4) vs 40GB+ (A100) vs 23GB (L4)
 mem_frac = "0.82" if g_mem_mib >= 70000 else ("0.85" if g_mem_mib >= 38000 else "0.85")
@@ -302,6 +313,7 @@ for attn_be in candidate_backends:
     env_sgl = dict(
         os.environ,
         SGLANG_DISABLE_CUDNN_CHECK="1",
+        SGLANG_ENABLE_JIT_DEEPGEMM="0",
         PYTHONUNBUFFERED="1",
         PATH=f"/opt/sglang-venv/bin:/usr/local/cuda/bin:{os.environ.get('PATH', '')}",
     )
