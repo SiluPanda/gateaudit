@@ -5321,7 +5321,7 @@ def _worker_main(
                     # sharing APPWORLD_ROOT never overwrite each other's output directories!
                     qualified_exp = f"{work_root.name}__{experiment_name}"
                     active_world = real_appworld_cls(
-                        task_id=task_id, experiment_name=qualified_exp, timeout_seconds=None
+                        task_id=task_id, experiment_name=qualified_exp, timeout_seconds=30
                     )
                     fixture_ms = None
                     reset_ms = (time.perf_counter() - t0) * 1000.0
@@ -5448,7 +5448,7 @@ def _worker_main(
                 else:  # pragma: no cover
                     qualified_exp = f"{work_root.name}__{experiment_name}"
                     active_world = real_appworld_cls(
-                        task_id=task_id, experiment_name=qualified_exp, timeout_seconds=None
+                        task_id=task_id, experiment_name=qualified_exp, timeout_seconds=30
                     )
                     resp_q.put({
                         "type": "session_opened", "cmd": cmd, "req_id": req_id, "generation": generation,
