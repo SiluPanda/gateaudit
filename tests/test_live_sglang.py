@@ -15529,6 +15529,376 @@ def test_s2_r36_closed_hour_reservation_hold_settlement_and_migration(tmp_path: 
         )
 
 
+def test_s2_r37_path_e_prefix_invariance_spend_guard_and_end_to_end_driver(tmp_path: pathlib.Path) -> None:
+    """
+    S2-R37/S2-R38 pre-launch verification for `S2-R2-PATH-E`:
+      1. `make_path_e_harnesses`: multi-step prefix invariance between `mode="p1"` (`K=8`) and `mode="full"` (`40`)
+         across all 4 scaffold harnesses (`R0–R3`), plus 4 distinct Turn-1 scaffold prompts.
+      2. Spend guard & full authority lifecycle (`bootstrap -> reserve -> check_claim_admissible -> claim -> marker -> reconcile`)
+         for `mode="path_e_pilot"` (`82m` -> `4920s` -> `$6.44028` -> `$6.4403`), fitting inside `$11.50` cumulative
+         ceiling (`$4.9402 + $6.4403 = $11.3805 <= $11.50`) and `$8.97` remaining free Modal credits, plus `"073bfbc9..."`
+         in `MIGRATED_PRIOR_AUTHORITY_CODE_SHA256`.
+      3. End-to-end `_run_path_e_pilot` on `local_sqlite` with mock SGLang server: executes Stage B,
+         Stage D calibration (`6` families = `18` tasks), and Stage E disjoint evaluation (`6` families = `18` tasks:
+         `E0` Full Reference, `E2` live `atomic_cell_cpps_hc`, `E1` Prospective Selector with `p1_halting_gated=True`,
+         `E3` Row Poll), verifying `0` halting invariance mismatches and `100%` revealed-cell reference agreement!
+    """
+    import datetime as _dt
+    from decimal import Decimal as _Dec
+    import pathlib as _pl
+
+    from gateaudit.appworld_pool import make_synthetic_appworld_split
+    from gateaudit.harnesses import HarnessContextBuilder, MockTestTokenizer
+    from gateaudit.live_sglang import make_path_e_harnesses
+    from gateaudit.spend_guard import (
+        HARD_MAX_PATH_D_BUDGET_USD,
+        HARD_MAX_PATH_E_ALLOC_MIN,
+        MIGRATED_PRIOR_AUTHORITY_CODE_SHA256,
+        REQUIRED_PATH_E_AMENDMENT_ID,
+        compute_authoritative_exposure_exact,
+        compute_spend_guard_code_sha256,
+        execute_spend_authority_op,
+        parse_and_validate_modal_billing,
+        parse_post_run_modal_billing_best_effort,
+        validate_launch_limits,
+        write_volume_terminal_marker,
+    )
+    from scripts.h100_driver import (
+        _run_path_e_pilot,
+        verify_path_e_cpu_manifest,
+        verify_path_e_turn1_prefix_structure,
+    )
+
+    # --- 1. Multi-step causal prefix invariance on R0-R3 (steps 1..8) ---
+    tok = MockTestTokenizer()
+    r_full = make_path_e_harnesses(mode="full", full_max_steps=40, p1_max_steps=8)
+    r_p1 = make_path_e_harnesses(mode="p1", full_max_steps=40, p1_max_steps=8)
+    assert [h.name for h in r_full] == [
+        "R0_anchor_v3",
+        "R1_schema_first",
+        "R2_decompose_plan",
+        "R3_verify_guard",
+    ]
+    dev_tasks = make_synthetic_appworld_split("dev")
+    t1_map = verify_path_e_turn1_prefix_structure(dev_tasks, r_full, r_p1, tok)
+    assert len(t1_map) == 57
+    for h_f, h_p in zip(r_full, r_p1):
+        bf = HarnessContextBuilder(h_f, "t_inv", "Solve task X", tok)
+        bp = HarnessContextBuilder(h_p, "t_inv", "Solve task X", tok)
+        for step in range(1, 9):
+            pf = bf.build_next_prompt()
+            pp = bp.build_next_prompt()
+            assert not pf.is_terminal and not pp.is_terminal
+            assert pf.token_ids == pp.token_ids, f"Prefix diverged at step {step} on {h_f.name}!"
+            bf.record_turn(step, f"<think>s{step}</think>\n```python\nx={step}\n```", f"out_{step}_" + ("Z" * 20))
+            bp.record_turn(step, f"<think>s{step}</think>\n```python\nx={step}\n```", f"out_{step}_" + ("Z" * 20))
+        # Step 9: p1 hits max_steps=8 while full continues!
+        assert bp.build_next_prompt().is_terminal is True
+        assert bf.build_next_prompt().is_terminal is False
+
+    # --- 2. Spend guard limits, exact exposure quote, AND full ledger lifecycle for Path E ---
+    assert "073bfbc96a0e59cb3349c4ec05b4360c86342433ea24f0789bee2e4ae1bdaad4" in MIGRATED_PRIOR_AUTHORITY_CODE_SHA256
+    mins_ok, bud_ok = validate_launch_limits(
+        mode="path_e_pilot",
+        max_allocation_minutes=HARD_MAX_PATH_E_ALLOC_MIN,
+        max_budget_usd=HARD_MAX_PATH_D_BUDGET_USD,
+        num_workers=8,
+        regime="A_same_oracle_deterministic",
+        amendment_id=REQUIRED_PATH_E_AMENDMENT_ID,
+    )
+    assert mins_ok == 82 and bud_ok == 11.50
+    to_s, rate_d, exact_q, ceil_q = compute_authoritative_exposure_exact("path_e_pilot", "4.7124")
+    assert to_s == 4920 and rate_d == _Dec("4.7124")
+    assert exact_q == _Dec("6.44028") and ceil_q == _Dec("6.4403")
+    # Fits strictly inside $11.50 ledger cap ($4.9402 settled + $6.4403 = $11.3805) AND $8.97 free credits!
+    assert _Dec("4.9402") + ceil_q == _Dec("11.3805") <= _Dec("11.50")
+    assert ceil_q <= _Dec("8.97")
+    with pytest.raises(ValueError, match="exceeds immutable ceiling 82"):
+        validate_launch_limits(
+            mode="path_e_pilot", max_allocation_minutes=83, max_budget_usd=11.50,
+            num_workers=8, regime="A_same_oracle_deterministic", amendment_id=REQUIRED_PATH_E_AMENDMENT_ID,
+        )
+    with pytest.raises(ValueError, match="Path E requires amendment_id"):
+        validate_launch_limits(
+            mode="path_e_pilot", max_allocation_minutes=82, max_budget_usd=11.50,
+            num_workers=8, regime="A_same_oracle_deterministic", amendment_id="S2-R1-PATH-D",
+        )
+
+    class _DummyVol:
+        def reload(self) -> None:
+            pass
+
+        def commit(self) -> None:
+            pass
+
+    vol_pe = _DummyVol()
+    gr_pe = tmp_path / "pe_guard"
+    lp_pe = gr_pe / "account_ledger.json"
+    auth_pe = compute_spend_guard_code_sha256(
+        _pl.Path(__file__).resolve().parents[1] / "scripts" / "spend_authority.py"
+    )
+    t_pe0 = _dt.datetime(2026, 11, 27, 8, 45, 0, tzinfo=_dt.timezone.utc)
+    st_pe0 = execute_spend_authority_op(
+        vol=vol_pe, guard_root=gr_pe, account_ledger=lp_pe, authority_sha=auth_pe, op="bootstrap"
+    )
+    rev_pe0 = st_pe0["ledger_state_sha256"]
+    raw_rates_pe = {
+        "gpu_hour_cost_h100": "3.95000",
+        "cpu_hour_cost": "0.04730",
+        "mem_gib_hour_cost": "0.00800",
+    }
+    raw_pre_pe = {
+        "metered_cost": "21.13575584",
+        "billed_cost": "0E-8",
+        "adjustments": {
+            "reservation_adjustment": "-0E-8",
+            "free_storage": "-0.09359099",
+            "credits": "-21.03000000",
+            "network_egress_allowance": "-0.01216485",
+            "plan_cost": "0E-8",
+        },
+        "metered_cost_breakdown": {
+            "volumes": "0.09359099",
+            "llm_tokens": "0E-8",
+            "network_egress": "0.01216485",
+            "ephemeral_apps": "20.99834172",
+            "deployed_apps": "0.03165828",
+        },
+    }
+    b_pre_pe = parse_and_validate_modal_billing(
+        summary_obj=raw_pre_pe,
+        rates_obj=raw_rates_pe,
+        platform_timeout_s=4920,
+        summary_started_utc=_dt.datetime(2026, 11, 27, 8, 44, 50, tzinfo=_dt.timezone.utc),
+        now_utc=_dt.datetime(2026, 11, 27, 8, 44, 55, tzinfo=_dt.timezone.utc),
+        enforce_free_credit_policy=True,
+    )
+    tok_pe = "tok_path_e_r38_secret_12345678"
+    res_pe = execute_spend_authority_op(
+        vol=vol_pe,
+        guard_root=gr_pe,
+        account_ledger=lp_pe,
+        authority_sha=auth_pe,
+        op="reserve",
+        attempt_id="path_e_pilot_v1_test",
+        mode="path_e_pilot",
+        max_allocation_minutes=82,
+        num_workers=8,
+        regime="A_same_oracle_deterministic",
+        amendment_id=REQUIRED_PATH_E_AMENDMENT_ID,
+        remaining_free_credit_usd=b_pre_pe["remaining_free_credit_exact"],
+        caller_budget_cap_usd=11.50,
+        observed_all_in_rate_usd_hr="4.7124",
+        ticket_token=tok_pe,
+        expected_authority_code_sha256=auth_pe,
+        billing_pre_queried_utc="2026-11-27T08:44:50Z",
+        billing_pre_cycle_month="2026-11",
+        billing_pre_ledger_state_sha256=rev_pe0,
+        billing_pre_raw_summary=raw_pre_pe,
+        billing_pre_rates=raw_rates_pe,
+        now_utc=t_pe0,
+    )
+    assert res_pe["projected_max_usd"] == 6.4403
+    adm_pe = execute_spend_authority_op(
+        vol=vol_pe,
+        guard_root=gr_pe,
+        account_ledger=lp_pe,
+        authority_sha=auth_pe,
+        op="check_claim_admissible",
+        attempt_id="path_e_pilot_v1_test",
+        mode="path_e_pilot",
+        max_allocation_minutes=82,
+        ticket_token=tok_pe,
+        expected_authority_code_sha256=auth_pe,
+        now_utc=t_pe0 + _dt.timedelta(seconds=5),
+    )
+    assert adm_pe["op"] == "check_claim_admissible" and "admissibility" in adm_pe
+    clm_pe = execute_spend_authority_op(
+        vol=vol_pe,
+        guard_root=gr_pe,
+        account_ledger=lp_pe,
+        authority_sha=auth_pe,
+        op="claim",
+        attempt_id="path_e_pilot_v1_test",
+        mode="path_e_pilot",
+        max_allocation_minutes=82,
+        ticket_token=tok_pe,
+        expected_authority_code_sha256=auth_pe,
+        modal_app_id="ap-pathetest123",
+        now_utc=t_pe0 + _dt.timedelta(seconds=10),
+    )
+    assert clm_pe["op"] == "claim" and "ticket" in clm_pe
+    write_volume_terminal_marker(
+        gr_pe,
+        "path_e_pilot_v1_test",
+        {
+            "version": "gateaudit_terminal_marker_v2",
+            "attempt_id": "path_e_pilot_v1_test",
+            "mode": "path_e_pilot",
+            "owner_claimed": True,
+            "alloc_start_utc": "2026-11-27T08:45:10Z",
+            "terminal_utc": "2026-11-27T09:45:10Z",
+            "ok": True,
+            "driver_rc": 0,
+            "driver_timed_out": False,
+            "final_summary_present": True,
+            "fatal_error": None,
+            "modal_app_id": "ap-pathetest123",
+            "driver_pg_verified_dead": True,
+            "sglang_pg_verified_dead": True,
+            "teardown_error": None,
+            "pre_commit_container_ns": 3600 * 10**9,
+            "pre_commit_container_s": 3600.0,
+        },
+    )
+    raw_post_pe = {
+        "metered_cost": "25.84815584",
+        "billed_cost": "0E-8",
+        "adjustments": {
+            "reservation_adjustment": "-0E-8",
+            "free_storage": "-0.09359099",
+            "credits": "-25.74000000",
+            "network_egress_allowance": "-0.01216485",
+            "plan_cost": "0E-8",
+        },
+        "metered_cost_breakdown": {
+            "volumes": "0.09359099",
+            "llm_tokens": "0E-8",
+            "network_egress": "0.01216485",
+            "ephemeral_apps": "25.71074172",
+            "deployed_apps": "0.03165828",
+        },
+    }
+    b_post_pe, err_pe = parse_post_run_modal_billing_best_effort(
+        summary_obj=raw_post_pe,
+        rates_obj=raw_rates_pe,
+        summary_started_utc="2026-11-27T10:05:00Z",
+        summary_queried_utc="2026-11-27T10:05:01Z",
+    )
+    assert err_pe is None and b_post_pe is not None
+    rows_pe = [
+        {"object_id": "ap-pathetest123", "interval_start": "2026-11-27T08:00:00", "resource": "H100", "cost": "0.9875"},
+        {"object_id": "ap-pathetest123", "interval_start": "2026-11-27T08:00:00", "resource": "CPU", "cost": "0.0946"},
+        {"object_id": "ap-pathetest123", "interval_start": "2026-11-27T08:00:00", "resource": "Memory", "cost": "0.0960"},
+        {"object_id": "ap-pathetest123", "interval_start": "2026-11-27T09:00:00", "resource": "H100", "cost": "2.9625"},
+        {"object_id": "ap-pathetest123", "interval_start": "2026-11-27T09:00:00", "resource": "CPU", "cost": "0.2838"},
+        {"object_id": "ap-pathetest123", "interval_start": "2026-11-27T09:00:00", "resource": "Memory", "cost": "0.2880"},
+    ]
+    rec_pe = execute_spend_authority_op(
+        vol=vol_pe,
+        guard_root=gr_pe,
+        account_ledger=lp_pe,
+        authority_sha=auth_pe,
+        op="reconcile",
+        attempt_id="path_e_pilot_v1_test",
+        requested_status="completed_ok",
+        observed_cost_usd="4.7200",
+        expected_authority_code_sha256=auth_pe,
+        billing_status="verified_zero_billed_attributed_credit_only",
+        billing_evidence={
+            "attempt_id": "path_e_pilot_v1_test",
+            "app_id": "ap-pathetest123",
+            "billing_pre": b_pre_pe,
+            "billing_post": b_post_pe,
+            "billing_report_rows": rows_pe,
+            "run_started_utc": "2026-11-27T08:45:05Z",
+            "run_finished_utc": "2026-11-27T09:45:12Z",
+            "resource_window_started_utc": "2026-11-27T08:45:10Z",
+            "resource_window_finished_utc": "2026-11-27T09:45:10Z",
+            "container_min_cost_usd": "4.7124",
+            "post_commit_container_ns": 3600 * 10**9,
+        },
+        now_utc=_dt.datetime(2026, 11, 27, 10, 5, 5, tzinfo=_dt.timezone.utc),
+    )["reconciliation"]
+    assert rec_pe["status"] == "completed_ok"
+    assert rec_pe["billing_status"] == "verified_zero_billed_attributed_credit_only"
+    assert rec_pe["billing_authority_verified"] is True
+
+    verify_path_e_cpu_manifest(
+        amendment_id=REQUIRED_PATH_E_AMENDMENT_ID,
+        regime="A_same_oracle_deterministic",
+        num_workers=8,
+        anchor_phase1b_dir=None,
+    )
+
+    # --- 3. End-to-end `_run_path_e_pilot` on `local_sqlite` ---
+    def _pe_policy(in_ids: Tuple[int, ...], sp: Dict[str, Any]) -> Tuple[str, int]:
+        dec = bytes(in_ids).decode("utf-8", errors="ignore")
+        if "GATEAUDIT_DISJOINT_RADIX_FLUSH_PROBE_SENTINEL_V1" in dec:
+            return "READY", 0
+        nt = dec.count("<tool_response>")
+        is_schema = "API-Schema-First Discovery" in dec
+        is_decomp = "Sub-Goal Decomposition" in dec
+        is_verify = "Pre-Action State-Check" in dec
+        import re as _re
+        m_tid = _re.search(r"dev_fam_(\d+)", dec)
+        fam_num = int(m_tid.group(1)) if m_tid else 0
+        if is_verify:
+            if nt == 0:
+                if fam_num % 6 == 0:
+                    return "<think>v</think>\n```python\napi_set('status', 'done:' + TASK_ID)\n```", 0
+                return "<think>v</think>\n```python\nprint('miss')\n```", 0
+            return "<think>done</think>\nTASK_COMPLETE", 0
+        if is_decomp:
+            if nt == 0:
+                if fam_num % 4 == 0:
+                    return "<think>d</think>\n```python\napi_set('status', 'done:' + TASK_ID)\n```", 0
+                return "<think>d</think>\n```python\nprint('miss')\n```", 0
+            return "<think>done</think>\nTASK_COMPLETE", 0
+        if is_schema:
+            # R1_schema_first wins cleanly: solves 4 out of 5 families within 2 steps, and solves fam % 5 == 0 at step 10 (> K=8!)
+            need_steps = 10 if (fam_num % 5 == 0) else 1
+            if nt < need_steps - 1:
+                return f"<think>s{nt}</think>\n```python\nprint('s_{nt}')\n```", 0
+            if nt == need_steps - 1:
+                if fam_num % 5 != 4:
+                    return "<think>solve</think>\n```python\napi_set('status', 'done:' + TASK_ID)\n```", 0
+                return "<think>miss</think>\n```python\nprint('miss')\n```", 0
+            return "<think>done</think>\nTASK_COMPLETE", 0
+        # R0_anchor_v3: solves fam % 3 == 0 in 2 steps
+        if nt == 0:
+            if fam_num % 3 == 0:
+                return "<think>r0</think>\n```python\napi_set('status', 'done:' + TASK_ID)\n```", 0
+            return "<think>r0</think>\n```python\nprint('explore')\n```", 0
+        return "<think>done</think>\nTASK_COMPLETE", 0
+
+    with _LocalMockSGLangServer(_pe_policy) as srv:
+        out_pe = tmp_path / "path_e_out"
+        out_pe.mkdir()
+        summary = _run_path_e_pilot(
+            model_dir=tmp_path,
+            appworld_root=tmp_path,
+            sglang_url=srv.base_url,
+            out_dir=out_pe,
+            num_workers=8,
+            step_timeout_s=30.0,
+            task_timeout_s=60.0,
+            regime="A_same_oracle_deterministic",
+            image_tag="test",
+            deadline_epoch=None,
+            anchor_phase1b_dir=None,
+            amendment_id=REQUIRED_PATH_E_AMENDMENT_ID,
+            pool_backend="local_sqlite",
+            use_mock_tokenizer=True,
+        )
+        assert summary["mode"] == "path_e_pilot"
+        assert summary["stage_d_calibration_6fam"]["cal_task_count"] == 18
+        assert summary["stage_d_calibration_6fam"]["halting_outcome_mismatches"] == 0
+        assert summary["stage_d_calibration_6fam"]["halting_token_prefix_mismatches"] == 0
+        assert summary["stage_d_calibration_6fam"]["proxy_gate_decision"] == "ok"
+        se = summary["stage_e_disjoint_6fam"]
+        assert se["eval_task_count"] == 18
+        assert se["arm_e0_full_forked"]["status"] == "measured"
+        assert se["arm_e2_atomic_cell_cpps_hc"]["status"] == "measured"
+        assert se["arm_e2_atomic_cell_cpps_hc"]["halting_outcome_mismatches"] == 0
+        assert se["arm_e2_atomic_cell_cpps_hc"]["exact_winner_match_vs_separate_reference"] is True
+        assert se["arm_e2_atomic_cell_cpps_hc"]["full_audit_cells_purchased"] < 72
+        assert se["disjoint_eval_200seed_audit_comparison"]["arms"]["atomic_cell_cpps_hc"]["wrong_winner_rate"] == 0.0
+        assert se["arm_e1_prospective"]["status"] == "measured"
+        assert se["arm_e1_prospective"]["eval_halting_outcome_mismatches"] == 0
+        assert se["arm_e3_row_poll"]["status"] == "measured"
+
+
 
 
 

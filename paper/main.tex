@@ -1,0 +1,551 @@
+\documentclass{article}
+
+% Use \usepackage[preprint]{neurips_2026} for non-anonymous arXiv preprint builds.
+\usepackage{neurips_2026}
+
+\usepackage[utf8]{inputenc}
+\usepackage[T1]{fontenc}
+\usepackage{hyperref}
+\usepackage{url}
+\usepackage{booktabs}
+\usepackage{amsmath,amssymb,amsfonts,amsthm,mathtools}
+\usepackage{nicefrac}
+\usepackage{microtype}
+\usepackage{graphicx}
+\usepackage{xcolor}
+\usepackage{enumitem}
+
+\hypersetup{
+  colorlinks=true,
+  linkcolor=blue!60!black,
+  citecolor=blue!60!black,
+  urlcolor=blue!60!black
+}
+
+\newtheorem{theorem}{Theorem}
+\newtheorem{proposition}{Proposition}
+\newtheorem{lemma}{Lemma}
+\newtheorem{corollary}{Corollary}
+\theoremstyle{definition}
+\newtheorem{definition}{Definition}
+\theoremstyle{remark}
+\newtheorem{remark}{Remark}
+
+\newcommand{\E}{\mathbb{E}}
+\newcommand{\Prob}{\mathbb{P}}
+\newcommand{\Ind}{\mathbb{I}}
+\newcommand{\Rcal}{\mathcal{R}}
+\newcommand{\Fcal}{\mathcal{F}}
+
+\input{generated_metrics.tex}
+\input{generated_tables.tex}
+
+\title{GateAudit: Causal-Envelope and Systems-Aware Risk-Limiting Audits for Executable Agent Evaluation}
+
+\author{%
+  Silu Panda \\
+  Independent Researcher \\
+  \texttt{https://github.com/SiluPanda/gateaudit}
+}
+
+\begin{document}
+
+\maketitle
+
+\begin{abstract}
+Selecting the highest-scoring agent harness or model among $M$ candidates across $N$ executable benchmark tasks (\texttt{AppWorld}, \texttt{SWE-bench}, \texttt{EvalPlus}) nominally requires $NM$ stateful rollouts. Unlike static text leaderboards---where one grouped judge grades precomputed outputs---each executable agent mutates databases, containers, and tool states across multi-turn trajectories verified by programmatic unit tests. Fixed-budget active evaluation methods (\texttt{PULSE}, which provides valid score CIs under fixed-budget UCB allocation, and \texttt{UCB-E}) lack sequential $\delta$-stopping winner certificates ($22\%\text{--}60\%$ wrong-winner rates on tight margins), while naive proxies (e.g., disabling chain-of-thought) can invert rankings. We introduce \textbf{GateAudit}, a finite-sample risk-limiting framework certifying the exact tie-broken winner at risk $\delta \in (0, 1)$ over \textbf{Lazy-Row} (opening a task fixture once for surviving candidates) and \textbf{Atomic-Cell} (individual $(i, c)$ rollouts). \textbf{Theorem~1} establishes an exact-rational, active-conditioned PPS-without-replacement (\texttt{CPPS-WOR}) supermartingale achieving $\Prob_{\mathrm{audit}}(\hat{w}_{\mathrm{out}} \neq w^\star \mid \hat{S}, S^*) \le \delta$ \emph{without} an $(M-1)$ Bonferroni penalty, including chunked survivor completion when $\hat{w} \neq w^\star$. \textbf{Theorem~2} introduces \textbf{causal envelope tightening}: under prefix-invariant step-$K$ halting (\texttt{CPPS-HC}, $s^*_{ic} \ge \hat{s}_{ic}$ with zero error on halted runs) and subset-test necessary conditions (\texttt{CPPS-OC}, $s^*_{ic} \le \hat{s}_{ic}$), discrepancy caps collapse to one-sided unhalted or base-passing strata. \textbf{Proposition~\ref{prop:reversal}} characterizes fixture-cost unit reversals, paired with verified Turn-1 prefix forking ($\StageCForkSavPct\%$ cold live \texttt{H100} speedup) and a pre-audit proxy gate. Across live $1{\times}\text{H100}$ \texttt{AppWorld} runs, \texttt{SWE-bench Verified} ($N{=}500$), \texttt{HumanEval+} ($N{=}164$), and \texttt{MBPP+} ($N{=}378$), GateAudit cuts full oracle evaluations by up to $\SweMEightHcSavPct\%\text{--}\HeMTwelveOcSavPct\%$ with $0.0\%$ error across all $1{,}800$ \texttt{Atom CPPS-HC/OC} runs ($\le 0.5\%$ across Theorem~2 arms; $\le 4.0\% < \delta{=}5\%$ across every certified arm and split).
+\end{abstract}
+
+\section{Introduction}
+\label{sec:intro}
+
+Developing tool-using language agents \citep{yao2023react,kang2026acon} and code-generation systems \citep{jimenez2024swebench,liu2023evalplus} relies on repeated \textbf{fixed-suite winner selection}: given $M$ candidate harnesses, prompt scaffolds, or model checkpoints and a benchmark of $N$ deterministic executable tasks, identify the exact tie-broken winner on the ground-truth pass/fail matrix $S^* \in \{0, 1\}^{N \times M}$. Exhaustively executing all $NM$ trajectories is a severe bottleneck when each cell entails tens of reasoning turns against stateful SQLite databases \citep{trivedi2024appworld}, repository Docker containers \citep{jimenez2024swebench}, or large property-based test suites \citep{liu2023evalplus}.
+
+Recent work accelerates static LLM evaluation via prediction-powered inference \citep{angelopoulos2023ppi,boyeau2024autoeval,zrnic2024active}, anchor subsets \citep{polo2024tinybenchmarks,vivek2024anchor}, joint LLM-judge routing \citep{ao2026service}, or low-rank bandit matrix completion such as \texttt{PULSE} \citep{pulse2026active}. Yet executable agent evaluation exposes three structural gaps where statistical cell-counting and uncalibrated proxies break down:
+
+\begin{enumerate}[leftmargin=1.5em,itemsep=0.5pt,topsep=1.5pt]
+  \item \textbf{Non-causal proxy inversion vs.\ causal prefix invariance.} Running a faster non-thinking mode (\texttt{enable\_thinking=False}) on live $1{\times}\text{H100}$ \texttt{AppWorld} runs with \texttt{Qwen3-8B} \citep{yang2025qwen3} alters Turn-1 chat-template tokens and inverts the 4-scaffold ranking ($[4,3,2,2] \to [1,3,3,2]$, $84.62\%$ pairwise error on disagreements; Fig.~\ref{fig:causal}a). Conversely, \emph{prefix-invariant step-$K$ checkpointing}---changing only \texttt{max\_steps}$=K$ under deterministic FlashAttention-3 decoding---preserves bit-identical prefixes on steps $1 \dots K$, so halted runs ($H_{ic}=1$) satisfy $s^*_{ic} = \hat{s}_{ic}$ and unhalted runs gated to $\hat{s}_{ic}=0$ satisfy $s^*_{ic} \ge \hat{s}_{ic}$.
+  \item \textbf{Two-sided discrepancy looseness on causal proxies.} Classical comparison audits \citep{stark2020shangrla,stark2023alpha} charge two-sided worst-case slack $U_{i\hat{w}}(a) = w_i \hat{s}_{i\hat{w}}$ on leader passes and $U_{ia}(a) = w_i(1 - \hat{s}_{ia})$ on all rival non-passes---even when $H_{ia}=1$ already settled $s^*_{ia}=0$ causally. On \texttt{SWE-bench Verified} ($N{=}500$, $1.0\%$ top-two margin), two-sided bounds consume $>84\%$ of all $NM$ cells, whereas causal halting cuts oracle evaluations by more than half.
+  \item \textbf{Statistical rollouts vs.\ physical serving units.} Counting $(i,c)$ cells ignores fixture/prefill setup cost $p$ per distinct task opened \citep{kwon2023vllm,zheng2024sglang}: \textbf{Atomic-Cell} dominates when $p/m \ll 1$ (\texttt{EvalPlus}), whereas \textbf{Lazy-Row} opens fewer tasks and wins on wall-clock time when $p/m \gg 1$ or errors share task-level offsets (Fig.~\ref{fig:phase}a).
+\end{enumerate}
+
+\begin{figure}[t]
+  \centering
+  \includegraphics[width=\textwidth]{figures/fig1_phase_diagram.pdf}
+  \vspace{-0.6em}
+  \caption{\textbf{Systems-aware unit crossover and Bonferroni-free scaling.} \textbf{(a)} Normalized oracle wall-clock cost across setup-to-rollout ratios $p/m$ on \texttt{SWE-bench Verified} ($N{=}500, M{=}8$), showing Proposition~\ref{prop:reversal}'s crossover $(p/m)^\star$ and Theorem~\ref{thm:envelope}'s causal envelope reduction. \textbf{(b)} Mean paid oracle cells (\% of $NM$) across $M \in \{4,8,12\}$ at $\delta=0.05$: GateAudit eliminates the $(M-1)$ union-bound penalty paid by unguided polling.}
+  \label{fig:phase}
+  \vspace{-0.5em}
+\end{figure}
+
+\paragraph{Contributions.} We present \textbf{GateAudit}, uniting exact-rational risk-limiting audits with causal execution envelopes and GPU serving physics:
+\begin{itemize}[leftmargin=1.5em,itemsep=0.5pt,topsep=1.5pt]
+  \item \textbf{Active-Conditioned Exact-Rational \texttt{CPPS-WOR} (Theorem~\ref{thm:cpps}):} Without-replacement betting supermartingales over Lazy-Row and Atomic-Cell units normalize payoffs strictly over each rival's active discrepancy support, enforce deterministic-refutation precedence in exact \texttt{Fraction} arithmetic, and guarantee $\Prob_{\mathrm{audit}}(\hat{w}_{\mathrm{out}} \neq w^\star \mid \hat{S}, S^*) \le \delta$ without an $(M-1)$ Bonferroni factor---including chunked survivor completion when $\hat{w} \neq w^\star$.
+  \item \textbf{Causal Envelope Tightening: \texttt{CPPS-HC} \& \texttt{CPPS-OC} (Theorem~\ref{thm:envelope}):} One-sided active-set supermartingales for \emph{halting-conditioned under-approximations} (\texttt{CPPS-HC}, $H_{ic}=1 \implies s^*_{ic}=\hat{s}_{ic}$, $H_{ic}=0 \implies \hat{s}_{ic}=0 \le s^*_{ic}$) and \emph{necessary-condition over-approximations} (\texttt{CPPS-OC}, $s^*_{ic} \le \hat{s}_{ic}$), pre-seeding settled cells at zero oracle cost and failing closed on runtime envelope violations.
+  \item \textbf{Purchase-Unit Phase Boundary, Prefix Forking \& Safety Gate (Propositions~\ref{prop:lower}--\ref{prop:reversal}):} Pivotal-set task lower bounds, exact physical occupancy and common-offset reversal criteria, a pre-audit diagnostic gate (\texttt{ProxyFallbackTracker}), a two-stage prospective selector, and verified Turn-1 prefix forking ($\StageCForkSavPct\%$ cold-to-cold \texttt{H100} speedup with $24/24$ DB/transcript equivalence).
+  \item \textbf{Live \texttt{H100} \& Multi-Benchmark Validation:} Across live $1{\times}\text{H100}$ \texttt{AppWorld} runs, \texttt{SWE-bench Verified} ($N{=}500$), \texttt{HumanEval+} ($N{=}164$), and \texttt{MBPP+} ($N{=}378$), GateAudit cuts full rollouts by $53\%\text{--}85\%$ with $0.0\%$ error across all \texttt{Atom CPPS-HC/OC} runs ($\le 0.5\%$ across \texttt{Row CPPS-HC/OC}), whereas matched-budget \texttt{Native PULSE} incurs $\SweMTwelvePulseErrPct\%\text{--}\SweMFourPulseErrPct\%$ error on \texttt{SWE-bench} and up to $70.0\%$ on \texttt{MBPP+}.
+\end{itemize}
+
+\section{Problem Formulation and Serving Threat Model}
+\label{sec:setup}
+
+\paragraph{Fixed-suite tie-broken winner.} Consider $N$ deterministic benchmark tasks indexed by $i \in [N] \coloneqq \{1,\dots,N\}$ with positive integer weights $w_i \in \mathbb{Z}_{\ge 1}$ (default $w_i = 1$) and $M \ge 2$ frozen candidate systems indexed by $c \in [M]$ with strict tie-break priority ranks $r_c \in \{0,\dots,M-1\}$ ($r_a \neq r_b$ for $a \neq b$; smaller $r_c$ wins ties). Executing candidate $c$ on task $i$ under the full oracle environment deterministically produces binary outcome $s^*_{ic} \in \{0, 1\}$ (\texttt{PASS}/\texttt{FAIL}), defining total weighted score $T^*_c \coloneqq \sum_{i=1}^N w_i s^*_{ic}$ and unique suite winner
+\begin{equation}
+  w^\star \coloneqq \arg\min_{c \in [M]} \bigl(-T^*_c,\, r_c\bigr).
+  \label{eq:winner}
+\end{equation}
+Before full oracle auditing, we optionally observe a provisional binary proxy matrix $\hat{S} \in \{0, 1\}^{N \times M}$ (e.g., step-$K$ truncated trajectories, base-test outcomes, or fast proxy predictions), yielding provisional totals $\hat{T}_c \coloneqq \sum_{i=1}^N w_i \hat{s}_{ic}$ and provisional leader $\hat{w} \coloneqq \arg\min_{c \in [M]} (-\hat{T}_c, r_c)$.
+
+\paragraph{Risk-limiting certification guarantee.} Fixing $(\hat{S}, S^*)$, an audit algorithm queries a sequence of oracle units using fresh internal audit randomness and outputs $\hat{w}_{\mathrm{out}} \in [M]$. Given target risk $\delta \in (0, 1)$, we require the finite-population, nonasymptotic guarantee
+\begin{equation}
+  \Prob_{\mathrm{audit}}\bigl(\hat{w}_{\mathrm{out}} \neq w^\star \;\big|\; \hat{S}, S^*\bigr) \;\le\; \delta,
+  \label{eq:rla}
+\end{equation}
+holding unconditionally for \emph{every} binary pair $(\hat{S}, S^*)$---including adversarial tie margins ($T^*_{w^\star} = T^*_a$) and inverted proxies ($\hat{w} \neq w^\star$). Unlike Bayesian posteriors or low-rank model assumptions, randomness in~\eqref{eq:rla} comes solely from the auditor's own verifiable without-replacement sampling stream.
+
+\paragraph{Physical purchase units and logical wave reveal law.} Oracle queries map to two physical units: (1) \textbf{Lazy-Row ($u = i \in [N]$)}, opening task $i$'s fixture and shared prefix once to evaluate all uneliminated candidates on task $i$; and (2) \textbf{Atomic-Cell ($u = (i, c) \in [N] \times [M]$)}, executing only rollout $(i, c)$. To saturate $W_{\mathrm{work}}$ parallel workers, the auditor draws waves of up to $b_{\mathrm{cells}}$ units ($b_{\mathrm{rows}} = \max(1, \lfloor b_{\mathrm{cells}}/(1 + |\Rcal|) \rfloor)$ in Lazy-Row over active rivals $\Rcal$). \textbf{Filtration discipline:} At wave start, the auditor commits an ordered sequence $(I_{t+1}, \dots, I_{t+k})$ via successive without-replacement draws from $P$; workers execute asynchronously, while wealth updates process $(I_{t+1}, \dots, I_{t+k})$ strictly in pre-committed logical draw order.
+
+\section{Active-Conditioned and Causal-Envelope Risk-Limiting Audits}
+\label{sec:theory}
+
+\subsection{Theorem 1: Active-Conditioned Exact-Rational \texttt{CPPS-WOR}}
+\label{sec:thm1}
+
+For each rival $a \in [M] \setminus \{\hat{w}\}$, let $m_a \coloneqq \hat{T}_{\hat{w}} - \hat{T}_a$ be the provisional margin and define the exact integer tie-aware threshold
+\begin{equation}
+  h_a \;\coloneqq\; m_a + \Ind_{r_a > r_{\hat{w}}}.
+  \label{eq:threshold}
+\end{equation}
+Rival $a$ outranks $\hat{w}$ on $S^*$ under~\eqref{eq:winner} if and only if total discrepancy $E_a \coloneqq \sum_{u \in \mathcal{U}} e_u(a) \ge h_a$, where for Lazy-Row ($\mathcal{U} = [N]$) and Atomic-Cell ($\mathcal{U} = [N] \times [M]$):
+\begin{align}
+  e_i(a) &\coloneqq w_i\bigl[(\hat{s}_{i\hat{w}} - \hat{s}_{ia}) - (s^*_{i\hat{w}} - s^*_{ia})\bigr],
+  \quad U_i(a) \coloneqq w_i \max\bigl(0,\, 1 + \hat{s}_{i\hat{w}} - \hat{s}_{ia}\bigr), \label{eq:row_cap}\\
+  e_{ic}(a) &\coloneqq w_i \Ind_{c=\hat{w}}(\hat{s}_{i\hat{w}}{-}s^*_{i\hat{w}}) - w_i \Ind_{c=a}(\hat{s}_{ia}{-}s^*_{ia}),
+  \; U_{ic}(a) \coloneqq w_i \hat{s}_{i\hat{w}}\Ind_{c=\hat{w}} + w_i(1{-}\hat{s}_{ia})\Ind_{c=a}. \label{eq:cell_cap}
+\end{align}
+Notice that for every unit $u \in \mathcal{U}$, $e_u(a) \le U_u(a)$ holds identically for all $s^* \in \{0,1\}$, so the unclipped non-overshoot credit $B_u(a) \coloneqq U_u(a) - e_u(a) \ge 0$ is always nonnegative, and $U_u(a) = 0 \implies e_u(a) \le 0$.
+
+\paragraph{Active-conditioned PPS-WOR betting.} At wave start, let $P \subseteq \mathcal{U}$ be the remaining unqueried units and $\Rcal \subseteq [M] \setminus \{\hat{w}\}$ the set of rivals not yet deterministically refuted or statistically latched. Freeze integer design weights $W_u \coloneqq \max_{b \in \Rcal} U_u(b)$ on $P$; if $\max_{u \in P} W_u = 0$, every $b \in \Rcal$ has zero remaining positive discrepancy capacity and is deterministically refuted at $t=0$. Otherwise draw $(I_{t+1},\dots,I_{t+k})$ without replacement from $\{u \in P : W_u > 0\}$ with step probability $W_u / \sum_{v \in P} W_v$ via exact integer-ticket \texttt{randrange}.
+
+Immediately before processing logical step $s$, let $\mathcal{O}_{s-1}$ be previously revealed units, $P_{s-1} = \mathcal{U} \setminus \mathcal{O}_{s-1}$, active support $A_{s-1}(a) \coloneqq \{u \in P_{s-1} : U_u(a) > 0\}$, active weight mass $W_{\mathrm{act}}(a) \coloneqq \sum_{u \in A_{s-1}(a)} W_u$, remaining positive capacity $U_{\mathrm{rem}}(a) \coloneqq \sum_{u \in A_{s-1}(a)} U_u(a)$, residual requirement $r_{s-1}(a) \coloneqq h_a - \sum_{u \in \mathcal{O}_{s-1}} e_u(a)$, and slack $D_{s-1}(a) \coloneqq U_{\mathrm{rem}}(a) - r_{s-1}(a)$. For fixed betting fraction $\eta \in (0, 1)$ (default $\eta = 17/20$), update exact-rational wealth $M_s(a) = M_{s-1}(a) F_s(a)$ ($M_0(a)=1$) via
+\begin{equation}
+  F_s(a) \;\coloneqq\; \begin{cases}
+    1 & \text{if } I_s \notin A_{s-1}(a) \;\text{or}\; \bigl(D_{s-1}(a) = 0 \text{ and } B_{I_s}(a) = 0\bigr), \\[4pt]
+    1 - \eta + \eta \,\dfrac{W_{\mathrm{act}}(a)\, B_{I_s}(a)}{W_{I_s}\, D_{s-1}(a)} & \text{if } I_s \in A_{s-1}(a) \text{ and } D_{s-1}(a) > 0.
+  \end{cases}
+  \label{eq:multiplier}
+\end{equation}
+\textbf{Deterministic precedence and survivor completion:} Rival $a$ is \emph{deterministically refuted} (taking strict precedence over statistical latching) whenever $D_{s-1}(a) < 0$, $\bigl(D_{s-1}(a) = 0 \land B_{I_s}(a) > 0\bigr)$, or post-reveal exact score intervals prove $\hat{w}$ beats $a$; otherwise $a$ \emph{statistically latches} if $M_s(a) \ge 1/\delta$. If every $a \neq \hat{w}$ is refuted or latched, output $\hat{w}$ immediately (early certificate). If instead some rival deterministically beats $\hat{w}$ or the active pool exhausts with unlatched rivals, transition to \emph{chunked survivor completion}: query remaining unknown cells among non-eliminated candidates in waves of $\le b_{\mathrm{cells}}$ until exact score intervals isolate a single survivor.
+
+\begin{theorem}[Active-Conditioned Unclipped \texttt{CPPS-WOR}]
+\label{thm:cpps}
+Fix any $w_i \in \mathbb{Z}_{\ge 1}$, strict tie ranks $r_c$, binary matrices $(\hat{S}, S^*) \in \{0,1\}^{N \times M}$, $\delta \in (0, 1)$, $\eta \in (0, 1)$, and wave size $b_{\mathrm{cells}} \ge 1$. Under both Lazy-Row~\eqref{eq:row_cap} and Atomic-Cell~\eqref{eq:cell_cap} with logical wave ordering and chunked survivor completion:
+\begin{enumerate}[label=(\roman*),leftmargin=1.8em,itemsep=1pt,topsep=2pt]
+  \item For every rival $a \neq \hat{w}$ satisfying the null $E_a \ge h_a$, the stopped process $M_{s \wedge \tau_a}(a)$ (where $\tau_a$ is the first step at which $a$ would face $D < 0$, inapplicable under $E_a \ge h_a$) is a nonnegative $\Fcal_s$-supermartingale with $M_0(a) = 1$ and $\E[F_s(a) \mid \Fcal_{s-1}] \le 1$.
+  \item The overall multi-candidate procedure returns a wrong winner with probability at most $\delta$: $\Prob_{\mathrm{audit}}(\hat{w}_{\mathrm{out}} \neq w^\star \mid \hat{S}, S^*) \le \delta$, with \emph{no} $(M-1)$ union-bound factor.
+\end{enumerate}
+\end{theorem}
+
+\emph{Proof sketch (full proof in Appendix~\ref{app:proofs_main}).} Conditioning on $I_s \in A_{s-1}(a)$, unit $u \in A_{s-1}(a)$ has conditional draw probability $W_u / W_{\mathrm{act}}(a)$. Under $E_a \ge h_a$, unobserved units outside $A_{s-1}(a)$ have $U_u(a)=0 \implies e_u(a) \le 0$, hence $\sum_{u \in A_{s-1}(a)} e_u(a) \ge r_{s-1}(a)$ and $\sum_{u \in A_{s-1}(a)} B_u(a) \le D_{s-1}(a)$, giving $\E[\frac{W_{\mathrm{act}}(a) B_{I_s}(a)}{W_{I_s} D_{s-1}(a)} \mid \Fcal_{s-1}, I_s \in A_{s-1}(a)] = \frac{\sum_{u \in A_{s-1}(a)} B_u(a)}{D_{s-1}(a)} \le 1$. For (ii), if $w^\star = \hat{w}$, $\hat{w}$ can never be deterministically beaten, so $\hat{w}_{\mathrm{out}} = \hat{w}$ w.p.\ $1$. If $w^\star \neq \hat{w}$, deterministic score bounds respect $S^*$ and never eliminate $w^\star$; thus returning $\hat{w}_{\mathrm{out}} \neq w^\star$ (either by certifying $\hat{w}$ early or omitting $w^\star$ from survivor completion) requires the \emph{single} true-winner null process $M_s(w^\star)$ ($E_{w^\star} \ge h_{w^\star}$) to cross $1/\delta$, which occurs with probability $\le \delta$ by Ville's inequality \citep{ramdas2023game}. \qed
+
+\subsection{Theorem 2: Causal Envelope Tightening (\texttt{CPPS-HC} and \texttt{CPPS-OC})}
+\label{sec:thm2}
+
+Theorem~\ref{thm:cpps} assumes nothing about how $\hat{S}$ relates to $S^*$. However, two ubiquitous executable proxy constructions induce \emph{deterministic one-sided causal envelopes} that eliminate half or more of the active discrepancy support:
+
+\begin{enumerate}[leftmargin=1.5em,itemsep=1pt,topsep=2pt]
+  \item \textbf{Halting-Conditioned Under-Approximation (\texttt{CPPS-HC}):} Run each candidate under an identical deterministic prefix up to step cap $K < K_{\mathrm{full}}$ (changing \emph{only} \texttt{max\_steps}$=K$). Record halting indicator $H_{ic} = \Ind[\text{steps}_{ic} \le K \land \text{reason}_{ic} \neq \texttt{step\_limit\_reached}] \in \{0,1\}$, and gate unhalted proxy scores to zero: $\hat{s}_{ic} = s^{(K)}_{ic}$ if $H_{ic}=1$ else $0$. By causal prefix invariance, $H_{ic}=1 \implies s^*_{ic} = \hat{s}_{ic}$ and $H_{ic}=0 \implies 0 = \hat{s}_{ic} \le s^*_{ic}$.
+  \item \textbf{Necessary-Condition Over-Approximation (\texttt{CPPS-OC}):} Run a fast subset of necessary unit tests (\texttt{base\_input} in \texttt{EvalPlus}) to obtain $\hat{s}_{ic} \in \{0,1\}$, whereas full evaluation runs the superset (\texttt{base\_input} $\cup$ \texttt{plus\_input}). Passing the subset is necessary for passing the superset, so $s^*_{ic} \le \hat{s}_{ic}$ everywhere (in particular, $\hat{s}_{ic}=0 \implies s^*_{ic}=0$).
+\end{enumerate}
+
+\begin{theorem}[Causal Envelope Tightening: \texttt{CPPS-HC} and \texttt{CPPS-OC}]
+\label{thm:envelope}
+Under the exact-rational protocol of Theorem~\ref{thm:cpps} with pre-seeded deterministic score intervals and fail-closed runtime verification (\texttt{CausalProxyViolationError} raised immediately if any revealed cell violates the envelope):
+\begin{enumerate}[label=(\alph*),leftmargin=1.8em,itemsep=1pt,topsep=2pt]
+  \item \textbf{(\texttt{CPPS-HC})} Suppose $(\hat{S}, H, S^*)$ satisfies $H_{ic}=1 \implies s^*_{ic}=\hat{s}_{ic}$ and $H_{ic}=0 \implies \hat{s}_{ic}=0 \le s^*_{ic}$. Pre-seeding all $H_{ic}=1$ cells into exact score bounds and replacing~\eqref{eq:row_cap}--\eqref{eq:cell_cap} with
+  \begin{equation}
+    U_i^{\mathrm{HC}}(a) \coloneqq w_i(1 - H_{ia}), \qquad
+    U_{i\hat{w}}^{\mathrm{HC}}(a) \coloneqq 0, \qquad
+    U_{ia}^{\mathrm{HC}}(a) \coloneqq w_i(1 - H_{ia}),
+    \label{eq:caps_hc}
+  \end{equation}
+  satisfies $e_u(a) \le U_u^{\mathrm{HC}}(a)$ everywhere, queries \textbf{zero} halted cells and (under Atomic-Cell) \textbf{zero} $\hat{w}$ cells during rival auditing, preserves exact algebraic identity between $r_s(a) > U_{\mathrm{rem}}^{\mathrm{HC}}(a)$ and interval dominance, and guarantees $\Prob_{\mathrm{audit}}(\hat{w}_{\mathrm{out}} \neq w^\star \mid \hat{S}, H, S^*) \le \delta$.
+  \item \textbf{(\texttt{CPPS-OC})} Suppose $(\hat{S}, S^*)$ satisfies $s^*_{ic} \le \hat{s}_{ic}$ for all $(i,c)$. Pre-seeding all $\hat{s}_{ic}=0$ cells into exact score bounds and replacing~\eqref{eq:row_cap}--\eqref{eq:cell_cap} with
+  \begin{equation}
+    U_i^{\mathrm{OC}}(a) \coloneqq w_i \hat{s}_{i\hat{w}}, \qquad
+    U_{i\hat{w}}^{\mathrm{OC}}(a) \coloneqq w_i \hat{s}_{i\hat{w}}, \qquad
+    U_{ia}^{\mathrm{OC}}(a) \coloneqq 0,
+    \label{eq:caps_oc}
+  \end{equation}
+  satisfies $e_u(a) \le U_u^{\mathrm{OC}}(a)$ everywhere, queries \textbf{zero} $\hat{s}_{ic}=0$ cells and (under Atomic-Cell) \textbf{zero} rival cells during $\hat{w}$ certification, and guarantees $\Prob_{\mathrm{audit}}(\hat{w}_{\mathrm{out}} \neq w^\star \mid \hat{S}, S^*) \le \delta$.
+\end{enumerate}
+\end{theorem}
+
+\paragraph{Why Theorem~\ref{thm:envelope} unlocks tight-margin agent benchmarks.} In Theorem~\ref{thm:cpps}, every task with $\hat{s}_{i\hat{w}}=1, \hat{s}_{ia}=0$ contributes $U_{i\hat{w}}(a) + U_{ia}(a) = 2 w_i$ to initial slack $D_0(a)$. Under \texttt{CPPS-HC}, $\hat{s}_{i\hat{w}}=1 \implies H_{i\hat{w}}=1$ ($U_{i\hat{w}}^{\mathrm{HC}}(a)=0$), and halted rival failures ($H_{ia}=1$) have $U_{ia}^{\mathrm{HC}}(a)=0$; only unhalted rival cells ($H_{ia}=0$) remain in $A_0(a)$, shrinking $U_{\mathrm{rem}}^{\mathrm{HC}}(a)$ by $3{\times}\text{--}6{\times}$ so confirmed $s^*_{ia}=0$ reveals rapidly compound $M_s(a)$.
+
+\subsection{Exact-Rational Implementation and Pivotal-Set Task Lower Bound}
+\label{sec:exact_and_lb}
+
+IEEE-754 \texttt{float64} arithmetic silently breaks RLA soundness at extreme weights or tiny risk budgets (e.g., $w_i = 10^{200}+1$ overflows to \texttt{inf}, causing $\texttt{inf} \ge \texttt{inf}$ false latches, while near-boundary slack rounding can invert $D=0$ precedence). GateAudit executes all wealth updates, integer-ticket draws, and interval bounds in exact arbitrary-precision \texttt{fractions.Fraction} arithmetic (verified across $28{,}700$ synthetic records and $6{,}984$ exact-branch small-matrix enumerations covering $45{,}026$ terminal paths with $0$ risk violations; Appendix~\ref{app:provenance}). Complementing upper bounds, Proposition~\ref{prop:lower} (proved in Appendix~\ref{app:proofs_props}) lower-bounds distinct tasks opened:
+
+\begin{proposition}[Pivotal-Set Task Lower Bound]
+\label{prop:lower}
+Let $S^*$ be a two-candidate matrix where $A$ beats $B$, and let $K \subseteq [N]$ be the pivotal task set---each $i \in K$ admitting an alternative matrix $\tilde{S}^{(i)}$ agreeing with $S^*$ on $[N] \setminus \{i\}$, sharing $\hat{S}$, on which $B$ beats $A$. Any black-box audit satisfying~\eqref{eq:rla} at risk $\delta < 1/2$ must open expected distinct tasks $\E[d \mid \hat{S}, S^*] \ge (1 - 2\delta)|K|$.
+\end{proposition}
+
+\section{Systems-Aware Purchase Routing, Prefix Forking, and Safety Gates}
+\label{sec:systems}
+
+\paragraph{Physical occupancy vs.\ common-offset reversals.} Under an additive serving-cost decomposition $T = d \cdot p + c \cdot m + w \cdot q$---where $d$ is distinct tasks opened (incurring container/DB load and cold KV-prefill cost $p$), $c$ is oracle rollouts executed (marginal decode/tool cost $m$), and $w$ is synchronization waves (barrier overhead $q$)---minimizing $c$ does not minimize wall-clock time $T$:
+
+\begin{proposition}[Purchase-Unit Reversal Mechanisms]
+\label{prop:reversal}
+Fix $(\hat{S}, S^*)$ and let $(d_{\mathrm{atom}}, c_{\mathrm{atom}}, w_{\mathrm{atom}})$ and $(d_{\mathrm{row}}, c_{\mathrm{row}}, w_{\mathrm{row}})$ denote expected tasks, cells, and waves under Atomic-Cell and Lazy-Row auditing.
+\begin{enumerate}[label=(\roman*),leftmargin=1.8em,itemsep=1pt,topsep=2pt]
+  \item \textbf{(Physical Occupancy Reversal)} Whenever $d_{\mathrm{atom}} > d_{\mathrm{row}}$, Lazy-Row strictly beats Atomic-Cell on wall-clock time iff $\frac{p}{m} > \bigl(\frac{p}{m}\bigr)^\star \coloneqq \frac{c_{\mathrm{row}} - c_{\mathrm{atom}} + (q/m)(w_{\mathrm{row}} - w_{\mathrm{atom}})}{d_{\mathrm{atom}} - d_{\mathrm{row}}}$.
+  \item \textbf{(Common-Offset Cancellation)} Suppose proxy errors decompose as $\hat{s}_{ic} - s^*_{ic} = \xi_i + \varepsilon_{ic}$ with shared task shock $\xi_i$. Lazy-Row cancels $\xi_i$ identically inside $e_i(a) = w_i(\varepsilon_{i\hat{w}} - \varepsilon_{ia})$, whereas independent Atomic-Cell draws retain $\operatorname{Var}(\xi_i)$ and can lose on \emph{both} cells and tasks even at $p = 0$.
+\end{enumerate}
+\end{proposition}
+
+\paragraph{Isolated worker pools and Turn-1 prefix forking.} Shared-process evaluation leaks Python globals, RNG state, or SQLite handles across candidates. GateAudit isolates mutable worlds in persistent worker processes verified via two-phase barrier probes and deterministic SQLite table digests (\texttt{appworld\_db\_state\_v3}), and verifies \texttt{SGLang} \texttt{RadixCache} eviction at cold boundaries via token-sentinel probes (\texttt{/flush\_cache}). When harnesses share an identical Turn-1 prefix ($C_0\text{--}C_3$), our forked scheduler executes Turn~1 once per task, snapshots tool output, and replays verified actions into isolated sibling workers sharing resident \texttt{RadixCache} KV blocks.
+
+\paragraph{Pre-audit proxy diagnostic gate and two-stage prospective selector.} On a disjoint calibration split, \texttt{ProxyFallbackTracker} halts or falls back if $\hat{S}$ exhibits column collapse ($>85\%$ identical rows), $>50\%$ pairwise-margin sign error on full disagreements, or tied full leaders. When cleared, \texttt{ProspectiveSelectorModel} fits a Dirichlet-smoothed bit-vector law $\widehat{P}(S^*_i \in \{0,1\}^M \mid \hat{S}_i)$ (preserving binary $\{0,1\}^M$ support and within-task correlation) and prices Stage-0 (\emph{proxy vs.\ direct full}) and Stage-1 (\emph{Lazy-Row vs.\ Atomic-Cell vs.\ Complete Full}) via split Monte Carlo selection/valuation draws independent of the audit seed.
+
+\section{Empirical Evaluation}
+\label{sec:experiments}
+
+We evaluate GateAudit across: (1) \textbf{live $1{\times}\text{NVIDIA H100 80GB HBM3}$ systems runs} on \texttt{AppWorld} \citep{trivedi2024appworld} with \texttt{Qwen3-8B} (\texttt{BF16}, \texttt{SGLang v0.5.10.post1}, deterministic FlashAttention-3 \citep{xin2026detent}), strictly on \texttt{AppWorld dev} ($57$ tasks across $19$ $3$-variant families; \texttt{test\_normal}/\texttt{test\_challenge} untouched); and (2) \textbf{multi-benchmark audits} across \texttt{SWE-bench Verified} ($N{=}500$, $12$ graded 2025--2026 \texttt{mini-swe-agent} runs + $6$ historical runs), \texttt{HumanEval+} ($N{=}164$), and \texttt{MBPP+} ($N{=}378$, $12$ evaluation + $6$ historical LLMs executing real \texttt{base\_input} vs.\ \texttt{plus\_input} suites). Certified arms run $200$ seeds at $\delta = 0.05, b_{\mathrm{cells}} = 16$; iterative SVD-refitting fixed-budget baselines run $50$ seeds at $M \in \{4,12\}$ ($20$ at $M{=}8$).
+
+\begin{figure}[t]
+  \centering
+  \includegraphics[width=\textwidth]{figures/fig2_live_h100_systems.pdf}
+  \vspace{-0.6em}
+  \caption{\textbf{Live $1{\times}\text{H100}$ \texttt{AppWorld} systems and trace-backed audit study.} \textbf{(a)} Stage~C cold-to-cold Turn-1 prefix forking across two $3$-task blocks ($24$ rollouts) cuts pooled makespan by $\StageCForkSavPct\%$ ($495.9\text{s} \to 396.2\text{s}$) with exact DB/token equivalence. \textbf{(b)} Trace-backed $200$-seed audit across all $57$ \texttt{AppWorld dev} tasks ($228$ \texttt{H100} rollouts, $C_0\text{--}C_3$): Theorem~\ref{thm:envelope}(a) \texttt{CPPS-HC} cuts paid 40-step rollouts by $\PhaseOneBHcSavPct\%$ ($\PhaseOneBHcCells / 228$) and recovers $w^\star{=}C_3$ from tie-broken proxy inversion ($\hat{w}{=}C_0$) with $0.0\%$ error.}
+  \label{fig:h100}
+  \vspace{-0.5em}
+\end{figure}
+
+\subsection{Live \texttt{H100} \texttt{AppWorld} Study: Prefix Forking, Proxy Inversion, and \texttt{Path E}}
+\label{sec:exp_h100}
+
+Table~\ref{tab:h100} and Figures~\ref{fig:h100}--\ref{fig:causal}a summarize our live \texttt{H100} experiments under SHA-256 manifests and on-disk reveal-commit ledgers:
+
+\begin{table}[t]
+  \centering
+  \caption{\textbf{Live $1{\times}\text{H100 80GB}$ \texttt{AppWorld} (\texttt{dev}) systems, causal checkpointing, and trace-backed audit study} (\texttt{Qwen3-8B} \texttt{BF16}, $8$ isolated workers, \texttt{SGLang} deterministic \texttt{FA3}, verified \texttt{/flush\_cache} at every cold boundary).}
+  \label{tab:h100}
+  \vspace{0.15em}
+  \resizebox{\textwidth}{!}{\GateAuditLiveSystemsTable}
+  \vspace{-0.5em}
+\end{table}
+
+\paragraph{Cold-to-cold prefix forking equivalence (\texttt{Path D} Stage~C).} On context harnesses $C_0\text{--}C_3$ (\texttt{full\_history}, \texttt{sliding\_window}, \texttt{observation\_masking}, \texttt{working\_memory}) across two $3$-task control blocks ($24$ cells/arm), verified cold Turn-1 prefix forking cuts pooled \texttt{H100} makespan from $495.94\text{s}$ ($I_{\mathrm{cold}}$) to $396.19\text{s}$ ($F_{\mathrm{cold}}$, $-\StageCForkSavPct\%$; warm $F_{\mathrm{after\,I}} = 371.97\text{s}$) with $24/24$ identical token hashes and \texttt{appworld\_db\_state\_v3} SQLite digests (Fig.~\ref{fig:h100}a).
+
+\paragraph{Controlled single-variable proxy ablation and \texttt{H100} trace audits (\texttt{Path D}, \texttt{Path E}, and \texttt{Phase 1b}).} Across four scaffolds ($R_0$ anchor, $R_1$ schema-first, $R_2$ subgoal-plan, $R_3$ state-verify) on $6$ calibration families ($18$ tasks $= 72$ cells), $40$-step Full TGC totals are $[4, 3, 2, 2]$ ($R_0$ unique winner, $\PathECalFullWallS\text{s}$ cold). Non-thinking \texttt{Path D} (\texttt{enable\_thinking=False}, \texttt{max\_gen}$=1024$) inverted totals to $[1, 3, 3, 2]$ ($84.62\%$ pairwise error), immediately caught by \texttt{ProxyFallbackTracker} (\texttt{screen\_gate\_failed}). Keeping identical $R_0\text{--}R_3$ scaffolds in \texttt{Path E} and changing only \texttt{max\_steps}$=8$ (\texttt{enable\_thinking=True}, \texttt{max\_gen}$=4096$) runs in $\PathECalPOneWallS\text{s}$ ($-\PathECalPOneSpeedupPct\%$ vs.\ Full), settles $\PathECalHaltedCells/72$ ($\PathECalHaltedFrac\%$) cells with \textbf{$0$ outcome/token-prefix mismatches}, and recovers $[4, 3, 2, 2]$ ($0.0\%$ error; gate \texttt{ok}). Three disjoint Stage~E0 waves ($48$ cells, $12$ held-out tasks, $[1,1,3,2]$) verified $\PathECrossRunMatch$ cross-run $R_0{=}C_0$ determinism before our free-tier workspace reached its automatic credit cap ($\$0.00$ billed). Replaying $200$-seed \texttt{CPPS-HC} audits over measured \texttt{H100} traces cuts 40-step rollouts by $\PathECalHcSavPct\%$ ($\PathECalHcCells / 72$, $\PathECalHcAuditWallS\text{s}$ post-proxy oracle wave makespan, $-\PathECalHcWallSavPct\%$ vs.\ Full; $\PathECalHcNetWallS\text{s}$ net cold time on this small $N{=}18$ screen when re-running from Step~0 without checkpoint continuation) on \texttt{Path E}, and by $\PhaseOneBHcSavPct\%$ ($\PhaseOneBHcCells / 228$ cells, $\PhaseOneBHcTasks / 57$ tasks, $-\PhaseOneBHcWallSavPct\%$ post-proxy oracle wave makespan using deterministic 8-step prefixes of \texttt{phase1b\_full\_cells.jsonl}) across all $57$ \texttt{AppWorld dev} tasks ($C_0\text{--}C_3$, $[15,15,15,16]$), recovering $w^\star{=}C_3$ from tie-broken Step-8 inversion ($\hat{w}{=}C_0$) with $0.0\%$ error vs.\ $\PhaseOneBTOneCells / 228$ for Theorem~\ref{thm:cpps} and $\PhaseOneBPulseExtErrPct\% / \PhaseOneBUcbeErrPct\%$ error for \texttt{PULSE-ext}/\texttt{UCB-E} (Fig.~\ref{fig:h100}b).
+
+\begin{figure}[t]
+  \centering
+  \includegraphics[width=\textwidth]{figures/fig3_causal_prefix_invariance.pdf}
+  \vspace{-0.6em}
+  \caption{\textbf{Causal prefix invariance and Theorem~\ref{thm:envelope} envelope tightening.} \textbf{(a)} On the $18$-task \texttt{AppWorld} 4-scaffold screen, disabling \texttt{<think>} inverts rankings ($84.6\%$ error), whereas step-$8$ checkpointing preserves exact order ($0.0\%$ error). \textbf{(b)} At $M{=}12$, Theorem~\ref{thm:envelope} (\texttt{CPPS-HC} / \texttt{CPPS-OC}) cuts oracle rollouts by $1.6{\times}\text{--}2.0{\times}$ relative to two-sided Theorem~\ref{thm:cpps}.}
+  \label{fig:causal}
+  \vspace{-0.5em}
+\end{figure}
+
+\subsection{Multi-Benchmark External Validity: \texttt{SWE-bench Verified} and \texttt{EvalPlus}}
+\label{sec:exp_external}
+
+Table~\ref{tab:benchmarks} and Figure~\ref{fig:pareto} compare GateAudit against two-sided \texttt{CPPS} (Theorem~\ref{thm:cpps}), adaptive weighted \texttt{ALPHA} \citep{stark2023alpha}, \texttt{Row Poll}, and three fixed-budget active baselines---\texttt{Native PULSE} (Algorithm~1 of \citet{pulse2026active} with SVD embeddings fitted on $6$ disjoint historical models on the same task IDs), \texttt{PULSE-ext} (Lemma~\ref{lem:pulse_ext}), and \texttt{UCB-E} \citep{audibert2010best}---at matched budgets $B = \operatorname{round}(\E[c_{\mathrm{Thm\,2}}])$.
+
+\begin{table}[t]
+  \centering
+  \caption{\textbf{Multi-benchmark leaderboard auditing ($\delta = 0.05$, $b_{\mathrm{cells}} = 16$).} Certified arms ($200$ seeds) report mean paid oracle cells as $\%$ of $NM$ (and wrong-winner $\%$). Fixed-budget baselines (\texttt{Native PULSE} / \texttt{PULSE-ext} / \texttt{UCB-E}; $n{=}50$ seeds at $M \in \{4,12\}$, $n{=}20$ at $M{=}8$) are evaluated at matched budget $B$ of \textbf{Atom Thm~2} (\texttt{CPPS-HC} on \texttt{SWE-bench}; \texttt{CPPS-OC} on \texttt{EvalPlus}).}
+  \label{tab:benchmarks}
+  \vspace{0.15em}
+  \resizebox{\textwidth}{!}{\GateAuditMainBenchmarkTable}
+  \vspace{-0.5em}
+\end{table}
+
+\paragraph{\texttt{SWE-bench Verified} ($N{=}500$, tight $1.0\%$ margin and proxy inversion).} Across $12$ graded 2025--2026 \texttt{mini-swe-agent} runs (\texttt{claude-4-5-opus-high} $384/500$ vs.\ \texttt{gemini-3-flash-high} $379$, \texttt{minimax-2-5-high} $379$, \texttt{claude-4-6-opus} $378$), a $K{=}40$ API-call halting proxy settles $\SweMTwelveHaltedPct\%$ of cells early while inverting $\hat{w} \neq w^\star$ across all $M \in \{4,8,12\}$ (e.g., \texttt{claude-4-6-opus} $322$ and \texttt{gpt-5.2-2025-12-11-high} $349$ vs.\ $317$ at $\le 40$ calls). Whereas two-sided \texttt{Atom CPPS} consumes $84.3\%\text{--}99.4\%$ of cells, \textbf{\texttt{Atom CPPS-HC}} (Theorem~\ref{thm:envelope}a) certifies $w^\star$ using $\SweMFourHcCells / 2000$ cells at $M{=}4$ ($-\SweMFourHcSavPct\%$), $\SweMEightHcCells / 4000$ at $M{=}8$ ($-\SweMEightHcSavPct\%$), and $\SweMTwelveHcCells / 6000$ at $M{=}12$ ($-\SweMTwelveHcSavPct\%$; $-\SweMTwelveCostSavPct\%$ total API dollar cost including sunk proxy) with \textbf{$0.0\%$ error across all $600$ runs}, vs.\ $\SweMFourPulseErrPct\% / \SweMEightPulseErrPct\% / \SweMTwelvePulseErrPct\%$ wrong-winner error for matched-budget \texttt{Native PULSE} (Fig.~\ref{fig:pareto}a). On a disjoint repository split ($289$ calibration / $210$ held-out across $499$ block-aligned issues, $M{=}4$, auditing a $K{=}35$ halting proxy under two-sided \texttt{CPPS}), \texttt{fixed\_lazy\_row} overtakes \texttt{fixed\_atomic\_cell} at $p/m=8.0$ ($34{,}375\text{s}$ vs.\ $34{,}892\text{s}$), while Stage-0 routing (\SweSelLowAct, $\SweSelLowWallS\text{s}$ at $p/m=0.05$) avoids two-sided proxy overhead when slack is tight.
+
+\paragraph{\texttt{HumanEval+} ($N{=}164$) and \texttt{MBPP+} ($N{=}378$) under \texttt{CPPS-OC}.} Executing AST-sanitized \texttt{base\_input} ($\hat{S}$) vs.\ $80{\times}$-expanded \texttt{plus\_input} ($S^*$) Python suites across $12$ LLMs ($6{,}504$ cells) yields \textbf{$0$ violations} of $s^*_{ic} \le \hat{s}_{ic}$ under genuine proxy inversions and ties: on \texttt{HumanEval+}, \texttt{gpt-4} leads on base tests ($145$ vs.\ $142$ for \texttt{gpt-4-1106-preview}, $\hat{w} \neq w^\star$) before losing $127$ vs.\ $134$ on \texttt{plus\_input}; on \texttt{MBPP+} ($M \ge 8$), \texttt{gpt-4-1106-preview} and \texttt{gpt-3.5-turbo} tie at $267/378$ ($0$-task margin). \textbf{\texttt{Atom CPPS-OC}} (Theorem~\ref{thm:envelope}b) achieves \textbf{$0.0\%$ error across all $1{,}200$ runs} using $\HeMTwelveOcCells / 1968$ cells on \texttt{HumanEval+} ($-\HeMTwelveOcSavPct\%$) and $\MbMTwelveOcCells / 4536$ on \texttt{MBPP+} at $M{=}12$ ($-\MbMTwelveOcSavPct\%$), whereas matched-budget \texttt{Native PULSE} incurs $\HeMTwelvePulseErrPct\%$ and $\MbMTwelvePulseErrPct\%$ error ($70.0\%$ at $M{=}8$; Fig.~\ref{fig:pareto}b--c). Sensitivity sweeps across $\delta \in [0.01, 0.10]$ and $b_{\mathrm{cells}} \in \{8,16,32,64\}$ (Table~\ref{tab:ablations}) maintain $0.0\%$ \texttt{CPPS-HC} error everywhere.
+
+\begin{figure}[t]
+  \centering
+  \includegraphics[width=\textwidth]{figures/fig4_pareto_benchmarks.pdf}
+  \vspace{-0.6em}
+  \caption{\textbf{Risk-cost Pareto frontier at $M{=}12$ across three benchmarks.} Certified GateAudit operating points ($\star$ Theorem~\ref{thm:envelope}, $\blacksquare$ Theorem~\ref{thm:cpps}) guarantee error $\le \delta = 5\%$ ($0.0\%$ empirically), whereas fixed-budget \texttt{Native PULSE}, \texttt{PULSE-ext}, and \texttt{UCB-E} exceed $\delta=5\%$ by $3.6{\times}\text{--}13.6{\times}$ at matched oracle budgets.}
+  \label{fig:pareto}
+  \vspace{-0.5em}
+\end{figure}
+
+\section{Related Work}
+\label{sec:related}
+
+\paragraph{Active model evaluation and prediction-powered inference.} Core-set compression (\texttt{tinyBenchmarks} \citep{polo2024tinybenchmarks}, \texttt{Anchor Points} \citep{vivek2024anchor}) lacks error certificates and fails on tight margins. Prediction-Powered Inference \citep{angelopoulos2023ppi,boyeau2024autoeval} and Active Statistical Inference \citep{zrnic2024active} target asymptotic intervals rather than finite-suite stopping rules. \texttt{PULSE} \citep{pulse2026active} proves valid finite-population doubly robust confidence intervals under fixed-budget low-rank UCB allocation, but provides no sequential stopping-time $\delta$-winner certificate; \citet{ao2026service} (\texttt{PP-LUCB}) route static text outputs where one judge grades multiple systems simultaneously, whereas executable agents require stateful per-$(i,c)$ rollouts beyond shared prefixes.
+
+\paragraph{Risk-limiting audits and deterministic agent serving.} GateAudit extends comparison RLAs (\texttt{SHANGRLA} \citep{stark2020shangrla}, \texttt{ALPHA} \citep{stark2023alpha}) and WOR betting martingales \citep{waudbysmith2020wor,waudbysmith2024estimating,howard2021time,ramdas2023game} to fixture-cost unit routing, survivor completion under $\hat{w} \neq w^\star$, and causal execution envelopes (Theorem~\ref{thm:envelope}), combining context-compression harnesses \citep{kang2026acon}, \texttt{SGLang} \texttt{RadixCache} forking \citep{zheng2024sglang}, trace-faithful replay \citep{pan2026agentreplay}, and batch-invariant attention \citep{xin2026detent}.
+
+\section{Limitations and Conclusion}
+\label{sec:conclusion}
+
+\paragraph{Limitations.} Theorem~\ref{thm:envelope} requires a causal envelope ($s^*_{ic} \ge \hat{s}_{ic}$ under deterministic prefix halting or $s^*_{ic} \le \hat{s}_{ic}$ under subset tests). Under temperature $> 0$ decoding or non-monotone cross-model proxies, GateAudit falls back to two-sided Theorem~\ref{thm:cpps} caps, remaining $100\%$ sound ($\Prob[\text{error}] \le \delta$) at higher sample cost. Per \texttt{AppWorld} maintainer policy, live \texttt{H100} runs are confined to \texttt{AppWorld dev}, leaving sealed \texttt{test\_normal} execution to maintainer-gated runs.
+
+\paragraph{Conclusion.} GateAudit unites game-theoretic finite-population auditing with stateful agent serving physics: causal prefix-invariant checkpointing, one-sided active-set supermartingales, and cost-aware row-vs.-cell routing cut expensive executable evaluations by $53\%\text{--}85\%$ while guaranteeing exact $\delta$-certified winner validity.\label{end_of_main}
+
+\newpage
+\bibliographystyle{plainnat}
+\bibliography{references}
+
+%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%
+\newpage
+\appendix
+
+\section{Complete Proofs of Theorem~\ref{thm:cpps} and Theorem~\ref{thm:envelope}}
+\label{app:proofs_main}
+
+\subsection{Proof of Theorem~\ref{thm:cpps} (Active-Conditioned Unclipped \texttt{CPPS-WOR})}
+
+\begin{proof}
+Fix arbitrarily the positive integer task weights $w_1,\dots,w_N \in \mathbb{Z}_{\ge 1}$, strict permutation tie-break ranks $(r_0,\dots,r_{M-1})$, deterministic matrices $(\hat{S}, S^*) \in \{0,1\}^{N \times M}$, target risk $\delta \in (0, 1)$, betting parameter $\eta \in (0, 1)$, and wave cap $b_{\mathrm{cells}} \ge 1$. Let $\mathcal{U}$ denote the finite universe of oracle units ($\mathcal{U} = [N]$ for Lazy-Row, $|\mathcal{U}| = N$; $\mathcal{U} = [N] \times [M]$ for Atomic-Cell, $|\mathcal{U}| = NM$).
+
+\paragraph{Step 1: Exactness of tie-aware discrepancy characterization.}
+Recall from~\eqref{eq:winner} that rival $a \neq \hat{w}$ strictly precedes $\hat{w}$ in the suite ranking iff either $T^*_a > T^*_{\hat{w}}$, or ($T^*_a = T^*_{\hat{w}}$ and $r_a < r_{\hat{w}}$). Using integer integrality of $T^*_c = \sum_{i=1}^N w_i s^*_{ic} \in \mathbb{Z}$ and $\hat{T}_c = \sum_{i=1}^N w_i \hat{s}_{ic} \in \mathbb{Z}$, write
+\[
+  E_a \;\coloneqq\; \sum_{u \in \mathcal{U}} e_u(a) \;=\; (\hat{T}_{\hat{w}} - \hat{T}_a) - (T^*_{\hat{w}} - T^*_a) \;=\; m_a + (T^*_a - T^*_{\hat{w}}) \;\in\; \mathbb{Z}.
+\]
+If $r_a < r_{\hat{w}}$, then $a$ beats $\hat{w}$ iff $T^*_a - T^*_{\hat{w}} \ge 0 \iff E_a \ge m_a = h_a$. If $r_a > r_{\hat{w}}$, then $a$ beats $\hat{w}$ iff $T^*_a - T^*_{\hat{w}} \ge 1 \iff E_a \ge m_a + 1 = h_a$. Thus $a$ outranks $\hat{w}$ on $S^*$ iff $E_a \ge h_a$.
+
+\paragraph{Step 2: Pointwise upper-cap validity and nonnegativity.}
+For Lazy-Row ($u = i$) and any $s^*_{i\hat{w}}, s^*_{ia} \in \{0,1\}$, we have $-(s^*_{i\hat{w}} - s^*_{ia}) \le 1$, so $e_i(a) \le w_i(1 + \hat{s}_{i\hat{w}} - \hat{s}_{ia}) \le U_i(a)$; moreover, when $\hat{s}_{i\hat{w}} = 0$ and $\hat{s}_{ia} = 1$, $e_i(a) = w_i(-1 - s^*_{i\hat{w}} + s^*_{ia}) \le 0 = U_i(a)$. For Atomic-Cell ($u = (i,c)$):
+\begin{itemize}[leftmargin=1.8em,itemsep=1pt,topsep=1pt]
+  \item If $c = \hat{w}$, $e_{i\hat{w}}(a) = w_i(\hat{s}_{i\hat{w}} - s^*_{i\hat{w}}) \le w_i \hat{s}_{i\hat{w}} = U_{i\hat{w}}(a)$.
+  \item If $c = a$, $e_{ia}(a) = -w_i(\hat{s}_{ia} - s^*_{ia}) = w_i(s^*_{ia} - \hat{s}_{ia}) \le w_i(1 - \hat{s}_{ia}) = U_{ia}(a)$.
+  \item If $c \notin \{\hat{w}, a\}$, $e_{ic}(a) = 0 = U_{ic}(a)$.
+\end{itemize}
+Consequently, for every $u \in \mathcal{U}$ and every rival $a$, $B_u(a) = U_u(a) - e_u(a) \ge 0$, and $U_u(a) = 0 \implies e_u(a) \le 0$.
+
+\paragraph{Step 3: Filtration and conditional law under logical wave ordering.}
+Let $\Fcal_0$ be the trivial $\sigma$-algebra (fixing deterministic $\hat{S}, S^*$). At the start of wave $w$, the remaining pool $P$, active rival set $\Rcal$, and design weights $W_u = \max_{b \in \Rcal} U_u(b)$ are deterministic functions of previously revealed outcomes. Drawing $k$ ordered units $(I_{t+1},\dots,I_{t+k})$ sequentially without replacement with probabilities proportional to $W_u$ means that at each logical step $s \in \{t+1,\dots,t+k\}$, conditioned on $\Fcal_{s-1} \coloneqq \sigma(I_1,\dots,I_{s-1})$ (note $(S^*, \hat{S})$ are fixed constants, so revealing $S^*_{I_1},\dots,S^*_{I_{s-1}}$ adds no extra randomness beyond $I_1,\dots,I_{s-1}$), the conditional distribution of $I_s$ over $P^+_{s-1} \coloneqq \{u \in P_{s-1} : W_u > 0\}$ is
+\[
+  \Prob\bigl(I_s = u \;\big|\; \Fcal_{s-1}\bigr) \;=\; \frac{W_u}{\sum_{v \in P^+_{s-1}} W_v}, \qquad u \in P^+_{s-1}.
+\]
+If rival $a$ is still active in $\Rcal$ at wave start, every $u \in A_{s-1}(a) = \{u \in P_{s-1} : U_u(a) > 0\}$ satisfies $W_u = \max_{b \in \Rcal} U_u(b) \ge U_u(a) > 0$, so $A_{s-1}(a) \subseteq P^+_{s-1}$. Therefore, whenever $W_{\mathrm{act}}(a) = \sum_{u \in A_{s-1}(a)} W_u > 0$, conditioning further on the event $\{I_s \in A_{s-1}(a)\}$ yields
+\begin{equation}
+  \Prob\bigl(I_s = u \;\big|\; \Fcal_{s-1},\, I_s \in A_{s-1}(a)\bigr) \;=\; \frac{W_u}{W_{\mathrm{act}}(a)}, \qquad \forall u \in A_{s-1}(a).
+  \label{eq:cond_active_prob}
+\end{equation}
+Crucially, because updates process $I_{t+1},\dots,I_{t+k}$ in their pre-drawn logical index order regardless of asynchronous worker completion times, $\Prob(I_s = u \mid \Fcal_{s-1})$ is completely invariant to GPU/container execution latencies.
+
+\paragraph{Step 4: Nonnegativity and conditional expectation $\E[F_s(a) \mid \Fcal_{s-1}] \le 1$ under the null $E_a \ge h_a$.}
+Assume the null hypothesis $E_a \ge h_a$ holds for rival $a$. Partition $\mathcal{U} = \mathcal{O}_{s-1} \cup A_{s-1}(a) \cup Z_{s-1}(a)$, where $Z_{s-1}(a) \coloneqq \{u \in P_{s-1} : U_u(a) = 0\}$. Since $U_u(a) = 0 \implies e_u(a) \le 0$ for all $u \in Z_{s-1}(a)$, we have
+\[
+  \sum_{u \in A_{s-1}(a)} e_u(a) \;\ge\; \sum_{u \in P_{s-1}} e_u(a) \;=\; E_a - \sum_{u \in \mathcal{O}_{s-1}} e_u(a) \;\ge\; h_a - \sum_{u \in \mathcal{O}_{s-1}} e_u(a) \;=\; r_{s-1}(a).
+\]
+Subtracting both sides from $U_{\mathrm{rem}}(a) = \sum_{u \in A_{s-1}(a)} U_u(a)$ gives
+\begin{equation}
+  D_{s-1}(a) \;=\; U_{\mathrm{rem}}(a) - r_{s-1}(a) \;\ge\; \sum_{u \in A_{s-1}(a)} \bigl(U_u(a) - e_u(a)\bigr) \;=\; \sum_{u \in A_{s-1}(a)} B_u(a) \;\ge\; 0.
+  \label{eq:null_slack}
+\end{equation}
+Thus under $E_a \ge h_a$:
+\begin{enumerate}[label=(\arabic*),leftmargin=1.8em,itemsep=1pt,topsep=1pt]
+  \item $D_{s-1}(a) < 0$ is \emph{impossible} (so deterministic refutation via $D_{s-1}(a) < 0$ can never trigger on a true rival beating $\hat{w}$).
+  \item If $D_{s-1}(a) = 0$,~\eqref{eq:null_slack} and $B_u(a) \ge 0$ force $B_u(a) = 0$ for \emph{every} $u \in A_{s-1}(a)$, so deterministic refutation via $(D_{s-1}(a)=0 \land B_{I_s}(a)>0)$ is likewise impossible, and~\eqref{eq:multiplier} sets $F_s(a) = 1$.
+  \item If $D_{s-1}(a) > 0$, then for $I_s \notin A_{s-1}(a)$ we have $F_s(a) = 1$, while for $I_s \in A_{s-1}(a)$, $B_{I_s}(a) \ge 0$, $W_{\mathrm{act}}(a) > 0$, $W_{I_s} > 0$, and $\eta \in (0, 1)$ imply $F_s(a) \ge 1 - \eta > 0$. Taking conditional expectation via~\eqref{eq:cond_active_prob} and~\eqref{eq:null_slack}:
+  \begin{align*}
+    \E\bigl[F_s(a) \;\big|\; \Fcal_{s-1},\, I_s \in A_{s-1}(a)\bigr]
+    &= 1 - \eta + \eta \sum_{u \in A_{s-1}(a)} \frac{W_u}{W_{\mathrm{act}}(a)} \cdot \frac{W_{\mathrm{act}}(a)\, B_u(a)}{W_u\, D_{s-1}(a)} \\
+    &= 1 - \eta + \eta \,\frac{\sum_{u \in A_{s-1}(a)} B_u(a)}{D_{s-1}(a)} \;\le\; 1 - \eta + \eta \cdot 1 \;=\; 1.
+  \end{align*}
+\end{enumerate}
+By the law of total expectation across $\{I_s \in A_{s-1}(a)\}$ and $\{I_s \notin A_{s-1}(a)\}$, $\E[F_s(a) \mid \Fcal_{s-1}] \le 1$, so $M_s(a) = \prod_{j=1}^s F_j(a)$ is a nonnegative $\Fcal_s$-supermartingale with $M_0(a) = 1$.
+
+\paragraph{Step 5: Bonferroni-free familywise winner guarantee including survivor completion.}
+Let $w^\star$ be the unique true winner of $S^*$ defined by~\eqref{eq:winner}. Consider the two exhaustive cases:
+\begin{itemize}[leftmargin=1.8em,itemsep=1pt,topsep=1pt]
+  \item \textbf{Case A ($w^\star = \hat{w}$):} Every rival $a \neq \hat{w}$ loses to $\hat{w}$ on $S^*$. Because exact score intervals $[L_c, U_c]$ maintained from revealed oracle outcomes satisfy $L_c \le T^*_c \le U_c$ deterministically at every step, no rival $a$ can ever satisfy deterministic dominance over $\hat{w}$. Even if some rivals fail to latch statistically before $P$ exhausts, chunked survivor completion queries remaining cells among non-eliminated candidates (which always includes $\hat{w}$) until exact intervals isolate $w^\star = \hat{w}$. Hence $\Prob_{\mathrm{audit}}(\hat{w}_{\mathrm{out}} \neq w^\star \mid \hat{S}, S^*) = 0 \le \delta$.
+  \item \textbf{Case B ($w^\star \neq \hat{w}$):} Since $w^\star$ strictly outranks $\hat{w}$ on $S^*$, the null hypothesis $E_{w^\star} \ge h_{w^\star}$ holds for the specific candidate $a = w^\star$. By Step~4 and exactness of score intervals $L_c \le T^*_c \le U_c$, deterministic refutation can \emph{never} eliminate $w^\star$, nor can any candidate $c \neq w^\star$ deterministically beat $w^\star$ during survivor completion. Therefore, the algorithm can output $\hat{w}_{\mathrm{out}} \neq w^\star$---either by certifying $\hat{w}$ early (which requires eliminating all rivals, including $w^\star$) or by excluding $w^\star$ from survivor completion---only on the event $\mathcal{E}_{w^\star} \coloneqq \{\exists s \ge 1 : M_s(w^\star) \ge 1/\delta\}$. Applying Ville's maximal inequality for nonnegative supermartingales \citep{ramdas2023game} to the \emph{single} process $M_s(w^\star)$ gives
+  \[
+    \Prob_{\mathrm{audit}}\bigl(\hat{w}_{\mathrm{out}} \neq w^\star \;\big|\; \hat{S}, S^*\bigr)
+    \;\le\; \Prob_{\mathrm{audit}}\Bigl(\sup_{s \ge 0} M_s(w^\star) \ge \frac{1}{\delta} \;\Big|\; \hat{S}, S^*\Bigr)
+    \;\le\; \delta\, M_0(w^\star) \;=\; \delta.
+  \]
+\end{itemize}
+Notice that false statistical latches among non-winning rivals $b \notin \{\hat{w}, w^\star\}$ cannot cause $w^\star$ to lose, which is precisely why no $(M-1)$ union bound is needed.
+\end{proof}
+
+\subsection{Proof of Theorem~\ref{thm:envelope} (\texttt{CPPS-HC} and \texttt{CPPS-OC})}
+
+\begin{proof}
+We verify pointwise cap dominance $e_u(a) \le U_u(a)$ (hence $B_u(a) \ge 0$ and $U_u(a) = 0 \implies e_u(a) \le 0$) and exact interval-bound alignment for both directional regimes; Steps~3--5 of Theorem~\ref{thm:cpps} then apply verbatim.
+
+\paragraph{Part (a): Halting-Conditioned Under-Approximation (\texttt{CPPS-HC}).}
+Suppose $H_{ic} \in \{0,1\}$ satisfies $H_{ic}=1 \implies s^*_{ic} = \hat{s}_{ic}$ and $H_{ic}=0 \implies \hat{s}_{ic} = 0 \le s^*_{ic}$ (so $\hat{s}_{ic} \le s^*_{ic}$ holds for all $(i,c)$).
+\begin{enumerate}[label=(\arabic*),leftmargin=1.8em,itemsep=1pt,topsep=1pt]
+  \item \textbf{Atomic-Cell caps:}
+  \begin{itemize}[leftmargin=1.5em,itemsep=1pt]
+    \item For $c = \hat{w}$: since $\hat{s}_{i\hat{w}} \le s^*_{i\hat{w}}$, $e_{i\hat{w}}(a) = w_i(\hat{s}_{i\hat{w}} - s^*_{i\hat{w}}) \le 0 = U_{i\hat{w}}^{\mathrm{HC}}(a)$.
+    \item For $c = a$: if $H_{ia} = 1$, then $s^*_{ia} = \hat{s}_{ia}$ so $e_{ia}(a) = w_i(s^*_{ia} - \hat{s}_{ia}) = 0 = w_i(1 - H_{ia}) = U_{ia}^{\mathrm{HC}}(a)$. If $H_{ia} = 0$, then $\hat{s}_{ia} = 0$ and $s^*_{ia} \le 1$, so $e_{ia}(a) = w_i s^*_{ia} \le w_i = w_i(1 - H_{ia}) = U_{ia}^{\mathrm{HC}}(a)$.
+    \item For $c \notin \{\hat{w}, a\}$: $e_{ic}(a) = 0 = U_{ic}^{\mathrm{HC}}(a)$.
+  \end{itemize}
+  Because $U_{i\hat{w}}^{\mathrm{HC}}(b) = 0$ for every $b \in \Rcal$ and $U_{ic}^{\mathrm{HC}}(b) = 0$ whenever $H_{ic} = 1$, every halted cell and every $\hat{w}$ cell has design weight $W_{ic} = \max_{b \in \Rcal} U_{ic}^{\mathrm{HC}}(b) = 0$ and is never queried during rival auditing.
+  \item \textbf{Lazy-Row caps:} Since $\hat{s}_{i\hat{w}} - s^*_{i\hat{w}} \le 0$, $e_i(a) = w_i(\hat{s}_{i\hat{w}} - s^*_{i\hat{w}}) + w_i(s^*_{ia} - \hat{s}_{ia}) \le w_i(s^*_{ia} - \hat{s}_{ia})$. If $H_{ia} = 1$, $s^*_{ia} - \hat{s}_{ia} = 0 = 1 - H_{ia}$; if $H_{ia} = 0$, $\hat{s}_{ia} = 0$ and $s^*_{ia} \le 1 = 1 - H_{ia}$. Hence $e_i(a) \le w_i(1 - H_{ia}) = U_i^{\mathrm{HC}}(a)$.
+  \item \textbf{Exact algebraic alignment with pre-seeded score intervals:} Pre-seeding every $H_{ic}=1$ cell at its exact value $\hat{s}_{ic} = s^*_{ic}$ sets initial lower bound $L_{\hat{w}} = \sum_{i : H_{i\hat{w}}=1} w_i \hat{s}_{i\hat{w}} + \sum_{i : H_{i\hat{w}}=0} 0 = \hat{T}_{\hat{w}}$ (plus any revealed unhalted $s^*_{i\hat{w}}=1$ cells) and initial rival upper bound $U_a = \sum_{i : H_{ia}=1} w_i \hat{s}_{ia} + \sum_{i : H_{ia}=0} w_i = \hat{T}_a + \sum_{i=1}^N w_i(1 - H_{ia})$ (minus $w_i(1 - s^*_{ia})$ on revealed unhalted rival cells). Thus $r_s(a) > U_{\mathrm{rem}}^{\mathrm{HC}}(a)$ holds iff $L_{\hat{w}} - U_a \ge (0 \text{ if } r_{\hat{w}} < r_a \text{ else } 1)$, matching \texttt{bounds.beats\_deterministically($\hat{w}$, $a$)} identically. Finally, if any oracle reveal violates $s^*_{ic} \ge \hat{s}_{ic}$ or $H_{ic}=1 \implies s^*_{ic}=\hat{s}_{ic}$, raising \texttt{CausalProxyViolationError} aborts without returning an uncertified winner.
+\end{enumerate}
+
+\paragraph{Part (b): Necessary-Condition Over-Approximation (\texttt{CPPS-OC}).}
+Suppose $s^*_{ic} \le \hat{s}_{ic}$ for all $(i,c)$ (so $\hat{s}_{ic}=0 \implies s^*_{ic}=0$).
+\begin{enumerate}[label=(\arabic*),leftmargin=1.8em,itemsep=1pt,topsep=1pt]
+  \item \textbf{Atomic-Cell caps:} For $c = a$, $s^*_{ia} \le \hat{s}_{ia} \implies e_{ia}(a) = w_i(s^*_{ia} - \hat{s}_{ia}) \le 0 = U_{ia}^{\mathrm{OC}}(a)$. For $c = \hat{w}$, if $\hat{s}_{i\hat{w}} = 0$ then $s^*_{i\hat{w}} = 0 \implies e_{i\hat{w}}(a) = 0 = w_i \hat{s}_{i\hat{w}}$, whereas if $\hat{s}_{i\hat{w}} = 1$ then $e_{i\hat{w}}(a) = w_i(1 - s^*_{i\hat{w}}) \le w_i = w_i \hat{s}_{i\hat{w}} = U_{i\hat{w}}^{\mathrm{OC}}(a)$. Thus $e_{ic}(a) \le U_{ic}^{\mathrm{OC}}(a)$ everywhere, and cells with $\hat{s}_{ic}=0$ or $c \neq \hat{w}$ have $W_{ic} = 0$ during rival auditing.
+  \item \textbf{Lazy-Row caps:} Since $s^*_{ia} - \hat{s}_{ia} \le 0$, $e_i(a) = w_i(\hat{s}_{i\hat{w}} - s^*_{i\hat{w}}) + w_i(s^*_{ia} - \hat{s}_{ia}) \le w_i(\hat{s}_{i\hat{w}} - s^*_{i\hat{w}}) \le w_i \hat{s}_{i\hat{w}} = U_i^{\mathrm{OC}}(a)$. Pre-seeding $\hat{s}_{ic}=0 \implies s^*_{ic}=0$ aligns $L_{\hat{w}}$ and $U_a$ with $r_s(a) > U_{\mathrm{rem}}^{\mathrm{OC}}(a)$ by symmetric algebra.
+\end{enumerate}
+\end{proof}
+
+\section{Proofs of Propositions~\ref{prop:lower}--\ref{prop:reversal} and Lemma~1}
+\label{app:proofs_props}
+
+\begin{proof}[Proof of Proposition~\ref{prop:lower} (Pivotal-Set Task Lower Bound)]
+Let $\mathcal{A}$ be any randomized audit algorithm satisfying~\eqref{eq:rla} at risk $\delta \in (0, 1/2)$, driven by internal random seed $\Omega \sim \mathbb{Q}$ independent of $S^*$. Fix any pivotal task $i \in K$, and let $\tilde{S}^{(i)}$ be the alternative matrix agreeing with $S^*$ on all tasks $j \neq i$ (with identical $\hat{S}$) such that $A$ wins on $S^*$ while $B$ wins on $\tilde{S}^{(i)}$. Let $O_i(S, \Omega) \in \{0, 1\}$ denote the indicator that $\mathcal{A}(\hat{S}, S; \Omega)$ queries at least one cell in task $i$ before halting. On the coupled event $\{O_i(S^*, \Omega) = 0\}$, the algorithm never queries any cell of task $i$; since $S^*$ and $\tilde{S}^{(i)}$ are identical on $[N] \setminus \{i\}$, the transcript of oracle responses under $\Omega$ is identical on both matrices, forcing $O_i(\tilde{S}^{(i)}, \Omega) = 0$ and $\hat{w}_{\mathrm{out}}(S^*, \Omega) = \hat{w}_{\mathrm{out}}(\tilde{S}^{(i)}, \Omega)$. Because $w^\star(S^*) = A \neq B = w^\star(\tilde{S}^{(i)})$, on $\{O_i(S^*, \Omega) = 0\}$ the algorithm makes an error on at least one of $S^*$ or $\tilde{S}^{(i)}$:
+\[
+  \Prob_\Omega\bigl(O_i(S^*, \Omega) = 0\bigr)
+  \;\le\; \Prob_\Omega\bigl(\hat{w}_{\mathrm{out}}(S^*, \Omega) \neq A\bigr) + \Prob_\Omega\bigl(\hat{w}_{\mathrm{out}}(\tilde{S}^{(i)}, \Omega) \neq B\bigr)
+  \;\le\; \delta + \delta \;=\; 2\delta.
+\]
+Hence $\Prob_\Omega(O_i(S^*, \Omega) = 1) \ge 1 - 2\delta$ for every $i \in K$. Summing over $i \in K$ yields $\E_\Omega[d \mid \hat{S}, S^*] = \sum_{i=1}^N \Prob_\Omega(O_i(S^*, \Omega) = 1) \ge \sum_{i \in K} (1 - 2\delta) = (1 - 2\delta)|K|$.
+\end{proof}
+
+\begin{proof}[Proof of Proposition~\ref{prop:reversal} (Occupancy vs.\ Common-Offset Reversals)]
+For part (i), linearity of expectation on $T = d \cdot p + c \cdot m + w \cdot q$ yields $\E[T_{\mathrm{atom}}] - \E[T_{\mathrm{row}}] = (d_{\mathrm{atom}} - d_{\mathrm{row}})p - (c_{\mathrm{row}} - c_{\mathrm{atom}})m - (w_{\mathrm{row}} - w_{\mathrm{atom}})q$. Dividing by $m (d_{\mathrm{atom}} - d_{\mathrm{row}}) > 0$ gives the exact threshold $(p/m)^\star$. For part (ii), write $\hat{s}_{ic} - s^*_{ic} = \xi_i + \varepsilon_{ic}$ where $\xi_i \in \{-1, 0, +1\}$ is a shared task-level offset (e.g., an ambiguous prompt or broken environment dependency affecting all candidates equally on task $i$) and $\varepsilon_{ic} = 0$. Then $\hat{s}_{i\hat{w}} - \hat{s}_{ia} = s^*_{i\hat{w}} - s^*_{ia}$ for every $i$, so every Lazy-Row query observes $e_i(a) = 0$ identically ($B_i(a) = U_i(a)$, maximizing the wealth growth factor $1 - \eta + \eta \frac{W_{\mathrm{act}} U_i(a)}{W_i D}$ on every step), whereas Atomic-Cell queries on $(i, \hat{w})$ with $\xi_i = +1$ observe $e_{i\hat{w}}(a) = +w_i$ ($B_{i\hat{w}}(a) = 0$, multiplying wealth by $1 - \eta < 1$) and require auditing paired $(i, a)$ cells separately to recover the cancelled offset.
+\end{proof}
+
+\begin{lemma}[\texttt{PULSE-ext} Predictable Finite-Population Residual Pseudo-Observations]
+\label{lem:pulse_ext}
+Fix candidate $c$ with warm-up task set $W_{0,c} \subseteq [N]$ and post-warmup remaining pool $R_{0,c} = [N] \setminus W_{0,c}$ of size $R_0 = |R_{0,c}| \ge 1$. At sequential uniform without-replacement draw $t \in \{1,\dots,R_0\}$ ($I_t \sim \mathrm{Unif}(R_{t-1,c})$ where $|R_{t-1,c}| = k_t \coloneqq R_0 - t + 1$), let $p^{(t-1)}_{\cdot,c} \in [0,1]^N$ and $\beta_{t-1,c} \in \mathbb{R}$ be $\Fcal_{t-1}$-measurable (frozen $p_{ic} = \hat{s}_{ic}$ in \texttt{PULSE-ext}), $\bar{p}_{t-1,c} \coloneqq \frac{1}{k_t}\sum_{i \in R_{t-1,c}} p^{(t-1)}_{ic}$, and $S_{t-1,c} \coloneqq \sum_{j=1}^{t-1} s^*_{I_j,c}$. Then the pseudo-observation
+\[
+  Z_{t,c} \;\coloneqq\; \frac{S_{t-1,c} + k_t\bigl(s^*_{I_t,c} + \beta_{t-1,c}(\bar{p}_{t-1,c} - p^{(t-1)}_{I_t,c})\bigr)}{R_0}
+\]
+satisfies $\E[Z_{t,c} \mid \Fcal_{t-1}] = \frac{1}{R_0}\sum_{i \in R_{0,c}} s^*_{ic}$ identically for every $t$ (with $Z_{R_0,c} = \frac{1}{R_0}\sum_{i \in R_{0,c}} s^*_{ic}$ at $t = R_0$), and the census-reconciled running estimator
+\[
+  \widehat{\mu}_{m_c,c} \;\coloneqq\; \begin{cases}
+    \frac{1}{N}\Bigl(\sum_{i \in W_{0,c}} s^*_{ic} + \frac{R_0}{m_c}\sum_{t=1}^{m_c} Z_{t,c}\Bigr) & \text{if } 1 \le m_c < R_0,\\[3pt]
+    \frac{1}{N}\sum_{i=1}^N s^*_{ic} & \text{if } m_c = R_0,
+  \end{cases}
+\]
+is conditionally unbiased at every step and collapses identically to $\mu^*_c = \frac{1}{N}\sum_{i=1}^N s^*_{ic}$ at full census ($m_c = R_0$).
+\end{lemma}
+\begin{proof}
+Because $S_{t-1,c}$, $k_t$, $\beta_{t-1,c}$, and $\{p^{(t-1)}_{ic}\}_{i \in R_{t-1,c}}$ are $\Fcal_{t-1}$-measurable while $I_t$ is conditionally uniform over $R_{t-1,c}$, we have $\E[\bar{p}_{t-1,c} - p^{(t-1)}_{I_t,c} \mid \Fcal_{t-1}] = 0$ and $k_t \E[s^*_{I_t,c} \mid \Fcal_{t-1}] = \sum_{i \in R_{t-1,c}} s^*_{ic}$. Adding $S_{t-1,c} = \sum_{i \in R_{0,c} \setminus R_{t-1,c}} s^*_{ic}$ and dividing by $R_0$ gives $\E[Z_{t,c} \mid \Fcal_{t-1}] = \frac{1}{R_0}\sum_{i \in R_{0,c}} s^*_{ic}$ (and at $t=R_0$, $k_{R_0}=1$ forces $\bar{p}_{R_0-1,c} - p^{(R_0-1)}_{I_{R_0},c} = 0$, giving $Z_{R_0,c} = \frac{1}{R_0}\sum_{i \in R_{0,c}} s^*_{ic}$). At $m_c = R_0$, exact census reconciliation sets $\widehat{\mu}_{R_0,c} = \frac{1}{N}\sum_{i=1}^N s^*_{ic} = \mu^*_c$.
+\end{proof}
+
+\section{Sensitivity Ablations, Model Rosters, and Cryptographic Provenance}
+\label{app:provenance}
+
+\paragraph{Sensitivity to risk threshold $\delta$ and batch wave size $b_{\mathrm{cells}}$.} Table~\ref{tab:ablations} reports independent $100$-seed sensitivity sweeps on \texttt{SWE-bench Verified} ($N{=}500, M{=}8$, $K{=}40$ halting proxy; seeds $500\text{--}599$ for the $\delta$ sweep and $700\text{--}799$ for the $b_{\mathrm{cells}}$ sweep). Across a $10{\times}$ range in target risk $\delta \in \{0.01, 0.025, 0.05, 0.10\}$, \texttt{Atom CPPS-HC} scales smoothly with $0.0\%$ empirical error everywhere (while \texttt{Row Poll} remains $\le 1.0\% \le \delta$). Varying wave size $b_{\mathrm{cells}} \in \{8, 16, 32, 64\}$ trades slight batching overshoot against a $7.8{\times}\text{--}8.2{\times}$ reduction in synchronization waves.
+
+\begin{table}[h]
+  \centering
+  \caption{\textbf{Sensitivity ablations across risk $\delta$ and wave size $b_{\mathrm{cells}}$} on \texttt{SWE-bench Verified} ($N{=}500, M{=}8, 4000$ total cells; independent $100$-seed blocks per sweep).}
+  \label{tab:ablations}
+  \vspace{0.2em}
+  \resizebox{0.98\textwidth}{!}{\GateAuditAblationTable}
+\end{table}
+
+\paragraph{External benchmark model rosters.}
+\begin{itemize}[leftmargin=1.5em,itemsep=2pt,topsep=2pt]
+  \item \textbf{\texttt{SWE-bench Verified} ($N{=}500$ issues, official \texttt{mini-swe-agent} trajectories from \texttt{SWE-bench/experiments}):} $12$ evaluation runs: \texttt{claude-4-5-opus-high} ($384$), \texttt{gemini-3-flash-high} ($379$), \texttt{minimax-2-5-high} ($379$), \texttt{claude-4-6-opus} ($378$), \texttt{gpt-5-2-high} ($364$), \texttt{glm-5-high} ($364$), \texttt{gpt-5.2-2025-12-11-high} ($359$), \texttt{claude-4-5-sonnet-high} ($357$), \texttt{kimi-k2-5-high} ($354$), \texttt{deepseek-3-2-high} ($350$), \texttt{claude-4-5-haiku-high} ($333$), and \texttt{gpt-5-mini} ($281$). $6$ disjoint historical runs for \texttt{Native PULSE} SVD embeddings: \texttt{gpt-5.2-2025-12-11}, \texttt{kimi-k2-thinking}, \texttt{minimax-m2}, \texttt{deepseek-v3.2-reasoner}, \texttt{glm-4.6}, and \texttt{devstral-2512} (plus \texttt{devstral-small-2512} in the supplementary two-sided cross-tier proxy check; the disjoint repository selector in \S\ref{sec:exp_external} evaluates $289$ calibration and $210$ held-out issues across $499$ intact $3$-task repository blocks using a $K{=}35$ API-call halting proxy under two-sided \texttt{CPPS}).
+  \item \textbf{\texttt{HumanEval+} ($N{=}164$) \& \texttt{MBPP+} ($N{=}378$):} $12$ greedy (\texttt{temp=0.0}) evaluation models (\texttt{HumanEval+}: \texttt{gpt-4-1106-preview}, \texttt{gpt-4}, \texttt{phind-code-llama-34b-v2}, \texttt{code-llama-34b}, \texttt{chatgpt}, \texttt{code-llama-13b}, \texttt{mistral-7b}, \texttt{vicuna-13b}, \texttt{codet5p-16b}, \texttt{starcoder}, \texttt{codegen-16b}, \texttt{codegen2-16b}; \texttt{MBPP+}: \texttt{gpt-4-1106-preview}, \texttt{deepseek-coder-33b-instruct}, \texttt{wizardcoder-34b}, \texttt{deepseek-coder-6.7b-instruct}, \texttt{wizardcoder-15b}, \texttt{code-llama-34b}, \texttt{gpt-3.5-turbo}, \texttt{code-llama-13b}, \texttt{wizardcoder-7b}, \texttt{mistral-7b}, \texttt{zephyr-7b}, \texttt{codet5p-16b}) and $6$ disjoint historical models per benchmark from official \texttt{EvalPlus} releases (\texttt{v0.1.10} / \texttt{v0.2.0}), re-executed locally in isolated Python subprocesses with exact per-cell \texttt{base\_input} and \texttt{plus\_input} wall-clock timing.
+\end{itemize}
+
+\paragraph{Cryptographic reproducibility and live \texttt{H100} provenance.} All code, exact-rational synthetic verification records (\texttt{cpps\_v8\_records.jsonl}, $28{,}700$ records, \texttt{SHA-256: dd9cb78c...}), \texttt{Qwen/Qwen3-8B} weight-shard commitments (\texttt{b968826d9c46dd6066d109eabc6255188de91218}), \texttt{AppWorld v0.1.3.post1} dev-only default-deny extraction manifests (\texttt{SHA-256: af84d4ef...}), and Modal \texttt{H100} execution receipts (\texttt{phase1b\_dev\_v3} $228$-cell full dev cohort, \texttt{path\_d\_pilot\_v1\_20261126T234348Z\_78f567ff} Stage~C + non-thinking screen, and \texttt{path\_e\_pilot\_v1\_20261127T092035Z\_6f28ec88} Stage~B + $144$-cell Step-8 calibration + $48$-cell disjoint Stage~E0 wave ledger, capped at $\$25.51$ in-flight / $\$25.21$ settled free-tier credits with $\$0.00$ billed spend) are archived under \texttt{runs/modal\_h100/} and \texttt{runs/external\_benchmarks/}.
+
+\paragraph{Broader impacts and asset licenses.} Cutting redundant stateful agent rollouts by $53\%\text{--}85\%$ directly lowers the GPU energy and container compute footprint of AI benchmark evaluation while preserving formal finite-sample error guarantees; misuse outside valid causal proxy envelopes is prevented by pre-audit diagnostic gates (\texttt{ProxyFallbackTracker}) and fail-closed runtime envelope checks (\texttt{CausalProxyViolationError}). All evaluated assets are used in accordance with their open-source licenses and maintainer rules: \texttt{AppWorld} (Apache-2.0, with \texttt{test\_normal} and \texttt{test\_challenge} strictly held out), \texttt{SWE-bench} (MIT), \texttt{EvalPlus} (Apache-2.0), \texttt{Qwen3-8B} (Apache-2.0), and \texttt{SGLang} (Apache-2.0).
+
+%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%
+\newpage
+\section*{NeurIPS Paper Checklist}
+
+\begin{enumerate}
+
+\item {\bf Claims}
+    \item[] Question: Do the main claims made in the abstract and introduction accurately reflect the paper's contributions and scope?
+    \item[] Answer: \answerYes{}
+    \item[] Justification: Every theoretical claim (Theorems~\ref{thm:cpps}--\ref{thm:envelope}, Propositions~\ref{prop:lower}--\ref{prop:reversal}) is proved completely in Appendices~\ref{app:proofs_main}--\ref{app:proofs_props}, implemented in \texttt{gateaudit/certifier.py}, and tested in \texttt{tests/test\_certifier.py}; every empirical metric in the abstract and Sections~\ref{sec:intro} and~\ref{sec:experiments} is auto-generated directly from SHA-256-verified JSON artifacts via \texttt{scripts/generate\_neurips\_artifacts.py}.
+
+\item {\bf Limitations}
+    \item[] Question: Does the paper discuss the limitations of the work performed by the authors?
+    \item[] Answer: \answerYes{}
+    \item[] Justification: Section~\ref{sec:conclusion} explicitly discusses the causal-envelope preconditions required by Theorem~\ref{thm:envelope} (deterministic prefix invariance or subset test dominance), fallback behavior to two-sided Theorem~\ref{thm:cpps} bounds under nondeterministic proxies, and maintainer-compliant hold of protected \texttt{AppWorld} test splits.
+
+\item {\bf Theory assumptions and proofs}
+    \item[] Question: For each theoretical result, does the paper provide the full set of assumptions and a complete (and correct) proof?
+    \item[] Answer: \answerYes{}
+    \item[] Justification: Full assumptions are stated in Theorem~\ref{thm:cpps}, Theorem~\ref{thm:envelope}, and Propositions~\ref{prop:lower}--\ref{prop:reversal}, with complete self-contained proofs in Appendices~\ref{app:proofs_main}--\ref{app:proofs_props}.
+
+\item {\bf Experimental result reproducibility}
+    \item[] Question: Does the paper fully disclose all the information needed to reproduce the main experimental results of the paper to the extent that it affects the main claims and/or conclusions of the paper (regardless of whether the code and data are provided or not)?
+    \item[] Answer: \answerYes{}
+    \item[] Justification: Exact model revisions, container tags (\texttt{lmsysorg/sglang:v0.5.10.post1-cu130-runtime}), seeds, hyperparameters ($\delta=0.05, \eta=17/20, b_{\mathrm{cells}}=16$), SHA-256 manifests, and scripts (\texttt{scripts/h100\_driver.py}, \texttt{scripts/run\_external\_benchmarks.py}, \texttt{scripts/generate\_neurips\_artifacts.py}) are disclosed in Sections~\ref{sec:theory}--\ref{sec:experiments} and Appendix~\ref{app:provenance}.
+
+\item {\bf Open access to data and code}
+    \item[] Question: Does the paper provide open access to the data and code, with sufficient instructions to faithfully reproduce the main experimental results, as described in supplemental material?
+    \item[] Answer: \answerYes{}
+    \item[] Justification: The full codebase, test suite, external benchmark matrices, live \texttt{H100} execution ledgers, and figure/table generation scripts are provided in the anonymized supplemental code and artifact archive (and released publicly upon de-anonymization), strictly excluding protected \texttt{AppWorld} test-split bundles per maintainer policy.
+
+\item {\bf Experimental setting/details}
+    \item[] Question: Does the paper specify all the training and test details (e.g., data splits, hyperparameters, how they were chosen, type of optimizer, etc.) necessary to understand the results?
+    \item[] Answer: \answerYes{}
+    \item[] Justification: Disjoint scenario-family splits on \texttt{AppWorld dev}, disjoint repository splits ($289/210$ across $499$ block-aligned issues) on \texttt{SWE-bench Verified}, historical vs.\ evaluation model rosters, and fixed hyperparameters are detailed in Section~\ref{sec:experiments} and Appendix~\ref{app:provenance}.
+
+\item {\bf Experiment statistical significance}
+    \item[] Question: Does the paper report error bars or other appropriate information about the statistical significance of the experiments?
+    \item[] Answer: \answerYes{}
+    \item[] Justification: Certified benchmark evaluations report $200$ independent audit seeds per arm ($n{=}50$ at $M \in \{4,12\}$ and $n{=}20$ at $M{=}8$ for iterative SVD-refitting fixed-budget baselines) alongside exact empirical wrong-winner rates against the $\delta = 5\%$ familywise risk bound, $100$-seed sensitivity sweeps across $\delta \in [0.01, 0.10]$ (Table~\ref{tab:ablations}), and exact $6{,}984$-case exhaustive small-matrix enumerations.
+
+\item {\bf Experiments compute resources}
+    \item[] Question: For each experiment, does the paper provide sufficient information on the computer resources (type of compute workers, memory, time of execution) needed to reproduce the experiments?
+    \item[] Answer: \answerYes{}
+    \item[] Justification: Live \texttt{AppWorld} experiments report exact $1{\times}\text{NVIDIA H100 80GB HBM3}$ wall-clock durations, $8$-worker CPU/memory allocations, and Modal billing ledgers (total compute $< 6$ \texttt{H100} GPU-hours settled at $\$0.00$ billed spend within $\$25.21$ free-tier credits); external benchmark evaluations run locally on CPU in $< 15$ minutes.
+
+\item {\bf Code of ethics}
+    \item[] Question: Does the research conducted in the paper conform, in every respect, with the NeurIPS Code of Ethics \url{https://neurips.cc/public/EthicsGuidelines}?
+    \item[] Answer: \answerYes{}
+    \item[] Justification: All experiments evaluate open-source or public benchmark trajectories strictly in sandboxed local/containerized environments and obey benchmark maintainer test-split rules.
+
+\item {\bf Broader impacts}
+    \item[] Question: Does the paper discuss both potential positive societal impacts and negative societal impacts of the work performed?
+    \item[] Answer: \answerYes{}
+    \item[] Justification: Discussed in Appendix~\ref{app:provenance} (``Broader impacts and asset licenses''): reducing redundant GPU/container rollouts by $53\%\text{--}85\%$ lowers the energy and compute footprint of agent evaluation while fail-closed runtime checks (\texttt{CausalProxyViolationError}) and pre-audit diagnostic gates prevent misapplication outside valid causal envelopes.
+
+\item {\bf Safeguards}
+    \item[] Question: Does the paper describe safeguards that have been put in place for responsible release of data or models that have a high risk for misuse (e.g., pretrained language models, image generators, or scraped datasets)?
+    \item[] Answer: \answerNA{}
+    \item[] Justification: The paper releases statistical auditing algorithms and benchmark evaluation scripts, not new pretrained generative models or scraped datasets.
+
+\item {\bf Licenses for existing assets}
+    \item[] Question: Are the creators or original owners of assets (e.g., code, data, models), used in the paper, properly credited and are the license and terms of use explicitly mentioned and properly respected?
+    \item[] Answer: \answerYes{}
+    \item[] Justification: Explicitly documented in Appendix~\ref{app:provenance} (``Broader impacts and asset licenses''): \texttt{AppWorld} (Apache-2.0, with maintainer test-split protection strictly honored), \texttt{SWE-bench} (MIT), \texttt{EvalPlus} (Apache-2.0), \texttt{Qwen3-8B} (Apache-2.0), and \texttt{SGLang} (Apache-2.0).
+
+\item {\bf New assets}
+    \item[] Question: Are new assets introduced in the paper well documented and is the documentation provided alongside the assets?
+    \item[] Answer: \answerYes{}
+    \item[] Justification: The \texttt{GateAudit} Python package, protocol amendments, and reproduction scripts include comprehensive docstrings, SHA-256 manifests, and automated pytest suites.
+
+\item {\bf Crowdsourcing and research with human subjects}
+    \item[] Question: For crowdsourcing experiments and research with human subjects, does the paper include the full text of instructions given to participants and screenshots, if applicable, as well as details about compensation (if any)?
+    \item[] Answer: \answerNA{}
+    \item[] Justification: No human subjects or crowdsourcing were used.
+
+\item {\bf Institutional review board (IRB) approvals or equivalent for research with human subjects}
+    \item[] Question: Does the paper describe potential risks incurred by study participants, whether such risks were disclosed to the subjects, and whether Institutional Review Board (IRB) approvals (or an equivalent approval/review based on the requirements of your country or institution) were obtained?
+    \item[] Answer: \answerNA{}
+    \item[] Justification: No human subjects were involved.
+
+\item {\bf Declaration of LLM usage}
+    \item[] Question: Does the paper describe the usage of LLMs if it is an important, original, or non-standard component of the core methods in this research? Note that if the LLM is used only for writing, editing, or formatting purposes and does not impact the core methodology, scientific rigorousness, or originality of the research, declaration is not required.
+    \item[] Answer: \answerYes{}
+    \item[] Justification: LLMs (\texttt{Qwen/Qwen3-8B} on \texttt{AppWorld}, plus $18$ evaluated/historical LLMs on \texttt{SWE-bench Verified} and \texttt{EvalPlus}) are the evaluated subjects of our auditing methodology, with all model versions, decoding parameters, and trajectory sources fully specified in Section~\ref{sec:experiments} and Appendix~\ref{app:provenance}.
+
+\end{enumerate}
+
+\end{document}

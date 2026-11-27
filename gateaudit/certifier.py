@@ -52,6 +52,13 @@ class AuditResult:
 
 OracleFn = Callable[[List[Tuple[int, int]]], Dict[Tuple[int, int], int]]
 
+VALID_PROXY_MODES: Tuple[str, ...] = ("two_sided", "under_halting", "over_necessary")
+
+
+class CausalProxyViolationError(ValueError):
+    """Raised fail-closed when a proxy input or revealed oracle cell violates an F_0-certified directional/halting bound."""
+
+
 
 def _is_strict_int(v: Any) -> bool:
     return type(v) is int
@@ -332,21 +339,33 @@ def cpps_step_exact(
 # ---------------------------------------------------------------------------
 
 class _ScoreBounds:
-    """Maintains exact per-candidate lower/upper bounds incrementally in O(1) per revealed cell."""
+    """Maintains exact per-candidate lower/upper bounds incrementally in O(1) per known/revealed cell."""
 
-    __slots__ = ("M", "tr", "lb", "ub")
+    __slots__ = ("M", "tr", "lb", "ub", "known_cells")
 
     def __init__(self, M: int, total_weight: int, tie_ranks: Tuple[int, ...]) -> None:
         self.M = M
         self.tr = tie_ranks
         self.lb = [0] * M
         self.ub = [total_weight] * M
+        self.known_cells: Dict[Tuple[int, int], int] = {}
 
     def record(self, c: int, wi: int, val: int) -> None:
         if val == 1:
             self.lb[c] += wi
         else:
             self.ub[c] -= wi
+
+    def record_cell(self, i: int, c: int, wi: int, val: int) -> None:
+        prev = self.known_cells.get((i, c))
+        if prev is not None:
+            if prev != val:
+                raise CausalProxyViolationError(
+                    f"Oracle value {val} at cell ({i}, {c}) contradicts F_0-certified value {prev}."
+                )
+            return
+        self.known_cells[(i, c)] = val
+        self.record(c, wi, val)
 
     def beats_deterministically(self, c: int, a: int) -> bool:
         """True iff candidate c is guaranteed to beat candidate a under EVERY completion."""
@@ -388,6 +407,73 @@ def _count_tasks(revealed: Dict[Tuple[int, int], int]) -> int:
     return len({i for (i, _) in revealed.keys()})
 
 
+def _prepare_directional_proxy_bounds(
+    *,
+    proxy_mode: Any,
+    ch: Tuple[Tuple[int, ...], ...],
+    halted_mask: Optional[Sequence[Sequence[int]]],
+    rw: Tuple[int, ...],
+    N: int,
+    M: int,
+    tr: Tuple[int, ...],
+) -> Tuple[Optional[Tuple[Tuple[int, ...], ...]], _ScoreBounds, Callable[[int, int, int], None]]:
+    """
+    Validate Theorem 2 directional/halting proxy preconditions, pre-seed F_0-determined cells in
+    `_ScoreBounds`, and return `(hm_snap, bounds, validate_revealed_cell_fn)`.
+    """
+    if type(proxy_mode) is not str or proxy_mode not in VALID_PROXY_MODES:
+        raise ValueError(f"proxy_mode must be one of {VALID_PROXY_MODES}, got {proxy_mode!r}.")
+    bounds = _ScoreBounds(M, sum(rw), tr)
+    hm_snap: Optional[Tuple[Tuple[int, ...], ...]] = None
+    if proxy_mode == "under_halting":
+        if halted_mask is None:
+            raise ValueError("proxy_mode='under_halting' requires binary halted_mask.")
+        hm_snap = _materialize_binary_matrix(halted_mask, "halted_mask", expected_N=N, expected_M=M)
+        for i in range(N):
+            for c in range(M):
+                if hm_snap[i][c] == 0 and ch[i][c] != 0:
+                    raise CausalProxyViolationError(
+                        f"halted_mask[{i}][{c}]=0 requires conservative proxy cheap[{i}][{c}]=0, got {ch[i][c]}."
+                    )
+                if hm_snap[i][c] == 1:
+                    bounds.record_cell(i, c, rw[i], ch[i][c])
+
+        def _validate_hc(i: int, c: int, val: int) -> None:
+            assert hm_snap is not None
+            if hm_snap[i][c] == 1 and val != ch[i][c]:
+                raise CausalProxyViolationError(
+                    f"Halting invariance violated at cell ({i}, {c}): halted proxy={ch[i][c]} != oracle={val}."
+                )
+            if val < ch[i][c]:
+                raise CausalProxyViolationError(
+                    f"Under-approximation violated at cell ({i}, {c}): proxy={ch[i][c]} > oracle={val}."
+                )
+
+        return hm_snap, bounds, _validate_hc
+
+    if halted_mask is not None:
+        raise ValueError(f"halted_mask is only valid for proxy_mode='under_halting', got proxy_mode={proxy_mode!r}.")
+
+    if proxy_mode == "over_necessary":
+        for i in range(N):
+            for c in range(M):
+                if ch[i][c] == 0:
+                    bounds.record_cell(i, c, rw[i], 0)
+
+        def _validate_oc(i: int, c: int, val: int) -> None:
+            if val > ch[i][c]:
+                raise CausalProxyViolationError(
+                    f"Over-approximation violated at cell ({i}, {c}): proxy={ch[i][c]} < oracle={val}."
+                )
+
+        return None, bounds, _validate_oc
+
+    def _validate_two_sided(_i: int, _c: int, _val: int) -> None:
+        return None
+
+    return None, bounds, _validate_two_sided
+
+
 def _chunked_survivor_completion(
     oracle: OracleFn,
     revealed: Dict[Tuple[int, int], int],
@@ -402,6 +488,7 @@ def _chunked_survivor_completion(
     paid_waves: int,
     max_batch: int,
     used_stat_elim: bool,
+    validate_cell_fn: Optional[Callable[[int, int, int], None]] = None,
 ) -> AuditResult:
     # Retain entry survivors so deterministic resolution among the completion wave's entry set
     # is always tested BEFORE pruning to a singleton (preserving accurate determined_among_survivors).
@@ -410,12 +497,16 @@ def _chunked_survivor_completion(
     while True:
         g_win = bounds.global_exact_winner()
         if g_win is not None:
+            if paid_cells == 0:
+                return AuditResult(g_win, False, False, False, False, False, 0, 0, 0, 0)
             return AuditResult(
                 g_win, True, True, False, False, did_complete,
                 paid_cells, _count_tasks(revealed), paid_waves, max_batch,
             )
         s_win_entry = bounds.exact_winner_among(entry_surv)
         if s_win_entry is not None:
+            if paid_cells == 0:
+                return AuditResult(s_win_entry, False, False, False, False, False, 0, 0, 0, 0)
             return AuditResult(
                 s_win_entry, False, True, used_stat_elim, False, did_complete,
                 paid_cells, _count_tasks(revealed), paid_waves, max_batch,
@@ -427,12 +518,19 @@ def _chunked_survivor_completion(
             entry_surv = list(active_surv)
             continue
         if len(active_surv) == 1:
+            if paid_cells == 0:
+                return AuditResult(active_surv[0], False, False, False, False, False, 0, 0, 0, 0)
             return AuditResult(
                 active_surv[0], False, False, used_stat_elim, not did_complete, did_complete,
                 paid_cells, _count_tasks(revealed), paid_waves, max_batch,
             )
         entry_surv = list(active_surv)
-        missing = [(i, c) for i in range(N) for c in entry_surv if (i, c) not in revealed]
+        missing = [
+            (i, c)
+            for i in range(N)
+            for c in entry_surv
+            if (i, c) not in revealed and (i, c) not in bounds.known_cells
+        ]
         if not missing:
             break
         did_complete = True
@@ -441,19 +539,25 @@ def _chunked_survivor_completion(
         paid_waves += 1
         max_batch = max(max_batch, len(chunk))
         for cell, v in res.items():
+            if validate_cell_fn is not None:
+                validate_cell_fn(cell[0], cell[1], v)
             revealed[cell] = v
-            bounds.record(cell[1], rw[cell[0]], v)
+            bounds.record_cell(cell[0], cell[1], rw[cell[0]], v)
             paid_cells += 1
 
     g_win = bounds.global_exact_winner()
     if g_win is not None:
+        if paid_cells == 0:
+            return AuditResult(g_win, False, False, False, False, False, 0, 0, 0, 0)
         return AuditResult(
             g_win, True, True, False, False, did_complete,
             paid_cells, _count_tasks(revealed), paid_waves, max_batch,
         )
     min_sentinel = -(1 + sum(rw))
     tots = [
-        sum(rw[i] * revealed[(i, c)] for i in range(N)) if c in entry_surv else min_sentinel
+        sum(rw[i] * (revealed[(i, c)] if (i, c) in revealed else bounds.known_cells[(i, c)]) for i in range(N))
+        if c in entry_surv
+        else min_sentinel
         for c in range(M)
     ]
     w_fin = exact_winner(tots, tie_ranks)
@@ -461,7 +565,10 @@ def _chunked_survivor_completion(
         return _chunked_survivor_completion(
             oracle, revealed, bounds, N, M, rw, tie_ranks,
             bounds.possible_candidates(), b_cells, paid_cells, paid_waves, max_batch, False,
+            validate_cell_fn=validate_cell_fn,
         )
+    if paid_cells == 0:
+        return AuditResult(w_fin, False, False, False, False, False, 0, 0, 0, 0)
     return AuditResult(
         w_fin, False, True, used_stat_elim, False, did_complete,
         paid_cells, _count_tasks(revealed), paid_waves, max_batch,
@@ -825,8 +932,11 @@ def run_row_cpps(
     active_cond: bool = True,
     unclipped: bool = True,
     seed: Optional[int] = None,
+    *,
+    proxy_mode: str = "two_sided",
+    halted_mask: Optional[Sequence[Sequence[int]]] = None,
 ) -> AuditResult:
-    """Lazy-Row CPPS-WOR audit (Theorem 1, exact rational wealth, no Bonferroni factor)."""
+    """Lazy-Row CPPS-WOR audit (Theorems 1 & 2, exact rational wealth, no Bonferroni factor)."""
     if not _is_strict_bool(active_cond):
         raise ValueError(f"active_cond must be strict bool, got {active_cond!r}.")
     if not _is_strict_bool(unclipped):
@@ -837,11 +947,29 @@ def run_row_cpps(
     tr, rw, _, d_fr, e_fr, rng = _snapshot_and_validate(
         N, M, tie_ranks, row_weights, delta, eta, b_cells, seed, require_row_wave_fit=True
     )
+    hm_snap, bounds, validate_cell_fn = _prepare_directional_proxy_bounds(
+        proxy_mode=proxy_mode,
+        ch=ch,
+        halted_mask=halted_mask,
+        rw=rw,
+        N=N,
+        M=M,
+        tr=tr,
+    )
+    if proxy_mode != "two_sided" and (not active_cond or not unclipped):
+        raise ValueError("Directional/halting proxy modes require active_cond=True and unclipped=True.")
+
     tots_c = [sum(rw[i] * ch[i][c] for i in range(N)) for c in range(M)]
     w_hat = exact_winner(tots_c, tr)
     rivals = [c for c in range(M) if c != w_hat]
     h_map = {rv: (tots_c[w_hat] - tots_c[rv]) + (0 if tie_better(rv, w_hat, tr) else 1) for rv in rivals}
-    U_mat = {rv: [rw[i] * max(0, 1 + ch[i][w_hat] - ch[i][rv]) for i in range(N)] for rv in rivals}
+    if proxy_mode == "under_halting":
+        assert hm_snap is not None
+        U_mat = {rv: [rw[i] * (1 - hm_snap[i][rv]) for i in range(N)] for rv in rivals}
+    elif proxy_mode == "over_necessary":
+        U_mat = {rv: [rw[i] * ch[i][w_hat] for i in range(N)] for rv in rivals}
+    else:
+        U_mat = {rv: [rw[i] * max(0, 1 + ch[i][w_hat] - ch[i][rv]) for i in range(N)] for rv in rivals}
     thresh = Fr(1, 1) / d_fr
 
     rem = list(range(N))
@@ -850,8 +978,10 @@ def run_row_cpps(
     latched_stat: Set[int] = set()
     cum_e = {rv: 0 for rv in rivals}
     U_rem = {rv: sum(U_mat[rv]) for rv in rivals}
+    for rv in rivals:
+        if h_map[rv] - cum_e[rv] > U_rem[rv] or not bounds.is_globally_possible(rv):
+            latched_exact.add(rv)
     revealed: Dict[Tuple[int, int], int] = {}
-    bounds = _ScoreBounds(M, sum(rw), tr)
     paid_cells = 0
     paid_waves = 0
     max_batch = 0
@@ -859,6 +989,8 @@ def run_row_cpps(
     while rem:
         g_win = bounds.global_exact_winner()
         if g_win is not None:
+            if paid_cells == 0:
+                return AuditResult(g_win, False, False, False, False, False, 0, 0, 0, 0)
             return AuditResult(
                 g_win, True, True, False, False, False,
                 paid_cells, _count_tasks(revealed), paid_waves, max_batch,
@@ -866,6 +998,8 @@ def run_row_cpps(
         live = [rv for rv in rivals if rv not in latched_exact and rv not in latched_stat]
         if not live:
             if bounds.is_globally_possible(w_hat):
+                if paid_cells == 0:
+                    return AuditResult(w_hat, False, False, False, False, False, 0, 0, 0, 0)
                 return AuditResult(
                     w_hat, False, False, len(latched_stat) > 0, True, False,
                     paid_cells, _count_tasks(revealed), paid_waves, max_batch,
@@ -873,6 +1007,7 @@ def run_row_cpps(
             return _chunked_survivor_completion(
                 oracle, revealed, bounds, N, M, rw, tr,
                 bounds.possible_candidates(), b_cells, paid_cells, paid_waves, max_batch, False,
+                validate_cell_fn=validate_cell_fn,
             )
 
         wave_survivors = [w_hat] + live
@@ -882,7 +1017,12 @@ def run_row_cpps(
         if not batch:
             break
 
-        req = [(idx, c) for idx in batch for c in wave_survivors if (idx, c) not in revealed]
+        req = [
+            (idx, c)
+            for idx in batch
+            for c in wave_survivors
+            if (idx, c) not in revealed and (idx, c) not in bounds.known_cells
+        ]
         wave_res: Dict[Tuple[int, int], int] = {}
         if req:
             wave_res = _call_oracle_strict(oracle, req, N, M, b_cells)
@@ -902,16 +1042,19 @@ def run_row_cpps(
                 cell = (idx, c)
                 if cell in wave_res:
                     v = wave_res[cell]
+                    validate_cell_fn(idx, c, v)
                     revealed[cell] = v
-                    bounds.record(c, rw[idx], v)
+                    bounds.record_cell(idx, c, rw[idx], v)
                     paid_cells += 1
 
             Wi = W_t[idx]
+            val_w = revealed[(idx, w_hat)] if (idx, w_hat) in revealed else bounds.known_cells[(idx, w_hat)]
             for rv in list(live):
                 if rv in latched_exact or rv in latched_stat:
                     continue
                 ui = U_mat[rv][idx]
-                ei = rw[idx] * ((ch[idx][w_hat] - ch[idx][rv]) - (revealed[(idx, w_hat)] - revealed[(idx, rv)]))
+                val_rv = revealed[(idx, rv)] if (idx, rv) in revealed else bounds.known_cells[(idx, rv)]
+                ei = rw[idx] * ((ch[idx][w_hat] - ch[idx][rv]) - (val_w - val_rv))
                 rem_need = h_map[rv] - cum_e[rv]
                 if rem_need > U_rem[rv]:
                     latched_exact.add(rv)
@@ -971,6 +1114,7 @@ def run_row_cpps(
             return _chunked_survivor_completion(
                 oracle, revealed, bounds, N, M, rw, tr,
                 bounds.possible_candidates(), b_cells, paid_cells, paid_waves, max_batch, False,
+                validate_cell_fn=validate_cell_fn,
             )
         s_win = bounds.exact_winner_among(surv_after)
         if s_win is not None:
@@ -986,7 +1130,8 @@ def run_row_cpps(
 
     survivors = [w_hat] + [rv for rv in rivals if rv not in latched_exact and rv not in latched_stat]
     return _chunked_survivor_completion(
-        oracle, revealed, bounds, N, M, rw, tr, survivors, b_cells, paid_cells, paid_waves, max_batch, len(latched_stat) > 0
+        oracle, revealed, bounds, N, M, rw, tr, survivors, b_cells, paid_cells, paid_waves, max_batch,
+        len(latched_stat) > 0, validate_cell_fn=validate_cell_fn,
     )
 
 
@@ -999,43 +1144,77 @@ def run_atomic_cell_cpps(
     b_cells: int = 16,
     eta: Any = Fr(17, 20),
     seed: Optional[int] = None,
+    *,
+    proxy_mode: str = "two_sided",
+    halted_mask: Optional[Sequence[Sequence[int]]] = None,
 ) -> AuditResult:
-    """Atomic-Cell CPPS-WOR audit (Theorem 1, exact rational wealth, no Bonferroni factor)."""
+    """Atomic-Cell CPPS-WOR audit (Theorems 1 & 2, exact rational wealth, no Bonferroni factor)."""
     ch = _materialize_binary_matrix(cheap, "cheap")
     N = len(ch)
     M = len(ch[0])
     tr, rw, _, d_fr, e_fr, rng = _snapshot_and_validate(
         N, M, tie_ranks, row_weights, delta, eta, b_cells, seed
     )
+    hm_snap, bounds, validate_cell_fn = _prepare_directional_proxy_bounds(
+        proxy_mode=proxy_mode,
+        ch=ch,
+        halted_mask=halted_mask,
+        rw=rw,
+        N=N,
+        M=M,
+        tr=tr,
+    )
     tots_c = [sum(rw[i] * ch[i][c] for i in range(N)) for c in range(M)]
     w_hat = exact_winner(tots_c, tr)
     rivals = [c for c in range(M) if c != w_hat]
     h_map = {rv: (tots_c[w_hat] - tots_c[rv]) + (0 if tie_better(rv, w_hat, tr) else 1) for rv in rivals}
     all_cells = [(i, c) for i in range(N) for c in range(M)]
-    U_cell = {
-        rv: {
-            (i, c): (rw[i] * ch[i][w_hat] if c == w_hat else (rw[i] * (1 - ch[i][rv]) if c == rv else 0))
-            for i, c in all_cells
+    if proxy_mode == "under_halting":
+        assert hm_snap is not None
+        U_cell = {
+            rv: {
+                (i, c): (rw[i] * (1 - hm_snap[i][rv]) if c == rv else 0)
+                for i, c in all_cells
+            }
+            for rv in rivals
         }
-        for rv in rivals
-    }
+    elif proxy_mode == "over_necessary":
+        U_cell = {
+            rv: {
+                (i, c): (rw[i] * ch[i][w_hat] if c == w_hat else 0)
+                for i, c in all_cells
+            }
+            for rv in rivals
+        }
+    else:
+        U_cell = {
+            rv: {
+                (i, c): (rw[i] * ch[i][w_hat] if c == w_hat else (rw[i] * (1 - ch[i][rv]) if c == rv else 0))
+                for i, c in all_cells
+            }
+            for rv in rivals
+        }
     thresh = Fr(1, 1) / d_fr
 
-    rem = list(all_cells)
+    rem = [cell for cell in all_cells if cell not in bounds.known_cells]
     w_q = {rv: Fr(1, 1) for rv in rivals}
     latched_exact: Set[int] = set()
     latched_stat: Set[int] = set()
     cum_e = {rv: 0 for rv in rivals}
     U_rem = {rv: sum(U_cell[rv][c] for c in rem) for rv in rivals}
+    for rv in rivals:
+        if h_map[rv] - cum_e[rv] > U_rem[rv] or not bounds.is_globally_possible(rv):
+            latched_exact.add(rv)
     revealed: Dict[Tuple[int, int], int] = {}
-    bounds = _ScoreBounds(M, sum(rw), tr)
     paid_cells = 0
     paid_waves = 0
     max_batch = 0
 
-    while rem:
+    while rem or bounds.global_exact_winner() is not None:
         g_win = bounds.global_exact_winner()
         if g_win is not None:
+            if paid_cells == 0:
+                return AuditResult(g_win, False, False, False, False, False, 0, 0, 0, 0)
             return AuditResult(
                 g_win, True, True, False, False, False,
                 paid_cells, _count_tasks(revealed), paid_waves, max_batch,
@@ -1043,6 +1222,8 @@ def run_atomic_cell_cpps(
         live = [rv for rv in rivals if rv not in latched_exact and rv not in latched_stat]
         if not live:
             if bounds.is_globally_possible(w_hat):
+                if paid_cells == 0:
+                    return AuditResult(w_hat, False, False, False, False, False, 0, 0, 0, 0)
                 return AuditResult(
                     w_hat, False, False, len(latched_stat) > 0, True, False,
                     paid_cells, _count_tasks(revealed), paid_waves, max_batch,
@@ -1050,6 +1231,7 @@ def run_atomic_cell_cpps(
             return _chunked_survivor_completion(
                 oracle, revealed, bounds, N, M, rw, tr,
                 bounds.possible_candidates(), b_cells, paid_cells, paid_waves, max_batch, False,
+                validate_cell_fn=validate_cell_fn,
             )
 
         wave_survivors = [w_hat] + live
@@ -1069,8 +1251,9 @@ def run_atomic_cell_cpps(
         # so within-wave latch decisions NEVER peek at later cells in the same wave!
         for (i, c_draw) in batch:
             val = wave_res[(i, c_draw)]
+            validate_cell_fn(i, c_draw, val)
             revealed[(i, c_draw)] = val
-            bounds.record(c_draw, rw[i], val)
+            bounds.record_cell(i, c_draw, rw[i], val)
             paid_cells += 1
 
             Wi = W_t[(i, c_draw)]
@@ -1133,6 +1316,7 @@ def run_atomic_cell_cpps(
             return _chunked_survivor_completion(
                 oracle, revealed, bounds, N, M, rw, tr,
                 bounds.possible_candidates(), b_cells, paid_cells, paid_waves, max_batch, False,
+                validate_cell_fn=validate_cell_fn,
             )
         s_win = bounds.exact_winner_among(surv_after)
         if s_win is not None:
@@ -1148,7 +1332,112 @@ def run_atomic_cell_cpps(
 
     survivors = [w_hat] + [rv for rv in rivals if rv not in latched_exact and rv not in latched_stat]
     return _chunked_survivor_completion(
-        oracle, revealed, bounds, N, M, rw, tr, survivors, b_cells, paid_cells, paid_waves, max_batch, len(latched_stat) > 0
+        oracle, revealed, bounds, N, M, rw, tr, survivors, b_cells, paid_cells, paid_waves, max_batch,
+        len(latched_stat) > 0, validate_cell_fn=validate_cell_fn,
+    )
+
+
+def run_row_cpps_halting(
+    cheap: Sequence[Sequence[int]],
+    halted_mask: Sequence[Sequence[int]],
+    oracle: OracleFn,
+    tie_ranks: Sequence[int],
+    row_weights: Optional[Sequence[int]] = None,
+    delta: Any = Fr(1, 20),
+    b_cells: int = 16,
+    eta: Any = Fr(17, 20),
+    seed: Optional[int] = None,
+) -> AuditResult:
+    """Theorem 2(a) Halting-Conditioned Lazy-Row CPPS-WOR (`CPPS-HC`)."""
+    return run_row_cpps(
+        cheap,
+        oracle,
+        tie_ranks,
+        row_weights=row_weights,
+        delta=delta,
+        b_cells=b_cells,
+        eta=eta,
+        active_cond=True,
+        unclipped=True,
+        seed=seed,
+        proxy_mode="under_halting",
+        halted_mask=halted_mask,
+    )
+
+
+def run_atomic_cell_cpps_halting(
+    cheap: Sequence[Sequence[int]],
+    halted_mask: Sequence[Sequence[int]],
+    oracle: OracleFn,
+    tie_ranks: Sequence[int],
+    row_weights: Optional[Sequence[int]] = None,
+    delta: Any = Fr(1, 20),
+    b_cells: int = 16,
+    eta: Any = Fr(17, 20),
+    seed: Optional[int] = None,
+) -> AuditResult:
+    """Theorem 2(a) Halting-Conditioned Atomic-Cell CPPS-WOR (`CPPS-HC`)."""
+    return run_atomic_cell_cpps(
+        cheap,
+        oracle,
+        tie_ranks,
+        row_weights=row_weights,
+        delta=delta,
+        b_cells=b_cells,
+        eta=eta,
+        seed=seed,
+        proxy_mode="under_halting",
+        halted_mask=halted_mask,
+    )
+
+
+def run_row_cpps_overapprox(
+    cheap: Sequence[Sequence[int]],
+    oracle: OracleFn,
+    tie_ranks: Sequence[int],
+    row_weights: Optional[Sequence[int]] = None,
+    delta: Any = Fr(1, 20),
+    b_cells: int = 16,
+    eta: Any = Fr(17, 20),
+    seed: Optional[int] = None,
+) -> AuditResult:
+    """Theorem 2(b) Over-Approximating Necessary-Condition Lazy-Row CPPS-WOR (`CPPS-OC`)."""
+    return run_row_cpps(
+        cheap,
+        oracle,
+        tie_ranks,
+        row_weights=row_weights,
+        delta=delta,
+        b_cells=b_cells,
+        eta=eta,
+        active_cond=True,
+        unclipped=True,
+        seed=seed,
+        proxy_mode="over_necessary",
+    )
+
+
+def run_atomic_cell_cpps_overapprox(
+    cheap: Sequence[Sequence[int]],
+    oracle: OracleFn,
+    tie_ranks: Sequence[int],
+    row_weights: Optional[Sequence[int]] = None,
+    delta: Any = Fr(1, 20),
+    b_cells: int = 16,
+    eta: Any = Fr(17, 20),
+    seed: Optional[int] = None,
+) -> AuditResult:
+    """Theorem 2(b) Over-Approximating Necessary-Condition Atomic-Cell CPPS-WOR (`CPPS-OC`)."""
+    return run_atomic_cell_cpps(
+        cheap,
+        oracle,
+        tie_ranks,
+        row_weights=row_weights,
+        delta=delta,
+        b_cells=b_cells,
+        eta=eta,
+        seed=seed,
+        proxy_mode="over_necessary",
     )
 
 

@@ -348,6 +348,48 @@ def make_path_d_scaffold_harnesses(
     )
 
 
+def make_path_e_harnesses(
+    *,
+    mode: str = "full",
+    full_max_steps: int = 40,
+    p1_max_steps: int = 8,
+) -> Tuple[HarnessConfig, ...]:
+    """
+    Return the 4 frozen Path E scaffold harnesses (`R0_anchor_v3`, `R1_schema_first`,
+    `R2_decompose_plan`, `R3_verify_guard` — exact thinking counterparts of `S0–S3`) or their
+    prefix-identical Step-K proxy counterparts (`mode='p1'`, replacing ONLY `max_steps=p1_max_steps`
+    while preserving identical `system_prompt`, `strategy`, `enable_thinking=True`,
+    `max_generation_tokens=4096`, and deterministic decoding parameters on steps `1..p1_max_steps`
+    per Theorem 2(a)).
+    """
+    if mode not in ("full", "p1"):
+        raise ValueError(f"mode must be 'full' or 'p1', got {mode!r}.")
+    if type(full_max_steps) is not int or full_max_steps < 1:
+        raise ValueError(f"full_max_steps must be positive strict int, got {full_max_steps!r}.")
+    if type(p1_max_steps) is not int or p1_max_steps < 1 or p1_max_steps > full_max_steps:
+        raise ValueError(
+            f"p1_max_steps must be strict int in 1..{full_max_steps}, got {p1_max_steps!r}."
+        )
+    base = tuple(
+        HarnessConfig(
+            name=f"R{idx}_{s_name.split('_', 1)[1]}",
+            strategy="full_history",
+            max_steps=full_max_steps,
+            max_context_tokens=32768,
+            max_generation_tokens=4096,
+            enable_thinking=True,
+            temperature=0.0,
+            top_p=1.0,
+            decode_seed=42,
+            system_prompt=sys_prompt,
+        )
+        for idx, (s_name, sys_prompt) in enumerate(PATH_D_SCAFFOLD_SYSTEM_PROMPTS)
+    )
+    if mode == "full":
+        return base
+    return tuple(dataclass_replace(h, max_steps=p1_max_steps) for h in base)
+
+
 def rank_path_d_families(family_ids: Sequence[str]) -> Tuple[str, ...]:
     uniq = sorted({str(f) for f in family_ids})
     return tuple(
@@ -4383,8 +4425,11 @@ class SGLangAppWorldBackend(CohortExecutionBackend):
         expected_digest_kind: Optional[str] = None,
         reference_outcomes: Optional[Mapping[Tuple[int, int], int]] = None,
         phase2_auth: Optional[Phase2ReleaseAuthorization] = None,
+        p1_halting_gated: bool = False,
         backend_revision: str = f"live_sglang_qwen3_{PINNED_QWEN3_REVISION[:8]}",
     ) -> None:
+        if type(p1_halting_gated) is not bool:
+            raise ValueError(f"p1_halting_gated must be strict bool, got {p1_halting_gated!r}.")
         self._pool = pool
         self._tok = tokenizer
         self._llm = llm_client
@@ -4404,6 +4449,7 @@ class SGLangAppWorldBackend(CohortExecutionBackend):
             dict(reference_outcomes) if reference_outcomes is not None else None
         )
         self._phase2_auth = phase2_auth
+        self._p1_halting_gated: bool = p1_halting_gated
         self.supported_regimes = frozenset({regime})
         self.timing_provenance = "measured_wall"
         self.backend_revision = str(backend_revision)
@@ -4427,6 +4473,7 @@ class SGLangAppWorldBackend(CohortExecutionBackend):
         self._direct_full_residency: Optional[float] = None
         self._ordered_reveal_ledger: List[Tuple[Tuple[int, int, int], ...]] = []
         self._committed_p1: bool = False
+        self._last_p1_halted_mask: Optional[Tuple[Tuple[int, ...], ...]] = None
         self._committed_checkpoint_bytes: int = 0
         self._committed_checkpoint_sha256: Optional[str] = None
         self._failed_wave_physical_work: List[Dict[str, Any]] = []
@@ -4504,6 +4551,15 @@ class SGLangAppWorldBackend(CohortExecutionBackend):
                     "SGLangAppWorldBackend.failed_wave_physical_work() is forbidden on protected splits."
                 )
             return tuple(dict(row) for row in self._failed_wave_physical_work)
+
+    def last_p1_halted_mask(self) -> Optional[Tuple[Tuple[int, ...], ...]]:
+        """Return deeply immutable binary halted mask from the last committed `run_p1_proxy` call (forbidden on protected splits)."""
+        with self._lock:
+            if self._is_protected_run:
+                raise ProtectedSplitComplianceError(
+                    "SGLangAppWorldBackend.last_p1_halted_mask() is forbidden on protected splits."
+                )
+            return self._last_p1_halted_mask
 
     def residency_diagnostics(self) -> Dict[str, Any]:
         with self._lock:
@@ -4924,6 +4980,7 @@ class SGLangAppWorldBackend(CohortExecutionBackend):
             self._direct_full_residency = None
             self._ordered_reveal_ledger.clear()
             self._committed_p1 = False
+            self._last_p1_halted_mask = None
             self._committed_checkpoint_bytes = 0
             self._committed_checkpoint_sha256 = None
             self._failed_wave_physical_work.clear()
@@ -5435,6 +5492,7 @@ class SGLangAppWorldBackend(CohortExecutionBackend):
         m = len(self._p1_harnesses)
         coords = [(i, c) for i in range(n) for c in range(m)]
         grid: List[List[int]] = [[0] * m for _ in range(n)]
+        halted_grid: List[List[int]] = [[0] * m for _ in range(n)]
 
         results = self._run_cells_work_conserving(tasks, coords, self._p1_harnesses, f"p1_r{self._run_seq}")
         pre_p1_chk_tracked = False
@@ -5455,9 +5513,16 @@ class SGLangAppWorldBackend(CohortExecutionBackend):
         try:
             staged_p1_checkpoints: List[Dict[str, Any]] = []
             for i, c, tr, ft in results:
-                val = _require_strict_ok_binary_outcome(
+                raw_val = _require_strict_ok_binary_outcome(
                     tr, expected_digest_kind=self._expected_digest_kind, redact_task_id=self._is_protected_run
                 )
+                p1_h_c = self._p1_harnesses[c]
+                is_halted = int(
+                    tr.llm_calls_completed <= p1_h_c.max_steps
+                    and tr.terminal_reason != "step_limit_reached"
+                )
+                halted_grid[i][c] = is_halted
+                val = (raw_val if is_halted else 0) if self._p1_halting_gated else raw_val
                 grid[i][c] = val
                 if ft:
                     staged_p1_ft.append((
@@ -5465,7 +5530,7 @@ class SGLangAppWorldBackend(CohortExecutionBackend):
                         ft["cached_tokens"],
                         self._p1_sys_prefix_by_name[self._p1_harnesses[c].name],
                     ))
-                staged_p1_checkpoints.append({
+                chk_entry: Dict[str, Any] = {
                     "phase": "p1",
                     "task_id": tasks[i].task_id,
                     "candidate": c,
@@ -5481,7 +5546,11 @@ class SGLangAppWorldBackend(CohortExecutionBackend):
                     "first_touch_prompt_tokens": ft.get("prompt_tokens", 0),
                     "first_touch_cached_tokens": ft.get("cached_tokens", 0),
                     "llm_wall_ms": tr.llm_simulated_or_wall_ms,
-                })
+                }
+                if self._p1_halting_gated:
+                    chk_entry["raw_tgc_pass"] = raw_val
+                    chk_entry["halted_at_proxy_cap"] = bool(is_halted)
+                staged_p1_checkpoints.append(chk_entry)
             for p_t, k_t, pref_t in staged_p1_ft:
                 pref = max(0, int(pref_t))
                 p_toks = max(0, int(p_t))
@@ -5515,6 +5584,7 @@ class SGLangAppWorldBackend(CohortExecutionBackend):
                 )
                 p1_commit_published = True
                 self._committed_p1 = True
+                self._last_p1_halted_mask = tuple(tuple(r) for r in halted_grid)
                 self._p1_executed_for_active_cohort = True
                 self._p1_arrival_residency = post_p1_res
                 if post_p1_size is not None:
@@ -5552,6 +5622,7 @@ class SGLangAppWorldBackend(CohortExecutionBackend):
             if p1_already_committed_on_disk:
                 with self._lock:
                     self._committed_p1 = True
+                    self._last_p1_halted_mask = tuple(tuple(r) for r in halted_grid)
                     self._p1_executed_for_active_cohort = True
                     self._p1_arrival_residency = post_p1_res
                     if disk_p1_rec is not None:

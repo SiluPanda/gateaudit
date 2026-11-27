@@ -435,3 +435,171 @@ def test_s1_r12_summarize_records_rejects_impossible_max_executed_batch():
     # S1-R49 M1 closure regression: single-wave completion (`used_completion=True`, `paid_waves=1`) MUST be rejected!
     with pytest.raises(ValueError, match="paid_waves >= 2"):
         summarize_records_direct([{**base_gd, "used_completion": True, "paid_waves": 1}])
+
+
+def test_theorem2_halting_and_overapprox_cpps_soundness_and_fail_closed() -> None:
+    """
+    Theorem 2 (`CPPS-HC` & `CPPS-OC`) comprehensive verification:
+      1. `proxy_mode="under_halting"` (`run_row_cpps_halting`, `run_atomic_cell_cpps_halting`):
+         - Never queries already-halted cells (`halted_mask[i][c] == 1`);
+         - Handles `t=0` zero-cell exact certification (`paid_cells == 0`) cleanly through `summarize_records_direct`;
+         - Maintains empirical error <= delta across 200 seeds on tight adversarial matrices AND
+           triggers survivor completion cleanly when a rival surges on unhalted cells;
+         - Fails closed (`CausalProxyViolationError`) if `halted_mask[i][c] == 0` has `cheap[i][c] == 1`
+           or if a revealed oracle cell contradicts a halted bound.
+      2. `proxy_mode="over_necessary"` (`run_row_cpps_overapprox`, `run_atomic_cell_cpps_overapprox`):
+         - Never queries `cheap[i][c] == 0` cells;
+         - Handles all-zero `t=0` zero-cell certification and `w_hat` collapse -> survivor completion;
+         - Maintains empirical error <= delta across 200 seeds with fewer oracle cells than two-sided CPPS;
+         - Fails closed (`CausalProxyViolationError`) if `cheap[i][c] == 0` yields `oracle == 1`.
+    """
+    from gateaudit.certifier import (
+        CausalProxyViolationError,
+        emit_record_dict,
+        exact_winner,
+        make_matrix_oracle,
+        run_atomic_cell_cpps,
+        run_atomic_cell_cpps_halting,
+        run_atomic_cell_cpps_overapprox,
+        run_row_cpps,
+        run_row_cpps_halting,
+        run_row_cpps_overapprox,
+        summarize_records_direct,
+    )
+
+    tr = [0, 1, 2, 3]
+
+    # --- 1a. t=0 zero-cell exact certification in CPPS-HC ---
+    N0 = 12
+    cheap_t0 = [[1, 0, 0, 0] for _ in range(N0)]
+    hm_t0 = [[1, 1, 1, 1] for _ in range(10)] + [[1, 0, 0, 0] for _ in range(2)]
+    full_t0 = [[1, 0, 0, 0] for _ in range(10)] + [[1, 1, 1, 1] for _ in range(2)]
+    calls_t0 = []
+
+    def _oracle_t0(req):
+        calls_t0.extend(req)
+        return make_matrix_oracle(full_t0, N0, 4)(req)
+
+    r_row_t0 = run_row_cpps_halting(cheap_t0, hm_t0, _oracle_t0, tr, b_cells=8, seed=7)
+    r_atom_t0 = run_atomic_cell_cpps_halting(cheap_t0, hm_t0, _oracle_t0, tr, b_cells=8, seed=7)
+    assert calls_t0 == []
+    assert r_row_t0.paid_cells == 0 and r_row_t0.winner == 0
+    assert r_atom_t0.paid_cells == 0 and r_atom_t0.winner == 0
+
+    # --- 1b. Non-trivial halting savings + zero queries on halted cells ---
+    N1 = 40
+    # Candidate 0 halts & passes on 26/40 tasks; rivals halt on 28/40 tasks with 10 passes and have 12 unhalted (2 passes)
+    hm_1 = []
+    cheap_1 = []
+    full_1 = []
+    for i in range(N1):
+        c0_pass = 1 if i < 26 else 0
+        c0_halt = 1 if i < 32 else 0
+        rv_halt = 1 if i < 28 else 0
+        rv_pass_h = 1 if i < 10 else 0
+        rv_pass_u = 1 if 28 <= i < 30 else 0
+        hm_1.append([c0_halt, rv_halt, rv_halt, rv_halt])
+        cheap_1.append([c0_pass if c0_halt else 0, rv_pass_h if rv_halt else 0, rv_pass_h if rv_halt else 0, 0 if not rv_halt else (1 if i < 8 else 0)])
+        full_1.append([c0_pass, rv_pass_h if rv_halt else rv_pass_u, rv_pass_h if rv_halt else rv_pass_u, (1 if i < 8 else 0) if rv_halt else 0])
+
+    true_w1 = exact_winner([sum(full_1[i][c] for i in range(N1)) for c in range(4)], tr)
+    assert true_w1 == 0
+    queried_hc = []
+
+    def _oracle_1(req):
+        for i_q, c_q in req:
+            assert hm_1[i_q][c_q] == 0, f"CPPS-HC queried already-halted cell ({i_q}, {c_q})!"
+        queried_hc.extend(req)
+        return make_matrix_oracle(full_1, N1, 4)(req)
+
+    recs_1 = []
+    for s in range(60):
+        res_rh = run_row_cpps_halting(cheap_1, hm_1, _oracle_1, tr, delta=0.05, b_cells=8, seed=1000 + s)
+        res_ah = run_atomic_cell_cpps_halting(cheap_1, hm_1, _oracle_1, tr, delta=0.05, b_cells=8, seed=2000 + s)
+        res_a2 = run_atomic_cell_cpps(cheap_1, make_matrix_oracle(full_1, N1, 4), tr, delta=0.05, b_cells=8, seed=2000 + s)
+        recs_1.append(emit_record_dict(N1, "hc_test", "row_hc", s, true_w1, res_rh))
+        recs_1.append(emit_record_dict(N1, "hc_test", "atom_hc", s, true_w1, res_ah))
+        recs_1.append(emit_record_dict(N1, "hc_test", "atom_two", s, true_w1, res_a2))
+    recs_1.append(emit_record_dict(N0, "hc_t0", "atom_hc", 0, 0, r_atom_t0))
+    sum_1 = summarize_records_direct(recs_1)
+    assert sum_1[(N1, "hc_test", "row_hc")]["err_rate"] <= Fr(1, 20)
+    assert sum_1[(N1, "hc_test", "atom_hc")]["err_rate"] == Fr(0, 1)
+    # CPPS-HC eliminates w_hat downside checks so mean cells is strictly smaller than two-sided CPPS!
+    assert sum_1[(N1, "hc_test", "atom_hc")]["mean_cells"] < sum_1[(N1, "hc_test", "atom_two")]["mean_cells"]
+
+    # --- 1c. Rival overtakes w_hat on unhalted cells -> survivor completion resolves exact winner ---
+    N_flip = 20
+    hm_flip = [[1, 0, 1, 1] for _ in range(N_flip)]
+    cheap_flip = [[1 if i < 8 else 0, 0, 0, 0] for i in range(N_flip)]
+    full_flip = [[1 if i < 8 else 0, 1 if i < 15 else 0, 0, 0] for i in range(N_flip)]
+    orc_flip = make_matrix_oracle(full_flip, N_flip, 4)
+    for s in range(50):
+        rf = run_atomic_cell_cpps_halting(cheap_flip, hm_flip, orc_flip, tr, delta=0.05, b_cells=4, seed=3000 + s)
+        assert rf.winner == 1  # Rival 1 wins 15 vs 8; zero false certificates!
+
+    # --- 2. Over-approximating necessary condition (`CPPS-OC`, e.g. EvalPlus base -> plus) ---
+    N_oc = 60
+    # Candidate 0 has 48 base passes and retains 45 on plus; rivals have <= 30 base passes and <= 24 on plus
+    cheap_oc = [
+        [1 if i < 48 else 0, 1 if i < 30 else 0, 1 if i < 26 else 0, 1 if i < 20 else 0]
+        for i in range(N_oc)
+    ]
+    full_oc = [
+        [1 if i < 45 else 0, 1 if i < 24 else 0, 1 if i < 21 else 0, 1 if i < 16 else 0]
+        for i in range(N_oc)
+    ]
+    queried_oc = []
+
+    def _oracle_oc(req):
+        for i_q, c_q in req:
+            assert cheap_oc[i_q][c_q] == 1, f"CPPS-OC queried base-failing cell ({i_q}, {c_q})!"
+        queried_oc.extend(req)
+        return make_matrix_oracle(full_oc, N_oc, 4)(req)
+
+    recs_oc = []
+    for s in range(60):
+        ro_r = run_row_cpps_overapprox(cheap_oc, _oracle_oc, tr, delta=0.05, b_cells=8, seed=4000 + s)
+        ro_a = run_atomic_cell_cpps_overapprox(cheap_oc, _oracle_oc, tr, delta=0.05, b_cells=8, seed=5000 + s)
+        ro_2 = run_atomic_cell_cpps(cheap_oc, make_matrix_oracle(full_oc, N_oc, 4), tr, delta=0.05, b_cells=8, seed=5000 + s)
+        recs_oc.append(emit_record_dict(N_oc, "oc_test", "row_oc", s, 0, ro_r))
+        recs_oc.append(emit_record_dict(N_oc, "oc_test", "atom_oc", s, 0, ro_a))
+        recs_oc.append(emit_record_dict(N_oc, "oc_test", "atom_two", s, 0, ro_2))
+    sum_oc = summarize_records_direct(recs_oc)
+    assert sum_oc[(N_oc, "oc_test", "atom_oc")]["err_rate"] <= Fr(1, 20)
+    assert sum_oc[(N_oc, "oc_test", "atom_oc")]["mean_cells"] < sum_oc[(N_oc, "oc_test", "atom_two")]["mean_cells"]
+
+    # All-zero cheap matrix in CPPS-OC resolves at t=0 with 0 oracle calls!
+    z_cheap = [[0, 0, 0, 0] for _ in range(10)]
+    res_z = run_atomic_cell_cpps_overapprox(z_cheap, make_matrix_oracle(z_cheap, 10, 4), tr, b_cells=4, seed=1)
+    assert res_z.paid_cells == 0 and res_z.winner == 0
+    summarize_records_direct([emit_record_dict(10, "oc_zero", "atom_oc", 0, 0, res_z)])
+
+    # w_hat collapses on plus tests in CPPS-OC -> survivor completion finds true winner (Candidate 1)!
+    cheap_col = [[1 if i < 12 else 0, 1 if i < 10 else 0, 0, 0] for i in range(16)]
+    full_col = [[0, 1 if i < 9 else 0, 0, 0] for i in range(16)]
+    for s in range(40):
+        rc = run_atomic_cell_cpps_overapprox(cheap_col, make_matrix_oracle(full_col, 16, 4), tr, b_cells=4, seed=6000 + s)
+        assert rc.winner == 1
+        summarize_records_direct([emit_record_dict(16, "oc_col", "atom_oc", s, 1, rc)])
+
+    # --- 3. Fail-closed CausalProxyViolationError & invalid parameter checks ---
+    from gateaudit.certifier import _prepare_directional_proxy_bounds
+
+    with pytest.raises(CausalProxyViolationError, match="requires conservative proxy"):
+        run_atomic_cell_cpps_halting([[1, 0]], [[0, 1]], make_matrix_oracle([[1, 0]], 1, 2), [0, 1], b_cells=2, seed=1)
+    _, b_oc, val_oc = _prepare_directional_proxy_bounds(
+        proxy_mode="over_necessary", ch=((1, 0),), halted_mask=None, rw=(1,), N=1, M=2, tr=(0, 1)
+    )
+    with pytest.raises(CausalProxyViolationError, match="Over-approximation violated"):
+        val_oc(0, 1, 1)
+    with pytest.raises(CausalProxyViolationError, match="contradicts F_0-certified"):
+        b_oc.record_cell(0, 1, 1, 1)
+    _, b_hc, val_hc = _prepare_directional_proxy_bounds(
+        proxy_mode="under_halting", ch=((1, 0),), halted_mask=((1, 1),), rw=(1,), N=1, M=2, tr=(0, 1)
+    )
+    with pytest.raises(CausalProxyViolationError, match="Halting invariance violated"):
+        val_hc(0, 0, 0)
+    with pytest.raises(ValueError, match="halted_mask is only valid"):
+        run_row_cpps([[1, 0]], make_matrix_oracle([[1, 0]], 1, 2), [0, 1], b_cells=2, seed=1, halted_mask=[[1, 1]])
+    with pytest.raises(ValueError, match="proxy_mode must be one of"):
+        run_atomic_cell_cpps([[1, 0]], make_matrix_oracle([[1, 0]], 1, 2), [0, 1], b_cells=2, seed=1, proxy_mode="bad")

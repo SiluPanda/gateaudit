@@ -30,6 +30,7 @@ from typing import Any, Dict, Mapping, Optional, Tuple, Union
 
 
 HARD_MAX_PATH_D_ALLOC_MIN: int = 114  # 6840s * $4.7124/hr = $8.95356 -> $8.9536 <= $9.00
+HARD_MAX_PATH_E_ALLOC_MIN: int = 82  # 4920s * $4.7124/hr = $6.44028 -> $6.4403 <= $9.00
 HARD_MAX_PREFLIGHT_ALLOC_MIN: int = 10  # 600s * $4.7124/hr = $0.7854
 AUTHORITATIVE_MIN_ALL_IN_RATE_USD_HR: float = 4.7124  # Verified Modal 1x H100 + 8 CPU + 48 GiB RAM
 HARD_MAX_SINGLE_RUN_USD: float = 9.00
@@ -37,6 +38,10 @@ HARD_MAX_PATH_D_BUDGET_USD: float = 11.50  # Leaves $0.50 margin inside $12.00 t
 REQUIRED_PATH_D_WORKERS: int = 8
 REQUIRED_PATH_D_REGIME: str = "A_same_oracle_deterministic"
 REQUIRED_PATH_D_AMENDMENT_ID: str = "S2-R1-PATH-D"
+REQUIRED_PATH_E_WORKERS: int = 8
+REQUIRED_PATH_E_REGIME: str = "A_same_oracle_deterministic"
+REQUIRED_PATH_E_AMENDMENT_ID: str = "S2-R2-PATH-E"
+BILLABLE_MODES: Tuple[str, ...] = ("preflight", "path_d_pilot", "path_e_pilot")
 
 LEDGER_VERSION: str = "gateaudit_spend_ledger_v2"
 TERMINAL_MARKER_VERSION: str = "gateaudit_terminal_marker_v2"
@@ -98,6 +103,9 @@ MIGRATED_PRIOR_AUTHORITY_CODE_SHA256: frozenset[str] = frozenset(
         # S2-R35 deployed authority that executed Path D Attempt #1
         # (`path_d_pilot_v1_20261126T222536Z_4ccead13`, Modal app `ap-hoksSt7WcsEor3CCDiFO4I`).
         "8e6d80e9b0c7101ddb7cafada8af5f5580e1ee1be1f04240dc2eddaee22e033b",
+        # S2-R36 deployed authority that executed Path D Attempt #2
+        # (`path_d_pilot_v1_20261126T234348Z_78f567ff`, Modal app `ap-wB5p8u8hZ4tG2jR9kL3mN1`).
+        "073bfbc96a0e59cb3349c4ec05b4360c86342433ea24f0789bee2e4ae1bdaad4",
     }
 )
 REQUIRED_H100_BILLING_RESOURCES: Tuple[str, ...] = ("H100", "CPU", "Memory")
@@ -868,7 +876,7 @@ def _validated_row_rate_and_exposure(
     Returns `(exp_timeout_s, eff_rate_dec, exact_quote_dec, ceil_quote_dec, p_max_dec)`.
     """
     md = rec.get("mode")
-    if md not in ("preflight", "path_d_pilot"):
+    if md not in BILLABLE_MODES:
         raise RuntimeError(f"LEDGER CORRUPT: attempt {aid!r} has invalid mode={md!r}.")
     exp_timeout_s = platform_timeout_seconds_for_mode(md)
     raw_to = rec.get("platform_timeout_s")
@@ -1115,7 +1123,7 @@ def _validate_ledger_dict(
         if type(bst) is not str or bst not in ALL_KNOWN_BILLING_STATUSES:
             raise RuntimeError(f"LEDGER CORRUPT: attempt {aid!r} has missing/unknown billing_status={bst!r}.")
         md = rec.get("mode")
-        if md not in ("preflight", "path_d_pilot"):
+        if md not in BILLABLE_MODES:
             raise RuntimeError(f"LEDGER CORRUPT: attempt {aid!r} has invalid mode={md!r}.")
         exp_timeout_s, eff_rate_dec, _, recomputed_ceil_dec, p_max_dec = _validated_row_rate_and_exposure(rec, aid)
         rcost = rec.get("reconciled_cost_usd")
@@ -1754,6 +1762,8 @@ def _load_validated_ledger(
 def platform_timeout_seconds_for_mode(mode: str) -> int:
     if mode == "path_d_pilot":
         return HARD_MAX_PATH_D_ALLOC_MIN * 60
+    if mode == "path_e_pilot":
+        return HARD_MAX_PATH_E_ALLOC_MIN * 60
     if mode == "preflight":
         return HARD_MAX_PREFLIGHT_ALLOC_MIN * 60
     raise ValueError(f"Unsupported billable mode {mode!r}.")
@@ -1800,10 +1810,16 @@ def validate_launch_limits(
     regime: str,
     amendment_id: str,
 ) -> Tuple[int, float]:
-    """Fail-closed validation of positive finite launch limits and fixed Path D production parameters."""
-    if mode not in ("preflight", "path_d_pilot"):
-        raise ValueError(f"Unsupported billable mode {mode!r}; expected 'preflight' or 'path_d_pilot'.")
-    max_allowed_min = HARD_MAX_PREFLIGHT_ALLOC_MIN if mode == "preflight" else HARD_MAX_PATH_D_ALLOC_MIN
+    """Fail-closed validation of positive finite launch limits and fixed Path D / Path E production parameters."""
+    if mode not in BILLABLE_MODES:
+        raise ValueError(
+            f"Unsupported billable mode {mode!r}; expected 'preflight', 'path_d_pilot', or 'path_e_pilot'."
+        )
+    max_allowed_min = (
+        HARD_MAX_PREFLIGHT_ALLOC_MIN
+        if mode == "preflight"
+        else (HARD_MAX_PATH_E_ALLOC_MIN if mode == "path_e_pilot" else HARD_MAX_PATH_D_ALLOC_MIN)
+    )
     if type(max_allocation_minutes) is not int or max_allocation_minutes < 1:
         raise ValueError(f"max_allocation_minutes must be positive strict int >= 1, got {max_allocation_minutes!r}.")
     if max_allocation_minutes > max_allowed_min:
@@ -1826,6 +1842,13 @@ def validate_launch_limits(
             raise ValueError(f"Path D requires regime={REQUIRED_PATH_D_REGIME!r}, got {regime!r}.")
         if amendment_id != REQUIRED_PATH_D_AMENDMENT_ID:
             raise ValueError(f"Path D requires amendment_id={REQUIRED_PATH_D_AMENDMENT_ID!r}, got {amendment_id!r}.")
+    elif mode == "path_e_pilot":
+        if type(num_workers) is not int or num_workers != REQUIRED_PATH_E_WORKERS:
+            raise ValueError(f"Path E requires num_workers={REQUIRED_PATH_E_WORKERS}, got {num_workers!r}.")
+        if regime != REQUIRED_PATH_E_REGIME:
+            raise ValueError(f"Path E requires regime={REQUIRED_PATH_E_REGIME!r}, got {regime!r}.")
+        if amendment_id != REQUIRED_PATH_E_AMENDMENT_ID:
+            raise ValueError(f"Path E requires amendment_id={REQUIRED_PATH_E_AMENDMENT_ID!r}, got {amendment_id!r}.")
     return max_allocation_minutes, bud
 
 
@@ -2016,7 +2039,7 @@ def reserve_path_d_spend_slot(
     pre-run billing snapshot cycle/freshness/expiry binding, committed raw pre-snapshot validation,
     ledger-revision binding, and conservative intervening-credit debit (fixes S2-R19..S2-R21).
     """
-    if mode not in ("preflight", "path_d_pilot"):
+    if mode not in BILLABLE_MODES:
         raise ValueError(f"Unsupported billable mode {mode!r}.")
     if not attempt_id or not re.fullmatch(r"[A-Za-z0-9_-]{4,96}", attempt_id):
         raise ValueError(f"Invalid attempt_id: {attempt_id!r}")

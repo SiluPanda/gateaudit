@@ -41,13 +41,18 @@ for _p in (str(REPO_ROOT), "/workspace"):
         sys.path.insert(0, _p)
 
 from gateaudit.spend_guard import (
+    BILLABLE_MODES,
     HARD_MAX_PATH_D_ALLOC_MIN,
     HARD_MAX_PATH_D_BUDGET_USD,
+    HARD_MAX_PATH_E_ALLOC_MIN,
     HARD_MAX_PREFLIGHT_ALLOC_MIN,
     HARD_MAX_SINGLE_RUN_USD,
     REQUIRED_PATH_D_AMENDMENT_ID,
     REQUIRED_PATH_D_REGIME,
     REQUIRED_PATH_D_WORKERS,
+    REQUIRED_PATH_E_AMENDMENT_ID,
+    REQUIRED_PATH_E_REGIME,
+    REQUIRED_PATH_E_WORKERS,
     TERMINAL_MARKER_VERSION,
     _atomic_write_json,
     _ceil_usd4,
@@ -88,6 +93,7 @@ PINNED_APPWORLD_VERSION = "0.1.3.post1"
 PINNED_TRANSFORMERS_VERSION = "4.51.3"
 
 PATH_D_PLATFORM_TIMEOUT_S = platform_timeout_seconds_for_mode("path_d_pilot")  # 6840s (114 min)
+PATH_E_PLATFORM_TIMEOUT_S = platform_timeout_seconds_for_mode("path_e_pilot")  # 4920s (82 min)
 PREFLIGHT_PLATFORM_TIMEOUT_S = platform_timeout_seconds_for_mode("preflight")  # 600s (10 min)
 
 app = modal.App(APP_NAME)
@@ -500,7 +506,11 @@ def _run_h100_job(
     driver_watchdog: Any = None
     ticket_claimed = False
     out_dir_created = False
-    expected_summary_name = "path_d_summary.json" if mode == "path_d_pilot" else "preflight_report.json"
+    expected_summary_name = (
+        "path_d_summary.json"
+        if mode == "path_d_pilot"
+        else ("path_e_summary.json" if mode == "path_e_pilot" else "preflight_report.json")
+    )
     final_summary_present = False
     summary_artifact_error: str | None = None
     summary_obj: dict | None = None
@@ -563,15 +573,25 @@ def _run_h100_job(
             raise RuntimeError(f"Pre-staged AppWorld archive missing at {aw_tar}; run scripts/modal_prestage.py first.")
 
         anchor_dir = pathlib.Path("/cache/results") / anchor_phase1b_rel.strip() if anchor_phase1b_rel.strip() else None
-        if mode == "path_d_pilot":
+        if mode in ("path_d_pilot", "path_e_pilot"):
             if anchor_dir is None or not anchor_dir.is_dir():
                 raise RuntimeError(f"Mandatory historical anchor directory missing on Volume: {anchor_dir}")
-            pre_boot_manifest_hashes = verify_path_d_cpu_manifest(
-                amendment_id=amendment_id,
-                regime=regime,
-                num_workers=num_workers,
-                anchor_phase1b_dir=anchor_dir,
-            )
+            if mode == "path_d_pilot":
+                pre_boot_manifest_hashes = verify_path_d_cpu_manifest(
+                    amendment_id=amendment_id,
+                    regime=regime,
+                    num_workers=num_workers,
+                    anchor_phase1b_dir=anchor_dir,
+                )
+            else:
+                from scripts.h100_driver import verify_path_e_cpu_manifest
+
+                pre_boot_manifest_hashes = verify_path_e_cpu_manifest(
+                    amendment_id=amendment_id,
+                    regime=regime,
+                    num_workers=num_workers,
+                    anchor_phase1b_dir=anchor_dir,
+                )
 
         # 3. TRUE DEFAULT-DENY dev-only extraction of appworld_data.tar verifying pinned task-IDs,
         #    full extracted fixture-byte content SHA-256, AND 19-family ranked manifest BEFORE booting SGLang!
@@ -947,6 +967,52 @@ def run_path_d_h100(
 
 @app.function(
     image=h100_image,
+    gpu="H100!",
+    cpu=CONTAINER_CPU,
+    memory=CONTAINER_MEM_MIB,
+    volumes={"/cache": cache_vol},
+    timeout=PATH_E_PLATFORM_TIMEOUT_S,  # 4920s (82 min = $6.4403 <= $9.00 exact platform exposure!)
+)
+def run_path_e_h100(
+    attempt_id: str,
+    ticket_token: str,
+    regime: str = REQUIRED_PATH_E_REGIME,
+    max_allocation_minutes: int = HARD_MAX_PATH_E_ALLOC_MIN,
+    num_workers: int = REQUIRED_PATH_E_WORKERS,
+    step_timeout_s: float = 180.0,
+    task_timeout_s: float = 1200.0,
+    amendment_id: str = REQUIRED_PATH_E_AMENDMENT_ID,
+    anchor_phase1b_rel: str = "phase1b_dev_v3",
+    invocation_meta: dict | None = None,
+) -> dict:
+    if not attempt_id or not re.fullmatch(r"[A-Za-z0-9_-]{4,96}", attempt_id):
+        raise ValueError(f"Remote Path E refused: invalid attempt_id={attempt_id!r}.")
+    validate_launch_limits(
+        mode="path_e_pilot",
+        max_allocation_minutes=max_allocation_minutes,
+        max_budget_usd=HARD_MAX_PATH_D_BUDGET_USD,
+        num_workers=num_workers,
+        regime=regime,
+        amendment_id=amendment_id,
+    )
+    return _run_h100_job(
+        mode="path_e_pilot",
+        attempt_id=attempt_id,
+        ticket_token=ticket_token,
+        regime=regime,
+        max_allocation_minutes=max_allocation_minutes,
+        num_workers=num_workers,
+        step_timeout_s=step_timeout_s,
+        task_timeout_s=task_timeout_s,
+        full_max_gen_tokens=4096,
+        amendment_id=amendment_id,
+        anchor_phase1b_rel=anchor_phase1b_rel,
+        invocation_meta=invocation_meta,
+    )
+
+
+@app.function(
+    image=h100_image,
     cpu=4.0,
     memory=16384,
     volumes={"/cache": cache_vol},
@@ -965,13 +1031,23 @@ def debug_appworld_venv_cpu() -> dict:
     """
     sys.path.insert(0, "/workspace")
     from gateaudit.live_sglang import prepare_verified_dev_appworld_dir
-    from scripts.h100_driver import FROZEN_PATH_D_MANIFEST, verify_path_d_cpu_manifest
+    from scripts.h100_driver import (
+        FROZEN_PATH_D_MANIFEST,
+        verify_path_d_cpu_manifest,
+        verify_path_e_cpu_manifest,
+    )
 
     model_att = _verify_pinned_model_dir(pathlib.Path("/cache/hf/qwen3-8b-b968826"))
     manifest_hashes = verify_path_d_cpu_manifest(
         amendment_id=REQUIRED_PATH_D_AMENDMENT_ID,
         regime=REQUIRED_PATH_D_REGIME,
         num_workers=REQUIRED_PATH_D_WORKERS,
+        anchor_phase1b_dir=pathlib.Path("/cache/results/phase1b_dev_v3"),
+    )
+    path_e_manifest_hashes = verify_path_e_cpu_manifest(
+        amendment_id=REQUIRED_PATH_E_AMENDMENT_ID,
+        regime=REQUIRED_PATH_E_REGIME,
+        num_workers=REQUIRED_PATH_E_WORKERS,
         anchor_phase1b_dir=pathlib.Path("/cache/results/phase1b_dev_v3"),
     )
     local_aw = pathlib.Path("/tmp/appworld_local")
@@ -995,10 +1071,13 @@ def debug_appworld_venv_cpu() -> dict:
         "from gateaudit.harnesses import HuggingFaceChatTokenizerAdapter, PINNED_QWEN3_REVISION, compute_harness_roster_sha256\n"
         "from gateaudit.live_sglang import (\n"
         "    SGLangHTTPClient, load_real_appworld_tasks, make_v2_full_harnesses,\n"
-        "    make_path_d_scaffold_harnesses, verify_distinct_turn1_prompts,\n"
+        "    make_path_d_scaffold_harnesses, make_path_e_harnesses, verify_distinct_turn1_prompts,\n"
         "    run_parallel_independent_cohort, run_parallel_forked_cohort, compute_parser_sha256,\n"
         ")\n"
-        "from scripts.h100_driver import run_checked_isolation_and_reset_probe, FROZEN_PATH_D_MANIFEST\n"
+        "from scripts.h100_driver import (\n"
+        "    run_checked_isolation_and_reset_probe, FROZEN_PATH_D_MANIFEST,\n"
+        "    FROZEN_PATH_E_MANIFEST, verify_path_e_turn1_prefix_structure,\n"
+        ")\n"
         "root = pathlib.Path('/tmp/appworld_local')\n"
         "with IsolatedAppWorldPool(num_workers=4, backend='appworld', appworld_data_root=root) as pool:\n"
         "    iso = run_checked_isolation_and_reset_probe(pool, '0d8a4ee_1', backend='appworld', appworld_root=root)\n"
@@ -1016,10 +1095,15 @@ def debug_appworld_venv_cpu() -> dict:
         "    assert len(all_dev) == 57\n"
         "    tasks = tuple(t for t in all_dev if t.family_id == '23cf851')\n"
         "    s_h = make_path_d_scaffold_harnesses(mode='full')\n"
+        "    r_f = make_path_e_harnesses(mode='full')\n"
+        "    r_p = make_path_e_harnesses(mode='p1')\n"
         "    t1_hashes = verify_distinct_turn1_prompts(all_dev, s_h, tok)\n"
-        "    assert len(t1_hashes) == 57\n"
+        "    pe_t1 = verify_path_e_turn1_prefix_structure(all_dev, r_f, r_p, tok)\n"
+        "    assert len(t1_hashes) == 57 and len(pe_t1) == 57\n"
         "    assert compute_parser_sha256() == FROZEN_PATH_D_MANIFEST['parser_sha256']\n"
         "    assert compute_harness_roster_sha256(s_h) == FROZEN_PATH_D_MANIFEST['s_full_roster_sha256']\n"
+        "    assert compute_harness_roster_sha256(r_f) == FROZEN_PATH_E_MANIFEST['r_full_roster_sha256']\n"
+        "    assert compute_harness_roster_sha256(r_p) == FROZEN_PATH_E_MANIFEST['r_p1_roster_sha256']\n"
         "    seen_p = []\n"
         "    lock = threading.Lock()\n"
         "    class _H(BaseHTTPRequestHandler):\n"
@@ -1105,6 +1189,7 @@ def debug_appworld_venv_cpu() -> dict:
     res["dev_ranked_families_sha256"] = ranked_sha
     res["model_attestation"] = model_att
     res["volume_manifest_hashes"] = manifest_hashes
+    res["volume_path_e_manifest_hashes"] = path_e_manifest_hashes
     print("DEBUG_CPU_OUT:", json.dumps(res), flush=True)
     return res
 
@@ -1324,8 +1409,10 @@ def main(
         print(f"=== DEBUG CPU REAL-APPWORLD PASSED (receipt: {out_p}) ===", json.dumps(res, indent=2))
         return
 
-    if mode not in ("preflight", "path_d_pilot"):
-        raise ValueError(f"Unsupported mode {mode!r}; expected debug_cpu | preflight | path_d_pilot.")
+    if mode not in BILLABLE_MODES:
+        raise ValueError(
+            f"Unsupported mode {mode!r}; expected debug_cpu | preflight | path_d_pilot | path_e_pilot."
+        )
 
     # 1. Fail-closed parameter, ceiling, AND local pure-CPU frozen manifest verification BEFORE billing/dispatch!
     eff_mins, eff_bud = validate_launch_limits(
@@ -1337,16 +1424,26 @@ def main(
         amendment_id=amendment_id,
     )
     local_manifest_hashes: dict = {}
-    if mode == "path_d_pilot":
-        from scripts.h100_driver import verify_path_d_cpu_manifest
-
+    if mode in ("path_d_pilot", "path_e_pilot"):
         local_anchor_dir = REPO_ROOT / "runs" / "modal_h100" / anchor_phase1b_rel.strip()
-        local_manifest_hashes = verify_path_d_cpu_manifest(
-            amendment_id=amendment_id,
-            regime=regime,
-            num_workers=num_workers,
-            anchor_phase1b_dir=(local_anchor_dir if local_anchor_dir.is_dir() else None),
-        )
+        if mode == "path_d_pilot":
+            from scripts.h100_driver import verify_path_d_cpu_manifest
+
+            local_manifest_hashes = verify_path_d_cpu_manifest(
+                amendment_id=amendment_id,
+                regime=regime,
+                num_workers=num_workers,
+                anchor_phase1b_dir=(local_anchor_dir if local_anchor_dir.is_dir() else None),
+            )
+        else:
+            from scripts.h100_driver import verify_path_e_cpu_manifest
+
+            local_manifest_hashes = verify_path_e_cpu_manifest(
+                amendment_id=amendment_id,
+                regime=regime,
+                num_workers=num_workers,
+                anchor_phase1b_dir=(local_anchor_dir if local_anchor_dir.is_dir() else None),
+            )
 
     # 2. Bind deployed Spend Authority revision & current ledger state SHA-256 BEFORE live billing query
     #    (fixes S2-R20 P0-1: any intervening spend between billing snapshot and reserve/claim fails closed!).
@@ -1383,7 +1480,9 @@ def main(
             f"single-run ceiling ${single_cap_dec} (rate=${eff_rate_dec}/hr)."
         )
 
-    base_tag = run_tag.strip() or (mode if mode == "preflight" else "path_d_pilot_v1")
+    base_tag = run_tag.strip() or (
+        mode if mode == "preflight" else ("path_e_pilot_v1" if mode == "path_e_pilot" else "path_d_pilot_v1")
+    )
     stamp = datetime.datetime.now(datetime.timezone.utc).strftime("%Y%m%dT%H%M%SZ")
     attempt_id = f"{base_tag}_{stamp}_{secrets.token_hex(4)}"
     if not re.fullmatch(r"[A-Za-z0-9_-]{4,96}", attempt_id):
@@ -1405,9 +1504,9 @@ def main(
         attempt_id=attempt_id,
         mode=mode,
         max_allocation_minutes=eff_mins,
-        num_workers=(num_workers if mode == "path_d_pilot" else 4),
+        num_workers=(num_workers if mode in ("path_d_pilot", "path_e_pilot") else 4),
         regime=regime,
-        amendment_id=(amendment_id if mode == "path_d_pilot" else ""),
+        amendment_id=(amendment_id if mode in ("path_d_pilot", "path_e_pilot") else ""),
         observed_all_in_rate_usd_hr=observed_rate_exact,
         remaining_free_credit_usd=remaining_free_exact,
         caller_budget_cap_usd=eff_bud,
@@ -1496,6 +1595,19 @@ def main(
                 ticket_token=ticket_token,
                 regime=regime,
                 max_allocation_minutes=eff_mins,
+                invocation_meta=inv_meta,
+            )
+        elif mode == "path_e_pilot":
+            res = run_path_e_h100.remote(
+                attempt_id=attempt_id,
+                ticket_token=ticket_token,
+                regime=regime,
+                max_allocation_minutes=eff_mins,
+                num_workers=num_workers,
+                step_timeout_s=step_timeout_s,
+                task_timeout_s=task_timeout_s,
+                amendment_id=amendment_id,
+                anchor_phase1b_rel=anchor_phase1b_rel,
                 invocation_meta=inv_meta,
             )
         else:

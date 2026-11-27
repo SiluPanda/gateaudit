@@ -1,0 +1,118 @@
+{
+  "b_cells_sweep_M8": {
+    "16": {
+      "atom_cpps_hc": {
+        "err_rate": 0.0,
+        "mean_cells": 1664.67,
+        "mean_tasks": 471.52,
+        "mean_waves": 104.07
+      },
+      "row_cpps_hc": {
+        "err_rate": 0.0,
+        "mean_cells": 1690.68,
+        "mean_tasks": 460.72,
+        "mean_waves": 223.19
+      }
+    },
+    "32": {
+      "atom_cpps_hc": {
+        "err_rate": 0.0,
+        "mean_cells": 1668.74,
+        "mean_tasks": 472.15,
+        "mean_waves": 52.29
+      },
+      "row_cpps_hc": {
+        "err_rate": 0.0,
+        "mean_cells": 1696.58,
+        "mean_tasks": 462.53,
+        "mean_waves": 110.68
+      }
+    },
+    "64": {
+      "atom_cpps_hc": {
+        "err_rate": 0.0,
+        "mean_cells": 1689.15,
+        "mean_tasks": 472.75,
+        "mean_waves": 26.59
+      },
+      "row_cpps_hc": {
+        "err_rate": 0.0,
+        "mean_cells": 1708.76,
+        "mean_tasks": 466.44,
+        "mean_waves": 55.54
+      }
+    },
+    "8": {
+      "atom_cpps_hc": {
+        "err_rate": 0.0,
+        "mean_cells": 1657.12,
+        "mean_tasks": 471.06,
+        "mean_waves": 207.14
+      },
+      "row_cpps_hc": {
+        "err_rate": 0.0,
+        "mean_cells": 1686.73,
+        "mean_tasks": 459.16,
+        "mean_waves": 452.67
+      }
+    }
+  },
+  "delta_sweep_M8": {
+    "0.01": {
+      "atom_cpps": {
+        "err_rate": 0.0,
+        "mean_cells": 3814.55
+      },
+      "atom_cpps_hc": {
+        "err_rate": 0.0,
+        "mean_cells": 1686.19
+      },
+      "row_poll": {
+        "err_rate": 0.0,
+        "mean_cells": 3120.13
+      }
+    },
+    "0.025": {
+      "atom_cpps": {
+        "err_rate": 0.0,
+        "mean_cells": 3809.84
+      },
+      "atom_cpps_hc": {
+        "err_rate": 0.0,
+        "mean_cells": 1677.87
+      },
+      "row_poll": {
+        "err_rate": 0.0,
+        "mean_cells": 2998.79
+      }
+    },
+    "0.05": {
+      "atom_cpps": {
+        "err_rate": 0.0,
+        "mean_cells": 3761.23
+      },
+      "atom_cpps_hc": {
+        "err_rate": 0.0,
+        "mean_cells": 1670.8
+      },
+      "row_poll": {
+        "err_rate": 0.0,
+        "mean_cells": 2882.74
+      }
+    },
+    "0.1": {
+      "atom_cpps": {
+        "err_rate": 0.0,
+        "mean_cells": 3660.09
+      },
+      "atom_cpps_hc": {
+        "err_rate": 0.0,
+        "mean_cells": 1649.83
+      },
+      "row_poll": {
+        "err_rate": 0.01,
+        "mean_cells": 2733.53
+      }
+    }
+  }
+}

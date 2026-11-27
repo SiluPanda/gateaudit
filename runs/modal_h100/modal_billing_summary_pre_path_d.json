@@ -3,21 +3,21 @@
   "billed_cost_usd": 0.0,
   "billing_cycle_end_utc": "2026-12-01T00:00:00Z",
   "billing_cycle_month": "2026-11",
-  "billing_cycle_seconds_remaining": 347829.8,
-  "compute_metered_exact": "16.31807633",
-  "compute_metered_usd": 16.31807633,
+  "billing_cycle_seconds_remaining": 312202.9,
+  "compute_metered_exact": "20.82528812",
+  "compute_metered_usd": 20.82528812,
   "configured_credit_grant_exceeded": false,
   "credit_grant_exact": "30",
   "credit_grant_provenance": "operator_configured_30usd_starter_monthly_grant_corroborated_at_query_time_by_exact_zero_billed_cost_and_full_credit_offset (Modal CLI exposes summary/rates/report only, not grant limit API)",
   "credit_grant_usd": 30.0,
-  "credits_used_exact": "16.32",
-  "credits_used_usd": 16.32,
-  "metered_cost_exact": "16.42575605",
-  "metered_cost_usd": 16.42575605,
+  "credits_used_exact": "20.83",
+  "credits_used_usd": 20.83,
+  "metered_cost_exact": "20.9825561",
+  "metered_cost_usd": 20.9825561,
   "plan_cost_exact": "0",
   "plan_cost_usd": 0.0,
-  "queried_started_utc": "2026-11-26T23:22:48Z",
-  "queried_utc": "2026-11-26T23:22:50Z",
+  "queried_started_utc": "2026-11-27T09:16:35Z",
+  "queried_utc": "2026-11-27T09:16:37Z",
   "rates_usd_per_hr": {
     "container_all_in": 4.7124,
     "container_all_in_exact": "4.7124",
@@ -87,23 +87,23 @@
   },
   "raw_summary": {
     "adjustments": {
-      "credits": "-16.32000000",
-      "free_storage": "-0.09359099",
-      "network_egress_allowance": "-0.01216506",
+      "credits": "-20.83000000",
+      "free_storage": "-0.14039083",
+      "network_egress_allowance": "-0.01216527",
       "plan_cost": "0E-8",
       "reservation_adjustment": "-0E-8"
     },
     "billed_cost": "0E-8",
-    "metered_cost": "16.42575605",
+    "metered_cost": "20.98255610",
     "metered_cost_breakdown": {
-      "deployed_apps": "0.03540660",
-      "ephemeral_apps": "16.28266973",
+      "deployed_apps": "0.03918544",
+      "ephemeral_apps": "20.78610268",
       "llm_tokens": "0E-8",
-      "network_egress": "0.01216506",
-      "volumes": "0.09359099"
+      "network_egress": "0.01216527",
+      "volumes": "0.14039083"
     }
   },
-  "remaining_free_credit_est_usd": 13.68,
-  "remaining_free_credit_exact": "13.68",
-  "unclamped_remaining_free_credit_exact": "13.68"
+  "remaining_free_credit_est_usd": 9.17,
+  "remaining_free_credit_exact": "9.17",
+  "unclamped_remaining_free_credit_exact": "9.17"
 }

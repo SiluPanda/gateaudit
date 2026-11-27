@@ -1,0 +1,62 @@
+{
+  "amendment_id": "S2-R2-PATH-E",
+  "appworld_protocol_v3_sha256": "885dbb21904d1034200dcfbfa59f9c2b06584f2b4097c9f4a6c0e5e23f7c727c",
+  "b_cells": 16,
+  "cal_families": [
+    "37a8675",
+    "4fab96f",
+    "68ee2c9",
+    "383cbac",
+    "d4e9306",
+    "df61dc5"
+  ],
+  "config_sha256": "f99cea5904a55673579a0eb8e2f5b107e75cc65c1117c067448780f825a941a1",
+  "delta": "0.05",
+  "dev_extracted_content_sha256": "af84d4ef8e05e14b6d6251b52d21a2fd3f3cee572be68681e063b463baae52b1",
+  "eval_families": [
+    "57c3486",
+    "50e1ac9",
+    "0d8a4ee",
+    "396c5a2",
+    "b119b1f",
+    "fac291d"
+  ],
+  "model_id": "Qwen/Qwen3-8B",
+  "model_revision": "b968826d9c46dd6066d109eabc6255188de91218",
+  "num_workers": 8,
+  "p1_max_steps": 8,
+  "parser_sha256": "27126efbb637665962b9232ac11acd83188277f6620e4660d843ea7d2a4a98ea",
+  "r_full_roster_sha256": "61f941b146abf2932a765425a9929ae4a87d3c7f5704d8cffef8f72062454211",
+  "r_p1_roster_sha256": "1c6a450262b7ca9eb30c9e51f729abad14ec83cabc2fb1ba0dd9ac6e279c758b",
+  "r_prompt_protocol_sha256": "9e18c664ff13032c14458b0cf19312a0d881e4306c58d48df15b00ddc21922ec",
+  "ranked_families": [
+    "37a8675",
+    "4fab96f",
+    "68ee2c9",
+    "383cbac",
+    "d4e9306",
+    "df61dc5",
+    "57c3486",
+    "50e1ac9",
+    "0d8a4ee",
+    "396c5a2",
+    "b119b1f",
+    "fac291d",
+    "6171bbc",
+    "4ec8de5",
+    "3ab5b8b",
+    "23cf851",
+    "530b157",
+    "6c2c621",
+    "6bdbc26"
+  ],
+  "template_sha256": "a55ee1b1660128b7098723e0abcd92caa0788061051c62d51cbe87d9cf1974d8",
+  "tie_ranks": [
+    0,
+    1,
+    2,
+    3
+  ],
+  "tokenizer_id": "Qwen/Qwen3-8B@b968826d9c46dd6066d109eabc6255188de91218",
+  "turn1_prefix_structure_verified_tasks": 57
+}
