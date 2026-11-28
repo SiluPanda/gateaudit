@@ -1,0 +1,7 @@
+{
+  "calibration_source": "strictly_disjoint_cal_6_families",
+  "policy_arm": "prospective",
+  "reason": "skip_stage_e1_enabled_to_prioritize_e0_e2_e3",
+  "stage0_action": "full_forked_no_proxy",
+  "status": "skipped_duplicate_full_forked_stage0_verified"
+}

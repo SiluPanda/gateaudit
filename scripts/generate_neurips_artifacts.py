@@ -278,6 +278,7 @@ def _make_tracking_oracle(mat: Sequence[Sequence[int]], m: int):
 def compute_live_h100_trace_summary(
     pe_dir: pathlib.Path,
     p1b_dir: pathlib.Path,
+    colab_dir: pathlib.Path,
     swe_mat_path: pathlib.Path,
     out_json: pathlib.Path,
 ) -> Dict[str, Any]:
@@ -433,6 +434,98 @@ def compute_live_h100_trace_summary(
     swe_calls = swe["api_calls_matrix"]
     swe_m12_halted = sum(1 for i in range(swe["n_tasks"]) for c in range(12) if int(swe_calls[i][c]) <= 40)
 
+    # 3. Matched 3-arm closed-loop Colab Pro+ Blackwell (1x RTX PRO 6000 96GB, sm_120 Triton) replication (E0, E2, E3 Row Poll)
+    bw_e0 = json.loads((colab_dir / "stage_e_arm_full_forked.json").read_text(encoding="utf-8"))
+    bw_e2 = json.loads((colab_dir / "stage_e_arm_cpps_hc.json").read_text(encoding="utf-8"))
+    bw_e3 = json.loads((colab_dir / "stage_e_arm_row_poll.json").read_text(encoding="utf-8"))
+    bw_full_mat = [[int(x) for x in row] for row in bw_e0["full_tgc_matrix"]]
+    bw_p1_mat = [[int(x) for x in row] for row in bw_e2["p1_tgc_matrix"]]
+    bw_hm_mat = [[int(x) for x in row] for row in bw_e2["halted_mask_matrix"]]
+    bw_tots = [int(v) for v in bw_e0["full_tgc_totals"]]
+    tw_bw = exact_winner(bw_tots, tr)
+    orc_bw_plain = make_matrix_oracle(bw_full_mat, 18, 4)
+    bw_arms_200: Dict[str, Any] = {}
+    for arm_name, fn in (
+        ("atom_cpps_hc", lambda s: run_atomic_cell_cpps_halting(bw_p1_mat, bw_hm_mat, orc_bw_plain, tr, delta=0.05, b_cells=16, seed=s)),
+        ("row_cpps_hc", lambda s: run_row_cpps_halting(bw_p1_mat, bw_hm_mat, orc_bw_plain, tr, delta=0.05, b_cells=16, seed=s)),
+        ("atom_cpps", lambda s: run_atomic_cell_cpps(bw_p1_mat, orc_bw_plain, tr, delta=0.05, b_cells=16, seed=s)),
+        ("row_poll", lambda s: run_full_row_polling(18, 4, orc_bw_plain, tr, delta=0.05, b_cells=16, seed=s)),
+    ):
+        cells_bw, tasks_bw, waves_bw, errs_bw = [], [], [], 0
+        for s in range(3000, 3200):
+            res_bw = fn(s)
+            cells_bw.append(res_bw.paid_cells)
+            tasks_bw.append(res_bw.paid_tasks)
+            waves_bw.append(res_bw.paid_waves)
+            errs_bw += int(res_bw.winner != tw_bw)
+        mc_bw = sum(cells_bw) / len(cells_bw)
+        bw_arms_200[arm_name] = {
+            "mean_cells": round(mc_bw, 2),
+            "mean_tasks": round(sum(tasks_bw) / len(tasks_bw), 2),
+            "mean_waves": round(sum(waves_bw) / len(waves_bw), 2),
+            "cell_saving_pct": round(100.0 * (1.0 - mc_bw / 72.0), 2),
+            "err_rate": round(errs_bw / 200.0, 4),
+        }
+    b_match_bw = max(1, int(round(bw_arms_200["atom_cpps_hc"]["mean_cells"])))
+    bw_pe_err = sum(1 for s in range(3000, 3200) if run_pulse_ext(bw_p1_mat, orc_bw_plain, tr, budget_cells=b_match_bw, b_cells=16, seed=s).winner != tw_bw) / 200.0
+    bw_uc_err = sum(1 for s in range(3000, 3200) if run_ucbe_fixed_budget(18, 4, orc_bw_plain, tr, budget_cells=b_match_bw, b_cells=16, seed=s).winner != tw_bw) / 200.0
+
+    colab_blackwell_live = {
+        "hardware": str(bw_e3["hardware"]),
+        "eval_tasks": int(bw_e0["r0_vs_phase1b_c0_checked"]),
+        "eval_cells": int(bw_e0["paid_cells"]),
+        "e0_full_forked": {
+            "elapsed_s": round(float(bw_e0["elapsed_s"]), 2),
+            "paid_cells": int(bw_e0["paid_cells"]),
+            "paid_tasks": int(bw_e0["paid_tasks"]),
+            "paid_waves": int(bw_e0["paid_waves"]),
+            "tgc_totals": bw_tots,
+            "winner_name": str(bw_e0["winner_name"]),
+            "r0_vs_h100_c0_matched": int(bw_e0["r0_vs_phase1b_c0_matched"]),
+            "r0_vs_h100_c0_checked": int(bw_e0["r0_vs_phase1b_c0_checked"]),
+        },
+        "e2_live_cpps_hc": {
+            "elapsed_s": round(float(bw_e2["elapsed_s"]), 2),
+            "p1_wall_s": round(float(bw_e2["p1_wall_ms"]) / 1000.0, 2),
+            "audit_wall_s": round(float(bw_e2["audit_wall_ms"]) / 1000.0, 2),
+            "p1_cells_purchased": int(bw_e2["p1_cells_purchased"]),
+            "full_audit_cells_purchased": int(bw_e2["full_audit_cells_purchased"]),
+            "full_cell_saving_pct": round(100.0 * (1.0 - float(bw_e2["full_audit_cells_purchased"]) / 72.0), 2),
+            "wall_saving_pct_vs_e0": round(100.0 * (1.0 - float(bw_e2["elapsed_s"]) / float(bw_e0["elapsed_s"])), 2),
+            "wall_saving_pct_vs_e3": round(100.0 * (1.0 - float(bw_e2["elapsed_s"]) / float(bw_e3["elapsed_s"])), 2),
+            "paid_tasks": int(bw_e2["paid_tasks"]),
+            "paid_waves": int(bw_e2["paid_waves"]),
+            "halted_cells": int(bw_e2["halted_cells_total"]),
+            "halted_pct": round(100.0 * float(bw_e2["halted_cells_total"]) / 72.0, 2),
+            "halting_outcome_mismatches": int(bw_e2["halting_outcome_mismatches"]),
+            "p1_tgc_totals": [int(v) for v in bw_e2["p1_tgc_totals"]],
+            "revealed_cells_matched": int(bw_e2["revealed_cell_reference_agreement"]["revealed_cells_matched"]),
+            "revealed_cells_checked": int(bw_e2["revealed_cell_reference_agreement"]["revealed_cells_checked"]),
+            "post_p1_exec_first_touch_residency_pct": round(100.0 * float(bw_e2["residency_diagnostics"]["post_p1_exec_first_touch_residency"]), 1),
+            "winner_name": str(bw_e2["winner_name"]),
+            "exact_winner_match": bool(bw_e2["exact_winner_match_vs_separate_reference"]),
+        },
+        "e3_live_row_poll": {
+            "elapsed_s": round(float(bw_e3["elapsed_s"]), 2),
+            "slowdown_pct_vs_e0": round(100.0 * (float(bw_e3["elapsed_s"]) / float(bw_e0["elapsed_s"]) - 1.0), 2),
+            "paid_cells": int(bw_e3["paid_cells"]),
+            "paid_tasks": int(bw_e3["paid_tasks"]),
+            "paid_waves": int(bw_e3["paid_waves"]),
+            "revealed_cells_matched": int(bw_e3["revealed_cell_reference_agreement"]["revealed_cells_matched"]),
+            "revealed_cells_checked": int(bw_e3["revealed_cell_reference_agreement"]["revealed_cells_checked"]),
+            "mismatched_cells": int(bw_e3["revealed_cell_reference_agreement"]["mismatched_cells"]),
+            "winner_name": str(bw_e3["winner_name"]),
+            "exact_winner_match": bool(bw_e3["exact_winner_match_vs_separate_reference"]),
+        },
+        "disjoint_eval_200_seeds": bw_arms_200,
+        "matched_budget_cells": b_match_bw,
+        "pulse_ext_err_pct": round(100.0 * bw_pe_err, 2),
+        "ucbe_err_pct": round(100.0 * bw_uc_err, 2),
+    }
+    (colab_dir / "live_blackwell_trace_audit_summary.json").write_text(
+        json.dumps(colab_blackwell_live, indent=2, sort_keys=True) + "\n", encoding="utf-8"
+    )
+
     out = {
         "path_e_calibration_6fam_live": {
             "cal_tasks": 18,
@@ -522,6 +615,7 @@ def compute_live_h100_trace_summary(
             "pulse_ext_err_pct": round(100.0 * pe_57_err, 2),
             "ucbe_err_pct": round(100.0 * uc_57_err, 2),
         },
+        "colab_blackwell_disjoint_eval_6fam_live": colab_blackwell_live,
         "swebench_m12_halted_pct": round(100.0 * swe_m12_halted / (swe["n_tasks"] * 12), 1),
     }
     out_json.parent.mkdir(parents=True, exist_ok=True)
@@ -835,6 +929,11 @@ def emit_latex_metrics(
         f"\\newcommand{{\\PhaseOneBUcbeErrPct}}{{{p57['ucbe_err_pct']:.1f}}}",
     ]
     swe_sel = ext_sum["swebench_verified"]["disjoint_repo_prospective_selector"]
+    bw_ev = h100_trace["colab_blackwell_disjoint_eval_6fam_live"]
+    bw_e0 = bw_ev["e0_full_forked"]
+    bw_e2 = bw_ev["e2_live_cpps_hc"]
+    bw_e3 = bw_ev["e3_live_row_poll"]
+    bw_s200 = bw_ev["disjoint_eval_200_seeds"]
     lines.extend([
         f"\\newcommand{{\\SweMEightHcCells}}{{{swe8['certified_arms']['atom_cpps_hc']['mean_cells_fmt']}}}",
         f"\\newcommand{{\\SweMEightHcSavPct}}{{{swe8['certified_arms']['atom_cpps_hc']['cell_saving_pct']:.1f}}}",
@@ -844,6 +943,28 @@ def emit_latex_metrics(
         f"\\newcommand{{\\SweSelHighAct}}{{\\texttt{{{swe_sel['pm_8.0']['prospective_chosen_action'].replace('_', '\\_')}}}}} ",
         f"\\newcommand{{\\SweSelLowWallS}}{{{swe_sel['pm_0.05']['mean_wall_s_by_arm']['prospective']:.1f}}}",
         f"\\newcommand{{\\SweSelHighWallS}}{{{swe_sel['pm_8.0']['mean_wall_s_by_arm']['prospective']:.1f}}}",
+        f"\\newcommand{{\\BlackwellEZeroWallS}}{{{bw_e0['elapsed_s']:.1f}}}",
+        f"\\newcommand{{\\BlackwellCrossArchMatch}}{{{bw_e0['r0_vs_h100_c0_matched']}/{bw_e0['r0_vs_h100_c0_checked']}}}",
+        f"\\newcommand{{\\BlackwellETwoWallS}}{{{bw_e2['elapsed_s']:.1f}}}",
+        f"\\newcommand{{\\BlackwellETwoPOneWallS}}{{{bw_e2['p1_wall_s']:.1f}}}",
+        f"\\newcommand{{\\BlackwellETwoAuditWallS}}{{{bw_e2['audit_wall_s']:.1f}}}",
+        f"\\newcommand{{\\BlackwellETwoFullCells}}{{{bw_e2['full_audit_cells_purchased']}}}",
+        f"\\newcommand{{\\BlackwellETwoCellSavPct}}{{{bw_e2['full_cell_saving_pct']:.1f}}}",
+        f"\\newcommand{{\\BlackwellETwoHaltedCells}}{{{bw_e2['halted_cells']}}}",
+        f"\\newcommand{{\\BlackwellETwoHaltedFrac}}{{{bw_e2['halted_pct']:.1f}}}",
+        f"\\newcommand{{\\BlackwellETwoResidencyPct}}{{{bw_e2['post_p1_exec_first_touch_residency_pct']:.1f}}}",
+        f"\\newcommand{{\\BlackwellETwoWallSavVsEZeroPct}}{{{bw_e2['wall_saving_pct_vs_e0']:.1f}}}",
+        f"\\newcommand{{\\BlackwellETwoWallSavVsEThreePct}}{{{bw_e2['wall_saving_pct_vs_e3']:.1f}}}",
+        f"\\newcommand{{\\BlackwellEThreeWallS}}{{{bw_e3['elapsed_s']:.1f}}}",
+        f"\\newcommand{{\\BlackwellEThreeOverEZeroPct}}{{{bw_e3['slowdown_pct_vs_e0']:.1f}}}",
+        f"\\newcommand{{\\BlackwellEThreeCells}}{{{bw_e3['paid_cells']}}}",
+        f"\\newcommand{{\\BlackwellEThreeTasks}}{{{bw_e3['paid_tasks']}}}",
+        f"\\newcommand{{\\BlackwellEThreeWaves}}{{{bw_e3['paid_waves']}}}",
+        f"\\newcommand{{\\BlackwellEThreeRefMatch}}{{{bw_e3['revealed_cells_matched']}/{bw_e3['revealed_cells_checked']}}}",
+        f"\\newcommand{{\\BlackwellSeedTOneCells}}{{{bw_s200['atom_cpps']['mean_cells']:.1f}}}",
+        f"\\newcommand{{\\BlackwellSeedPollCells}}{{{bw_s200['row_poll']['mean_cells']:.1f}}}",
+        f"\\newcommand{{\\BlackwellPulseExtErrPct}}{{{bw_ev['pulse_ext_err_pct']:.1f}}}",
+        f"\\newcommand{{\\BlackwellUcbeErrPct}}{{{bw_ev['ucbe_err_pct']:.1f}}}",
     ])
     out_tex.parent.mkdir(parents=True, exist_ok=True)
     out_tex.write_text("\n".join(lines) + "\n", encoding="utf-8")
@@ -922,17 +1043,25 @@ def emit_latex_tables(
     ev_s200 = pe_ev["disjoint_eval_200_seeds"]
     p57 = h100_trace["phase1b_dev_57_trace_audit"]
     p57_hc = p57["arms_200_seeds"]["atom_cpps_hc"]
+    bw_ev = h100_trace["colab_blackwell_disjoint_eval_6fam_live"]
+    bw_e0 = bw_ev["e0_full_forked"]
+    bw_e2 = bw_ev["e2_live_cpps_hc"]
+    bw_e3 = bw_ev["e3_live_row_poll"]
     h100_rows: List[str] = [
-        f"Live Stage C Indep.\\ Cold ($I_{{\\mathrm{{cold}}}}$, 24 cells) & 24 / 24 & 24/24 exact & {sc['I_cold_s']:.1f}s & Baseline cold 4-harness makespan \\\\",
-        f"Live Stage C Forked Cold ($F_{{\\mathrm{{cold}}}}$, 24 cells) & 24 / 24 & 24/24 exact & \\textbf{{{sc['F_cold_s']:.1f}s}} & $-${100.0*sc['clean_fork_saving_pct']:.2f}\\% cold Turn-1 prefix forking \\\\",
-        "Live Path D Screen (non-thinking P1, 72 cells) & 72 P1 + 72 Full & Inverted $[1,3,3,2]$ & 2025.0s & 84.62\\% pairwise err $\\to$ \\texttt{screen\\_gate\\_failed} \\\\",
-        f"Live Path E Cal.\\ (Step-8 P1 vs Full, 72 cells) & 72 P1 + 72 Full & 0/{cal6['halted_cells']} viol., $[4,3,2,2]$ & \\textbf{{{cal6['p1_wall_s']:.1f}s}} vs {cal6['full_indep_wall_s']:.1f}s & $-${cal6['p1_speedup_pct']:.1f}\\% P1 time ({cal6['halted_pct']:.1f}\\% halted), gate \\texttt{{ok}} \\\\",
-        f"Live Stage E0 Disjoint Ref.\\ (18 tasks, 72 cells) & 72 / 72 Full & {e0_ev['r0_vs_phase1b_c0_matched']}/{e0_ev['r0_vs_phase1b_c0_checked']} $C_0$ exact, $[6,5,7,6]$ & {e0_ev['elapsed_s']:.1f}s & Ground-truth winner $w^\\star{{=}}R_2$ (1-task margin) \\\\",
-        f"Live Stage E1 Prospective (Thm~1 Stage-0 gate) & 72 / 72 Full & 72/72 E0 exact, $R_2$ & {e1_ev['elapsed_s']:.1f}s & Stage-0 skips two-sided P1 ($N{{=}}18$) $\\to$ \\texttt{{full\\_forked}} \\\\",
-        f"Live Stage E2 Closed-Loop (\\textbf{{CPPS-HC}} + Cont.) & \\textbf{{{e2_ev['full_audit_cells_purchased']} / 72 Full}} (+72 P1) & 0/{e2_ev['halted_cells']} viol., 12/12 exact, $R_2$ & \\textbf{{{e2_ev['elapsed_s']:.1f}s}} ({e2_ev['p1_wall_s']:.0f}+{e2_ev['audit_wall_s']:.0f}s) & \\textbf{{$-${e2_ev['full_cell_saving_pct']:.1f}\\% Full cells, $-${e2_ev['wall_saving_pct_vs_e0']:.1f}\\% cold H100 time}} \\\\",
+        f"H100 Stage C Indep.\\ Cold ($I_{{\\mathrm{{cold}}}}$, 24 cells) & 24 / 24 & 24/24 exact & {sc['I_cold_s']:.1f}s & Baseline cold 4-harness makespan (\\texttt{{sm\\_90}} FA3) \\\\",
+        f"H100 Stage C Forked Cold ($F_{{\\mathrm{{cold}}}}$, 24 cells) & 24 / 24 & 24/24 exact & \\textbf{{{sc['F_cold_s']:.1f}s}} & $-${100.0*sc['clean_fork_saving_pct']:.2f}\\% cold Turn-1 prefix forking \\\\",
+        "H100 Path D Screen (non-thinking P1, 72 cells) & 72 P1 + 72 Full & Inverted $[1,3,3,2]$ & 2025.0s & 84.62\\% pairwise err $\\to$ \\texttt{screen\\_gate\\_failed} \\\\",
+        f"H100 Path E Cal.\\ (Step-8 P1 vs Full, 72 cells) & 72 P1 + 72 Full & 0/{cal6['halted_cells']} viol., $[4,3,2,2]$ & \\textbf{{{cal6['p1_wall_s']:.1f}s}} vs {cal6['full_indep_wall_s']:.1f}s & $-${cal6['p1_speedup_pct']:.1f}\\% P1 time ({cal6['halted_pct']:.1f}\\% halted), gate \\texttt{{ok}} \\\\",
+        f"H100 Stage E0 Disjoint Ref.\\ (18 tasks, 72 cells) & 72 / 72 Full & {e0_ev['r0_vs_phase1b_c0_matched']}/{e0_ev['r0_vs_phase1b_c0_checked']} $C_0$ exact, $[6,5,7,6]$ & {e0_ev['elapsed_s']:.1f}s & Ground-truth winner $w^\\star{{=}}R_2$ (1-task margin) \\\\",
+        f"H100 Stage E1 Prospective (Thm~1 Stage-0 gate) & 72 / 72 Full & 72/72 E0 exact, $R_2$ & {e1_ev['elapsed_s']:.1f}s & Stage-0 skips two-sided P1 ($N{{=}}18$) $\\to$ \\texttt{{full\\_forked}} \\\\",
+        f"H100 Stage E2 Closed-Loop (\\textbf{{CPPS-HC}} + Cont.) & \\textbf{{{e2_ev['full_audit_cells_purchased']} / 72 Full}} (+72 P1) & 0/{e2_ev['halted_cells']} viol., 12/12 exact, $R_2$ & \\textbf{{{e2_ev['elapsed_s']:.1f}s}} ({e2_ev['p1_wall_s']:.0f}+{e2_ev['audit_wall_s']:.0f}s) & \\textbf{{$-${e2_ev['full_cell_saving_pct']:.1f}\\% Full cells, $-${e2_ev['wall_saving_pct_vs_e0']:.1f}\\% cold H100 time}} \\\\",
         "\\midrule",
-        f"H100 Trace Audit: Disjoint Eval $R_0\\text{{--}}R_3$ (200 seeds) & \\textbf{{{ev_s200['atom_cpps_hc']['mean_cells']:.1f} / 72 Full}} & 0.0\\% err ($w^\\star{{=}}R_2$) & Step-8 + Cont.\\ & $-${ev_s200['atom_cpps_hc']['cell_saving_pct']:.1f}\\% Full (vs {ev_s200['atom_cpps']['mean_cells']:.1f} Thm~1, {ev_s200['row_poll']['mean_cells']:.1f} Poll) \\\\",
-        f"H100 Trace Audit: Full Dev $C_0\\text{{--}}C_3$ (200 seeds) & \\textbf{{{p57_hc['mean_cells']:.1f} / 228 Full}} & 0.0\\% err ($\\hat{{w}}{{=}}C_0{{\\to}}C_3$) & \\textbf{{{p57_hc['audit_wall_s']:.1f}s}} vs {p57['exhaustive_wave_wall_s']:.1f}s & $-${p57_hc['cell_saving_pct']:.1f}\\% Full ({p57_hc['mean_tasks']:.0f}/57 tasks; vs {p57['arms_200_seeds']['atom_cpps']['mean_cells']:.1f} Thm~1) \\\\",
+        f"RTX PRO 6000 Stage E0 Ref.\\ (\\texttt{{sm\\_120}} Triton) & 72 / 72 Full & {bw_e0['r0_vs_h100_c0_matched']}/{bw_e0['r0_vs_h100_c0_checked']} vs H100, $[7,7,4,6]$ & {bw_e0['elapsed_s']:.1f}s & Exact top-2 tie $[7,7] \\to w^\\star{{=}}R_0$ (tie-rank) \\\\",
+        f"RTX PRO 6000 Stage E2 (\\textbf{{CPPS-HC}} + Cont.) & \\textbf{{{bw_e2['full_audit_cells_purchased']} / 72 Full}} (+72 P1) & 0/{bw_e2['halted_cells']} viol., 12/12 exact, $R_0$ & \\textbf{{{bw_e2['elapsed_s']:.1f}s}} ({bw_e2['p1_wall_s']:.0f}+{bw_e2['audit_wall_s']:.0f}s) & \\textbf{{$-${bw_e2['full_cell_saving_pct']:.1f}\\% Full, $-${bw_e2['wall_saving_pct_vs_e0']:.1f}\\% vs E0, $-${bw_e2['wall_saving_pct_vs_e3']:.1f}\\% vs E3 Poll}} \\\\",
+        f"RTX PRO 6000 Stage E3 Live \\textbf{{Row Poll}} (no proxy) & {bw_e3['paid_cells']} / 72 Full ({bw_e3['paid_tasks']} tasks) & {bw_e3['revealed_cells_matched']}/{bw_e3['revealed_cells_checked']} E0 match, $R_0$ & {bw_e3['elapsed_s']:.1f}s ({bw_e3['paid_waves']} waves) & $+${bw_e3['slowdown_pct_vs_e0']:.1f}\\% vs E0 (no Turn-1 fork); 1 Triton batch drift \\\\",
+        "\\midrule",
+        f"Trace Audit: H100 Disjoint $R_0\\text{{--}}R_3$ (200 seeds) & \\textbf{{{ev_s200['atom_cpps_hc']['mean_cells']:.1f} / 72 Full}} & 0.0\\% err ($w^\\star{{=}}R_2$) & Step-8 + Cont.\\ & $-${ev_s200['atom_cpps_hc']['cell_saving_pct']:.1f}\\% Full (vs {ev_s200['atom_cpps']['mean_cells']:.1f} Thm~1, {ev_s200['row_poll']['mean_cells']:.1f} Poll) \\\\",
+        f"Trace Audit: H100 Full Dev $C_0\\text{{--}}C_3$ (200 seeds) & \\textbf{{{p57_hc['mean_cells']:.1f} / 228 Full}} & 0.0\\% err ($\\hat{{w}}{{=}}C_0{{\\to}}C_3$) & \\textbf{{{p57_hc['audit_wall_s']:.1f}s}} vs {p57['exhaustive_wave_wall_s']:.1f}s & $-${p57_hc['cell_saving_pct']:.1f}\\% Full ({p57_hc['mean_tasks']:.0f}/57 tasks; vs {p57['arms_200_seeds']['atom_cpps']['mean_cells']:.1f} Thm~1) \\\\",
     ]
 
     tex_out = "\n".join([
@@ -951,7 +1080,7 @@ def emit_latex_tables(
         "\\newcommand{\\GateAuditLiveSystemsTable}{%",
         "\\begin{tabular}{lcccl}",
         "\\toprule",
-        "Live $1{\\times}\\text{H100}$ Study / Trace Audit (\\texttt{Qwen3-8B} BF16) & Purchased Cells & Invariance / Winner & H100 Wall-Clock & Mechanism / Finding \\\\",
+        "Live GPU Study / Trace Audit (\\texttt{Qwen3-8B} BF16) & Purchased Cells & Invariance / Winner & Cold Wall-Clock & Mechanism / Finding \\\\",
         "\\midrule",
         *h100_rows,
         "\\bottomrule",
@@ -993,6 +1122,7 @@ def main() -> int:
         / "path_d_summary.json"
     )
     p1b_dir = REPO_ROOT / "runs" / "modal_h100" / "phase1b_dev_v3"
+    colab_dir = REPO_ROOT / "runs" / "colab_pro_plus" / "colab_e0_e2_e3_20261128T003139Z"
     abl_json = REPO_ROOT / "runs" / "external_benchmarks" / "sensitivity_ablations.json"
     h100_trace_json = args.path_e_dir / "live_h100_trace_audit_summary.json"
     fig_dir = REPO_ROOT / "paper" / "figures"
@@ -1000,7 +1130,7 @@ def main() -> int:
 
     ext_sum = json.loads(ext_sum_path.read_text(encoding="utf-8"))
     path_d_sum = json.loads(path_d_sum_path.read_text(encoding="utf-8"))
-    h100_trace = compute_live_h100_trace_summary(args.path_e_dir, p1b_dir, swe_mat_path, h100_trace_json)
+    h100_trace = compute_live_h100_trace_summary(args.path_e_dir, p1b_dir, colab_dir, swe_mat_path, h100_trace_json)
     path_e_cal_wrap = {"stage_d_calibration_6fam": {"p1_tgc_totals": h100_trace["path_e_calibration_6fam_live"]["p1_tgc_totals"]}}
 
     ablations = run_sensitivity_ablations(swe_mat_path, abl_json)

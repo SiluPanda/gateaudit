@@ -1,0 +1,17 @@
+None of PyTorch, TensorFlow >= 2.0, or Flax have been found. Models won't be available and only tokenizers, configuration and file/data utilities can be used.
+[path_e] Frozen config_sha256=cccf60833e353b98... cal=18 tasks (6 fams), eval=18 tasks (6 fams, disjoint=True)
+[path_e] === Stage B: Dev-Only Prewarm, Verified Flush & Python+DB Isolation ===
+[path_e] Stage B PASSED in 41.05s: flush=True, iso=True
+[path_e] === Stage D: Resuming SHA-256-Verified Calibration from /content/gateaudit/runs/modal_h100/path_e_complete_v1_20261127T171134Z_3bc109e6 ===
+[path_e] Stage D Calibration RESUMED & VERIFIED in 0.008s (saved 2047.51s GPU): P1=[4, 3, 2, 2], Full=[4, 3, 2, 2], halted=45/72 -> prospective
+[path_e] Stage E0 (3181.03s) + Stage E2 (3038.45s) RESUMED & VERIFIED (config_sha256=cccf60833e353b98...)
+[path_e] === Stage E3: Live Proxy-Free Row Polling on Disjoint 18-Task Cohort ===
+Traceback (most recent call last):
+  File "/content/gateaudit/scripts/h100_driver.py", line 4283, in <module>
+    raise SystemExit(main())
+                     ^^^^^^
+  File "/content/gateaudit/scripts/h100_driver.py", line 4258, in main
+    _run_path_e_pilot(
+  File "/content/gateaudit/scripts/h100_driver.py", line 4114, in _run_path_e_pilot
+    raise RuntimeError(f"Stage E3 revealed-cell reference mismatch: {agree_e3}")
+RuntimeError: Stage E3 revealed-cell reference mismatch: {'available': True, 'revealed_cells_checked': 63, 'revealed_cells_matched': 62, 'mismatched_cells': 1, 'all_matched': False}

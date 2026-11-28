@@ -1,0 +1,49 @@
+{
+  "attention_backend": "triton",
+  "committed_checkpoint_sha256": "d82e801b002e3c67a3ee97c441ee06a60e93711331eb864ea068cbe1831d1607",
+  "early_certificate": false,
+  "elapsed_s": 3740.82,
+  "exact_winner_match_vs_separate_reference": true,
+  "hardware": "1x NVIDIA RTX PRO 6000 Blackwell Server Edition (96GB GDDR7, sm_120, Colab Pro+ G4)",
+  "paid_cells": 63,
+  "paid_tasks": 17,
+  "paid_waves": 4,
+  "policy_arm": "fixed_row_poll",
+  "revealed_cell_reference_agreement": {
+    "all_matched": false,
+    "available": true,
+    "mismatched_cells": 1,
+    "revealed_cells_checked": 63,
+    "revealed_cells_matched": 62
+  },
+  "status": "measured",
+  "sum_llm_wall_ms": 12040978.17,
+  "timing_provenance": {
+    "end_file": "stage_e_row_poll_reveal_ledger.json",
+    "end_utc": "2026-11-28T01:34:44.607408791Z",
+    "start_file": "stage_e_live_audit_smoke.json",
+    "start_utc": "2026-11-28T00:32:23.785461274Z"
+  },
+  "triton_batch_drift_cells": [
+    {
+      "candidate": 1,
+      "e0_forked_tgc": 1,
+      "e2_p1_llm_calls": 7,
+      "e2_p1_tgc": 1,
+      "e3_llm_calls": 6,
+      "e3_unforked_tgc": 0,
+      "harness": "R1_schema_first",
+      "note": "Caught by fail-closed Stage E3 reference check: sm_120 Triton fallback lacks Hopper FA3/DeepGEMM batch invariance across reshuffled 3-vs-4 survivor waves.",
+      "task_id": "396c5a2_1",
+      "task_index": 9
+    }
+  ],
+  "wave_cell_counts": [
+    16,
+    16,
+    16,
+    15
+  ],
+  "winner_index": 0,
+  "winner_name": "R0_anchor_v3"
+}

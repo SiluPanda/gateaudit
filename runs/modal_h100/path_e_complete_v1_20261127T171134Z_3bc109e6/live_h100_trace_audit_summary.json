@@ -1,4 +1,95 @@
 {
+  "colab_blackwell_disjoint_eval_6fam_live": {
+    "disjoint_eval_200_seeds": {
+      "atom_cpps": {
+        "cell_saving_pct": 19.92,
+        "err_rate": 0.0,
+        "mean_cells": 57.66,
+        "mean_tasks": 18.0,
+        "mean_waves": 4.0
+      },
+      "atom_cpps_hc": {
+        "cell_saving_pct": 83.33,
+        "err_rate": 0.0,
+        "mean_cells": 12.0,
+        "mean_tasks": 7.0,
+        "mean_waves": 2.0
+      },
+      "row_cpps_hc": {
+        "cell_saving_pct": 84.79,
+        "err_rate": 0.0,
+        "mean_cells": 10.95,
+        "mean_tasks": 6.54,
+        "mean_waves": 1.89
+      },
+      "row_poll": {
+        "cell_saving_pct": 5.99,
+        "err_rate": 0.005,
+        "mean_cells": 67.69,
+        "mean_tasks": 17.91,
+        "mean_waves": 4.92
+      }
+    },
+    "e0_full_forked": {
+      "elapsed_s": 3181.03,
+      "paid_cells": 72,
+      "paid_tasks": 18,
+      "paid_waves": 5,
+      "r0_vs_h100_c0_checked": 18,
+      "r0_vs_h100_c0_matched": 13,
+      "tgc_totals": [
+        7,
+        7,
+        4,
+        6
+      ],
+      "winner_name": "R0_anchor_v3"
+    },
+    "e2_live_cpps_hc": {
+      "audit_wall_s": 1545.64,
+      "elapsed_s": 3038.45,
+      "exact_winner_match": true,
+      "full_audit_cells_purchased": 12,
+      "full_cell_saving_pct": 83.33,
+      "halted_cells": 58,
+      "halted_pct": 80.56,
+      "halting_outcome_mismatches": 0,
+      "p1_cells_purchased": 72,
+      "p1_tgc_totals": [
+        6,
+        6,
+        4,
+        5
+      ],
+      "p1_wall_s": 1492.47,
+      "paid_tasks": 7,
+      "paid_waves": 2,
+      "post_p1_exec_first_touch_residency_pct": 52.1,
+      "revealed_cells_checked": 12,
+      "revealed_cells_matched": 12,
+      "wall_saving_pct_vs_e0": 4.48,
+      "wall_saving_pct_vs_e3": 18.78,
+      "winner_name": "R0_anchor_v3"
+    },
+    "e3_live_row_poll": {
+      "elapsed_s": 3740.82,
+      "exact_winner_match": true,
+      "mismatched_cells": 1,
+      "paid_cells": 63,
+      "paid_tasks": 17,
+      "paid_waves": 4,
+      "revealed_cells_checked": 63,
+      "revealed_cells_matched": 62,
+      "slowdown_pct_vs_e0": 17.6,
+      "winner_name": "R0_anchor_v3"
+    },
+    "eval_cells": 72,
+    "eval_tasks": 18,
+    "hardware": "1x NVIDIA RTX PRO 6000 Blackwell Server Edition (96GB GDDR7, sm_120, Colab Pro+ G4)",
+    "matched_budget_cells": 12,
+    "pulse_ext_err_pct": 58.0,
+    "ucbe_err_pct": 49.0
+  },
   "path_e_calibration_6fam_live": {
     "cal_cells": 72,
     "cal_tasks": 18,

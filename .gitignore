@@ -21,9 +21,11 @@ data/*
 data/external_benchmarks/raw_cache/
 runs/*
 !runs/modal_h100/
+!runs/colab_pro_plus/
 !runs/external_benchmarks/
 runs/external_benchmarks/section_cache/
 runs/modal_h100/*.log
 *.jsonl
 !runs/modal_h100/**/*.jsonl
+!runs/colab_pro_plus/**/*.jsonl
 reviews/*.log

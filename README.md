@@ -2,7 +2,7 @@
 
 **Exact-rational, active-conditioned row & cell risk-limiting audits for fixed-suite executable agent harness selection.**
 
-> **Current Status (Step 1 — Zero-GPU Local Codebase):** All 8 local modules (`M1`–`M8`), test suites, and synthetic smoke tests are implemented and verified locally without GPUs. The preregistered blueprint (`v8.1`) is pinned in `docs/paper_spec_decaudit.md`. **No live `1× H100 80GB` timings or real `AppWorld` task scores are claimed**; `test_normal` remains strictly on **HOLD** until the Phase-1 bounded `dev` pilot clears all gates.
+> **Current Status (NeurIPS Manuscript & Live Multi-GPU Artifacts Complete):** All local modules (`M1`–`M8`), causal-envelope extensions (`CPPS-HC` / `CPPS-OC`), live `1× NVIDIA H100 80GB HBM3` (`runs/modal_h100/`) and `1× NVIDIA RTX PRO 6000 Blackwell 96GB` (`runs/colab_pro_plus/`) `AppWorld dev` execution ledgers, multi-benchmark evaluations (`SWE-bench Verified`, `HumanEval+`, `MBPP+` under `runs/external_benchmarks/`), and the NeurIPS manuscript (`paper/main.pdf`) are SHA-256-verified and reproducible locally. Per `AppWorld` maintainer policy, `test_normal` and `test_challenge` remain strictly **untouched / held out**.
 
 ## Repository Layout
 
@@ -29,6 +29,10 @@
 
 # Verify pinned single-H100 Phase-1 preflight scaffold (dry-run only; fails closed on --execute & unapproved test_normal)
 bash scripts/launch_h100_pilot.sh --dry-run
+
+# Regenerate all NeurIPS vector PDF figures, LaTeX metric/table macros, and paper/main.pdf ($0 GPU)
+.venv/bin/python scripts/generate_neurips_artifacts.py
+(cd paper && tectonic -X compile main.tex)
 ```
 
 ## AppWorld Maintainer Compliance
