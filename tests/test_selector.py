@@ -581,3 +581,213 @@ def test_s1_r9_exact_fraction_validation_and_pricing():
             _m63_ex.sample_full_matrix([(0, 0)] * 3, _tr, family_ids=["f"] * 3, per_task_cold_setup_ms=[1 << 600] * 3)
         _hits63.append((_used[0], _tr.seen_den[0]))
     assert _hits63 == [(1, 2 + (1 << 1206)), (0, 2 + (1 << 1206))]
+
+
+def test_theorem2_prospective_selector_over_necessary_and_under_halting():
+    from fractions import Fraction as Fr
+    from gateaudit.certifier import CausalProxyViolationError
+    from gateaudit.selector import post_p1_complete_full_cost_exact
+
+    # 0. Pinned golden SHA-256 hex verifying byte-for-byte two_sided backward compatibility!
+    tm_gold = fit_transition_model_from_dev(
+        [[0, 1], [1, 0], [1, 1]], [[0, 1], [0, 0], [1, 1]], prior_strength=2.0, cheap_prior_total_mass=1.0
+    )
+    assert tm_gold.dev_fingerprint_sha256 == "5f1ab6ca3b47d5b02e6ad828dcea874cc9087a1a4051d69adf4df0bcde9c3318"
+    assert tm_gold.canonical_law_sha256 == "5766f3e4d42f05878107a80ee5df09ba9fb0806b9ac6f33767c21a5508082391"
+    with pytest.raises(ValueError, match="halted_mask"):
+        tm_gold.sample_full_matrix([[0, 1]], random.Random(1), halted_mask=[[1, 1]])
+
+    # 1. Fail-closed validation on causal envelope violations during calibration fitting & construction
+    with pytest.raises(CausalProxyViolationError):
+        fit_transition_model_from_dev(
+            [[0, 1], [1, 1]], [[1, 1], [1, 0]], proxy_mode="over_necessary"
+        )
+    with pytest.raises(CausalProxyViolationError):
+        fit_transition_model_from_dev(
+            [[1, 0], [0, 0]], [[1, 0], [0, 0]], proxy_mode="under_halting",
+            dev_halted_mask=[[0, 1], [1, 1]],
+        )
+    with pytest.raises(CausalProxyViolationError):
+        fit_transition_model_from_dev(
+            [[1, 0], [0, 0]], [[0, 0], [0, 0]], proxy_mode="under_halting",
+            dev_halted_mask=[[1, 1], [1, 1]],
+        )
+    with pytest.raises(ValueError, match="dev_halted_mask"):
+        fit_transition_model_from_dev([[0, 0], [1, 1]], [[0, 0], [1, 1]], proxy_mode="under_halting")
+
+    # Direct constructor rejection of out-of-envelope positive mass and in-envelope zero mass for OC
+    tm_oc_small = fit_transition_model_from_dev([[0, 1], [1, 1]], [[0, 1], [1, 0]], proxy_mode="over_necessary")
+    bad_trans_out = dict(tm_oc_small.transitions)
+    bad_trans_out[(0, 0)] = (((0, 0), 0.9), ((0, 1), 0.1), ((1, 0), 0.0), ((1, 1), 0.0))
+    with pytest.raises(CausalProxyViolationError):
+        ConditionalBitTransitionModel(
+            M=2, n_dev_tasks=2, transitions=bad_trans_out, cheap_pattern_probs=tm_oc_small.cheap_pattern_probs,
+            dev_family_blocks=(), dev_fingerprint_sha256=tm_oc_small.dev_fingerprint_sha256, proxy_mode="over_necessary",
+        )
+    bad_trans_zero = dict(tm_oc_small.transitions)
+    bad_trans_zero[(0, 1)] = (((0, 0), 1.0), ((0, 1), 0.0), ((1, 0), 0.0), ((1, 1), 0.0))
+    with pytest.raises(ValueError, match="strictly positive"):
+        ConditionalBitTransitionModel(
+            M=2, n_dev_tasks=2, transitions=bad_trans_zero, cheap_pattern_probs=tm_oc_small.cheap_pattern_probs,
+            dev_family_blocks=(), dev_fingerprint_sha256=tm_oc_small.dev_fingerprint_sha256, proxy_mode="over_necessary",
+        )
+
+    # 2. over_necessary (CPPS-OC): causal support S* <= S_hat enforced on EVERY sampled matrix
+    #    (both i.i.d. and family-block + runtime kernel), post-P1 complete_full bills ONLY unknown cells,
+    #    and Stage 1 dynamically switches from atomic_cell (low p/m) to lazy_row (high p/m)!
+    cal_ch_oc = (
+        [[1, 1, 1, 1]] * 40
+        + [[1, 0, 0, 0]] * 30
+        + [[0, 1, 1, 1]] * 15
+        + [[0, 0, 0, 0]] * 15
+    )
+    cal_fu_oc = (
+        [[1, 1, 0, 0]] * 36 + [[1, 0, 0, 0]] * 4
+        + [[1, 0, 0, 0]] * 28 + [[0, 0, 0, 0]] * 2
+        + [[0, 1, 0, 0]] * 12 + [[0, 0, 0, 0]] * 3
+        + [[0, 0, 0, 0]] * 15
+    )
+    tm_oc = fit_transition_model_from_dev(cal_ch_oc, cal_fu_oc, proxy_mode="over_necessary")
+    assert tm_oc.proxy_mode == "over_necessary"
+    rng = random.Random(7)
+    for _ in range(10):
+        sf = tm_oc.sample_full_matrix(cal_ch_oc, rng)
+        for i in range(len(cal_ch_oc)):
+            for c in range(4):
+                assert sf[i][c] <= cal_ch_oc[i][c]
+
+    # OC with intact 3-variant family blocks and runtime kernel preserves S* <= S_hat
+    oc_fids = [f"f{i // 3}" for i in range(99)]
+    oc_setups = [100.0 + (i % 5) * 50.0 for i in range(99)]
+    tm_oc_fam = fit_transition_model_from_dev(
+        cal_ch_oc[:99], cal_fu_oc[:99], proxy_mode="over_necessary",
+        dev_family_ids=oc_fids, dev_task_cold_setup_ms=oc_setups,
+    )
+    sf_fam = tm_oc_fam.sample_full_matrix(
+        cal_ch_oc[:99], random.Random(21), family_ids=oc_fids, per_task_cold_setup_ms=oc_setups
+    )
+    assert all(sf_fam[i][c] <= cal_ch_oc[i][c] for i in range(99) for c in range(4))
+
+    cm_low = ServingCostModel(
+        p1_proxy_ms_per_task=20.0, cold_task_setup_ms=5.0, private_reset_ms=5.0,
+        marginal_cell_ms=1000.0, wave_barrier_ms=10.0, fork_discount_factor=0.85, batch_concurrency_factor=8.0,
+    )
+    cm_high = ServingCostModel(
+        p1_proxy_ms_per_task=20.0, cold_task_setup_ms=8000.0, private_reset_ms=8000.0,
+        marginal_cell_ms=1000.0, wave_barrier_ms=10.0, fork_discount_factor=0.85, batch_concurrency_factor=8.0,
+    )
+    # Post-P1 complete_full bills ONLY unknown S_hat==1 cells (235 of 400 cells, 85 of 100 tasks!)
+    cf_cost, cf_cells, cf_tasks, _ = post_p1_complete_full_cost_exact(
+        tuple(tuple(r) for r in cal_ch_oc), "over_necessary", None, 16, cm_low, 0.0
+    )
+    assert cf_cells == sum(sum(r) for r in cal_ch_oc) == 235
+    assert cf_tasks == 85
+    assert cf_cost < cm_low.predict_full_forked_wall_exact(100, 4, 16, 0.0)
+
+    d0_low = select_stage0_pre_proxy(
+        100, 4, (0, 1, 2, 3), ProspectiveSelectorModel(tm_oc, cm_low), 0.0,
+        delta=Fr(1, 20), b_cells=16, n_outer_mc=6, n_inner_select=6, n_inner_eval=3, selector_seed=11,
+    )
+    assert d0_low.action == "acquire_p1_proxy"
+    d1_low = select_stage1_post_proxy(
+        cal_ch_oc, (0, 1, 2, 3), ProspectiveSelectorModel(tm_oc, cm_low), 0.0, 2000.0,
+        delta=Fr(1, 20), b_cells=16, n_mc=16, selector_seed=12,
+    )
+    d1_high = select_stage1_post_proxy(
+        cal_ch_oc, (0, 1, 2, 3), ProspectiveSelectorModel(tm_oc, cm_high), 0.0, 2000.0,
+        delta=Fr(1, 20), b_cells=16, n_mc=16, selector_seed=12,
+    )
+    assert d1_low.action == "atomic_cell"
+    assert d1_high.action == "lazy_row"
+
+    # 3. under_halting (CPPS-HC): order-invariant canonical_law_sha256 AND same-seed replay,
+    #    100% halting invariance, Stage 0 accepts cheap P1 and rejects expensive P1, and guardrails raise!
+    cal_hm = [[1, 1, 1, 1]] * 40 + [[0, 0, 1, 1]] * 30 + [[1, 0, 0, 0]] * 30
+    cal_ch_hc = [[1, 0, 0, 0]] * 40 + [[0, 0, 0, 0]] * 30 + [[1, 0, 0, 0]] * 30
+    cal_fu_hc = [[1, 0, 0, 0]] * 40 + [[1, 0, 0, 0]] * 25 + [[0, 1, 0, 0]] * 5 + [[1, 0, 0, 0]] * 30
+    tm_hc_a = fit_transition_model_from_dev(
+        cal_ch_hc, cal_fu_hc, proxy_mode="under_halting", dev_halted_mask=cal_hm
+    )
+    perm_idx = list(reversed(range(len(cal_hm))))
+    tm_hc_b = fit_transition_model_from_dev(
+        [cal_ch_hc[i] for i in perm_idx],
+        [cal_fu_hc[i] for i in perm_idx],
+        proxy_mode="under_halting",
+        dev_halted_mask=[cal_hm[i] for i in perm_idx],
+    )
+    assert tm_hc_a.canonical_law_sha256 == tm_hc_b.canonical_law_sha256
+
+    sim_c, sim_h = tm_hc_a.sample_cheap_and_halted_matrix(60, random.Random(99))
+    sim_f_a = tm_hc_a.sample_full_matrix(sim_c, random.Random(100), halted_mask=sim_h)
+    sim_f_b = tm_hc_b.sample_full_matrix(sim_c, random.Random(100), halted_mask=sim_h)
+    assert sim_f_a == sim_f_b  # exact permutation invariance of same-seed RNG replay!
+    for i in range(60):
+        for c in range(4):
+            if sim_h[i][c] == 0:
+                assert sim_c[i][c] == 0
+            else:
+                assert sim_f_a[i][c] == sim_c[i][c]
+
+    # Cheap P1 -> Stage 0 ACCEPTS P1 under under_halting!
+    d0_hc_acc = select_stage0_pre_proxy(
+        60, 4, (0, 1, 2, 3), ProspectiveSelectorModel(tm_hc_a, cm_low), 0.0,
+        delta=Fr(1, 20), b_cells=16, n_outer_mc=6, n_inner_select=6, n_inner_eval=3, selector_seed=14,
+    )
+    assert d0_hc_acc.action == "acquire_p1_proxy"
+
+    # Expensive P1 -> Stage 0 REFUSES P1 and routes to full_forked_no_proxy!
+    cm_exp_p1 = ServingCostModel(
+        p1_proxy_ms_per_task=40000.0, cold_task_setup_ms=50.0, private_reset_ms=50.0,
+        marginal_cell_ms=1000.0, wave_barrier_ms=10.0, fork_discount_factor=0.82, batch_concurrency_factor=8.0,
+    )
+    d0_exp = select_stage0_pre_proxy(
+        60, 4, (0, 1, 2, 3), ProspectiveSelectorModel(tm_hc_a, cm_exp_p1), 0.0,
+        delta=Fr(1, 20), b_cells=16, n_outer_mc=6, n_inner_select=6, n_inner_eval=3, selector_seed=15,
+    )
+    assert d0_exp.action == "full_forked_no_proxy"
+    # Guardrails: use_family_blocks=True with HC raises; Stage 1 without halted_mask or with family_ids raises!
+    with pytest.raises(ValueError, match="use_family_blocks"):
+        select_stage0_pre_proxy(
+            60, 4, (0, 1, 2, 3), ProspectiveSelectorModel(tm_hc_a, cm_low), 0.0,
+            delta=Fr(1, 20), b_cells=16, n_outer_mc=2, n_inner_select=2, n_inner_eval=2, selector_seed=15,
+            use_family_blocks=True,
+        )
+    with pytest.raises(ValueError, match="halted_mask"):
+        select_stage1_post_proxy(
+            cal_ch_hc, (0, 1, 2, 3), ProspectiveSelectorModel(tm_hc_a, cm_low), 0.0, 2000.0,
+            delta=Fr(1, 20), b_cells=16, n_mc=4, selector_seed=16,
+        )
+    with pytest.raises(ValueError, match="family_ids"):
+        select_stage1_post_proxy(
+            cal_ch_hc[:99], (0, 1, 2, 3), ProspectiveSelectorModel(tm_hc_a, cm_low), 0.0, 2000.0,
+            delta=Fr(1, 20), b_cells=16, n_mc=4, selector_seed=16,
+            family_ids=oc_fids, halted_mask=cal_hm[:99],
+        )
+
+    # 4. V1 exact-pricer conservation invariants (Opus 5.5 Review #2b):
+    #    (a) With m=barrier=p1_compute=replay=0 and post_p1_residency=1.0,
+    #        P1(N*cold) + post_p1_complete_full(all_unknown) == predict_full_forked_wall_exact(r=0.0).
+    #    (b) On an all-unknown HC matrix (H == all 0s) with post_p1_rollout_multiplier=1.0,
+    #        post_p1_complete_full_cost_exact == predict_full_forked_wall_exact identically!
+    cm_v1a = ServingCostModel(
+        p1_proxy_ms_per_task=400.0, cold_task_setup_ms=400.0, private_reset_ms=600.0,
+        marginal_cell_ms=0.0, wave_barrier_ms=0.0, fork_discount_factor=0.82,
+        fork_replay_ms_per_task=0.0, batch_concurrency_factor=8.0, expected_post_p1_residency=1.0,
+    )
+    all_zero_20 = tuple((0, 0, 0, 0) for _ in range(20))
+    cf_v1a, c_v1a, t_v1a, _ = post_p1_complete_full_cost_exact(
+        all_zero_20, "under_halting", all_zero_20, 16, cm_v1a, 1.0
+    )
+    assert c_v1a == 80 and t_v1a == 20
+    assert Fr(20) * Fr(400) + cf_v1a == cm_v1a.predict_full_forked_wall_exact(20, 4, 16, 0.0)
+
+    cm_v1b = ServingCostModel(
+        p1_proxy_ms_per_task=100.0, cold_task_setup_ms=400.0, private_reset_ms=600.0,
+        marginal_cell_ms=1000.0, wave_barrier_ms=25.0, fork_discount_factor=0.82,
+        fork_replay_ms_per_task=50.0, batch_concurrency_factor=8.0,
+    )
+    cf_v1b, _, _, _ = post_p1_complete_full_cost_exact(
+        all_zero_20, "under_halting", all_zero_20, 16, cm_v1b, 0.0
+    )
+    assert cf_v1b == cm_v1b.predict_full_forked_wall_exact(20, 4, 16, 0.0)
+

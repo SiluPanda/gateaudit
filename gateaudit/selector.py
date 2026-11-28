@@ -29,13 +29,19 @@ from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple, Union
 _SHA256_RE = re.compile(r"\A[0-9a-f]{64}\Z")
 
 from gateaudit.certifier import (
+    CausalProxyViolationError,
+    VALID_PROXY_MODES,
     _is_strict_binary,
     _is_strict_int,
     _materialize_binary_matrix,
     _to_strict_unit_fraction,
     make_matrix_oracle,
     run_atomic_cell_cpps,
+    run_atomic_cell_cpps_halting,
+    run_atomic_cell_cpps_overapprox,
     run_row_cpps,
+    run_row_cpps_halting,
+    run_row_cpps_overapprox,
 )
 
 
@@ -160,6 +166,7 @@ class ServingCostModel:
     batch_concurrency_factor: float = 1.0  # >= 1.0: effective parallel cell slots per wave
     expected_stage1_selector_ms: float = 0.0  # dev-calibrated future Stage-1 selection elapsed time (P1 path only)
     expected_post_p1_residency: float = 0.0  # dev-calibrated expected task residency after P1 (default 0.0 = conservative)
+    post_p1_rollout_multiplier: float = 1.0  # > 0: ratio of post-P1 continuation cell cost to full cell cost (1.0 default)
 
     def __post_init__(self) -> None:
         _validate_exact_nonneg_fr(self.p1_proxy_ms_per_task, "p1_proxy_ms_per_task")
@@ -176,6 +183,11 @@ class ServingCostModel:
         bc = _validate_exact_nonneg_fr(self.batch_concurrency_factor, "batch_concurrency_factor")
         if bc < Fr(1):
             raise ValueError(f"batch_concurrency_factor must be >= 1.0, got {self.batch_concurrency_factor!r}.")
+        prm = _validate_exact_nonneg_fr(self.post_p1_rollout_multiplier, "post_p1_rollout_multiplier")
+        if prm <= Fr(0):
+            raise ValueError(
+                f"post_p1_rollout_multiplier must be strictly positive, got {self.post_p1_rollout_multiplier!r}."
+            )
 
     def _effective_task_open_exact(self, cache_residency: Any) -> Fr:
         res_fr = _validate_exact_unit_fr(cache_residency, "cache_residency")
@@ -372,7 +384,7 @@ class ServingCostModel:
 
     def fingerprint_dict(self) -> Dict[str, str]:
         """Lossless exact-rational parameter representation (preserves 2**53 vs 2**53+1!)."""
-        return {
+        out = {
             "p1_proxy_ms_per_task": _exact_rational_str(self.p1_proxy_ms_per_task),
             "cold_task_setup_ms": _exact_rational_str(self.cold_task_setup_ms),
             "private_reset_ms": _exact_rational_str(self.private_reset_ms),
@@ -384,6 +396,9 @@ class ServingCostModel:
             "expected_stage1_selector_ms": _exact_rational_str(self.expected_stage1_selector_ms),
             "expected_post_p1_residency": _exact_rational_str(self.expected_post_p1_residency),
         }
+        if Fr(self.post_p1_rollout_multiplier) != Fr(1):
+            out["post_p1_rollout_multiplier"] = _exact_rational_str(self.post_p1_rollout_multiplier)
+        return out
 
 
 def _all_bitvectors(M: int) -> Tuple[Tuple[int, ...], ...]:
@@ -482,11 +497,12 @@ def _normalize_and_validate_cdf_dist(
 class ConditionalBitTransitionModel:
     """
     Deeply immutable, binary-compatible Dirichlet-smoothed conditional transition table
-    P_hat(S*_i | S_hat_i) over complete {0, 1}^M bitvector support, optionally retaining validated
-    deeply frozen 3-variant dev family blocks (and paired exact-rational runtime covariates
-    `(cold_setup_ms, post_p1_residency)` when supplied) for joint family/runtime-coupled
-    resampling on matched family cheap signatures (with fallback to the Dirichlet-smoothed
-    row table on unseen family signatures or extreme runtime mismatch).
+    P_hat(S*_i | S_hat_i) over {0, 1}^M support, supporting both Theorem 1 (`proxy_mode='two_sided'`)
+    and Theorem 2 causal envelopes (`proxy_mode='over_necessary'` for CPPS-OC where S_hat=0 => S*=0,
+    and `proxy_mode='under_halting'` for CPPS-HC where H=1 => S*=S_hat and H=0 => S_hat=0).
+    Optionally retains validated deeply frozen 3-variant dev family blocks (and paired exact-rational
+    runtime covariates `(cold_setup_ms, post_p1_residency)` when supplied) for joint family/runtime
+    resampling on matched family cheap signatures.
     """
     M: int
     n_dev_tasks: int
@@ -498,8 +514,14 @@ class ConditionalBitTransitionModel:
     prior_strength: float = 2.0
     cheap_prior_total_mass: float = 1.0
     dev_family_runtime_blocks: Tuple[Tuple[Tuple[Optional[Fr], Optional[Fr]], ...], ...] = ()
+    proxy_mode: str = "two_sided"
+    dev_halting_rows: Tuple[Tuple[Tuple[int, ...], Tuple[int, ...], Tuple[int, ...]], ...] = ()
+    unhalted_pass_probs: Tuple[float, ...] = ()
+    tri_state_marginals: Tuple[Tuple[float, float, float], ...] = ()
 
     def __post_init__(self) -> None:
+        if type(self.proxy_mode) is not str or self.proxy_mode not in VALID_PROXY_MODES:
+            raise ValueError(f"proxy_mode must be one of {VALID_PROXY_MODES}, got {self.proxy_mode!r}.")
         all_pats = _all_bitvectors(self.M)
         all_pats_set = set(all_pats)
         if not _is_strict_int(self.n_dev_tasks) or self.n_dev_tasks < 1:
@@ -535,7 +557,7 @@ class ConditionalBitTransitionModel:
         if not isinstance(self.transitions, Mapping):
             raise ValueError("transitions must be a Mapping.")
 
-        # Validate complete {0,1}^M keys AND complete {0,1}^M target support for every key!
+        # Validate complete {0,1}^M keys AND causal-mode target support for every key!
         frozen_trans: Dict[Tuple[int, ...], Tuple[Tuple[Tuple[int, ...], float], ...]] = {}
         raw_keys = list(self.transitions.keys())
         validated_keys = [_validate_bitvector(k, self.M, "transitions key") for k in raw_keys]
@@ -562,11 +584,33 @@ class ConditionalBitTransitionModel:
                 seen_targets[tv] = pf
             if set(seen_targets.keys()) != all_pats_set:
                 raise ValueError(f"transitions[{u}] must cover the complete {{0, 1}}^{self.M} target support.")
+            if self.proxy_mode == "over_necessary":
+                for tv, pf in seen_targets.items():
+                    allowed = all(tv[c] <= u[c] for c in range(self.M))
+                    if not allowed and pf > 0:
+                        raise CausalProxyViolationError(
+                            f"over_necessary transition transitions[{u}][{tv}] has positive prob {pf} violating S* <= S_hat."
+                        )
+                    if allowed and pf <= 0:
+                        raise ValueError(
+                            f"over_necessary transition transitions[{u}][{tv}] must have strictly positive mass."
+                        )
+            elif self.proxy_mode == "under_halting":
+                for tv, pf in seen_targets.items():
+                    allowed = all(tv[c] >= u[c] for c in range(self.M))
+                    if not allowed and pf > 0:
+                        raise CausalProxyViolationError(
+                            f"under_halting transition transitions[{u}][{tv}] has positive prob {pf} violating S* >= S_hat."
+                        )
+                    if allowed and pf <= 0:
+                        raise ValueError(
+                            f"under_halting transition transitions[{u}][{tv}] must have strictly positive mass."
+                        )
             frozen_trans[u] = _normalize_and_validate_cdf_dist(
                 seen_targets,
                 all_pats,
                 f"transitions[{u}]",
-                require_all_positive=True,
+                require_all_positive=(self.proxy_mode == "two_sided"),
                 require_unit_sum=True,
                 preserve_unit_floats=all_target_floats,
             )
@@ -616,6 +660,14 @@ class ConditionalBitTransitionModel:
                     raise ValueError(f"dev_family_blocks[{b_idx}][{r_idx}] must be a (cheap_row, full_row) pair.")
                 c_row = _validate_bitvector(pair[0], self.M, f"dev_family_blocks[{b_idx}][{r_idx}].cheap")
                 f_row = _validate_bitvector(pair[1], self.M, f"dev_family_blocks[{b_idx}][{r_idx}].full")
+                if self.proxy_mode == "over_necessary" and any(f_row[c] > c_row[c] for c in range(self.M)):
+                    raise CausalProxyViolationError(
+                        f"over_necessary family block ({b_idx}, {r_idx}) violates S* <= S_hat: cheap={c_row}, full={f_row}."
+                    )
+                if self.proxy_mode == "under_halting" and any(f_row[c] < c_row[c] for c in range(self.M)):
+                    raise CausalProxyViolationError(
+                        f"under_halting family block ({b_idx}, {r_idx}) violates S* >= S_hat: cheap={c_row}, full={f_row}."
+                    )
                 clean_blk.append((c_row, f_row))
             frozen_blocks.append(tuple(clean_blk))
         # Validate & deeply freeze optional paired dev_family_runtime_blocks ((setup_ms, residency) per variant)
@@ -677,9 +729,6 @@ class ConditionalBitTransitionModel:
                     f"Contradictory dev_family_blocks: {sum(len(blk) for blk in frozen_blocks)} rows "
                     f"disagrees with n_dev_tasks={self.n_dev_tasks}."
                 )
-            # Canonically sort intact family blocks (jointly with paired runtime blocks when present)
-            # so permuting the block multiset yields IDENTICAL `dev_family_blocks`,
-            # `dev_family_runtime_blocks`, `canonical_law_sha256`, and same-seed RNG replay!
             if frozen_rt_blocks:
                 paired_sorted = sorted(
                     zip(frozen_blocks, frozen_rt_blocks),
@@ -715,6 +764,77 @@ class ConditionalBitTransitionModel:
                     f"family smoothing at {n_dev_fams} dev families (empirical weight rounds to 1.0)."
                 )
 
+        # Validate Theorem 2a under_halting structures strictly!
+        frozen_h_rows: Tuple[Tuple[Tuple[int, ...], Tuple[int, ...], Tuple[int, ...]], ...] = ()
+        frozen_unh_probs: Tuple[float, ...] = ()
+        frozen_tri_marg: Tuple[Tuple[float, float, float], ...] = ()
+        if self.proxy_mode == "under_halting":
+            if isinstance(self.dev_halting_rows, (str, bytes)) or not isinstance(self.dev_halting_rows, (tuple, list)):
+                raise ValueError("under_halting mode requires dev_halting_rows sequence of (cheap, halted, full) triples.")
+            if len(self.dev_halting_rows) != self.n_dev_tasks:
+                raise ValueError(
+                    f"dev_halting_rows length ({len(self.dev_halting_rows)}) != n_dev_tasks ({self.n_dev_tasks})."
+                )
+            clean_h_rows: List[Tuple[Tuple[int, ...], Tuple[int, ...], Tuple[int, ...]]] = []
+            uh_counts: Dict[Tuple[Tuple[int, ...], Tuple[int, ...]], int] = {}
+            for r_i, triple in enumerate(self.dev_halting_rows):
+                if not isinstance(triple, (tuple, list)) or len(triple) != 3:
+                    raise ValueError(f"dev_halting_rows[{r_i}] must be a (cheap, halted, full) triple.")
+                u_r = _validate_bitvector(triple[0], self.M, f"dev_halting_rows[{r_i}].cheap")
+                h_r = _validate_bitvector(triple[1], self.M, f"dev_halting_rows[{r_i}].halted")
+                v_r = _validate_bitvector(triple[2], self.M, f"dev_halting_rows[{r_i}].full")
+                for c in range(self.M):
+                    if h_r[c] == 0 and u_r[c] != 0:
+                        raise CausalProxyViolationError(
+                            f"dev_halting_rows[{r_i}] col {c}: halted=0 requires conservative cheap=0, got {u_r[c]}."
+                        )
+                    if h_r[c] == 1 and v_r[c] != u_r[c]:
+                        raise CausalProxyViolationError(
+                            f"dev_halting_rows[{r_i}] col {c}: halted=1 requires full==cheap ({u_r[c]}), got {v_r[c]}."
+                        )
+                clean_h_rows.append((u_r, h_r, v_r))
+                uh_counts[(u_r, h_r)] = uh_counts.get((u_r, h_r), 0) + 1
+            clean_h_rows.sort()
+            frozen_h_rows = tuple(clean_h_rows)
+            max_uh = max(uh_counts.values())
+            if not ((max_uh / (max_uh + ps_f)) < 1.0):
+                raise ValueError(f"prior_strength={self.prior_strength!r} too small for halting row smoothing.")
+            if not ((self.n_dev_tasks / (self.n_dev_tasks + cm_f)) < 1.0):
+                raise ValueError(f"cheap_prior_total_mass={self.cheap_prior_total_mass!r} too small for halting row smoothing.")
+
+            if isinstance(self.unhalted_pass_probs, (str, bytes)) or len(self.unhalted_pass_probs) != self.M:
+                raise ValueError(f"under_halting requires length-{self.M} unhalted_pass_probs in (0, 1).")
+            u_probs: List[float] = []
+            for c, p_raw in enumerate(self.unhalted_pass_probs):
+                p_fr = _to_strict_unit_fraction(p_raw, f"unhalted_pass_probs[{c}]")
+                p_f = float(p_fr)
+                if (1.0 + p_f) <= 1.0 or (1.0 + (1.0 - p_f)) <= 1.0:
+                    raise ValueError(f"unhalted_pass_probs[{c}]={p_raw!r} underflows float64 Bernoulli support.")
+                u_probs.append(p_f)
+            frozen_unh_probs = tuple(u_probs)
+
+            if isinstance(self.tri_state_marginals, (str, bytes)) or len(self.tri_state_marginals) != self.M:
+                raise ValueError(f"under_halting requires length-{self.M} tri_state_marginals triples.")
+            t_margs: List[Tuple[float, float, float]] = []
+            for c, triple_p in enumerate(self.tri_state_marginals):
+                if not isinstance(triple_p, (tuple, list)) or len(triple_p) != 3:
+                    raise ValueError(f"tri_state_marginals[{c}] must be a (p_unhalt, p_halt0, p_halt1) triple.")
+                ps_c = [_to_strict_unit_fraction(v, f"tri_state_marginals[{c}][{k}]") for k, v in enumerate(triple_p)]
+                tot_c = sum(ps_c, Fr(0))
+                if abs(float(tot_c) - 1.0) > 1e-6:
+                    raise ValueError(f"tri_state_marginals[{c}] must sum to 1.0, got {float(tot_c)}.")
+                norm_c = tuple(float(p / tot_c) for p in ps_c)
+                if any((1.0 + pf) <= 1.0 for pf in norm_c):
+                    raise ValueError(f"tri_state_marginals[{c}] has underflowed probability bin.")
+                t_margs.append((norm_c[0], norm_c[1], norm_c[2]))
+            frozen_tri_marg = tuple(t_margs)
+        else:
+            if self.dev_halting_rows or self.unhalted_pass_probs or self.tri_state_marginals:
+                raise ValueError(
+                    f"dev_halting_rows, unhalted_pass_probs, and tri_state_marginals are only valid for "
+                    f"proxy_mode='under_halting', got proxy_mode={self.proxy_mode!r}."
+                )
+
         # Deeply freeze EVERY container so post-construction mutation is impossible!
         object.__setattr__(self, "transitions", MappingProxyType(frozen_trans))
         object.__setattr__(self, "cheap_pattern_probs", norm_cp)
@@ -722,18 +842,20 @@ class ConditionalBitTransitionModel:
         object.__setattr__(self, "dev_family_runtime_blocks", tuple(frozen_rt_blocks))
         object.__setattr__(self, "prior_strength", ps_f)
         object.__setattr__(self, "cheap_prior_total_mass", cm_f)
+        object.__setattr__(self, "dev_halting_rows", frozen_h_rows)
+        object.__setattr__(self, "unhalted_pass_probs", frozen_unh_probs)
+        object.__setattr__(self, "tri_state_marginals", frozen_tri_marg)
 
     @property
     def canonical_law_sha256(self) -> str:
         """
-        Lossless cryptographic digest of the ACTUAL frozen probability law (transitions,
-        cheap_pattern_probs, dev_family_blocks, optional dev_family_runtime_blocks, and
-        family-smoothing hyperparameters). Immune to `dataclasses.replace(...)` retaining
-        a stale `dev_fingerprint_sha256`!
+        Lossless cryptographic digest of the ACTUAL frozen probability law.
+        Preserves exact `canonical_law_v2` byte-for-byte for default `proxy_mode='two_sided'`,
+        and upgrades to `canonical_law_v3` binding causal mode and halting structures for Theorem 2.
         """
         all_pats = _all_bitvectors(self.M)
         law_obj: Dict[str, Any] = {
-            "version": "canonical_law_v2",
+            "version": "canonical_law_v2" if self.proxy_mode == "two_sided" else "canonical_law_v3",
             "model_version": self.model_version,
             "M": self.M,
             "n_dev_tasks": self.n_dev_tasks,
@@ -751,6 +873,16 @@ class ConditionalBitTransitionModel:
                 for blk in self.dev_family_blocks
             ],
         }
+        if self.proxy_mode != "two_sided":
+            law_obj["proxy_mode"] = self.proxy_mode
+        if self.dev_halting_rows:
+            law_obj["dev_halting_rows"] = [
+                [list(u), list(h), list(v)] for u, h, v in self.dev_halting_rows
+            ]
+            law_obj["unhalted_pass_probs"] = [_exact_rational_str(p) for p in self.unhalted_pass_probs]
+            law_obj["tri_state_marginals"] = [
+                [_exact_rational_str(x) for x in triple] for triple in self.tri_state_marginals
+            ]
         if self.dev_family_runtime_blocks:
             law_obj["dev_family_runtime_blocks"] = [
                 [
@@ -837,19 +969,18 @@ class ConditionalBitTransitionModel:
         family_ids: Optional[Sequence[str]] = None,
         per_task_cold_setup_ms: Optional[Sequence[Any]] = None,
         per_task_post_p1_residency: Optional[Sequence[Any]] = None,
+        halted_mask: Optional[Sequence[Sequence[int]]] = None,
     ) -> Tuple[Tuple[int, ...], ...]:
         """
-        Sample a strictly binary N x M full matrix S* ~ P_hat(S* | cheap, runtime_covariates).
-        When `family_ids` and `dev_family_blocks` are available, validates intact 3-variant families
-        and draws from a Dirichlet-smoothed family-block mixture:
-          - Without runtime covariates (or when `dev_family_runtime_blocks` is empty / zero spread),
-            weights matched cheap-family dev blocks uniformly with empirical weight
-            `n_sig / (n_sig + prior_strength)`.
-          - When `dev_family_runtime_blocks` and target runtime covariates are provided with nonzero
-            dev runtime spread, conditions matched cheap-family blocks via an exact-rational,
-            scale-invariant inverse-quadratic runtime kernel `w_b = 1 / (1 + (8 * d_b)^2)` with
-            effective sample size `eff_n = sum_b w_b` and mixture weight `eff_n / (eff_n + prior_strength)`,
-            preserving both positive `{0, 1}^M` support and empirical family/runtime error coupling!
+        Sample a strictly binary N x M full matrix S* ~ P_hat(S* | cheap, [halted_mask], runtime_covariates).
+          - When `proxy_mode == 'under_halting'`: requires `halted_mask`, enforces halting invariance
+            (H=1 => S*=cheap, H=0 => cheap=0) fail-closed, and resamples unhalted coordinates from
+            matched calibration `(cheap, halted)` rows with exact-rational Dirichlet smoothing
+            `n_matched / (n_matched + prior_strength)` + factorized `unhalted_pass_probs` fallback.
+          - When `proxy_mode == 'over_necessary'`: every transition row has exact zero mass outside
+            `{v <= cheap}`, so every sampled S* satisfies `S* <= cheap` deterministically.
+          - When `family_ids` and `dev_family_blocks` are available (for two_sided / over_necessary),
+            draws from the Dirichlet-smoothed family-block / runtime-kernel mixture.
         """
         ch = _materialize_binary_matrix(cheap, "cheap", expected_M=self.M)
         N = len(ch)
@@ -869,6 +1000,43 @@ class ConditionalBitTransitionModel:
                 _validate_exact_unit_fr(v, f"per_task_post_p1_residency[{i}]")
                 for i, v in enumerate(per_task_post_p1_residency)
             )
+        if self.proxy_mode == "under_halting":
+            if halted_mask is None:
+                raise ValueError("sample_full_matrix requires halted_mask when proxy_mode='under_halting'.")
+            hm = _materialize_binary_matrix(halted_mask, "halted_mask", expected_N=N, expected_M=self.M)
+            for i in range(N):
+                for c in range(self.M):
+                    if hm[i][c] == 0 and ch[i][c] != 0:
+                        raise CausalProxyViolationError(
+                            f"halted_mask[{i}][{c}]=0 requires conservative cheap[{i}][{c}]=0, got {ch[i][c]}."
+                        )
+            by_uh: Dict[Tuple[Tuple[int, ...], Tuple[int, ...]], List[Tuple[int, ...]]] = {}
+            for u_r, h_r, v_r in self.dev_halting_rows:
+                by_uh.setdefault((u_r, h_r), []).append(v_r)
+            ps_fr = Fr(self.prior_strength)
+            unh_frs = tuple(Fr(p) for p in self.unhalted_pass_probs)
+            out_h: List[Tuple[int, ...]] = []
+            for i in range(N):
+                u_i = ch[i]
+                h_i = hm[i]
+                if all(h_i):
+                    out_h.append(u_i)
+                    continue
+                matched_v = by_uh.get((u_i, h_i))
+                if matched_v:
+                    n_m = len(matched_v)
+                    p_emp = Fr(n_m, 1) / (Fr(n_m, 1) + ps_fr)
+                    if self._draw_exact_bernoulli(p_emp, rng):
+                        out_h.append(matched_v[rng.randrange(n_m)])
+                        continue
+                row_v = tuple(
+                    u_i[c] if h_i[c] == 1 else (1 if self._draw_exact_bernoulli(unh_frs[c], rng) else 0)
+                    for c in range(self.M)
+                )
+                out_h.append(row_v)
+            return tuple(out_h)
+        if halted_mask is not None:
+            raise ValueError(f"halted_mask is only valid when proxy_mode='under_halting', got {self.proxy_mode!r}.")
         if family_ids is not None and self.dev_family_blocks:
             if isinstance(family_ids, (str, bytes)):
                 raise ValueError("family_ids must be a sequence of non-empty strings.")
@@ -955,9 +1123,25 @@ class ConditionalBitTransitionModel:
                 else:
                     for row_idx in pos_list:
                         out_rows[row_idx] = self._draw_from_dist(self.transitions[ch[row_idx]], rng)
-            return tuple(r for r in out_rows if r is not None)
+            res_fam = tuple(r for r in out_rows if r is not None)
+            if self.proxy_mode == "over_necessary":
+                for i in range(N):
+                    for c in range(self.M):
+                        if res_fam[i][c] > ch[i][c]:
+                            raise CausalProxyViolationError(
+                                f"Sampled family OC matrix violated S* <= S_hat at ({i}, {c})."
+                            )
+            return res_fam
 
-        return tuple(self._draw_from_dist(self.transitions[row], rng) for row in ch)
+        res_iid = tuple(self._draw_from_dist(self.transitions[row], rng) for row in ch)
+        if self.proxy_mode == "over_necessary":
+            for i in range(N):
+                for c in range(self.M):
+                    if res_iid[i][c] > ch[i][c]:
+                        raise CausalProxyViolationError(
+                            f"Sampled OC matrix violated S* <= S_hat at ({i}, {c})."
+                        )
+        return res_iid
 
     def sample_cheap_matrix_with_runtime(
         self, N: int, rng: random.Random, use_family_blocks: bool = False
@@ -1066,6 +1250,48 @@ class ConditionalBitTransitionModel:
             return tuple(rows), tuple(fids)
         return tuple(self._draw_from_dist(self.cheap_pattern_probs, rng) for _ in range(N)), None
 
+    def sample_cheap_and_halted_matrix(
+        self, N: int, rng: random.Random
+    ) -> Tuple[Tuple[Tuple[int, ...], ...], Tuple[Tuple[int, ...], ...]]:
+        """
+        Jointly sample an N x M synthetic `(cheap, halted_mask)` pair for Theorem 2a (`under_halting`)
+        from the Dirichlet-smoothed mixture of calibration `(u, h)` rows (`n_dev / (n_dev + c_mass)`)
+        and factorized 3-state marginals `(p_unhalt, p_halt0, p_halt1)`. Guaranteed `H=0 => cheap=0`.
+        """
+        if self.proxy_mode != "under_halting":
+            raise ValueError(
+                f"sample_cheap_and_halted_matrix requires proxy_mode='under_halting', got {self.proxy_mode!r}."
+            )
+        if not _is_strict_int(N) or N < 1:
+            raise ValueError(f"N must be positive strict int, got {N!r}.")
+        n_dev = len(self.dev_halting_rows)
+        p_emp_fr = Fr(n_dev, 1) / (Fr(n_dev, 1) + Fr(self.cheap_prior_total_mass))
+        tri_frs = tuple(tuple(Fr(x) for x in triple) for triple in self.tri_state_marginals)
+        cheap_rows: List[Tuple[int, ...]] = []
+        halted_rows: List[Tuple[int, ...]] = []
+        for _ in range(N):
+            if self._draw_exact_bernoulli(p_emp_fr, rng):
+                u_r, h_r, _ = self.dev_halting_rows[rng.randrange(n_dev)]
+                cheap_rows.append(u_r)
+                halted_rows.append(h_r)
+            else:
+                u_list: List[int] = []
+                h_list: List[int] = []
+                for c in range(self.M):
+                    st = self._draw_weighted_index(tri_frs[c], rng)
+                    if st == 0:
+                        u_list.append(0)
+                        h_list.append(0)
+                    elif st == 1:
+                        u_list.append(0)
+                        h_list.append(1)
+                    else:
+                        u_list.append(1)
+                        h_list.append(1)
+                cheap_rows.append(tuple(u_list))
+                halted_rows.append(tuple(h_list))
+        return tuple(cheap_rows), tuple(halted_rows)
+
 
 def fit_transition_model_from_dev(
     dev_cheap: Sequence[Sequence[int]],
@@ -1075,19 +1301,49 @@ def fit_transition_model_from_dev(
     cheap_prior_total_mass: float = 1.0,
     dev_task_cold_setup_ms: Optional[Sequence[Any]] = None,
     dev_task_post_p1_residency: Optional[Sequence[Any]] = None,
+    proxy_mode: str = "two_sided",
+    dev_halted_mask: Optional[Sequence[Sequence[int]]] = None,
 ) -> ConditionalBitTransitionModel:
     """
     Fit a deeply immutable, numerically stable binary-compatible Dirichlet-smoothed transition model
     strictly from dev matrices (never reading held-out test data!).
-      - For unseen cheap patterns (n_u == 0), uses the normalized prior directly (immune to 5e-324 underflow).
-      - Validates exact 3-variant intact families whenever `dev_family_ids` is supplied and commits
-        the exact family block grouping (plus optional per-task runtime covariates `dev_task_cold_setup_ms`
-        and/or `dev_task_post_p1_residency` for joint family/runtime coupling!) into `dev_fingerprint_sha256`!
+      - `proxy_mode='two_sided'` (default): Theorem 1 full `{0, 1}^M` support (bit-for-bit unchanged).
+      - `proxy_mode='over_necessary'`: Theorem 2b (`CPPS-OC`) fail-closed causal envelope `S* <= S_hat`.
+      - `proxy_mode='under_halting'`: Theorem 2a (`CPPS-HC`) fail-closed halting envelope requiring
+        `dev_halted_mask` (`H=1 => S*=S_hat`, `H=0 => S_hat=0`).
     """
+    if type(proxy_mode) is not str or proxy_mode not in VALID_PROXY_MODES:
+        raise ValueError(f"proxy_mode must be one of {VALID_PROXY_MODES}, got {proxy_mode!r}.")
     ch = _materialize_binary_matrix(dev_cheap, "dev_cheap")
     N = len(ch)
     M = len(ch[0])
     fu = _materialize_binary_matrix(dev_full, "dev_full", expected_N=N, expected_M=M)
+    hm: Optional[Tuple[Tuple[int, ...], ...]] = None
+    if proxy_mode == "under_halting":
+        if dev_halted_mask is None:
+            raise ValueError("proxy_mode='under_halting' requires dev_halted_mask.")
+        hm = _materialize_binary_matrix(dev_halted_mask, "dev_halted_mask", expected_N=N, expected_M=M)
+        for i in range(N):
+            for c in range(M):
+                if hm[i][c] == 0 and ch[i][c] != 0:
+                    raise CausalProxyViolationError(
+                        f"Calibration cell ({i}, {c}) violates conservative halting proxy: halted=0 but cheap={ch[i][c]}."
+                    )
+                if hm[i][c] == 1 and fu[i][c] != ch[i][c]:
+                    raise CausalProxyViolationError(
+                        f"Calibration cell ({i}, {c}) violates halting invariance: halted=1, cheap={ch[i][c]} != full={fu[i][c]}."
+                    )
+    else:
+        if dev_halted_mask is not None:
+            raise ValueError(f"dev_halted_mask is only valid for proxy_mode='under_halting', got {proxy_mode!r}.")
+        if proxy_mode == "over_necessary":
+            for i in range(N):
+                for c in range(M):
+                    if fu[i][c] > ch[i][c]:
+                        raise CausalProxyViolationError(
+                            f"Calibration cell ({i}, {c}) violates over_necessary envelope: cheap={ch[i][c]} < full={fu[i][c]}."
+                        )
+
     alpha = _validate_finite_nonneg(prior_strength, "prior_strength")
     if alpha <= 0.0:
         raise ValueError("prior_strength must be strictly positive.")
@@ -1125,8 +1381,8 @@ def fit_transition_model_from_dev(
         n1 = N - n0
         f01 = sum(1 for i in range(N) if ch[i][c] == 0 and fu[i][c] == 1)
         f10 = sum(1 for i in range(N) if ch[i][c] == 1 and fu[i][c] == 0)
-        p_0to1.append((f01 + 0.5) / (n0 + 1.0))
-        p_1to0.append((f10 + 0.5) / (n1 + 1.0))
+        p_0to1.append(0.0 if proxy_mode == "over_necessary" else (f01 + 0.5) / (n0 + 1.0))
+        p_1to0.append(0.0 if proxy_mode == "under_halting" else (f10 + 0.5) / (n1 + 1.0))
 
     joint_counts: Dict[Tuple[int, ...], Dict[Tuple[int, ...], int]] = {u: {} for u in all_pats}
     cheap_counts: Dict[Tuple[int, ...], int] = {u: 0 for u in all_pats}
@@ -1140,6 +1396,12 @@ def fit_transition_model_from_dev(
     for u in all_pats:
         prior_map: Dict[Tuple[int, ...], float] = {}
         for v in all_pats:
+            if proxy_mode == "over_necessary" and any(v[c] > u[c] for c in range(M)):
+                prior_map[v] = 0.0
+                continue
+            if proxy_mode == "under_halting" and any(v[c] < u[c] for c in range(M)):
+                prior_map[v] = 0.0
+                continue
             pv = 1.0
             for c in range(M):
                 if u[c] == 0:
@@ -1153,7 +1415,7 @@ def fit_transition_model_from_dev(
                 all_pats,
                 f"Factorized transition prior for u={u}",
                 require_unit_sum=False,
-                require_all_positive=True,
+                require_all_positive=(proxy_mode == "two_sided"),
             )
         except ValueError as exc:
             raise ValueError(
@@ -1169,15 +1431,18 @@ def fit_transition_model_from_dev(
             w_pri = alpha / (n_u + alpha)
             mixed_map: Dict[Tuple[int, ...], float] = {}
             for v, p_pri in norm_prior:
-                p_emp = joint_counts[u].get(v, 0) / n_u
-                mixed_map[v] = w_emp * p_emp + w_pri * p_pri
+                if p_pri == 0.0:
+                    mixed_map[v] = 0.0
+                else:
+                    p_emp = joint_counts[u].get(v, 0) / n_u
+                    mixed_map[v] = w_emp * p_emp + w_pri * p_pri
             try:
                 norm_dist = _normalize_and_validate_cdf_dist(
                     mixed_map,
                     all_pats,
                     f"transitions[{u}]",
                     require_unit_sum=False,
-                    require_all_positive=(alpha > 0.0),
+                    require_all_positive=(proxy_mode == "two_sided" and alpha > 0.0),
                 )
             except ValueError as exc:
                 raise ValueError(
@@ -1203,6 +1468,25 @@ def fit_transition_model_from_dev(
             f"cheap_prior_total_mass={cheap_prior_total_mass!r} produces an unsampleable/underflowed "
             f"cheap-pattern CDF bin in float64 (N={N}, patterns={len(all_pats)}); use a larger positive mass."
         ) from exc
+
+    dev_halting_rows: Tuple[Tuple[Tuple[int, ...], Tuple[int, ...], Tuple[int, ...]], ...] = ()
+    unhalted_pass_probs: Tuple[float, ...] = ()
+    tri_state_marginals: Tuple[Tuple[float, float, float], ...] = ()
+    if proxy_mode == "under_halting":
+        assert hm is not None
+        dev_halting_rows = tuple(sorted((ch[i], hm[i], fu[i]) for i in range(N)))
+        unh_list: List[float] = []
+        tri_list: List[Tuple[float, float, float]] = []
+        for c in range(M):
+            n_unh = sum(1 for i in range(N) if hm[i][c] == 0)
+            f_unh1 = sum(1 for i in range(N) if hm[i][c] == 0 and fu[i][c] == 1)
+            unh_list.append((f_unh1 + 0.5) / (n_unh + 1.0))
+            n_h0 = sum(1 for i in range(N) if hm[i][c] == 1 and ch[i][c] == 0)
+            n_h1 = sum(1 for i in range(N) if hm[i][c] == 1 and ch[i][c] == 1)
+            denom3 = N + 1.5
+            tri_list.append(((n_unh + 0.5) / denom3, (n_h0 + 0.5) / denom3, (n_h1 + 0.5) / denom3))
+        unhalted_pass_probs = tuple(unh_list)
+        tri_state_marginals = tuple(tri_list)
 
     fam_blocks: List[Tuple[Tuple[Tuple[int, ...], Tuple[int, ...]], ...]] = []
     fam_rt_blocks: List[Tuple[Tuple[Optional[Fr], Optional[Fr]], ...]] = []
@@ -1234,15 +1518,19 @@ def fit_transition_model_from_dev(
             if has_dev_rt:
                 fam_rt_blocks.append(tuple(grouped_rt[fid]))
 
-    # Commit the ACTUAL family block grouping (and runtime blocks when present) into the dev fingerprint!
+    # Commit exact dev calibration inputs (preserving cond_bit_v3 byte-for-byte for two_sided!)
     fp_obj: Dict[str, Any] = {
-        "version": "cond_bit_v3",
+        "version": "cond_bit_v3" if proxy_mode == "two_sided" else "cond_bit_v4",
         "ch": ch,
         "fu": fu,
         "alpha": alpha,
         "c_mass": c_mass,
         "family_blocks": fam_blocks,
     }
+    if proxy_mode != "two_sided":
+        fp_obj["proxy_mode"] = proxy_mode
+    if hm is not None:
+        fp_obj["hm"] = hm
     if fam_rt_blocks:
         fp_obj["family_runtime_blocks"] = [
             [
@@ -1267,6 +1555,10 @@ def fit_transition_model_from_dev(
         prior_strength=alpha,
         cheap_prior_total_mass=c_mass,
         dev_family_runtime_blocks=tuple(fam_rt_blocks),
+        proxy_mode=proxy_mode,
+        dev_halting_rows=dev_halting_rows,
+        unhalted_pass_probs=unhalted_pass_probs,
+        tri_state_marginals=tri_state_marginals,
     )
 
 
@@ -1348,8 +1640,10 @@ def _run_certified_and_track_waves(
     b_cells: int,
     eta: Fr,
     seed: int,
+    proxy_mode: str = "two_sided",
+    halted_mask: Optional[Tuple[Tuple[int, ...], ...]] = None,
 ) -> Tuple[int, int, Tuple[int, ...], Tuple[int, ...]]:
-    """Run certified engine on synthetic matrix, recording exact realized wave sizes AND opened task IDs."""
+    """Run certified Theorem 1 or Theorem 2 engine on synthetic matrix, recording wave sizes & opened tasks."""
     N = len(cheap_mat)
     M = len(cheap_mat[0])
     base_ora = make_matrix_oracle(sim_full, N, M)
@@ -1363,12 +1657,84 @@ def _run_certified_and_track_waves(
         return base_ora(req)
 
     if arm == "lazy_row":
-        res = run_row_cpps(cheap_mat, tracking_ora, tie_ranks, delta=delta, b_cells=b_cells, eta=eta, seed=seed)
+        if proxy_mode == "under_halting":
+            assert halted_mask is not None
+            res = run_row_cpps_halting(cheap_mat, halted_mask, tracking_ora, tie_ranks, delta=delta, b_cells=b_cells, eta=eta, seed=seed)
+        elif proxy_mode == "over_necessary":
+            res = run_row_cpps_overapprox(cheap_mat, tracking_ora, tie_ranks, delta=delta, b_cells=b_cells, eta=eta, seed=seed)
+        else:
+            res = run_row_cpps(cheap_mat, tracking_ora, tie_ranks, delta=delta, b_cells=b_cells, eta=eta, seed=seed)
     elif arm == "atomic_cell":
-        res = run_atomic_cell_cpps(cheap_mat, tracking_ora, tie_ranks, delta=delta, b_cells=b_cells, eta=eta, seed=seed)
+        if proxy_mode == "under_halting":
+            assert halted_mask is not None
+            res = run_atomic_cell_cpps_halting(cheap_mat, halted_mask, tracking_ora, tie_ranks, delta=delta, b_cells=b_cells, eta=eta, seed=seed)
+        elif proxy_mode == "over_necessary":
+            res = run_atomic_cell_cpps_overapprox(cheap_mat, tracking_ora, tie_ranks, delta=delta, b_cells=b_cells, eta=eta, seed=seed)
+        else:
+            res = run_atomic_cell_cpps(cheap_mat, tracking_ora, tie_ranks, delta=delta, b_cells=b_cells, eta=eta, seed=seed)
     else:
         raise ValueError(f"Unknown audit arm {arm!r}.")
     return res.paid_cells, res.paid_tasks, tuple(wave_sizes), tuple(sorted(opened_tasks))
+
+
+def post_p1_complete_full_cost_exact(
+    cheap_mat: Tuple[Tuple[int, ...], ...],
+    proxy_mode: str,
+    halted_mask: Optional[Tuple[Tuple[int, ...], ...]],
+    b_cells: int,
+    cost_model: ServingCostModel,
+    post_p1_residency: Any,
+    per_task_cold_setup_ms: Optional[Tuple[Fr, ...]] = None,
+    per_task_residency: Optional[Tuple[Fr, ...]] = None,
+) -> Tuple[Fr, int, int, int]:
+    """
+    Exact-Fraction post-P1 `complete_full` cost, cell count, task count, and wave count:
+      - For `two_sided`: full forked cohort over all N*M cells (100% identical to prior behavior).
+      - For `under_halting` (CPPS-HC): executes ONLY the unknown unhalted cells (`H == 0`) on tasks
+        with >= 1 unknown cell, avoiding double-billing already-settled halted cells!
+      - For `over_necessary` (CPPS-OC): executes ONLY the unknown `S_hat == 1` cells on tasks
+        with >= 1 unknown cell, avoiding double-billing already-settled `S_hat == 0` cells!
+    Returns `(exact_cost_ms, paid_cells, paid_tasks, paid_waves)`.
+    """
+    N = len(cheap_mat)
+    M = len(cheap_mat[0])
+    if proxy_mode == "two_sided":
+        cost = cost_model.predict_full_forked_wall_exact(
+            N, M, b_cells, post_p1_residency,
+            per_task_cold_setup_ms=per_task_cold_setup_ms,
+            per_task_residency=per_task_residency,
+        )
+        return cost, N * M, N, (N * M + b_cells - 1) // b_cells
+
+    if proxy_mode == "under_halting":
+        if halted_mask is None:
+            raise ValueError("post_p1_complete_full_cost_exact requires halted_mask for proxy_mode='under_halting'.")
+        per_task_unk = [sum(1 for c in range(M) if halted_mask[i][c] == 0) for i in range(N)]
+    elif proxy_mode == "over_necessary":
+        per_task_unk = [sum(1 for c in range(M) if cheap_mat[i][c] == 1) for i in range(N)]
+    else:
+        raise ValueError(f"Unknown proxy_mode {proxy_mode!r}.")
+
+    n_unk_cells = sum(per_task_unk)
+    unk_tasks = tuple(i for i, cnt in enumerate(per_task_unk) if cnt > 0)
+    if n_unk_cells == 0:
+        return Fr(0), 0, 0, 0
+    q, rem = divmod(n_unk_cells, b_cells)
+    waves: Tuple[int, ...] = (b_cells,) * q + ((rem,) if rem > 0 else ())
+    n_forked_tasks = sum(1 for cnt in per_task_unk if cnt >= 2)
+    post_mult = Fr(cost_model.post_p1_rollout_multiplier)
+    eff_rm = (Fr(cost_model.fork_discount_factor) * post_mult) if n_forked_tasks > 0 else post_mult
+    base_cost = cost_model.predict_wave_sequence_wall_exact(
+        waves,
+        len(unk_tasks),
+        post_p1_residency,
+        rollout_multiplier=eff_rm,
+        opened_task_indices=unk_tasks,
+        per_task_cold_setup_ms=per_task_cold_setup_ms,
+        per_task_residency=per_task_residency,
+    )
+    replay_cost = Fr(n_forked_tasks) * Fr(cost_model.fork_replay_ms_per_task)
+    return base_cost + replay_cost, n_unk_cells, len(unk_tasks), len(waves)
 
 
 def _simulate_stage1_draws(
@@ -1384,16 +1750,17 @@ def _simulate_stage1_draws(
     family_ids: Optional[Sequence[str]] = None,
     per_task_cold_setup_ms: Optional[Tuple[Fr, ...]] = None,
     per_task_post_p1_residency: Optional[Tuple[Fr, ...]] = None,
+    halted_mask: Optional[Tuple[Tuple[int, ...], ...]] = None,
 ) -> Tuple[Dict[str, List[Fr]], Dict[str, int], Dict[str, int], Dict[str, int]]:
     """
     Run `n_mc` paired synthetic realizations for all three Stage-1 arms using EXACT-FRACTION
-    wave-occupancy pricing (and optional per-task cold setup / residency vectors!).
+    wave-occupancy pricing (supporting both Theorem 1 two_sided and Theorem 2 CPPS-HC / CPPS-OC!).
+    Post-P1 `complete_full` bills ONLY unknown cells under Theorem 2 (`H=0` or `S_hat=1`).
     Returns `(exact_arm_samples, total_cells_int, total_tasks_int, total_waves_int)`.
     """
-    N = len(cheap_mat)
-    M = len(cheap_mat[0])
-    full_cost_exact = model.cost_model.predict_full_forked_wall_exact(
-        N, M, b_cells, post_p1_residency,
+    pm = model.transition_model.proxy_mode
+    full_cost_exact, full_c, full_t, full_w = post_p1_complete_full_cost_exact(
+        cheap_mat, pm, halted_mask, b_cells, model.cost_model, post_p1_residency,
         per_task_cold_setup_ms=per_task_cold_setup_ms,
         per_task_residency=per_task_post_p1_residency,
     )
@@ -1408,14 +1775,23 @@ def _simulate_stage1_draws(
             family_ids=family_ids,
             per_task_cold_setup_ms=per_task_cold_setup_ms,
             per_task_post_p1_residency=per_task_post_p1_residency,
+            halted_mask=halted_mask,
         )
         s_row = rng.randrange(1, 2**31 - 1)
         s_atm = rng.randrange(1, 2**31 - 1)
-        rc, rt, r_waves, r_tasks = _run_certified_and_track_waves("lazy_row", cheap_mat, sim_full, tie_ranks, delta, b_cells, eta, s_row)
-        ac, at, a_waves, a_tasks = _run_certified_and_track_waves("atomic_cell", cheap_mat, sim_full, tie_ranks, delta, b_cells, eta, s_atm)
+        rc, rt, r_waves, r_tasks = _run_certified_and_track_waves(
+            "lazy_row", cheap_mat, sim_full, tie_ranks, delta, b_cells, eta, s_row,
+            proxy_mode=pm, halted_mask=halted_mask,
+        )
+        ac, at, a_waves, a_tasks = _run_certified_and_track_waves(
+            "atomic_cell", cheap_mat, sim_full, tie_ranks, delta, b_cells, eta, s_atm,
+            proxy_mode=pm, halted_mask=halted_mask,
+        )
+        post_mult = Fr(model.cost_model.post_p1_rollout_multiplier)
         arm_samples["lazy_row"].append(
             model.cost_model.predict_wave_sequence_wall_exact(
                 r_waves, rt, post_p1_residency,
+                rollout_multiplier=post_mult,
                 opened_task_indices=r_tasks,
                 per_task_cold_setup_ms=per_task_cold_setup_ms,
                 per_task_residency=per_task_post_p1_residency,
@@ -1424,6 +1800,7 @@ def _simulate_stage1_draws(
         arm_samples["atomic_cell"].append(
             model.cost_model.predict_wave_sequence_wall_exact(
                 a_waves, at, post_p1_residency,
+                rollout_multiplier=post_mult,
                 opened_task_indices=a_tasks,
                 per_task_cold_setup_ms=per_task_cold_setup_ms,
                 per_task_residency=per_task_post_p1_residency,
@@ -1437,10 +1814,9 @@ def _simulate_stage1_draws(
         atm_t += at
         atm_w += len(a_waves)
 
-    full_waves = (N * M + b_cells - 1) // b_cells
-    total_cells = {"lazy_row": row_c, "atomic_cell": atm_c, "complete_full": N * M * n_mc}
-    total_tasks = {"lazy_row": row_t, "atomic_cell": atm_t, "complete_full": N * n_mc}
-    total_waves = {"lazy_row": row_w, "atomic_cell": atm_w, "complete_full": full_waves * n_mc}
+    total_cells = {"lazy_row": row_c, "atomic_cell": atm_c, "complete_full": full_c * n_mc}
+    total_tasks = {"lazy_row": row_t, "atomic_cell": atm_t, "complete_full": full_t * n_mc}
+    total_waves = {"lazy_row": row_w, "atomic_cell": atm_w, "complete_full": full_w * n_mc}
     return arm_samples, total_cells, total_tasks, total_waves
 
 
@@ -1541,6 +1917,9 @@ def select_stage0_pre_proxy(
         else _validate_exact_unit_fr(expected_post_p1_residency, "expected_post_p1_residency")
     )
 
+    pm = model.transition_model.proxy_mode
+    if use_family_blocks and pm == "under_halting":
+        raise ValueError("use_family_blocks=True is not supported with proxy_mode='under_halting'.")
     eff_fam_mode = use_family_blocks and bool(model.transition_model.dev_family_blocks)
     if eff_fam_mode and (N % APPWORLD_FAMILY_SIZE != 0):
         raise ValueError(
@@ -1558,7 +1937,14 @@ def select_stage0_pre_proxy(
     outer_p1_floats: List[float] = []
 
     for _ in range(n_outer_mc):
-        if use_joint_rt:
+        sim_hm: Optional[Tuple[Tuple[int, ...], ...]] = None
+        if pm == "under_halting":
+            sim_cheap, sim_hm = model.transition_model.sample_cheap_and_halted_matrix(N, rng)
+            sim_fids = None
+            sim_pt_setup = None
+            sim_pt_res = None
+            cur_full_exact = full_cont_exact_static
+        elif use_joint_rt:
             sim_cheap, sim_fids, sim_pt_setup, sim_pt_res_raw = (
                 model.transition_model.sample_cheap_matrix_with_runtime(N, rng, use_family_blocks=True)
             )
@@ -1578,6 +1964,7 @@ def select_stage0_pre_proxy(
             n_mc=n_inner_select, rng=rng, family_ids=sim_fids,
             per_task_cold_setup_ms=sim_pt_setup,
             per_task_post_p1_residency=sim_pt_res,
+            halted_mask=sim_hm,
         )
         sel_exact_means = {arm: sum(vs, Fr(0)) / len(vs) for arm, vs in sel_samples.items()}
         chosen_arm = min(sel_exact_means.keys(), key=lambda arm: (sel_exact_means[arm], _STAGE1_TIE_PREF[arm]))
@@ -1586,23 +1973,28 @@ def select_stage0_pre_proxy(
         eval_cost_exact = Fr(0)
         for _ in range(n_inner_eval):
             if chosen_arm == "complete_full":
-                eval_cost_exact += model.cost_model.predict_full_forked_wall_exact(
-                    N, M, b_cells, eff_post_res,
+                cf_cost, _, _, _ = post_p1_complete_full_cost_exact(
+                    sim_cheap, pm, sim_hm, b_cells, model.cost_model, eff_post_res,
                     per_task_cold_setup_ms=sim_pt_setup,
                     per_task_residency=sim_pt_res,
                 )
+                eval_cost_exact += cf_cost
             else:
                 eval_full = model.transition_model.sample_full_matrix(
                     sim_cheap, rng, family_ids=sim_fids,
                     per_task_cold_setup_ms=sim_pt_setup,
                     per_task_post_p1_residency=sim_pt_res,
+                    halted_mask=sim_hm,
                 )
                 s_ev = rng.randrange(1, 2**31 - 1)
                 _, ev_t, ev_waves, ev_tasks = _run_certified_and_track_waves(
-                    chosen_arm, sim_cheap, eval_full, tr, d_fr, b_cells, e_fr, s_ev
+                    chosen_arm, sim_cheap, eval_full, tr, d_fr, b_cells, e_fr, s_ev,
+                    proxy_mode=pm, halted_mask=sim_hm,
                 )
                 eval_cost_exact += model.cost_model.predict_wave_sequence_wall_exact(
-                    ev_waves, ev_t, eff_post_res, opened_task_indices=ev_tasks,
+                    ev_waves, ev_t, eff_post_res,
+                    rollout_multiplier=Fr(model.cost_model.post_p1_rollout_multiplier),
+                    opened_task_indices=ev_tasks,
                     per_task_cold_setup_ms=sim_pt_setup,
                     per_task_residency=sim_pt_res,
                 )
@@ -1667,13 +2059,14 @@ def compare_stage1_selectors_paired(
     family_ids: Optional[Sequence[str]] = None,
     per_task_cold_setup_ms: Optional[Sequence[Any]] = None,
     per_task_post_p1_residency: Optional[Sequence[Any]] = None,
+    halted_mask: Optional[Sequence[Sequence[int]]] = None,
 ) -> Tuple[Stage1Decision, Stage1Decision]:
     """
     Run ONE paired set of Stage-1 Monte Carlo simulations and return `(time_aware_decision,
     cell_count_only_decision)` evaluated on the EXACT SAME simulated realizations using EXACT
     rational totals (zero floating-point tie drift on proportional objectives!).
-    Supports optional per-task cold-setup and post-P1 residency vectors so heterogeneous task
-    setup costs (e.g., heavy setup concentrated on specific tasks) are priced by exact task ID!
+    Supports Theorem 1 (`two_sided`) and Theorem 2 (`under_halting` requiring `halted_mask`,
+    `over_necessary` for CPPS-OC) plus optional per-task cold-setup and post-P1 residency vectors.
     """
     t0 = time.perf_counter()
     if not isinstance(model, ProspectiveSelectorModel):
@@ -1683,6 +2076,22 @@ def compare_stage1_selectors_paired(
     M = len(ch[0])
     if M != model.transition_model.M:
         raise ValueError(f"cheap width M={M} != model M={model.transition_model.M}.")
+    pm = model.transition_model.proxy_mode
+    hm_snap: Optional[Tuple[Tuple[int, ...], ...]] = None
+    if pm == "under_halting":
+        if halted_mask is None:
+            raise ValueError("Stage 1 requires halted_mask when model.transition_model.proxy_mode='under_halting'.")
+        hm_snap = _materialize_binary_matrix(halted_mask, "halted_mask", expected_N=N, expected_M=M)
+        for i in range(N):
+            for c in range(M):
+                if hm_snap[i][c] == 0 and ch[i][c] != 0:
+                    raise CausalProxyViolationError(
+                        f"Stage 1 cell ({i}, {c}) violates conservative halting proxy: halted=0, cheap={ch[i][c]}."
+                    )
+        if family_ids is not None:
+            raise ValueError("family_ids is not supported with proxy_mode='under_halting'.")
+    elif halted_mask is not None:
+        raise ValueError(f"halted_mask is only valid for proxy_mode='under_halting', got {pm!r}.")
     tr = _validate_tie_ranks(tie_ranks, M)
     d_fr = _to_strict_unit_fraction(delta, "delta")
     e_fr = _to_strict_unit_fraction(eta, "eta")
@@ -1718,6 +2127,7 @@ def compare_stage1_selectors_paired(
     arm_samples_exact, tot_cells, tot_tasks, tot_waves = _simulate_stage1_draws(
         ch, tr, model, d_fr, b_cells, e_fr, post_res, n_mc=n_mc, rng=rng, family_ids=family_ids,
         per_task_cold_setup_ms=pt_setup, per_task_post_p1_residency=pt_res,
+        halted_mask=hm_snap,
     )
 
     pred_post_exact = {arm: sum(vs, Fr(0)) / len(vs) for arm, vs in arm_samples_exact.items()}
@@ -1804,11 +2214,13 @@ def select_stage1_post_proxy(
     family_ids: Optional[Sequence[str]] = None,
     per_task_cold_setup_ms: Optional[Sequence[Any]] = None,
     per_task_post_p1_residency: Optional[Sequence[Any]] = None,
+    halted_mask: Optional[Sequence[Sequence[int]]] = None,
 ) -> Stage1Decision:
     d_time, _ = compare_stage1_selectors_paired(
         cheap, tie_ranks, model, post_p1_residency, sunk_p1_ms, delta, b_cells, eta, n_mc, selector_seed,
         family_ids, per_task_cold_setup_ms=per_task_cold_setup_ms,
         per_task_post_p1_residency=per_task_post_p1_residency,
+        halted_mask=halted_mask,
     )
     return d_time
 
@@ -1827,10 +2239,12 @@ def select_stage1_cell_count_only(
     family_ids: Optional[Sequence[str]] = None,
     per_task_cold_setup_ms: Optional[Sequence[Any]] = None,
     per_task_post_p1_residency: Optional[Sequence[Any]] = None,
+    halted_mask: Optional[Sequence[Sequence[int]]] = None,
 ) -> Stage1Decision:
     _, d_cells = compare_stage1_selectors_paired(
         cheap, tie_ranks, model, post_p1_residency, sunk_p1_ms, delta, b_cells, eta, n_mc, selector_seed,
         family_ids, per_task_cold_setup_ms=per_task_cold_setup_ms,
         per_task_post_p1_residency=per_task_post_p1_residency,
+        halted_mask=halted_mask,
     )
     return d_cells

@@ -42,14 +42,15 @@ REPO_ROOT = pathlib.Path(__file__).resolve().parent.parent
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
-from gateaudit.appworld_pool import TaskDescriptor
 from gateaudit.baselines import (
     fit_native_pulse_item_embeddings,
     run_atomic_cell_alpha_adaptive,
     run_native_pulse,
+    run_pp_lucb,
     run_pulse_ext,
     run_row_alpha_adaptive,
     run_ucbe_fixed_budget,
+    run_wor_cs_lucb,
 )
 from gateaudit.certifier import (
     emit_record_dict,
@@ -66,11 +67,13 @@ from gateaudit.certifier import (
     run_row_cpps_overapprox,
     summarize_records_direct,
 )
-from gateaudit.runner import SimulatedServingBackend, run_sealed_cohort_policy
 from gateaudit.selector import (
     ProspectiveSelectorModel,
     ServingCostModel,
     fit_transition_model_from_dev,
+    post_p1_complete_full_cost_exact,
+    select_stage0_pre_proxy,
+    select_stage1_post_proxy,
 )
 
 DATA_DIR = REPO_ROOT / "data" / "external_benchmarks"
@@ -700,6 +703,25 @@ def _run_one_seed_cert_worker(seed: int) -> Tuple[List[Dict[str, Any]], Dict[str
     r_cp = run_full_cell_polling(N, M, w_orc, tr, delta=delta, b_cells=b_cells, seed=seed)
     recs.append(emit_record_dict(N, tag, "cell_poll", seed, true_w, r_cp))
     _record_cost("cell_poll", q, False)
+
+    w_orc, q = _make_cost_tracking_oracle()
+    r_wl = run_wor_cs_lucb(N, M, w_orc, tr, delta=delta, b_cells=b_cells, seed=seed)
+    recs.append(emit_record_dict(N, tag, "wor_cs_lucb", seed, true_w, r_wl))
+    _record_cost("wor_cs_lucb", q, False)
+
+    w_orc, q = _make_cost_tracking_oracle()
+    r_pl = run_pp_lucb(cheap, w_orc, tr, delta=delta, b_cells=b_cells, seed=seed)
+    recs.append(emit_record_dict(N, tag, "pp_lucb", seed, true_w, r_pl))
+    _record_cost("pp_lucb", q, True)
+
+    if directional_mode in ("under_halting", "over_necessary"):
+        w_orc, q = _make_cost_tracking_oracle()
+        r_ple = run_pp_lucb(
+            cheap, w_orc, tr, delta=delta, b_cells=b_cells, seed=seed,
+            proxy_mode=directional_mode, halted_mask=hm,
+        )
+        recs.append(emit_record_dict(N, tag, "pp_lucb_env", seed, true_w, r_ple))
+        _record_cost("pp_lucb_env", q, True)
     return recs, costs
 
 
@@ -893,6 +915,8 @@ def run_200_seed_audit_comparison(
             f"{best_ga_arm}={arms_out[best_ga_arm]['mean_cells_fmt']}/{N*M} cells "
             f"(err={arms_out[best_ga_arm]['err_pct_fmt']}%), "
             f"atom_cpps={arms_out['atom_cpps']['mean_cells_fmt']}, "
+            f"pp_lucb={arms_out['pp_lucb']['mean_cells_fmt']}, "
+            f"wor_cs_lucb={arms_out['wor_cs_lucb']['mean_cells_fmt']}, "
             f"row_poll={arms_out['row_poll']['mean_cells_fmt']}, "
             f"NativePULSE@{matched_budget} err={fb_out[str(matched_budget)]['native_pulse_err_rate']*100:.1f}%",
             flush=True,
@@ -900,102 +924,645 @@ def run_200_seed_audit_comparison(
     return by_m
 
 
-def evaluate_swebench_disjoint_prospective_selector(swe: Dict[str, Any]) -> Dict[str, Any]:
-    """
-    Evaluate the Two-Stage Prospective Selector (`run_sealed_cohort_policy`) on SWE-bench Verified
-    with strictly disjoint repository-level calibration (first 30% of repos -> held-out 70% of repos)
-    across Docker container setup ratios p/m in {0.05, 0.5, 2.0, 8.0}.
-    """
-    task_ids: List[str] = swe["task_ids"]
-    repos: List[str] = swe["repos"]
-    uniq_repos = sorted(set(repos))
-    n_cal_repos = max(1, int(round(0.30 * len(uniq_repos))))
-    cal_repo_set = set(uniq_repos[:n_cal_repos])
+_KSWEEP_WORKER_CTX: Dict[str, Any] = {}
 
-    M = 4
-    full_all = [[int(swe["resolved_matrix"][i][c]) for c in range(M)] for i in range(len(task_ids))]
-    calls_all = [[int(swe["api_calls_matrix"][i][c]) for c in range(M)] for i in range(len(task_ids))]
-    # Step-35 halting-gated proxy
-    cheap_all = [
-        [full_all[i][c] if calls_all[i][c] <= 35 else 0 for c in range(M)]
-        for i in range(len(task_ids))
-    ]
 
-    cal_idx = [i for i, r in enumerate(repos) if r in cal_repo_set]
-    eval_idx_raw = [i for i, r in enumerate(repos) if r not in cal_repo_set]
-    eval_idx = eval_idx_raw[: 3 * (len(eval_idx_raw) // 3)]
-    cal_p1 = [cheap_all[i] for i in cal_idx]
-    cal_full = [full_all[i] for i in cal_idx]
-    eval_p1 = [cheap_all[i] for i in eval_idx]
-    eval_full = [full_all[i] for i in eval_idx]
-    eval_tasks = tuple(
-        TaskDescriptor(
-            task_id=f"swe_blk{pos // 3}_{(pos % 3) + 1}",
-            family_id=f"swe_blk{pos // 3}",
-            variant_index=(pos % 3) + 1,
-            split="dev",
-            instruction=f"SWE-bench Verified issue {task_ids[i]}",
-        )
-        for pos, i in enumerate(eval_idx)
+def _run_ksweep_seed_worker(
+    seed: int,
+) -> Tuple[int, int, int, float, float, int, int, int, float, int, int, int, float]:
+    ctx = _KSWEEP_WORKER_CTX
+    N = ctx["N"]
+    M = ctx["M"]
+    tr = ctx["tr"]
+    cheap = ctx["cheap"]
+    hm = ctx["hm"]
+    full = ctx["full"]
+    full_cost = ctx["full_cost"]
+    p1_lin_cost = ctx["p1_lin_cost"]
+    p1_quad_cost = ctx["p1_quad_cost"]
+    p1_lin_fixed = ctx["p1_lin_fixed"]
+    p1_quad_fixed = ctx["p1_quad_fixed"]
+    delta = ctx["delta"]
+    b_cells = ctx["b_cells"]
+    true_w = ctx["true_w"]
+    orc = make_matrix_oracle(full, N, M)
+
+    q_hc: List[Tuple[int, int]] = []
+
+    def _orc_hc(req: List[Tuple[int, int]]) -> Dict[Tuple[int, int], int]:
+        q_hc.extend(req)
+        return orc(req)
+
+    r_hc = run_atomic_cell_cpps_halting(cheap, hm, _orc_hc, tr, delta=delta, b_cells=b_cells, seed=seed)
+    if len(q_hc) != len(set(q_hc)) or len(q_hc) != r_hc.paid_cells:
+        raise RuntimeError(f"Duplicate or mismatched oracle billing on atom_cpps_hc: {len(q_hc)} vs {r_hc.paid_cells}")
+    lin_usd = p1_lin_fixed + sum(max(0.0, full_cost[i][c] - p1_lin_cost[i][c]) for (i, c) in q_hc)
+    quad_usd = p1_quad_fixed + sum(max(0.0, full_cost[i][c] - p1_quad_cost[i][c]) for (i, c) in q_hc)
+
+    q_rp: List[Tuple[int, int]] = []
+
+    def _orc_rp(req: List[Tuple[int, int]]) -> Dict[Tuple[int, int], int]:
+        q_rp.extend(req)
+        return orc(req)
+
+    r_rp = run_full_row_polling(N, M, _orc_rp, tr, delta=delta, b_cells=b_cells, seed=seed)
+    if len(q_rp) != len(set(q_rp)) or len(q_rp) != r_rp.paid_cells:
+        raise RuntimeError(f"Duplicate or mismatched oracle billing on row_poll: {len(q_rp)} vs {r_rp.paid_cells}")
+    rp_usd = sum(full_cost[i][c] for (i, c) in q_rp)
+
+    q_wl: List[Tuple[int, int]] = []
+
+    def _orc_wl(req: List[Tuple[int, int]]) -> Dict[Tuple[int, int], int]:
+        q_wl.extend(req)
+        return orc(req)
+
+    r_wl = run_wor_cs_lucb(N, M, _orc_wl, tr, delta=delta, b_cells=b_cells, seed=seed)
+    if len(q_wl) != len(set(q_wl)) or len(q_wl) != r_wl.paid_cells:
+        raise RuntimeError(f"Duplicate or mismatched oracle billing on wor_cs_lucb: {len(q_wl)} vs {r_wl.paid_cells}")
+    wl_usd = sum(full_cost[i][c] for (i, c) in q_wl)
+
+    return (
+        r_hc.paid_cells,
+        int(r_hc.winner != true_w),
+        r_hc.paid_tasks,
+        lin_usd,
+        quad_usd,
+        r_rp.paid_cells,
+        int(r_rp.winner != true_w),
+        r_rp.paid_tasks,
+        rp_usd,
+        r_wl.paid_cells,
+        int(r_wl.winner != true_w),
+        r_wl.paid_tasks,
+        wl_usd,
     )
 
-    tm = fit_transition_model_from_dev(cal_p1, cal_full)
+
+def _mean_ci95(vals: Sequence[float]) -> Tuple[float, float]:
+    n = len(vals)
+    mean = sum(vals) / n
+    if n < 2:
+        return mean, 0.0
+    var = sum((x - mean) ** 2 for x in vals) / (n - 1)
+    return mean, 1.96 * math.sqrt(var / n)
+
+
+def run_swebench_k_sweep(
+    swe: Dict[str, Any],
+    k_values: Sequence[int] = (15, 20, 25, 30, 35, 40, 50, 60),
+    m_values: Sequence[int] = (4, 8, 12),
+    delta: float = 0.05,
+    b_cells: int = 16,
+    n_seeds: int = 100,
+) -> Dict[str, Any]:
+    """
+    Checkpoint-horizon K sweep on SWE-bench Verified (N=500, leaderboard-ranked top-M frontier roster)
+    quantifying:
+      - Halted cell fraction vs. paid continuation cells (Atom CPPS-HC),
+      - Net API dollar cost under two sensitivity models bracketing affine per-turn context growth
+        (because SWE-bench public logs report total trajectory cost & call count, not per-turn costs):
+          * Linear prefix share (K/L): upper bound on P1 spend when per-turn cost grows monotonically
+            without large one-time turn-1 prompt-cache write spikes.
+          * Quadratic prefix share (K(K+1)/(L(L+1))): optimistic lower bound on P1 spend under zero-intercept
+            linear turn-length growth; both assume warm/checkpointed resume without re-prefill penalties.
+      - Direct paired-seed API dollar comparison (with 95% CIs) against BOTH proxy-free baselines:
+        `Row Poll` and `WOR-CS LUCB` (0% upfront P1 cost), showing when upfront all-cell Step-K P1
+        loses in net API dollars even while eliminating >50% of post-checkpoint continuations.
+    """
+    N = int(swe["n_tasks"])
+    full_all = swe["resolved_matrix"]
+    calls_all = swe["api_calls_matrix"]
+    cost_all = swe["cost_usd_matrix"]
+    for i in range(N):
+        for c in range(max(m_values)):
+            v = float(cost_all[i][c])
+            if not math.isfinite(v) or v < 0.0:
+                raise ValueError(f"Invalid SWE-bench cost entry at ({i}, {c}): {v!r}.")
+    n_procs = min(8, os.cpu_count() or 4)
+    mp_ctx = mp.get_context("fork")
+    seeds = [900 + s for s in range(n_seeds)]
+
+    out_by_m: Dict[str, Any] = {}
+    for M in m_values:
+        tr = list(range(M))
+        full = [[int(full_all[i][c]) for c in range(M)] for i in range(N)]
+        calls = [[int(calls_all[i][c]) for c in range(M)] for i in range(N)]
+        full_cost = [[float(cost_all[i][c]) for c in range(M)] for i in range(N)]
+        full_total_usd = sum(full_cost[i][c] for i in range(N) for c in range(M))
+        tots_full = [sum(full[i][c] for i in range(N)) for c in range(M)]
+        true_w = exact_winner(tots_full, tr)
+
+        by_k: Dict[str, Any] = {}
+        for K in k_values:
+            hm = [[1 if calls[i][c] <= K else 0 for c in range(M)] for i in range(N)]
+            cheap = [[full[i][c] if hm[i][c] == 1 else 0 for c in range(M)] for i in range(N)]
+            halted_cells = sum(hm[i][c] for i in range(N) for c in range(M))
+            tots_cheap = [sum(cheap[i][c] for i in range(N)) for c in range(M)]
+            cheap_w = exact_winner(tots_cheap, tr)
+
+            p1_lin_cost = [
+                [
+                    full_cost[i][c]
+                    if hm[i][c] == 1
+                    else full_cost[i][c] * (K / float(calls[i][c]))
+                    for c in range(M)
+                ]
+                for i in range(N)
+            ]
+            p1_quad_cost = [
+                [
+                    full_cost[i][c]
+                    if hm[i][c] == 1
+                    else full_cost[i][c] * ((K * (K + 1)) / float(calls[i][c] * (calls[i][c] + 1)))
+                    for c in range(M)
+                ]
+                for i in range(N)
+            ]
+            p1_lin_fixed = sum(p1_lin_cost[i][c] for i in range(N) for c in range(M))
+            p1_quad_fixed = sum(p1_quad_cost[i][c] for i in range(N) for c in range(M))
+
+            _KSWEEP_WORKER_CTX.clear()
+            _KSWEEP_WORKER_CTX.update({
+                "N": N,
+                "M": M,
+                "tr": tr,
+                "cheap": cheap,
+                "hm": hm,
+                "full": full,
+                "full_cost": full_cost,
+                "p1_lin_cost": p1_lin_cost,
+                "p1_quad_cost": p1_quad_cost,
+                "p1_lin_fixed": p1_lin_fixed,
+                "p1_quad_fixed": p1_quad_fixed,
+                "delta": delta,
+                "b_cells": b_cells,
+                "true_w": true_w,
+            })
+            with mp_ctx.Pool(processes=n_procs) as pool:
+                rows = pool.map(_run_ksweep_seed_worker, seeds)
+
+            mc = sum(r[0] for r in rows) / n_seeds
+            err_hc = sum(r[1] for r in rows) / n_seeds
+            mt = sum(r[2] for r in rows) / n_seeds
+            m_lin = sum(r[3] for r in rows) / n_seeds
+            m_quad = sum(r[4] for r in rows) / n_seeds
+            mc_rp = sum(r[5] for r in rows) / n_seeds
+            err_rp = sum(r[6] for r in rows) / n_seeds
+            mt_rp = sum(r[7] for r in rows) / n_seeds
+            m_rp = sum(r[8] for r in rows) / n_seeds
+            mc_wl = sum(r[9] for r in rows) / n_seeds
+            err_wl = sum(r[10] for r in rows) / n_seeds
+            mt_wl = sum(r[11] for r in rows) / n_seeds
+            m_wl = sum(r[12] for r in rows) / n_seeds
+
+            diff_lin_rp_m, diff_lin_rp_ci = _mean_ci95([r[3] - r[8] for r in rows])
+            diff_quad_rp_m, diff_quad_rp_ci = _mean_ci95([r[4] - r[8] for r in rows])
+            diff_lin_wl_m, diff_lin_wl_ci = _mean_ci95([r[3] - r[12] for r in rows])
+            diff_quad_wl_m, diff_quad_wl_ci = _mean_ci95([r[4] - r[12] for r in rows])
+
+            by_k[f"K={K}"] = {
+                "K": K,
+                "n_seeds": n_seeds,
+                "halted_cells": halted_cells,
+                "halted_pct": round(100.0 * halted_cells / (N * M), 2),
+                "proxy_inverts_winner": bool(cheap_w != true_w),
+                "p1_linear_share_pct": round(100.0 * p1_lin_fixed / full_total_usd, 2),
+                "p1_quad_share_pct": round(100.0 * p1_quad_fixed / full_total_usd, 2),
+                "atom_cpps_hc_mean_cells": round(mc, 2),
+                "atom_cpps_hc_continuation_cell_saving_pct": round(100.0 * (1.0 - mc / (N * M)), 2),
+                "atom_cpps_hc_mean_tasks": round(mt, 2),
+                "atom_cpps_hc_err_rate": round(err_hc, 4),
+                "atom_cpps_hc_linear_usd": round(m_lin, 2),
+                "atom_cpps_hc_linear_cost_saving_pct": round(100.0 * (1.0 - m_lin / full_total_usd), 2),
+                "atom_cpps_hc_quad_usd": round(m_quad, 2),
+                "atom_cpps_hc_quad_cost_saving_pct": round(100.0 * (1.0 - m_quad / full_total_usd), 2),
+                "row_poll_mean_cells": round(mc_rp, 2),
+                "row_poll_mean_tasks": round(mt_rp, 2),
+                "row_poll_err_rate": round(err_rp, 4),
+                "row_poll_usd": round(m_rp, 2),
+                "row_poll_cost_saving_pct": round(100.0 * (1.0 - m_rp / full_total_usd), 2),
+                "wor_cs_lucb_mean_cells": round(mc_wl, 2),
+                "wor_cs_lucb_mean_tasks": round(mt_wl, 2),
+                "wor_cs_lucb_err_rate": round(err_wl, 4),
+                "wor_cs_lucb_usd": round(m_wl, 2),
+                "wor_cs_lucb_cost_saving_pct": round(100.0 * (1.0 - m_wl / full_total_usd), 2),
+                "paired_usd_hc_lin_minus_row_poll": {"mean": round(diff_lin_rp_m, 2), "ci95": round(diff_lin_rp_ci, 2)},
+                "paired_usd_hc_quad_minus_row_poll": {"mean": round(diff_quad_rp_m, 2), "ci95": round(diff_quad_rp_ci, 2)},
+                "paired_usd_hc_lin_minus_wor_cs_lucb": {"mean": round(diff_lin_wl_m, 2), "ci95": round(diff_lin_wl_ci, 2)},
+                "paired_usd_hc_quad_minus_wor_cs_lucb": {"mean": round(diff_quad_wl_m, 2), "ci95": round(diff_quad_wl_ci, 2)},
+            }
+            print(
+                f"[swe K-sweep M={M} K={K}] halt={by_k[f'K={K}']['halted_pct']:.1f}%, "
+                f"HC cont_cells={mc:.1f}/{N*M} (-{by_k[f'K={K}']['atom_cpps_hc_continuation_cell_saving_pct']:.1f}%), "
+                f"lin_usd=-{by_k[f'K={K}']['atom_cpps_hc_linear_cost_saving_pct']:.1f}%, "
+                f"quad_usd=-{by_k[f'K={K}']['atom_cpps_hc_quad_cost_saving_pct']:.1f}%, "
+                f"RowPoll_usd=-{by_k[f'K={K}']['row_poll_cost_saving_pct']:.1f}%, "
+                f"WOR_LUCB_usd=-{by_k[f'K={K}']['wor_cs_lucb_cost_saving_pct']:.1f}%",
+                flush=True,
+            )
+        out_by_m[f"M={M}"] = {
+            "N": N,
+            "M": M,
+            "full_total_usd": round(full_total_usd, 2),
+            "by_K": by_k,
+        }
+    return out_by_m
+
+
+def _split_t_ci95(split_means: Sequence[float]) -> Tuple[float, float]:
+    """Two-sided 95% t-interval across k >= 2 split-level means (df = k - 1)."""
+    k = len(split_means)
+    mean = sum(split_means) / k
+    if k < 2:
+        return mean, 0.0
+    # Exact critical values t_{df, 0.975} for small df (fallback 1.96 for large df)
+    t_crit_map = {1: 12.7062, 2: 4.3027, 3: 3.1824, 4: 2.7764, 5: 2.5706, 9: 2.2622}
+    t_crit = t_crit_map.get(k - 1, 1.96)
+    var = sum((x - mean) ** 2 for x in split_means) / (k - 1)
+    return mean, t_crit * math.sqrt(var / k)
+
+
+def _eval_theorem2_prospective_multisplit(
+    *,
+    splits: Sequence[Dict[str, Any]],
+    proxy_mode: str,
+    pm_ratios: Sequence[float] = (0.05, 0.5, 2.0, 8.0),
+    n_seeds_per_split: int = 10,
+    delta: Fr = Fr(1, 20),
+    b_cells: int = 16,
+    n_stage0_outer: int = 8,
+    n_stage1_mc: int = 16,
+    n_stage0_inner_eval: int = 4,
+    batch_concurrency: float = 8.0,
+    cold_setup_share: float = 0.5,
+) -> Dict[str, Any]:
+    """
+    Multi-split evaluation over rotating, within-split-disjoint calibration/evaluation folds of the
+    Theorem 2 Two-Stage Prospective Selector (`select_stage0_pre_proxy` -> `select_stage1_post_proxy`
+    -> certified CPPS-HC / CPPS-OC execution, calling the selector API directly).
+    All physical cost invariants are strictly aligned between selection and evaluation:
+      - P1 pays `cold_task_setup_ms + p1_compute_ms_per_task` on ALL N tasks (never exempted from
+        cold container setup!) and warms residency to `expected_post_p1_residency = 1.0`, so post-P1
+        audits pay `private_reset_ms` per opened task while proxy-free arms start at `residency = 0.0`
+        and pay `cold_task_setup_ms + private_reset_ms = p_ms` per opened task.
+      - Post-P1 continuation cells use each calibration fold's measured `post_p1_rollout_multiplier`
+        (`mean_unknown(full - p1) / mean_all(full)`), eliminating prefix double-billing and accounting
+        for longer unhalted / base-passing cells!
+      - Post-P1 `complete_full` bills ONLY unknown cells (`post_p1_complete_full_cost_exact`).
+      - Selector (`n_inner_select == n_stage1_mc == 16`, `delta = Fr(1, 20)`) and evaluator invoke
+        the EXACT SAME `predict_wave_sequence_wall_exact(..., opened_task_indices=...)` pricer.
+      - Paired regret CIs are computed across the `k = len(splits)` split-level mean differences using
+        exact `t_{k-1, 0.975}` intervals (cluster-valid, never treating same-split RNG seeds as i.i.d.!).
+      - Host CPU selector latency (`mean_selector_cpu_ms`) is reported separately from modeled serving
+        wall-clock time.
+    """
     regimes_out: Dict[str, Any] = {}
-    for pm_ratio in (0.05, 0.5, 2.0, 8.0):
-        m_ms = 10000.0
-        p_ms = pm_ratio * m_ms
-        cm = ServingCostModel(
-            p1_proxy_ms_per_task=1200.0,
-            cold_task_setup_ms=p_ms,
-            private_reset_ms=p_ms,
-            marginal_cell_ms=m_ms,
-            wave_barrier_ms=250.0,
-            fork_discount_factor=0.82,
-            batch_concurrency_factor=8.0,
-        )
-        sel = ProspectiveSelectorModel(transition_model=tm, cost_model=cm)
-        arm_walls: Dict[str, List[float]] = {}
-        arm_actions: Dict[str, str] = {}
-        arm_errs: Dict[str, int] = {}
-        n_trials = 50
-        for arm in ("prospective", "fixed_lazy_row", "fixed_atomic_cell", "fixed_row_poll", "fixed_full_no_proxy"):
-            for s in range(n_trials):
-                be = SimulatedServingBackend(
-                    cheap_matrix=eval_p1,
-                    full_matrix=eval_full,
-                    cost_model=cm,
-                    harness_roster_sha256="a" * 64,
+    for pm_ratio in pm_ratios:
+        arm_walls: Dict[str, List[float]] = {
+            "prospective": [],
+            "fixed_lazy_row": [],
+            "fixed_atomic_cell": [],
+            "fixed_row_poll": [],
+            "fixed_complete_full": [],
+            "fixed_full_no_proxy": [],
+        }
+        arm_walls_by_split: Dict[str, List[List[float]]] = {k: [] for k in arm_walls}
+        arm_errs: Dict[str, int] = {k: 0 for k in arm_walls}
+        prosp_actions: Dict[str, int] = {}
+        sel_cpu_ms_list: List[float] = []
+        cal_counts: List[int] = []
+        eval_counts: List[int] = []
+        total_trials = 0
+
+        for sp_idx, sp in enumerate(splits):
+            cal_p1 = sp["cal_p1"]
+            cal_full = sp["cal_full"]
+            eval_p1 = sp["eval_p1"]
+            eval_full = sp["eval_full"]
+            cal_hm = sp.get("cal_hm")
+            eval_hm = sp.get("eval_hm")
+            m_ms = float(sp["m_ms"])
+            p1_compute_ms = float(sp["p1_compute_ms_per_task"])
+            post_p1_mult = float(sp.get("post_p1_rollout_multiplier", 1.0))
+            wave_barrier_ms = float(sp["wave_barrier_ms"])
+            fork_discount = float(sp["fork_discount_factor"])
+
+            N_eval = len(eval_p1)
+            M = len(eval_p1[0])
+            tr = tuple(range(M))
+            cal_counts.append(len(cal_p1))
+            eval_counts.append(N_eval)
+
+            # Explicit causal-envelope verification on BOTH calibration and held-out splits!
+            if proxy_mode == "over_necessary":
+                cal_v = sum(1 for i in range(len(cal_p1)) for c in range(M) if cal_full[i][c] > cal_p1[i][c])
+                ev_v = sum(1 for i in range(N_eval) for c in range(M) if eval_full[i][c] > eval_p1[i][c])
+                if cal_v != 0 or ev_v != 0:
+                    raise RuntimeError(
+                        f"over_necessary envelope violated on split {sp_idx}: cal_v={cal_v}, eval_v={ev_v}."
+                    )
+            elif proxy_mode == "under_halting":
+                assert cal_hm is not None and eval_hm is not None
+                for nm_s, ch_s, hm_s, fu_s in (("cal", cal_p1, cal_hm, cal_full), ("eval", eval_p1, eval_hm, eval_full)):
+                    for i in range(len(ch_s)):
+                        for c in range(M):
+                            if hm_s[i][c] == 0 and ch_s[i][c] != 0:
+                                raise RuntimeError(f"HC proxy violation ({nm_s} split {sp_idx} cell {(i,c)}).")
+                            if hm_s[i][c] == 1 and fu_s[i][c] != ch_s[i][c]:
+                                raise RuntimeError(f"HC invariance violation ({nm_s} split {sp_idx} cell {(i,c)}).")
+
+            true_w = exact_winner([sum(eval_full[i][c] for i in range(N_eval)) for c in range(M)], tr)
+            base_ora = make_matrix_oracle(eval_full, N_eval, M)
+            tm = fit_transition_model_from_dev(
+                cal_p1, cal_full, proxy_mode=proxy_mode, dev_halted_mask=cal_hm
+            )
+
+            p_ms = pm_ratio * m_ms
+            cold_ms = cold_setup_share * p_ms
+            reset_ms = (1.0 - cold_setup_share) * p_ms
+            post_p1_res = 1.0  # P1 opened all N tasks paying cold_ms once, warming cache to 1.0
+            p1_per_task_total = cold_ms + p1_compute_ms
+            cm = ServingCostModel(
+                p1_proxy_ms_per_task=p1_per_task_total,
+                cold_task_setup_ms=cold_ms,
+                private_reset_ms=reset_ms,
+                marginal_cell_ms=m_ms,
+                wave_barrier_ms=wave_barrier_ms,
+                fork_discount_factor=fork_discount,
+                batch_concurrency_factor=batch_concurrency,
+                expected_stage1_selector_ms=0.0,
+                expected_post_p1_residency=post_p1_res,
+                post_p1_rollout_multiplier=post_p1_mult,
+            )
+            sel = ProspectiveSelectorModel(transition_model=tm, cost_model=cm)
+            p1_total_exact = Fr(N_eval) * Fr(p1_per_task_total)
+            eval_p1_tup = tuple(tuple(r) for r in eval_p1)
+            eval_hm_tup = tuple(tuple(r) for r in eval_hm) if eval_hm is not None else None
+            post_mult_fr = Fr(post_p1_mult)
+
+            def _run_and_price_exact(arm_action: str, seed: int) -> Tuple[int, Fr]:
+                if arm_action == "full_forked_no_proxy":
+                    return true_w, cm.predict_full_forked_wall_exact(N_eval, M, b_cells, 0.0)
+                if arm_action == "complete_full":
+                    cf_cost, _, _, _ = post_p1_complete_full_cost_exact(
+                        eval_p1_tup, proxy_mode, eval_hm_tup, b_cells, cm, post_p1_res
+                    )
+                    return true_w, cf_cost
+                wave_sizes: List[int] = []
+                opened: set[int] = set()
+
+                def track_ora(req: List[Tuple[int, int]]) -> Dict[Tuple[int, int], int]:
+                    wave_sizes.append(len(req))
+                    for (i, _c) in req:
+                        opened.add(i)
+                    return base_ora(req)
+
+                if arm_action == "atomic_cell":
+                    if proxy_mode == "under_halting":
+                        assert eval_hm is not None
+                        res = run_atomic_cell_cpps_halting(eval_p1, eval_hm, track_ora, tr, delta=delta, b_cells=b_cells, seed=seed)
+                    elif proxy_mode == "over_necessary":
+                        res = run_atomic_cell_cpps_overapprox(eval_p1, track_ora, tr, delta=delta, b_cells=b_cells, seed=seed)
+                    else:
+                        res = run_atomic_cell_cpps(eval_p1, track_ora, tr, delta=delta, b_cells=b_cells, seed=seed)
+                    res_used = post_p1_res
+                    rm_used = post_mult_fr
+                elif arm_action == "lazy_row":
+                    if proxy_mode == "under_halting":
+                        assert eval_hm is not None
+                        res = run_row_cpps_halting(eval_p1, eval_hm, track_ora, tr, delta=delta, b_cells=b_cells, seed=seed)
+                    elif proxy_mode == "over_necessary":
+                        res = run_row_cpps_overapprox(eval_p1, track_ora, tr, delta=delta, b_cells=b_cells, seed=seed)
+                    else:
+                        res = run_row_cpps(eval_p1, track_ora, tr, delta=delta, b_cells=b_cells, seed=seed)
+                    res_used = post_p1_res
+                    rm_used = post_mult_fr
+                elif arm_action == "row_poll":
+                    res = run_full_row_polling(N_eval, M, track_ora, tr, delta=delta, b_cells=b_cells, seed=seed)
+                    res_used = 0.0
+                    rm_used = Fr(1)
+                else:
+                    raise ValueError(f"Unknown arm_action {arm_action!r}.")
+                opened_sorted = tuple(sorted(opened))
+                wall_fr = cm.predict_wave_sequence_wall_exact(
+                    wave_sizes, paid_tasks=len(opened_sorted), cache_residency=res_used,
+                    rollout_multiplier=rm_used, opened_task_indices=opened_sorted,
                 )
-                rec = run_sealed_cohort_policy(
-                    cohort_id=f"swe_eval_pm_{str(pm_ratio).replace('.', 'p')}_s{s}",
-                    tasks=eval_tasks,
-                    M=M,
-                    tie_ranks=tuple(range(M)),
-                    regime="A_same_oracle_deterministic",
-                    policy_arm=arm,
-                    backend=be,
-                    model=(sel if arm == "prospective" else None),
-                    harness_roster_sha256="a" * 64,
-                    delta=0.05,
-                    b_cells=16,
-                    selector_seed_stage0=1000 + s,
-                    selector_seed_stage1=2000 + s,
-                    audit_seed_provider=lambda _r, _s=s: 3000 + _s,
-                    evaluate_reference=True,
+                return res.winner, wall_fr
+
+            sp_walls: Dict[str, List[float]] = {k: [] for k in arm_walls}
+            for s in range(n_seeds_per_split):
+                total_trials += 1
+                s0_seed = 1000 + sp_idx * 100 + s
+                s1_seed = 2000 + sp_idx * 100 + s
+                au_seed = 3000 + sp_idx * 100 + s
+                d0 = select_stage0_pre_proxy(
+                    N_eval, M, tr, sel, initial_residency=0.0,
+                    expected_post_p1_residency=post_p1_res,
+                    delta=delta, b_cells=b_cells,
+                    n_outer_mc=n_stage0_outer, n_inner_select=n_stage1_mc,
+                    n_inner_eval=n_stage0_inner_eval, selector_seed=s0_seed,
                 )
-                tot_ms = float(rec.p1_reported_ms + rec.execution_reported_ms)
-                arm_walls.setdefault(arm, []).append(tot_ms)
-                arm_actions[arm] = rec.final_action
-                arm_errs[arm] = arm_errs.get(arm, 0) + int(not bool(rec.oracle_correct_vs_cohort_winner))
+                if d0.action == "full_forked_no_proxy":
+                    p_act = "full_forked_no_proxy"
+                    w_p, exec_fr = _run_and_price_exact(p_act, au_seed)
+                    tot_p_fr = exec_fr
+                    sel_cpu_ms_list.append(d0.selector_elapsed_ms)
+                else:
+                    d1 = select_stage1_post_proxy(
+                        eval_p1, tr, sel, post_p1_residency=post_p1_res,
+                        sunk_p1_ms=float(p1_total_exact), delta=delta, b_cells=b_cells,
+                        n_mc=n_stage1_mc, selector_seed=s1_seed, halted_mask=eval_hm,
+                    )
+                    p_act = d1.action
+                    w_p, exec_fr = _run_and_price_exact(p_act, au_seed)
+                    tot_p_fr = p1_total_exact + exec_fr
+                    sel_cpu_ms_list.append(d0.selector_elapsed_ms + d1.selector_elapsed_ms)
+
+                prosp_actions[p_act] = prosp_actions.get(p_act, 0) + 1
+                for arm_k, (w_k, fr_k) in (
+                    ("prospective", (w_p, tot_p_fr)),
+                    ("fixed_lazy_row", (lambda r: (r[0], p1_total_exact + r[1]))(_run_and_price_exact("lazy_row", au_seed))),
+                    ("fixed_atomic_cell", (lambda r: (r[0], p1_total_exact + r[1]))(_run_and_price_exact("atomic_cell", au_seed))),
+                    ("fixed_complete_full", (lambda r: (r[0], p1_total_exact + r[1]))(_run_and_price_exact("complete_full", au_seed))),
+                    ("fixed_row_poll", _run_and_price_exact("row_poll", au_seed)),
+                    ("fixed_full_no_proxy", _run_and_price_exact("full_forked_no_proxy", au_seed)),
+                ):
+                    val_ms = float(fr_k)
+                    arm_walls[arm_k].append(val_ms)
+                    sp_walls[arm_k].append(val_ms)
+                    arm_errs[arm_k] += int(w_k != true_w)
+            for arm_k in arm_walls:
+                arm_walls_by_split[arm_k].append(sp_walls[arm_k])
+
+        mean_s = {k: sum(v) / len(v) / 1000.0 for k, v in arm_walls.items()}
+        fixed_arms = ("fixed_lazy_row", "fixed_atomic_cell", "fixed_complete_full", "fixed_row_poll", "fixed_full_no_proxy")
+        best_fixed_arm = min(fixed_arms, key=lambda k: mean_s[k])
+        # Cluster-valid split-level regret (t_{k-1} across the k rotating splits)
+        per_split_regret_s: List[float] = [
+            (sum(arm_walls_by_split["prospective"][sp_i]) - sum(arm_walls_by_split[best_fixed_arm][sp_i]))
+            / len(arm_walls_by_split["prospective"][sp_i])
+            / 1000.0
+            for sp_i in range(len(splits))
+        ]
+        reg_mean, reg_ci = _split_t_ci95(per_split_regret_s)
+        top_action = max(prosp_actions.items(), key=lambda kv: kv[1])[0]
         regimes_out[f"pm_{pm_ratio}"] = {
             "p_over_m": pm_ratio,
-            "cal_tasks": len(cal_idx),
-            "eval_tasks": len(eval_idx),
-            "prospective_chosen_action": arm_actions["prospective"],
-            "mean_wall_s_by_arm": {k: round(sum(v) / len(v) / 1000.0, 2) for k, v in arm_walls.items()},
-            "err_rate_by_arm": {k: round(arm_errs[k] / n_trials, 4) for k in arm_walls},
+            "proxy_mode": proxy_mode,
+            "split_design": "rotating_within_split_disjoint",
+            "n_splits": len(splits),
+            "n_trials_total": total_trials,
+            "cal_tasks_by_split": cal_counts,
+            "eval_tasks_by_split": eval_counts,
+            "prospective_chosen_action": top_action,
+            "prospective_action_counts": prosp_actions,
+            "mean_wall_s_by_arm": {k: round(v, 3) for k, v in mean_s.items()},
+            "best_fixed_arm_ex_post": best_fixed_arm,
+            "per_split_regret_vs_best_fixed_s": [round(x, 3) for x in per_split_regret_s],
+            "split_t_ci95_regret_vs_best_fixed_s": {"mean": round(reg_mean, 3), "ci95": round(reg_ci, 3)},
+            "mean_selector_cpu_ms": round(sum(sel_cpu_ms_list) / len(sel_cpu_ms_list), 2),
+            "err_rate_by_arm": {k: round(arm_errs[k] / total_trials, 4) for k in arm_walls},
         }
+        print(
+            f"[prospective {proxy_mode} p/m={pm_ratio}] chosen={top_action} ({prosp_actions}), "
+            f"best_fixed={best_fixed_arm}, split_regret={reg_mean:+.3f}+/-{reg_ci:.3f}s, "
+            f"wall_s={regimes_out[f'pm_{pm_ratio}']['mean_wall_s_by_arm']}",
+            flush=True,
+        )
     return regimes_out
+
+
+def evaluate_swebench_disjoint_prospective_selector(swe: Dict[str, Any]) -> Dict[str, Any]:
+    """
+    Evaluate the Theorem 2a (CPPS-HC, K=40 matching Table 2) Two-Stage Prospective Selector across
+    5 rotating, within-split-disjoint 4-of-12 repository folds on SWE-bench Verified (M=4):
+      - `fresh_p1_step40`: P1 compute and continuation-tail multiplier are BOTH derived directly
+        from each calibration fold's real K=40 linear API cost share (`p1_share = sum(p1)/sum(full)`
+        and `tail_mult = mean_unhalted(full - p1) / mean_all(full)`), with ZERO prefix double-billing!
+        Note: uses API cost shares as a proxy for relative compute duration under uniform nominal
+        cell time `m_ms=10000` (stated explicitly).
+      - `prelogged_p1_step40`: Step-40 traces already logged in CI (`p1_compute=0`, paying cold setup
+        once to warm containers + continuation-tail multiplier on resumed cells).
+    """
+    repos: List[str] = swe["repos"]
+    uniq_repos = sorted(set(repos))
+    if len(uniq_repos) != 12:
+        raise RuntimeError(f"Expected 12 unique SWE-bench Verified repositories, got {len(uniq_repos)}.")
+    repo_folds = [
+        set(uniq_repos[0:4]),
+        set(uniq_repos[2:6]),
+        set(uniq_repos[4:8]),
+        set(uniq_repos[6:10]),
+        set(uniq_repos[8:12]),
+    ]
+    M = 4
+    K = 40
+    N = int(swe["n_tasks"])
+    full_all = [[int(swe["resolved_matrix"][i][c]) for c in range(M)] for i in range(N)]
+    calls_all = [[int(swe["api_calls_matrix"][i][c]) for c in range(M)] for i in range(N)]
+    cost_all = [[float(swe["cost_usd_matrix"][i][c]) for c in range(M)] for i in range(N)]
+    hm_all = [[1 if calls_all[i][c] <= K else 0 for c in range(M)] for i in range(N)]
+    cheap_all = [[full_all[i][c] if hm_all[i][c] == 1 else 0 for c in range(M)] for i in range(N)]
+
+    m_ms_nom = 10000.0
+    fresh_splits: List[Dict[str, Any]] = []
+    prelogged_splits: List[Dict[str, Any]] = []
+    for cal_set in repo_folds:
+        cal_idx = [i for i, r in enumerate(repos) if r in cal_set]
+        eval_idx = [i for i, r in enumerate(repos) if r not in cal_set]
+        cal_full_usd = sum(cost_all[i][c] for i in cal_idx for c in range(M))
+        cal_mean_full_usd = cal_full_usd / float(len(cal_idx) * M)
+        cal_p1_usd = 0.0
+        unh_tails: List[float] = []
+        for i in cal_idx:
+            for c in range(M):
+                fc = cost_all[i][c]
+                if hm_all[i][c] == 1:
+                    cal_p1_usd += fc
+                else:
+                    p1_c = fc * (K / float(calls_all[i][c]))
+                    cal_p1_usd += p1_c
+                    unh_tails.append(max(0.0, fc - p1_c))
+        cal_p1_share = cal_p1_usd / cal_full_usd
+        # Exact residual continuation-tail ratio (zero prefix double-billing, captures longer unhalted cells!)
+        cal_tail_mult = (sum(unh_tails) / len(unh_tails)) / cal_mean_full_usd if unh_tails else 1.0
+        fresh_p1_compute_ms = cal_p1_share * (M / 8.0) * m_ms_nom
+        base_sp = {
+            "cal_p1": [cheap_all[i] for i in cal_idx],
+            "cal_full": [full_all[i] for i in cal_idx],
+            "cal_hm": [hm_all[i] for i in cal_idx],
+            "eval_p1": [cheap_all[i] for i in eval_idx],
+            "eval_full": [full_all[i] for i in eval_idx],
+            "eval_hm": [hm_all[i] for i in eval_idx],
+            "m_ms": m_ms_nom,
+            "post_p1_rollout_multiplier": cal_tail_mult,
+            "wave_barrier_ms": 250.0,
+            "fork_discount_factor": 0.82,
+        }
+        fresh_splits.append({**base_sp, "p1_compute_ms_per_task": fresh_p1_compute_ms})
+        prelogged_splits.append({**base_sp, "p1_compute_ms_per_task": 0.0})
+
+    return {
+        "K": K,
+        "fresh_p1_step40": _eval_theorem2_prospective_multisplit(
+            splits=fresh_splits, proxy_mode="under_halting", n_seeds_per_split=10,
+        ),
+        "prelogged_p1_step40": _eval_theorem2_prospective_multisplit(
+            splits=prelogged_splits, proxy_mode="under_halting", n_seeds_per_split=10,
+        ),
+    }
+
+
+def evaluate_mbpp_disjoint_prospective_selector(mbpp: Dict[str, Any]) -> Dict[str, Any]:
+    """
+    Evaluate the Theorem 2b (CPPS-OC) Two-Stage Prospective Selector across 5 rotating,
+    within-split-disjoint 30%-calibration / 70%-held-out task folds on EvalPlus MBPP+ (M=4).
+    Derives `m_ms`, `p1_compute_ms_per_task`, AND residual `post_p1_rollout_multiplier`
+    (`mean_{base=1}(plus - base) / mean_all(plus)`, eliminating base-test double-billing!)
+    directly from each calibration fold's measured `base_ms_matrix` and `plus_ms_matrix`.
+    """
+    N = int(mbpp["n_tasks"])
+    M = 4
+    base_all = [[int(mbpp["base_pass_matrix"][i][c]) for c in range(M)] for i in range(N)]
+    plus_all = [[int(mbpp["plus_pass_matrix"][i][c]) for c in range(M)] for i in range(N)]
+    bms_all = [[float(mbpp["base_ms_matrix"][i][c]) for c in range(M)] for i in range(N)]
+    pms_all = [[float(mbpp["plus_ms_matrix"][i][c]) for c in range(M)] for i in range(N)]
+
+    n_cal = max(1, int(round(0.30 * N)))
+    step = (N - n_cal) // 4
+    splits: List[Dict[str, Any]] = []
+    for k in range(5):
+        start = k * step
+        cal_set = set(range(start, start + n_cal))
+        cal_idx = [i for i in range(N) if i in cal_set]
+        eval_idx = [i for i in range(N) if i not in cal_set]
+        cal_m_ms = sum(pms_all[i][c] for i in cal_idx for c in range(M)) / float(len(cal_idx) * M)
+        cal_p1_ms = sum(sum(bms_all[i]) for i in cal_idx) / float(len(cal_idx)) / 8.0
+        # Because `plus_ms_matrix` includes `base_ms_matrix`, bill post-P1 `plus` continuation at
+        # exact residual `mean_{base==1}(max(0, plus_ms - base_ms)) / mean_all(plus_ms)`!
+        b1_tails = [
+            max(0.0, pms_all[i][c] - bms_all[i][c])
+            for i in cal_idx
+            for c in range(M)
+            if base_all[i][c] == 1
+        ]
+        cal_tail_mult = (sum(b1_tails) / len(b1_tails)) / cal_m_ms if b1_tails else 1.0
+        splits.append({
+            "cal_p1": [base_all[i] for i in cal_idx],
+            "cal_full": [plus_all[i] for i in cal_idx],
+            "eval_p1": [base_all[i] for i in eval_idx],
+            "eval_full": [plus_all[i] for i in eval_idx],
+            "m_ms": cal_m_ms,
+            "p1_compute_ms_per_task": cal_p1_ms,
+            "post_p1_rollout_multiplier": cal_tail_mult,
+            "wave_barrier_ms": 0.025 * cal_m_ms,
+            "fork_discount_factor": 0.85,
+        })
+
+    return _eval_theorem2_prospective_multisplit(
+        splits=splits, proxy_mode="over_necessary", n_seeds_per_split=10,
+    )
 
 
 def _cached_section(cache_dir: pathlib.Path, name: str, fn: Any) -> Any:
@@ -1038,7 +1605,7 @@ def main() -> int:
     ]
     swe_hc_res = _cached_section(
         cache_dir,
-        "swe_step40_hc",
+        "swe_step40_hc_v2",
         lambda: run_200_seed_audit_comparison(
             tag="swebench_verified_step40_hc",
             task_ids=swe["task_ids"],
@@ -1066,7 +1633,7 @@ def main() -> int:
     ]
     swe_xtier_res = _cached_section(
         cache_dir,
-        "swe_crosstier_twosided",
+        "swe_crosstier_twosided_v2",
         lambda: run_200_seed_audit_comparison(
             tag="swebench_verified_crosstier_twosided",
             task_ids=swe["task_ids"],
@@ -1077,9 +1644,14 @@ def main() -> int:
             m_values=(4, 8, 12),
         ),
     )
+    swe_k_sweep_res = _cached_section(
+        cache_dir,
+        "swe_k_sweep_100s_v2",
+        lambda: run_swebench_k_sweep(swe),
+    )
     swe_selector_res = _cached_section(
         cache_dir,
-        "swe_prospective_selector_m4",
+        "swe_prospective_selector_t2hc_v3",
         lambda: evaluate_swebench_disjoint_prospective_selector(swe),
     )
 
@@ -1094,7 +1666,7 @@ def main() -> int:
     )
     he_res = _cached_section(
         cache_dir,
-        "humaneval_plus_oc",
+        "humaneval_plus_oc_v2",
         lambda: run_200_seed_audit_comparison(
             tag="humaneval_plus_oc",
             task_ids=he["task_ids"],
@@ -1119,7 +1691,7 @@ def main() -> int:
     )
     mbpp_res = _cached_section(
         cache_dir,
-        "mbpp_plus_oc",
+        "mbpp_plus_oc_v2",
         lambda: run_200_seed_audit_comparison(
             tag="mbpp_plus_oc",
             task_ids=mbpp["task_ids"],
@@ -1133,6 +1705,12 @@ def main() -> int:
         ),
     )
 
+    mbpp_selector_res = _cached_section(
+        cache_dir,
+        "mbpp_prospective_selector_t2oc_v3",
+        lambda: evaluate_mbpp_disjoint_prospective_selector(mbpp),
+    )
+
     summary = {
         "elapsed_s": round(time.monotonic() - t0, 2),
         "n_seeds": 200,
@@ -1144,6 +1722,7 @@ def main() -> int:
             "historical_models": swe["historical_models"],
             "step40_halting_cpps_hc": swe_hc_res,
             "crosstier_twosided": swe_xtier_res,
+            "k_sweep_cost_analysis": swe_k_sweep_res,
             "disjoint_repo_prospective_selector": swe_selector_res,
         },
         "humaneval_plus": {
@@ -1159,6 +1738,7 @@ def main() -> int:
             "historical_models": mbpp["historical_models"],
             "oc_causal_violations": mbpp["oc_causal_violations"],
             "overapprox_cpps_oc": mbpp_res,
+            "disjoint_prospective_selector": mbpp_selector_res,
         },
     }
     out_summary = OUT_DIR / "external_benchmarks_summary.json"

@@ -1642,3 +1642,144 @@ def test_tie_broken_argmax_max_first_and_production_pulse_prefix_unbiasedness():
         total_est += z_acc / m_draws
         n_perms += 1
     assert abs((total_est / n_perms) - true_mu) < 1e-12
+
+
+def test_wor_cs_lucb_and_pp_lucb_validity_validation_and_empirical_risk():
+    from gateaudit.baselines import run_pp_lucb, run_wor_cs_lucb
+    from gateaudit.certifier import exact_winner
+
+    # 1. Zero-oracle-call validation on invalid arguments
+    calls = {"n": 0}
+
+    def boom_oracle(req):
+        calls["n"] += 1
+        return {c: 0 for c in req}
+
+    with pytest.raises(ValueError):
+        run_wor_cs_lucb(0, 2, boom_oracle, (0, 1), seed=1)
+    with pytest.raises(ValueError):
+        run_wor_cs_lucb(10, 2, boom_oracle, (0, 0), seed=1)
+    with pytest.raises(ValueError):
+        run_wor_cs_lucb(10, 2, boom_oracle, (0, 1), delta=1.5, seed=1)
+    with pytest.raises(ValueError):
+        run_wor_cs_lucb(10, 2, boom_oracle, (0, 1), bet_cap=1.0, seed=1)
+    with pytest.raises(ValueError):
+        run_pp_lucb([[0, 2]], boom_oracle, (0, 1), seed=1)
+    assert calls["n"] == 0
+
+    # 2. Exact deterministic tie-break on identical columns (must reach exact census & respect tie_ranks)
+    N_tie = 20
+    mat_tie = [[1 if i < 10 else 0, 1 if i < 10 else 0, 1 if i < 2 else 0] for i in range(N_tie)]
+    cheap_tie = [[1 if i < 10 else 0, 1 if i < 10 else 0, 1 if i < 2 else 0] for i in range(N_tie)]
+    tr_tie = (2, 0, 1)  # arm 1 wins exact ties over arm 0!
+    ora_tie = make_matrix_oracle(mat_tie, N_tie, 3)
+    res_wor = run_wor_cs_lucb(N_tie, 3, ora_tie, tr_tie, delta=0.05, b_cells=6, seed=17)
+    res_pp = run_pp_lucb(cheap_tie, ora_tie, tr_tie, delta=0.05, b_cells=6, seed=17)
+    assert res_wor.winner == 1
+    assert res_pp.winner == 1
+    assert res_wor.max_executed_batch <= 6
+    assert res_pp.max_executed_batch <= 6
+
+    # 3. Weighted finite-population exactness & early certificate on separated arms
+    N_sep = 240
+    mat_sep = [
+        [1 if i < 156 else 0, 1 if i < 120 else 0, 1 if i < 96 else 0, 1 if i < 72 else 0]
+        for i in range(N_sep)
+    ]
+    cheap_sep = [
+        [1 if i < 154 else 0, 1 if i < 122 else 0, 1 if i < 96 else 0, 1 if i < 72 else 0]
+        for i in range(N_sep)
+    ]
+    rw_sep = [1 + (i % 3) for i in range(N_sep)]
+    tr_sep = (0, 1, 2, 3)
+    tw_sep = exact_winner([sum(rw_sep[i] * mat_sep[i][c] for i in range(N_sep)) for c in range(4)], tr_sep)
+    ora_sep = make_matrix_oracle(mat_sep, N_sep, 4)
+    r_wor_sep = run_wor_cs_lucb(N_sep, 4, ora_sep, tr_sep, row_weights=rw_sep, delta=0.05, b_cells=16, seed=42)
+    r_pp_sep = run_pp_lucb(cheap_sep, ora_sep, tr_sep, row_weights=rw_sep, delta=0.05, b_cells=16, seed=42)
+    assert r_wor_sep.winner == tw_sep
+    assert r_pp_sep.winner == tw_sep
+    assert r_wor_sep.paid_cells < N_sep * 4
+    assert r_pp_sep.paid_cells < r_wor_sep.paid_cells  # strong proxy makes PP-LUCB faster than WOR-CS LUCB!
+    assert r_pp_sep.early_certificate
+
+    # 4. Adversarial tight-margin + proxy-inversion empirical risk check across 100 seeds (delta = 0.05)
+    # Arm 0 = 51/100 (true winner), Arm 1 = 50/100 (runner-up, better tie-rank!), Arm 2 = 45/100, Arm 3 = 30/100
+    # Proxy deliberately inverts leader (Arm 1 looks like 65/100, Arm 0 looks like 40/100)
+    N_adv = 100
+    mat_adv = [
+        [1 if i < 51 else 0, 1 if i < 50 else 0, 1 if i < 45 else 0, 1 if i < 30 else 0]
+        for i in range(N_adv)
+    ]
+    cheap_adv = [
+        [1 if i < 40 else 0, 1 if i < 65 else 0, 1 if i < 45 else 0, 1 if i < 30 else 0]
+        for i in range(N_adv)
+    ]
+    tr_adv = (1, 0, 2, 3)  # runner-up arm 1 has strictly better tie-rank than true winner arm 0!
+    ora_adv = make_matrix_oracle(mat_adv, N_adv, 4)
+    wor_errs = 0
+    pp_errs = 0
+    n_trials = 100
+    for s in range(n_trials):
+        rw_r = run_wor_cs_lucb(N_adv, 4, ora_adv, tr_adv, delta=0.05, b_cells=16, seed=500 + s)
+        pp_r = run_pp_lucb(cheap_adv, ora_adv, tr_adv, delta=0.05, b_cells=16, seed=500 + s)
+        wor_errs += int(rw_r.winner != 0)
+        pp_errs += int(pp_r.winner != 0)
+    # With delta = 0.05, empirical error rate across 100 seeds should stay well controlled (<= 0.08 upper slack)
+    assert wor_errs / n_trials <= 0.08, f"WOR-CS LUCB empirical risk too high: {wor_errs}/{n_trials}"
+    assert pp_errs / n_trials <= 0.08, f"PP-LUCB empirical risk too high: {pp_errs}/{n_trials}"
+
+    # 5. Edge cases & Opus 5.5 P1/P2 checks: bet_cap >= 1 rejected, N=1, M=2, b_cells=1,
+    #    monotonicity property test, envelope-aware PP-LUCB, and fail-closed causal violation!
+    from gateaudit.baselines import _wor_betting_log_k_plus, _wor_betting_log_k_minus, _wor_betting_exact_k_plus_ge
+    from gateaudit.certifier import CausalProxyViolationError
+
+    with pytest.raises(ValueError):
+        run_wor_cs_lucb(10, 2, boom_oracle, (0, 1), bet_cap=1.2, seed=1)
+    with pytest.raises(ValueError):
+        run_pp_lucb([], boom_oracle, (0, 1), seed=1)
+    assert calls["n"] == 0
+
+    # N=1, M=2, b_cells=1 edge case
+    r_n1 = run_wor_cs_lucb(1, 2, make_matrix_oracle([[1, 0]], 1, 2), (0, 1), delta=0.05, b_cells=1, seed=3)
+    assert r_n1.winner == 0 and r_n1.max_executed_batch == 1
+    r_n1_pp = run_pp_lucb([[1, 0]], make_matrix_oracle([[1, 0]], 1, 2), (0, 1), delta=0.05, b_cells=1, seed=3)
+    assert r_n1_pp.winner == 0 and r_n1_pp.max_executed_batch == 1
+
+    # Monotonicity property test: K_t^+(S) non-increasing in S, K_t^-(S) non-decreasing in S
+    h_num = [3, 0, 2, 1, 3]
+    h_zprev = [0, 3, 3, 5, 6]
+    h_lam = [1500, 1200, 1000, 900, 800]
+    kp_vals = [_wor_betting_log_k_plus(s, 0, 3, 10, 0.75, h_num, h_zprev, h_lam, 5) for s in range(6, 22)]
+    km_vals = [_wor_betting_log_k_minus(s, 0, 3, 10, 0.75, h_num, h_zprev, h_lam, 5) for s in range(6, 22)]
+    for a, b in zip(kp_vals, kp_vals[1:]):
+        assert a >= b - 1e-12
+    for a, b in zip(km_vals, km_vals[1:]):
+        assert a <= b + 1e-12
+    assert _wor_betting_exact_k_plus_ge(6, 0, 3, 10, Fr(3, 4), Fr(1, 1), h_num, h_zprev, h_lam, 5) is True
+
+    # Envelope-aware PP-LUCB (under_halting & over_necessary) skips F_0-known cells & fails closed on violations
+    hm_env = [[1 if i < 180 else 0 for _ in range(4)] for i in range(N_sep)]
+    ch_hc = [[mat_sep[i][c] if hm_env[i][c] == 1 else 0 for c in range(4)] for i in range(N_sep)]
+    r_pp_hc = run_pp_lucb(
+        ch_hc, ora_sep, tr_sep, row_weights=rw_sep, delta=0.05, b_cells=16, seed=42,
+        proxy_mode="under_halting", halted_mask=hm_env,
+    )
+    assert r_pp_hc.winner == tw_sep
+    assert r_pp_hc.paid_cells <= 4 * (N_sep - 180)
+    # Halting precondition violation (hm=0 with cheap=1) raises CausalProxyViolationError fail-closed
+    bad_hm = [[1, 0], [0, 0], [0, 0]]
+    with pytest.raises(CausalProxyViolationError):
+        run_pp_lucb(
+            [[1, 1], [0, 0], [0, 0]], make_matrix_oracle([[1, 0], [0, 0], [0, 0]], 3, 2), (0, 1),
+            delta=0.05, b_cells=2, seed=1, proxy_mode="under_halting", halted_mask=bad_hm,
+        )
+    # Over-necessary envelope skips cheap==0 cells cleanly
+    ch_oc = [[1 if mat_sep[i][c] == 1 or i % 15 == 0 else 0 for c in range(4)] for i in range(N_sep)]
+    r_pp_oc = run_pp_lucb(
+        ch_oc, ora_sep, tr_sep, row_weights=rw_sep, delta=0.05, b_cells=16, seed=42,
+        proxy_mode="over_necessary",
+    )
+    assert r_pp_oc.winner == tw_sep
+    assert r_pp_oc.paid_cells <= sum(ch_oc[i][c] for i in range(N_sep) for c in range(4))
+
+

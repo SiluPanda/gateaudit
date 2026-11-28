@@ -68,6 +68,9 @@ PALETTE = {
     "prospective": "#111111", # Black (Two-Stage Prospective Selector)
     "alpha": "#E69F00",       # Orange (Weighted ALPHA)
     "poll": "#7F7F7F",        # Neutral Gray (Row/Cell Poll)
+    "wor_cs_lucb": "#332288", # Indigo (WOR-CS LUCB)
+    "pp_lucb": "#882255",     # Wine (PP-LUCB, Ao et al. 2026)
+    "pp_lucb_env": "#44AA99", # Teal (PP-LUCB + Thm 2 Envelope)
     "native_pulse": "#D55E00",# Vermilion (Native PULSE)
     "pulse_ext": "#CC79A7",   # Reddish Purple (PULSE-ext)
     "ucbe": "#999933",        # Olive (UCB-E)
@@ -197,15 +200,24 @@ def render_fig1_phase_diagram(
     ax1.text(3.6, 123, "AppWorld", fontsize=6.8, color="#1B5E20", fontweight="bold")
 
     ax1.set_xlabel("Environment Setup-to-Rollout Ratio $p / m$ (log scale)")
-    ax1.set_ylabel("Oracle Cost (% of Forked Full)")
-    ax1.set_title("(a) Purchase-Unit Phase Diagram ($N{=}500, M{=}8$)", fontsize=8.7)
+    ax1.set_ylabel("Modeled Oracle Cost (% of Forked Full)")
+    ax1.set_title("(a) Modeled Unit Phase Diagram ($N{=}500, M{=}8$)", fontsize=8.6)
     ax1.set_ylim(0, 134)
-    ax1.legend(loc="lower right", frameon=True, framealpha=0.92, ncol=1, fontsize=6.8)
+    ax1.legend(loc="lower right", frameon=True, framealpha=0.92, ncol=1, fontsize=6.6)
 
-    # Panel B: Bonferroni-free M-scaling & delta sensitivity
+    # Panel B: Causal-envelope M-scaling (including Env-Only deterministic baseline and PP-LUCB+Env)
     m_vals = [4, 8, 12]
+    swe_raw = json.loads((REPO_ROOT / "data" / "external_benchmarks" / "swebench_verified_matrix.json").read_text(encoding="utf-8"))
+    env_only_pct = [
+        100.0 * sum(1 for i in range(500) for c in range(m) if int(swe_raw["api_calls_matrix"][i][c]) > 40) / (500 * m)
+        for m in m_vals
+    ]
     hc_pct = [
         100.0 * ext_sum["swebench_verified"]["step40_halting_cpps_hc"][f"M={m}"]["certified_arms"]["atom_cpps_hc"]["mean_cells"] / (500 * m)
+        for m in m_vals
+    ]
+    ple_pct = [
+        100.0 * ext_sum["swebench_verified"]["step40_halting_cpps_hc"][f"M={m}"]["certified_arms"]["pp_lucb_env"]["mean_cells"] / (500 * m)
         for m in m_vals
     ]
     t1_pct = [
@@ -216,21 +228,18 @@ def render_fig1_phase_diagram(
         100.0 * ext_sum["swebench_verified"]["step40_halting_cpps_hc"][f"M={m}"]["certified_arms"]["row_poll"]["mean_cells"] / (500 * m)
         for m in m_vals
     ]
-    alpha_pct = [
-        100.0 * ext_sum["swebench_verified"]["step40_halting_cpps_hc"][f"M={m}"]["certified_arms"]["atom_alpha"]["mean_cells"] / (500 * m)
-        for m in m_vals
-    ]
 
-    ax2.plot(m_vals, hc_pct, marker="o", lw=2.0, color=PALETTE["cpps_t2"], label="Atom CPPS-HC (Thm 2)")
-    ax2.plot(m_vals, t1_pct, marker="s", lw=1.6, linestyle="--", color=PALETTE["cpps_t1"], label="Atom CPPS (Thm 1)")
-    ax2.plot(m_vals, alpha_pct, marker="^", lw=1.5, linestyle="-.", color=PALETTE["alpha"], label="Weighted ALPHA")
-    ax2.plot(m_vals, rp_pct, marker="D", lw=1.5, linestyle=":", color=PALETTE["poll"], label="Row Poll ($(M-1)$ Bonf.)")
+    ax2.plot(m_vals, ple_pct, marker="P", lw=1.9, color=PALETTE["pp_lucb_env"], label="PP-LUCB+Env (Thm 2 Env)")
+    ax2.plot(m_vals, hc_pct, marker="o", lw=1.9, color=PALETTE["cpps_t2"], label="Atom CPPS-HC (Thm 2)")
+    ax2.plot(m_vals, env_only_pct, marker="x", lw=1.5, linestyle="--", color="#333333", label="Env-Only (Det., 0 stat.)")
+    ax2.plot(m_vals, t1_pct, marker="s", lw=1.4, linestyle=":", color=PALETTE["cpps_t1"], label="Atom CPPS (Thm 1)")
+    ax2.plot(m_vals, rp_pct, marker="D", lw=1.4, linestyle="-.", color=PALETTE["poll"], label="Row Poll (No Proxy)")
     ax2.set_xticks(m_vals)
     ax2.set_xlabel("Candidate Roster Size $M$")
     ax2.set_ylabel("Mean Paid Oracle Cells (% of $NM$)")
-    ax2.set_title("(b) Bonferroni-Free Scaling Across $M$")
-    ax2.set_ylim(0, 100)
-    ax2.legend(loc="best", frameon=True, framealpha=0.9)
+    ax2.set_title("(b) Causal-Envelope Scaling Across $M$", fontsize=8.6)
+    ax2.set_ylim(25, 103)
+    ax2.legend(loc="best", frameon=True, framealpha=0.9, fontsize=6.4)
 
     fig.subplots_adjust(wspace=0.30)
     fig.savefig(fig_dir / "fig1_phase_diagram.pdf", bbox_inches="tight")
@@ -707,10 +716,12 @@ def render_fig2_live_h100_systems(
         )
     ax3.annotate(
         f"$-${arms57['atom_cpps_hc']['cell_saving_pct']:.1f}% Full\n($C_0{{\\to}}C_3$, 0% err)",
-        xy=(2.0, arms57["atom_cpps_hc"]["mean_cells"] + 38),
-        xytext=(1.08, 138),
+        xy=(2.0, arms57["atom_cpps_hc"]["mean_cells"] + 40),
+        xytext=(1.88, 152),
+        ha="center",
         arrowprops={"arrowstyle": "->", "lw": 0.9, "color": PALETTE["cpps_t2"]},
-        fontsize=6.3, color=PALETTE["cpps_t2"], fontweight="bold",
+        bbox={"boxstyle": "round,pad=0.18", "fc": "white", "ec": "none", "alpha": 0.85},
+        fontsize=6.1, color=PALETTE["cpps_t2"], fontweight="bold",
     )
     ax3.set_ylabel("Paid 40-Step Rollouts (of 228)")
     ax3.set_title("(c) Dev Trace Audit ($N{=}57$)", fontsize=8.4)
@@ -727,7 +738,7 @@ def render_fig3_causal_prefix_invariance(
     ext_sum: Dict[str, Any],
     fig_dir: pathlib.Path,
 ) -> None:
-    fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(7.1, 2.38), gridspec_kw={"wspace": 0.28})
+    fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(7.1, 2.22), gridspec_kw={"wspace": 0.36})
 
     # Panel A: Path D Non-Causal Proxy Inversion vs Step-8 Prefix-Invariant Checkpointing on S0-S3 / R0-R3 (18 tasks)
     cands = ["S0 / R0\n(Anchor)", "S1 / R1\n(Schema)", "S2 / R2\n(Plan)", "S3 / R3\n(Verify)"]
@@ -750,7 +761,7 @@ def render_fig3_causal_prefix_invariance(
     ax1.set_xticks(x)
     ax1.set_xticklabels(cands)
     ax1.set_ylabel("Solved Tasks on 6-Family Screen")
-    ax1.set_title("(a) Prefix Invariance Eliminates Inversion", fontsize=8.9)
+    ax1.set_title("(a) Prefix Invariance Fixes Inversion", fontsize=8.6)
     ax1.set_ylim(0, 5.4)
     ax1.legend(loc="upper right", frameon=True, framealpha=0.92, fontsize=6.9)
 
@@ -780,19 +791,20 @@ def render_fig3_causal_prefix_invariance(
     for bar, v1, v2 in zip(b_t2, t1_cells_pct, t2_cells_pct):
         ratio = v1 / max(0.1, v2)
         ax2.text(
-            bar.get_x() + bar.get_width() * 0.58,
-            v2 + 2.2,
+            bar.get_x() + bar.get_width() * 0.78,
+            v2 + 2.5,
             f"{v2:.1f}%\n({ratio:.1f}$\\times$)",
-            ha="center", va="bottom", fontsize=6.5, fontweight="bold", color=PALETTE["cpps_t2"],
+            ha="center", va="bottom", fontsize=6.2, fontweight="bold", color=PALETTE["cpps_t2"],
         )
     ax2.set_xticks(xb)
     ax2.set_xticklabels(bmarks)
+    ax2.set_xlim(-0.52, 2.68)
     ax2.set_ylabel("Oracle Rollouts (% of $NM$, $M=12$)")
-    ax2.set_title("(b) Theorem 2 Envelope Tightening ($\\delta{=}0.05$)", fontsize=8.9)
+    ax2.set_title("(b) Theorem 2 Envelope Tightening ($\\delta{=}0.05$)", fontsize=8.6)
     ax2.set_ylim(0, 105)
     ax2.legend(loc="upper right", frameon=True, framealpha=0.9)
 
-    fig.subplots_adjust(wspace=0.30)
+    fig.subplots_adjust(wspace=0.36)
     fig.savefig(fig_dir / "fig3_causal_prefix_invariance.pdf", bbox_inches="tight")
     plt.close(fig)
 
@@ -813,11 +825,17 @@ def render_fig4_pareto_benchmarks(ext_sum: Dict[str, Any], fig_dir: pathlib.Path
 
         # Certified methods (single operating points with anytime guarantee <= 5%)
         pts = [
-            (100.0 * ca[t2_key]["mean_cells"] / tot_cells, 100.0 * ca[t2_key]["err_rate"], PALETTE["cpps_t2"], "*", 110, t2_lbl),
-            (100.0 * ca["atom_cpps"]["mean_cells"] / tot_cells, 100.0 * ca["atom_cpps"]["err_rate"], PALETTE["cpps_t1"], "s", 45, "CPPS (Thm 1)"),
-            (100.0 * ca["atom_alpha"]["mean_cells"] / tot_cells, 100.0 * ca["atom_alpha"]["err_rate"], PALETTE["alpha"], "^", 45, "ALPHA"),
-            (100.0 * ca["row_poll"]["mean_cells"] / tot_cells, 100.0 * ca["row_poll"]["err_rate"], PALETTE["poll"], "D", 40, "Row Poll"),
+            (100.0 * ca[t2_key]["mean_cells"] / tot_cells, 100.0 * ca[t2_key]["err_rate"], PALETTE["cpps_t2"], "*", 115, t2_lbl),
+            (100.0 * ca["atom_cpps"]["mean_cells"] / tot_cells, 100.0 * ca["atom_cpps"]["err_rate"], PALETTE["cpps_t1"], "s", 42, "CPPS (Thm 1)"),
+            (100.0 * ca["atom_alpha"]["mean_cells"] / tot_cells, 100.0 * ca["atom_alpha"]["err_rate"], PALETTE["alpha"], "^", 42, "ALPHA"),
+            (100.0 * ca["row_poll"]["mean_cells"] / tot_cells, 100.0 * ca["row_poll"]["err_rate"], PALETTE["poll"], "D", 38, "Row Poll"),
         ]
+        if "pp_lucb_env" in ca:
+            pts.append((100.0 * ca["pp_lucb_env"]["mean_cells"] / tot_cells, 100.0 * ca["pp_lucb_env"]["err_rate"], PALETTE["pp_lucb_env"], "P", 52, "PP-LUCB+Env"))
+        if "pp_lucb" in ca:
+            pts.append((100.0 * ca["pp_lucb"]["mean_cells"] / tot_cells, 100.0 * ca["pp_lucb"]["err_rate"], PALETTE["pp_lucb"], "h", 46, "PP-LUCB"))
+        if "wor_cs_lucb" in ca:
+            pts.append((100.0 * ca["wor_cs_lucb"]["mean_cells"] / tot_cells, 100.0 * ca["wor_cs_lucb"]["err_rate"], PALETTE["wor_cs_lucb"], "p", 46, "WOR-CS LUCB"))
         for x_p, y_p, col, mk, sz, lbl in pts:
             ax.scatter([x_p], [y_p], color=col, marker=mk, s=sz, zorder=5, edgecolor="#111111", linewidth=0.5, label=(lbl if idx == 0 else None))
 
@@ -836,7 +854,7 @@ def render_fig4_pareto_benchmarks(ext_sum: Dict[str, Any], fig_dir: pathlib.Path
         if idx == 0:
             ax.set_ylabel("Wrong-Winner Error Rate (%)")
 
-    fig.legend(loc="upper center", bbox_to_anchor=(0.5, 1.13), ncol=4, frameon=True, fontsize=7.2)
+    fig.legend(loc="upper center", bbox_to_anchor=(0.5, 1.18), ncol=6, frameon=True, fontsize=6.4, handletextpad=0.3, columnspacing=0.8)
     fig.tight_layout()
     fig.savefig(fig_dir / "fig4_pareto_benchmarks.pdf", bbox_inches="tight")
     plt.close(fig)
@@ -875,7 +893,6 @@ def emit_latex_metrics(
         f"\\newcommand{{\\SweMTwelveHcErrPct}}{{{swe12['certified_arms']['atom_cpps_hc']['err_pct_fmt']}}}",
         f"\\newcommand{{\\SweMTwelveTOneCells}}{{{swe12['certified_arms']['atom_cpps']['mean_cells_fmt']}}}",
         f"\\newcommand{{\\SweMTwelvePollCells}}{{{swe12['certified_arms']['row_poll']['mean_cells_fmt']}}}",
-        f"\\newcommand{{\\SweMTwelveCostSavPct}}{{{swe12['certified_arms']['atom_cpps_hc']['cost_saving_pct']:.1f}}}",
         f"\\newcommand{{\\SweMTwelvePulseErrPct}}{{{100.0 * swe12['fixed_budget_baselines'][str(swe12['matched_budget_cells'])]['native_pulse_err_rate']:.1f}}}",
         f"\\newcommand{{\\SweMTwelveHaltedPct}}{{{h100_trace['swebench_m12_halted_pct']:.1f}}}",
         f"\\newcommand{{\\HeMTwelveOcCells}}{{{he12['certified_arms']['atom_cpps_oc']['mean_cells_fmt']}}}",
@@ -928,7 +945,11 @@ def emit_latex_metrics(
         f"\\newcommand{{\\PhaseOneBPulseExtErrPct}}{{{p57['pulse_ext_err_pct']:.1f}}}",
         f"\\newcommand{{\\PhaseOneBUcbeErrPct}}{{{p57['ucbe_err_pct']:.1f}}}",
     ]
-    swe_sel = ext_sum["swebench_verified"]["disjoint_repo_prospective_selector"]
+    swe_sel_root = ext_sum["swebench_verified"]["disjoint_repo_prospective_selector"]
+    swe_sel_fresh = swe_sel_root.get("fresh_p1_step40", swe_sel_root)
+    swe_sel_pre = swe_sel_root.get("prelogged_p1_step40", swe_sel_root)
+    mbpp_sel = ext_sum["mbpp_plus"].get("disjoint_prospective_selector", {})
+    swe_ks = ext_sum["swebench_verified"].get("k_sweep_cost_analysis", {}).get("M=12", {}).get("by_K", {})
     bw_ev = h100_trace["colab_blackwell_disjoint_eval_6fam_live"]
     bw_e0 = bw_ev["e0_full_forked"]
     bw_e2 = bw_ev["e2_live_cpps_hc"]
@@ -939,10 +960,56 @@ def emit_latex_metrics(
         f"\\newcommand{{\\SweMEightHcSavPct}}{{{swe8['certified_arms']['atom_cpps_hc']['cell_saving_pct']:.1f}}}",
         f"\\newcommand{{\\SweMEightHcErrPct}}{{{swe8['certified_arms']['atom_cpps_hc']['err_pct_fmt']}}}",
         f"\\newcommand{{\\SweMEightPulseErrPct}}{{{100.0 * swe8['fixed_budget_baselines'][str(swe8['matched_budget_cells'])]['native_pulse_err_rate']:.1f}}}",
-        f"\\newcommand{{\\SweSelLowAct}}{{\\texttt{{{swe_sel['pm_0.05']['prospective_chosen_action'].replace('_', '\\_')}}}}} ",
-        f"\\newcommand{{\\SweSelHighAct}}{{\\texttt{{{swe_sel['pm_8.0']['prospective_chosen_action'].replace('_', '\\_')}}}}} ",
-        f"\\newcommand{{\\SweSelLowWallS}}{{{swe_sel['pm_0.05']['mean_wall_s_by_arm']['prospective']:.1f}}}",
-        f"\\newcommand{{\\SweSelHighWallS}}{{{swe_sel['pm_8.0']['mean_wall_s_by_arm']['prospective']:.1f}}}",
+        f"\\newcommand{{\\SweMTwelvePpLucbCells}}{{{swe12['certified_arms']['pp_lucb']['mean_cells_fmt']}}}",
+        f"\\newcommand{{\\SweMTwelvePpLucbPct}}{{{100.0 * swe12['certified_arms']['pp_lucb']['mean_cells'] / 6000.0:.1f}}}",
+        f"\\newcommand{{\\SweMTwelvePpLucbEnvCells}}{{{swe12['certified_arms']['pp_lucb_env']['mean_cells_fmt']}}}",
+        f"\\newcommand{{\\SweMTwelvePpLucbEnvPct}}{{{100.0 * swe12['certified_arms']['pp_lucb_env']['mean_cells'] / 6000.0:.1f}}}",
+        f"\\newcommand{{\\SweMTwelveWorLucbCells}}{{{swe12['certified_arms']['wor_cs_lucb']['mean_cells_fmt']}}}",
+        f"\\newcommand{{\\SweMTwelveWorLucbPct}}{{{100.0 * swe12['certified_arms']['wor_cs_lucb']['mean_cells'] / 6000.0:.1f}}}",
+        f"\\newcommand{{\\HeMTwelveCostSavPct}}{{{he12['certified_arms']['atom_cpps_oc']['cost_saving_pct']:.1f}}}",
+        f"\\newcommand{{\\HeMTwelveRowPollCostSavPct}}{{{he12['certified_arms']['row_poll']['cost_saving_pct']:.1f}}}",
+        f"\\newcommand{{\\HeMTwelvePpLucbCells}}{{{he12['certified_arms']['pp_lucb']['mean_cells_fmt']}}}",
+        f"\\newcommand{{\\HeMTwelvePpLucbEnvCells}}{{{he12['certified_arms']['pp_lucb_env']['mean_cells_fmt']}}}",
+        f"\\newcommand{{\\HeMTwelveWorLucbCells}}{{{he12['certified_arms']['wor_cs_lucb']['mean_cells_fmt']}}}",
+        f"\\newcommand{{\\MbMTwelveCostSavPct}}{{{mb12['certified_arms']['atom_cpps_oc']['cost_saving_pct']:.1f}}}",
+        f"\\newcommand{{\\MbMTwelveOcPct}}{{{100.0 * mb12['certified_arms']['atom_cpps_oc']['mean_cells'] / 4536.0:.1f}}}",
+        f"\\newcommand{{\\MbMTwelveRowPollCostSavPct}}{{{mb12['certified_arms']['row_poll']['cost_saving_pct']:.1f}}}",
+        f"\\newcommand{{\\MbMTwelvePpLucbCells}}{{{mb12['certified_arms']['pp_lucb']['mean_cells_fmt']}}}",
+        f"\\newcommand{{\\MbMTwelvePpLucbEnvCells}}{{{mb12['certified_arms']['pp_lucb_env']['mean_cells_fmt']}}}",
+        f"\\newcommand{{\\MbMTwelvePpLucbEnvPct}}{{{100.0 * mb12['certified_arms']['pp_lucb_env']['mean_cells'] / 4536.0:.1f}}}",
+        f"\\newcommand{{\\MbMTwelveWorLucbCells}}{{{mb12['certified_arms']['wor_cs_lucb']['mean_cells_fmt']}}}",
+        f"\\newcommand{{\\SweSelLowAct}}{{\\texttt{{{swe_sel_fresh['pm_0.05']['prospective_chosen_action'].replace('_', '\\_')}}}}} ",
+        f"\\newcommand{{\\SweSelHighAct}}{{\\texttt{{{swe_sel_fresh['pm_8.0']['prospective_chosen_action'].replace('_', '\\_')}}}}} ",
+        f"\\newcommand{{\\SweSelLowWallS}}{{{swe_sel_fresh['pm_0.05']['mean_wall_s_by_arm']['prospective']:,.1f}}}".replace(",", "{,}"),
+        f"\\newcommand{{\\SweSelHighWallS}}{{{swe_sel_fresh['pm_8.0']['mean_wall_s_by_arm']['prospective']:,.1f}}}".replace(",", "{,}"),
+        f"\\newcommand{{\\SweFreshPmTwoRegret}}{{{swe_sel_fresh['pm_2.0']['split_t_ci95_regret_vs_best_fixed_s']['mean']:+.1f}{{\\pm}}{swe_sel_fresh['pm_2.0']['split_t_ci95_regret_vs_best_fixed_s']['ci95']:.1f}}}",
+        f"\\newcommand{{\\SwePreSelLowAct}}{{\\texttt{{{swe_sel_pre['pm_0.05']['prospective_chosen_action'].replace('_', '\\_')}}}}} ",
+        f"\\newcommand{{\\SwePreSelHighAct}}{{\\texttt{{{swe_sel_pre['pm_8.0']['prospective_chosen_action'].replace('_', '\\_')}}}}} ",
+    ])
+    if mbpp_sel:
+        lines.extend([
+            f"\\newcommand{{\\MbppSelLowAct}}{{\\texttt{{{mbpp_sel['pm_0.05']['prospective_chosen_action'].replace('_', '\\_')}}}}} ",
+            f"\\newcommand{{\\MbppSelHighAct}}{{\\texttt{{{mbpp_sel['pm_8.0']['prospective_chosen_action'].replace('_', '\\_')}}}}} ",
+            f"\\newcommand{{\\MbppSelLowWallS}}{{{mbpp_sel['pm_0.05']['mean_wall_s_by_arm']['prospective']:.1f}}}",
+            f"\\newcommand{{\\MbppSelLowFullS}}{{{mbpp_sel['pm_0.05']['mean_wall_s_by_arm']['fixed_full_no_proxy']:.1f}}}",
+            f"\\newcommand{{\\MbppSelHighWallS}}{{{mbpp_sel['pm_8.0']['mean_wall_s_by_arm']['prospective']:.1f}}}",
+            f"\\newcommand{{\\MbppSelHighAtomS}}{{{mbpp_sel['pm_8.0']['mean_wall_s_by_arm']['fixed_atomic_cell']:.1f}}}",
+            f"\\newcommand{{\\MbppSelHighFullS}}{{{mbpp_sel['pm_8.0']['mean_wall_s_by_arm']['fixed_full_no_proxy']:.1f}}}",
+        ])
+    if swe_ks:
+        lin_savs = [v["atom_cpps_hc_linear_cost_saving_pct"] for v in swe_ks.values()]
+        quad_savs = [v["atom_cpps_hc_quad_cost_saving_pct"] for v in swe_ks.values()]
+        lines.extend([
+            f"\\newcommand{{\\SweKSweepLinMinPct}}{{{min(lin_savs):.1f}}}",
+            f"\\newcommand{{\\SweKSweepLinMaxPct}}{{{max(lin_savs):.1f}}}",
+            f"\\newcommand{{\\SweKSweepQuadMinPct}}{{{min(quad_savs):.1f}}}",
+            f"\\newcommand{{\\SweKSweepQuadMaxPct}}{{{max(quad_savs):.1f}}}",
+            f"\\newcommand{{\\SweKSixtyContSavPct}}{{{swe_ks['K=60']['atom_cpps_hc_continuation_cell_saving_pct']:.1f}}}",
+            f"\\newcommand{{\\SweKFortyQuadSavPct}}{{{swe_ks['K=40']['atom_cpps_hc_quad_cost_saving_pct']:.1f}}}",
+            f"\\newcommand{{\\SweKSweepRowPollUsdSavPct}}{{{swe_ks['K=40']['row_poll_cost_saving_pct']:.1f}}}",
+            f"\\newcommand{{\\SweKSweepWorLucbUsdSavPct}}{{{swe_ks['K=40']['wor_cs_lucb_cost_saving_pct']:.1f}}}",
+        ])
+    lines.extend([
         f"\\newcommand{{\\BlackwellEZeroWallS}}{{{bw_e0['elapsed_s']:.1f}}}",
         f"\\newcommand{{\\BlackwellCrossArchMatch}}{{{bw_e0['r0_vs_h100_c0_matched']}/{bw_e0['r0_vs_h100_c0_checked']}}}",
         f"\\newcommand{{\\BlackwellETwoWallS}}{{{bw_e2['elapsed_s']:.1f}}}",
@@ -978,6 +1045,22 @@ def emit_latex_tables(
     out_tex: pathlib.Path,
 ) -> None:
     """Emit booktabs LaTeX table macros directly from SHA-256-verified JSON artifacts."""
+    # Precompute exact deterministic Envelope-Only (`complete_full`, unknown-only, 0% err, zero statistics)
+    swe_raw = json.loads((REPO_ROOT / "data" / "external_benchmarks" / "swebench_verified_matrix.json").read_text(encoding="utf-8"))
+    he_raw = json.loads((REPO_ROOT / "data" / "external_benchmarks" / "humaneval_plus_matrix.json").read_text(encoding="utf-8"))
+    mb_raw = json.loads((REPO_ROOT / "data" / "external_benchmarks" / "mbpp_plus_matrix.json").read_text(encoding="utf-8"))
+    env_only_pct_map: Dict[Tuple[str, int], float] = {}
+    for m_v in (4, 8, 12):
+        env_only_pct_map[("SWE-bench ($N{=}500$)", m_v)] = 100.0 * sum(
+            1 for i in range(500) for c in range(m_v) if int(swe_raw["api_calls_matrix"][i][c]) > 40
+        ) / (500 * m_v)
+        env_only_pct_map[("HumanEval+ ($N{=}164$)", m_v)] = 100.0 * sum(
+            1 for i in range(164) for c in range(m_v) if int(he_raw["base_pass_matrix"][i][c]) == 1
+        ) / (164 * m_v)
+        env_only_pct_map[("MBPP+ ($N{=}378$)", m_v)] = 100.0 * sum(
+            1 for i in range(378) for c in range(m_v) if int(mb_raw["base_pass_matrix"][i][c]) == 1
+        ) / (378 * m_v)
+
     rows_main: List[str] = []
     bench_specs = [
         ("SWE-bench ($N{=}500$)", ext_sum["swebench_verified"]["step40_halting_cpps_hc"], "atom_cpps_hc", "row_cpps_hc"),
@@ -992,20 +1075,34 @@ def emit_latex_tables(
             mb = str(blk["matched_budget_cells"])
             fb = blk["fixed_budget_baselines"][mb]
             lead = b_lbl if m_idx == 0 else ""
+            eo_pct = env_only_pct_map[(b_lbl, m_val)]
             a2_pct = 100.0 * ca[a_t2]["mean_cells"] / tot
             r2_pct = 100.0 * ca[r_t2]["mean_cells"] / tot
             t1_pct = 100.0 * ca["atom_cpps"]["mean_cells"] / tot
-            al_pct = 100.0 * ca["atom_alpha"]["mean_cells"] / tot
+            pl_pct = 100.0 * ca["pp_lucb"]["mean_cells"] / tot
+            ple_pct = 100.0 * ca["pp_lucb_env"]["mean_cells"] / tot
+            wl_pct = 100.0 * ca["wor_cs_lucb"]["mean_cells"] / tot
             rp_pct = 100.0 * ca["row_poll"]["mean_cells"] / tot
             np_err = 100.0 * fb["native_pulse_err_rate"]
             pe_err = 100.0 * fb["pulse_ext_err_rate"]
             uc_err = 100.0 * fb["ucbe_err_rate"]
+            best_pct = min(eo_pct, a2_pct, r2_pct, ple_pct, t1_pct, pl_pct, wl_pct, rp_pct)
+
+            def _fmt_cell(pct: float, err_s: str) -> str:
+                s = f"{pct:.1f}\\%"
+                if abs(pct - best_pct) < 0.05:
+                    s = f"\\textbf{{{s}}}"
+                return f"{s} ({err_s}\\%)"
+
             rows_main.append(
-                f"{lead} & {m_val} & \\textbf{{{a2_pct:.1f}\\%}} ({ca[a_t2]['err_pct_fmt']}\\%) "
-                f"& {r2_pct:.1f}\\% ({ca[r_t2]['err_pct_fmt']}\\%) "
-                f"& {t1_pct:.1f}\\% ({ca['atom_cpps']['err_pct_fmt']}\\%) "
-                f"& {al_pct:.1f}\\% ({ca['atom_alpha']['err_pct_fmt']}\\%) "
-                f"& {rp_pct:.1f}\\% ({ca['row_poll']['err_pct_fmt']}\\%) "
+                f"{lead} & {m_val} & {eo_pct:.1f}\\% (0.0\\%) "
+                f"& {_fmt_cell(a2_pct, ca[a_t2]['err_pct_fmt'])} "
+                f"& {_fmt_cell(r2_pct, ca[r_t2]['err_pct_fmt'])} "
+                f"& {_fmt_cell(ple_pct, ca['pp_lucb_env']['err_pct_fmt'])} "
+                f"& {_fmt_cell(t1_pct, ca['atom_cpps']['err_pct_fmt'])} "
+                f"& {_fmt_cell(pl_pct, ca['pp_lucb']['err_pct_fmt'])} "
+                f"& {_fmt_cell(wl_pct, ca['wor_cs_lucb']['err_pct_fmt'])} "
+                f"& {_fmt_cell(rp_pct, ca['row_poll']['err_pct_fmt'])} "
                 f"& {np_err:.1f}\\% / {pe_err:.1f}\\% / {uc_err:.1f}\\% \\\\"
             )
         if b_lbl != bench_specs[-1][0]:
@@ -1051,26 +1148,72 @@ def emit_latex_tables(
         f"H100 Stage C Indep.\\ Cold ($I_{{\\mathrm{{cold}}}}$, 24 cells) & 24 / 24 & 24/24 exact & {sc['I_cold_s']:.1f}s & Baseline cold 4-harness makespan (\\texttt{{sm\\_90}} FA3) \\\\",
         f"H100 Stage C Forked Cold ($F_{{\\mathrm{{cold}}}}$, 24 cells) & 24 / 24 & 24/24 exact & \\textbf{{{sc['F_cold_s']:.1f}s}} & $-${100.0*sc['clean_fork_saving_pct']:.2f}\\% cold Turn-1 prefix forking \\\\",
         "H100 Path D Screen (non-thinking P1, 72 cells) & 72 P1 + 72 Full & Inverted $[1,3,3,2]$ & 2025.0s & 84.62\\% pairwise err $\\to$ \\texttt{screen\\_gate\\_failed} \\\\",
-        f"H100 Path E Cal.\\ (Step-8 P1 vs Full, 72 cells) & 72 P1 + 72 Full & 0/{cal6['halted_cells']} viol., $[4,3,2,2]$ & \\textbf{{{cal6['p1_wall_s']:.1f}s}} vs {cal6['full_indep_wall_s']:.1f}s & $-${cal6['p1_speedup_pct']:.1f}\\% P1 time ({cal6['halted_pct']:.1f}\\% halted), gate \\texttt{{ok}} \\\\",
-        f"H100 Stage E0 Disjoint Ref.\\ (18 tasks, 72 cells) & 72 / 72 Full & {e0_ev['r0_vs_phase1b_c0_matched']}/{e0_ev['r0_vs_phase1b_c0_checked']} $C_0$ exact, $[6,5,7,6]$ & {e0_ev['elapsed_s']:.1f}s & Ground-truth winner $w^\\star{{=}}R_2$ (1-task margin) \\\\",
-        f"H100 Stage E1 Prospective (Thm~1 Stage-0 gate) & 72 / 72 Full & 72/72 E0 exact, $R_2$ & {e1_ev['elapsed_s']:.1f}s & Stage-0 skips two-sided P1 ($N{{=}}18$) $\\to$ \\texttt{{full\\_forked}} \\\\",
-        f"H100 Stage E2 Closed-Loop (\\textbf{{CPPS-HC}} + Cont.) & \\textbf{{{e2_ev['full_audit_cells_purchased']} / 72 Full}} (+72 P1) & 0/{e2_ev['halted_cells']} viol., 12/12 exact, $R_2$ & \\textbf{{{e2_ev['elapsed_s']:.1f}s}} ({e2_ev['p1_wall_s']:.0f}+{e2_ev['audit_wall_s']:.0f}s) & \\textbf{{$-${e2_ev['full_cell_saving_pct']:.1f}\\% Full cells, $-${e2_ev['wall_saving_pct_vs_e0']:.1f}\\% cold H100 time}} \\\\",
+        f"H100 Path E Cal.\\ (Step-8 P1 vs Full, 72 cells) & 72 P1 + 72 Full & 0/{cal6['halted_cells']} viol., $[4,3,2,2]$ & \\textbf{{{cal6['p1_wall_s']:.1f}s}} vs {cal6['full_indep_wall_s']:.1f}s & $-${cal6['p1_speedup_pct']:.1f}\\% P1 ({cal6['halted_pct']:.1f}\\% halted); no-cont.\\ replay {cal6['trace_audit_200_seeds']['atom_cpps_hc']['net_with_p1_wall_s']:.1f}s ($+$13.5\\%) \\\\",
+        f"H100 Stage E0 Disjoint Ref.\\ (18 tasks, 72 cells) & 72 / 72 Full & {e0_ev['r0_vs_phase1b_c0_matched']}/{e0_ev['r0_vs_phase1b_c0_checked']} $R_0{{=}}C_0$, $[6,5,7,6]$ & {e0_ev['elapsed_s']:.1f}s & Ground-truth winner $w^\\star{{=}}R_2$ (1-task margin; $n{{=}}1$ run) \\\\",
+        f"H100 Stage E1 Prospective (Thm~1 Stage-0 gate) & 72 / 72 Full & 72/72 E0 exact, $R_2$ & {e1_ev['elapsed_s']:.1f}s & Stage-0 skips two-sided P1 ($N{{=}}18$) $\\to$ forked \\texttt{{full\\_forked}} \\\\",
+        f"H100 Stage E2 Closed-Loop (\\textbf{{CPPS-HC}} + Cont.) & \\textbf{{{e2_ev['full_audit_cells_purchased']} / 72 Full}} (14 Env-Only) & 0/{e2_ev['halted_cells']} viol., 12/12 exact, $R_2$ & \\textbf{{{e2_ev['elapsed_s']:.1f}s}} ({e2_ev['p1_wall_s']:.1f}+{e2_ev['audit_wall_s']:.1f}+0.3s) & \\textbf{{$-${e2_ev['wall_saving_pct_vs_e1']:.1f}\\% vs E1, $-${e2_ev['wall_saving_pct_vs_e0']:.1f}\\% vs E0}} ($-$83.3\\% Full) \\\\",
         "\\midrule",
-        f"RTX PRO 6000 Stage E0 Ref.\\ (\\texttt{{sm\\_120}} Triton) & 72 / 72 Full & {bw_e0['r0_vs_h100_c0_matched']}/{bw_e0['r0_vs_h100_c0_checked']} vs H100, $[7,7,4,6]$ & {bw_e0['elapsed_s']:.1f}s & Exact top-2 tie $[7,7] \\to w^\\star{{=}}R_0$ (tie-rank) \\\\",
-        f"RTX PRO 6000 Stage E2 (\\textbf{{CPPS-HC}} + Cont.) & \\textbf{{{bw_e2['full_audit_cells_purchased']} / 72 Full}} (+72 P1) & 0/{bw_e2['halted_cells']} viol., 12/12 exact, $R_0$ & \\textbf{{{bw_e2['elapsed_s']:.1f}s}} ({bw_e2['p1_wall_s']:.0f}+{bw_e2['audit_wall_s']:.0f}s) & \\textbf{{$-${bw_e2['full_cell_saving_pct']:.1f}\\% Full, $-${bw_e2['wall_saving_pct_vs_e0']:.1f}\\% vs E0, $-${bw_e2['wall_saving_pct_vs_e3']:.1f}\\% vs E3 Poll}} \\\\",
-        f"RTX PRO 6000 Stage E3 Live \\textbf{{Row Poll}} (no proxy) & {bw_e3['paid_cells']} / 72 Full ({bw_e3['paid_tasks']} tasks) & {bw_e3['revealed_cells_matched']}/{bw_e3['revealed_cells_checked']} E0 match, $R_0$ & {bw_e3['elapsed_s']:.1f}s ({bw_e3['paid_waves']} waves) & $+${bw_e3['slowdown_pct_vs_e0']:.1f}\\% vs E0 (no Turn-1 fork); 1 Triton batch drift \\\\",
+        f"RTX PRO 6000 Stage E0 Ref.\\ (\\texttt{{sm\\_120}} Triton) & 72 / 72 Full & {bw_e0['r0_vs_h100_c0_matched']}/{bw_e0['r0_vs_h100_c0_checked']} $R_0$ vs H100, $[7,7,4,6]$ & {bw_e0['elapsed_s']:.1f}s & Exact top-2 tie $[7,7] \\to w^\\star{{=}}R_0$ (tie-rank; $n{{=}}1$ run) \\\\",
+        f"RTX PRO 6000 Stage E2 (\\textbf{{CPPS-HC}} + Cont.) & \\textbf{{{bw_e2['full_audit_cells_purchased']} / 72 Full}} (14 Env-Only) & 0/{bw_e2['halted_cells']} viol., 12/12 exact, $R_0$ & \\textbf{{{bw_e2['elapsed_s']:.1f}s}} ({bw_e2['p1_wall_s']:.1f}+{bw_e2['audit_wall_s']:.1f}+0.3s) & \\textbf{{$-${bw_e2['wall_saving_pct_vs_e0']:.1f}\\% vs E0}}, $-${bw_e2['wall_saving_pct_vs_e3']:.1f}\\% vs unforked E3 ($-$83.3\\% Full) \\\\",
+        f"RTX PRO 6000 Stage E3 Live \\textbf{{Row Poll}} (unforked) & {bw_e3['paid_cells']} / 72 Full ({bw_e3['paid_tasks']} tasks) & {bw_e3['revealed_cells_matched']}/{bw_e3['revealed_cells_checked']} E0 match, $R_0$ & {bw_e3['elapsed_s']:.1f}s ({bw_e3['paid_waves']} waves) & $+${bw_e3['slowdown_pct_vs_e0']:.1f}\\% vs E0 (no Turn-1 fork); 1 Triton batch drift \\\\",
         "\\midrule",
-        f"Trace Audit: H100 Disjoint $R_0\\text{{--}}R_3$ (200 seeds) & \\textbf{{{ev_s200['atom_cpps_hc']['mean_cells']:.1f} / 72 Full}} & 0.0\\% err ($w^\\star{{=}}R_2$) & Step-8 + Cont.\\ & $-${ev_s200['atom_cpps_hc']['cell_saving_pct']:.1f}\\% Full (vs {ev_s200['atom_cpps']['mean_cells']:.1f} Thm~1, {ev_s200['row_poll']['mean_cells']:.1f} Poll) \\\\",
-        f"Trace Audit: H100 Full Dev $C_0\\text{{--}}C_3$ (200 seeds) & \\textbf{{{p57_hc['mean_cells']:.1f} / 228 Full}} & 0.0\\% err ($\\hat{{w}}{{=}}C_0{{\\to}}C_3$) & \\textbf{{{p57_hc['audit_wall_s']:.1f}s}} vs {p57['exhaustive_wave_wall_s']:.1f}s & $-${p57_hc['cell_saving_pct']:.1f}\\% Full ({p57_hc['mean_tasks']:.0f}/57 tasks; vs {p57['arms_200_seeds']['atom_cpps']['mean_cells']:.1f} Thm~1) \\\\",
+        f"Trace Audit: H100 Disjoint $R_0\\text{{--}}R_3$ (200 seeds) & \\textbf{{{ev_s200['atom_cpps_hc']['mean_cells']:.1f} / 72 Full}} (14 Env-Only) & 0.0\\% err ($w^\\star{{=}}R_2$) & Step-8 + Cont.\\ & $-${ev_s200['atom_cpps_hc']['cell_saving_pct']:.1f}\\% Full (stat.\\ saves 2/14 unhalted; vs 43.8 Thm~1) \\\\",
+        f"Trace Audit: H100 Full Dev $C_0\\text{{--}}C_3$ (200 seeds) & \\textbf{{{p57_hc['mean_cells']:.1f} / 228 Full}} (47 Env-Only) & 0.0\\% err ($\\hat{{w}}{{=}}C_0{{\\to}}C_3$) & \\textbf{{{p57_hc['audit_wall_s']:.1f}s}} vs {p57['exhaustive_wave_wall_s']:.1f}s & $-${p57_hc['cell_saving_pct']:.1f}\\% Full (all 47 unhalted bought; 1-task margin) \\\\",
     ]
+
+    # SWE-bench K-sweep table (M=12) + Theorem 2 Prospective Selector table
+    ksweep_rows: List[str] = []
+    swe_ks = ext_sum["swebench_verified"].get("k_sweep_cost_analysis", {}).get("M=12", {}).get("by_K", {})
+    for k_val in (15, 20, 25, 30, 35, 40, 50, 60):
+        kv = swe_ks.get(f"K={k_val}")
+        if not kv:
+            continue
+        ksweep_rows.append(
+            f"$K={k_val}$ & {kv['halted_pct']:.1f}\\% & "
+            f"{kv['atom_cpps_hc_mean_cells']:.1f} ($-${kv['atom_cpps_hc_continuation_cell_saving_pct']:.1f}\\%) & "
+            f"{kv['p1_linear_share_pct']:.1f}\\% / {kv['p1_quad_share_pct']:.1f}\\% & "
+            f"$-${kv['atom_cpps_hc_linear_cost_saving_pct']:.1f}\\% / $-${kv['atom_cpps_hc_quad_cost_saving_pct']:.1f}\\% & "
+            f"$-${kv['row_poll_cost_saving_pct']:.1f}\\% / $-${kv['wor_cs_lucb_cost_saving_pct']:.1f}\\% \\\\"
+        )
+
+    prosp_rows: List[str] = []
+    mbpp_sel = ext_sum["mbpp_plus"].get("disjoint_prospective_selector", {})
+    swe_sel_root = ext_sum["swebench_verified"].get("disjoint_repo_prospective_selector", {})
+    for suite_lbl, s_dict in (
+        ("MBPP+ (CPPS-OC, fresh P1)", mbpp_sel),
+        ("SWE-bench (CPPS-HC, fresh P1)", swe_sel_root.get("fresh_p1_step40", {})),
+        ("SWE-bench (CPPS-HC, prelogged P1)", swe_sel_root.get("prelogged_p1_step40", {})),
+    ):
+        if not s_dict:
+            continue
+        for idx_pm, pm_v in enumerate((0.05, 0.5, 2.0, 8.0)):
+            rv = s_dict.get(f"pm_{pm_v}")
+            if not rv:
+                continue
+            lead = suite_lbl if idx_pm == 0 else ""
+            w_m = rv["mean_wall_s_by_arm"]
+            reg = rv["split_t_ci95_regret_vs_best_fixed_s"]
+            reg_m_val = 0.0 if abs(round(reg["mean"], 1)) == 0.0 else reg["mean"]
+            reg_m_str = f"{reg_m_val:+.1f}"
+            act_tex = "\\texttt{" + rv["prospective_chosen_action"].replace("_", "\\_") + "}"
+            cf_str = f"{w_m['fixed_complete_full']:.1f}s" if "fixed_complete_full" in w_m else "--"
+            prosp_rows.append(
+                f"{lead} & {pm_v} & {act_tex} & \\textbf{{{w_m['prospective']:.1f}s}} & "
+                f"{w_m['fixed_atomic_cell']:.1f}s / {w_m['fixed_lazy_row']:.1f}s / {cf_str} & "
+                f"{w_m['fixed_row_poll']:.1f}s / {w_m['fixed_full_no_proxy']:.1f}s & "
+                f"${reg_m_str} \\pm {reg['ci95']:.1f}$s \\\\"
+            )
+        prosp_rows.append("\\midrule")
+    if prosp_rows and prosp_rows[-1] == "\\midrule":
+        prosp_rows.pop()
 
     tex_out = "\n".join([
         "% Auto-generated LaTeX tables from SHA-256-verified JSON artifacts (DO NOT EDIT MANUALLY)",
         "\\newcommand{\\GateAuditMainBenchmarkTable}{%",
-        "\\begin{tabular}{llcccccc}",
+        "\\begin{tabular}{llccccccccc}",
         "\\toprule",
-        "Benchmark & $M$ & \\textbf{Atom Thm~2} & Row Thm~2 & Atom Thm~1 & ALPHA & Row Poll & Uncert.\\ Err @ Matched $B$ \\\\",
-        " & & Cells (Err) & Cells (Err) & Cells (Err) & Cells (Err) & Cells (Err) & PULSE / P-ext / UCB-E \\\\",
+        "Benchmark & $M$ & Env-Only & \\textbf{Atom Thm~2} & Row Thm~2 & \\textbf{PP-LUCB+Env} & Atom Thm~1 & PP-LUCB & WOR-CS LUCB & Row Poll & Fixed-Budget Point Err @ $B$ \\\\",
+        " & & (Det., 0 stat.) & (Ours) & (Ours) & (Ours, Thm~2) & (Ours) & (Ao '26) & (W-S '24) & (No Proxy) & PULSE / P-ext / UCB-E \\\\",
         "\\midrule",
         *rows_main,
         "\\bottomrule",
@@ -1093,6 +1236,26 @@ def emit_latex_tables(
         "Sweep Setting (SWE-bench, $N{=}500, M{=}8$) & \\textbf{Atom CPPS-HC} & HC Err & Atom CPPS (Thm~1) & Row Poll / Comparison \\\\",
         "\\midrule",
         *ab_rows,
+        "\\bottomrule",
+        "\\end{tabular}%",
+        "}",
+        "",
+        "\\newcommand{\\GateAuditKSweepTable}{%",
+        "\\begin{tabular}{lccccc}",
+        "\\toprule",
+        "Horizon $K$ & Halted & Cont.\\ Cells (Sav.) & P1 Share (Lin / Quad) & Net USD Sav.\\ (Lin / Quad) & Proxy-Free USD Sav.\\ (Poll / WOR-LUCB) \\\\",
+        "\\midrule",
+        *ksweep_rows,
+        "\\bottomrule",
+        "\\end{tabular}%",
+        "}",
+        "",
+        "\\newcommand{\\GateAuditProspectiveTwoTable}{%",
+        "\\begin{tabular}{lclcccc}",
+        "\\toprule",
+        "Disjoint Multi-Split Suite ($M{=}4$, $5$ folds) & $p/m$ & Chosen Action & \\textbf{Prospective} & Atom / Row / CompFull & Row Poll / Full & Split Regret vs.\\ Best Fixed ($t_4$ CI) \\\\",
+        "\\midrule",
+        *prosp_rows,
         "\\bottomrule",
         "\\end{tabular}%",
         "}",

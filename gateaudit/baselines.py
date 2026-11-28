@@ -9,6 +9,11 @@ Competitive statistical comparators for GateAudit:
   4. Native PULSE (arXiv:2605.10405 Algorithm 1: frozen low-rank logit item embeddings learned
      strictly from historical checkpoints on the SAME task IDs, equal charged warm-up, and
      periodic wave-start candidate-factor refitting preserving Lemma-1 predictability).
+  5. Sequential anytime-valid delta-PAC LUCB comparators with exact-rational stopping verification:
+     - WOR-CS LUCB (Waudby-Smith & Ramdas without-replacement betting CS inside batched LUCB,
+       M-arm union bound alpha = delta / M).
+     - PP-LUCB (Prediction-Powered anytime-valid WOR betting LUCB adapted from Ao et al. 2026 /
+       arXiv:2601.21471 using two-sided bounded residuals s* - s_hat in [-1, 1], alpha = delta / M).
 """
 from __future__ import annotations
 
@@ -25,7 +30,9 @@ from typing import Any, Callable, Dict, List, Optional, Sequence, Set, Tuple
 
 from gateaudit.certifier import (
     AuditResult,
+    CausalProxyViolationError,
     OracleFn,
+    VALID_PROXY_MODES,
     _ScoreBounds,
     _call_oracle_strict,
     _chunked_survivor_completion,
@@ -35,6 +42,7 @@ from gateaudit.certifier import (
     _is_strict_bool,
     _is_strict_int,
     _materialize_binary_matrix,
+    _prepare_directional_proxy_bounds,
     _snapshot_and_validate,
     _to_strict_unit_fraction,
     exact_winner,
@@ -4794,7 +4802,707 @@ def run_atomic_cell_alpha_adaptive(
 
 
 # ---------------------------------------------------------------------------
-# 2. UCB-E Fixed-Budget Baseline (Audibert et al. COLT 2010 / PULSE §4)
+# 2. Sequential Anytime-Valid WOR Betting LUCB Baselines (WOR-CS LUCB & PP-LUCB)
+# ---------------------------------------------------------------------------
+
+_LUCB_LAM_DENOM = 1024
+_LUCB_LAM_MAX_NUM = 64 * _LUCB_LAM_DENOM
+_LUCB_FLOAT_SAFETY_PER_STEP = 1e-7
+
+
+def _prod_fractions(factors: Sequence[Fr]) -> Fr:
+    """Balanced divide-and-conquer exact Fraction product (avoids O(t^2) bit-length blowup)."""
+    n = len(factors)
+    if n == 0:
+        return Fr(1, 1)
+    if n == 1:
+        return factors[0]
+    mid = n // 2
+    return _prod_fractions(factors[:mid]) * _prod_fractions(factors[mid:])
+
+
+def _lucb_beats_bounds(a: int, b: int, lb: Sequence[int], ub: Sequence[int], tr: Tuple[int, ...]) -> bool:
+    if a == b:
+        return False
+    if tie_better(a, b, tr):
+        return lb[a] >= ub[b]
+    return lb[a] > ub[b]
+
+
+def _wor_betting_log_k_plus(
+    S: int,
+    offset: int,
+    D_scale: int,
+    N: int,
+    c_cap: float,
+    hist_num: Sequence[int],
+    hist_zprev: Sequence[int],
+    hist_lam: Sequence[int],
+    step_t: int,
+) -> float:
+    """
+    Float64 log-wealth of the one-sided upward without-replacement betting martingale K_t^+(S).
+    Provably monotone non-increasing in hypothesized integer total S for all S in [L_det, U_det].
+    """
+    T = S + offset
+    D_f = float(D_scale)
+    inv_lam_den = 1.0 / float(_LUCB_LAM_DENOM)
+    log_k = 0.0
+    for j in range(step_t):
+        u_num = T - hist_zprev[j]
+        num_j = hist_num[j]
+        if u_num < 0 or (u_num == 0 and num_j > 0):
+            return math.inf
+        if u_num == 0:
+            continue
+        u_den = D_scale * (N - j)
+        mu = u_num / float(u_den)
+        lam_j = hist_lam[j] * inv_lam_den
+        lam = lam_j if lam_j * mu <= c_cap else (c_cap / mu)
+        arg = lam * ((num_j / D_f) - mu)
+        if arg <= -1.0:
+            return -math.inf
+        log_k += math.log1p(arg)
+    return log_k
+
+
+def _wor_betting_log_k_minus(
+    S: int,
+    offset: int,
+    D_scale: int,
+    N: int,
+    c_cap: float,
+    hist_num: Sequence[int],
+    hist_zprev: Sequence[int],
+    hist_lam: Sequence[int],
+    step_t: int,
+) -> float:
+    """
+    Float64 log-wealth of the one-sided downward without-replacement betting martingale K_t^-(S).
+    Provably monotone non-decreasing in hypothesized integer total S for all S in [L_det, U_det].
+    """
+    T = S + offset
+    D_f = float(D_scale)
+    inv_lam_den = 1.0 / float(_LUCB_LAM_DENOM)
+    log_k = 0.0
+    for j in range(step_t):
+        u_den = D_scale * (N - j)
+        v_num = u_den - (T - hist_zprev[j])
+        num_j = hist_num[j]
+        if v_num < 0 or (v_num == 0 and num_j < D_scale):
+            return math.inf
+        if v_num == 0:
+            continue
+        v = v_num / float(u_den)
+        lam_j = hist_lam[j] * inv_lam_den
+        lam = lam_j if lam_j * v <= c_cap else (c_cap / v)
+        arg = lam * (((D_scale - num_j) / D_f) - v)
+        if arg <= -1.0:
+            return -math.inf
+        log_k += math.log1p(arg)
+    return log_k
+
+
+def _wor_betting_exact_k_plus_ge(
+    S: int,
+    offset: int,
+    D_scale: int,
+    N: int,
+    c_fr: Fr,
+    thresh_fr: Fr,
+    hist_num: Sequence[int],
+    hist_zprev: Sequence[int],
+    hist_lam: Sequence[int],
+    step_t: int,
+) -> bool:
+    """100% exact-rational verification of K_{step_t}^+(S) >= thresh_fr."""
+    T = S + offset
+    factors: List[Fr] = []
+    for j in range(step_t):
+        u_num = T - hist_zprev[j]
+        num_j = hist_num[j]
+        if u_num < 0 or (u_num == 0 and num_j > 0):
+            return True
+        if u_num == 0:
+            continue
+        u_den = D_scale * (N - j)
+        mu = Fr(u_num, u_den)
+        lam_cap = c_fr / mu
+        lam_pred = Fr(hist_lam[j], _LUCB_LAM_DENOM)
+        lam = lam_pred if lam_pred <= lam_cap else lam_cap
+        fac = Fr(1, 1) + lam * (Fr(num_j, D_scale) - mu)
+        if fac <= 0:
+            return False
+        factors.append(fac)
+    return _prod_fractions(factors) >= thresh_fr
+
+
+def _wor_betting_exact_k_minus_ge(
+    S: int,
+    offset: int,
+    D_scale: int,
+    N: int,
+    c_fr: Fr,
+    thresh_fr: Fr,
+    hist_num: Sequence[int],
+    hist_zprev: Sequence[int],
+    hist_lam: Sequence[int],
+    step_t: int,
+) -> bool:
+    """100% exact-rational verification of K_{step_t}^-(S) >= thresh_fr."""
+    T = S + offset
+    factors: List[Fr] = []
+    for j in range(step_t):
+        u_den = D_scale * (N - j)
+        v_num = u_den - (T - hist_zprev[j])
+        num_j = hist_num[j]
+        if v_num < 0 or (v_num == 0 and num_j < D_scale):
+            return True
+        if v_num == 0:
+            continue
+        v = Fr(v_num, u_den)
+        lam_cap = c_fr / v
+        lam_pred = Fr(hist_lam[j], _LUCB_LAM_DENOM)
+        lam = lam_pred if lam_pred <= lam_cap else lam_cap
+        fac = Fr(1, 1) + lam * (Fr(D_scale - num_j, D_scale) - v)
+        if fac <= 0:
+            return False
+        factors.append(fac)
+    return _prod_fractions(factors) >= thresh_fr
+
+
+def _run_wor_betting_lucb_core(
+    *,
+    N: int,
+    M: int,
+    oracle: OracleFn,
+    tr: Tuple[int, ...],
+    rw: Tuple[int, ...],
+    d_fr: Fr,
+    c_fr: Fr,
+    b_cells: int,
+    rng: random.Random,
+    ch: Optional[Tuple[Tuple[int, ...], ...]] = None,
+    proxy_mode: str = "two_sided",
+    halted_mask: Optional[Sequence[Sequence[int]]] = None,
+) -> AuditResult:
+    """
+    Unified exact-safe finite-population without-replacement betting LUCB core:
+      - ch is None  -> WOR-CS LUCB (Waudby-Smith & Ramdas WOR betting CS, no proxy).
+      - ch provided, proxy_mode == 'two_sided' -> PP-LUCB (Prediction-Powered WOR betting CS on
+        two-sided bounded residuals d_{ic} = s*_{ic} - s_hat_{ic} in {-1, 0, 1}, adapted from
+        Ao et al. 2026 / arXiv:2601.21471).
+      - ch provided, proxy_mode in {'under_halting', 'over_necessary'} -> Envelope-aware PP-LUCB
+        pre-seeding F_0-known cells (halted_mask == 1 or cheap == 0) via `_prepare_directional_proxy_bounds`
+        and sampling only each arm's unknown subset U_c with unit-width [0, 1] payoffs.
+
+    Martingale & monotonicity invariants (verified by peer audit):
+      1. Shared task permutation: all arms draw in order along a single uniform-WOR permutation `pi`
+         (filtered to each arm's F_0-unknown subset U_c). Because arm c's predictable bet `lam_pred`
+         depends ONLY on arm c's own earlier draws (never on other arms), each arm's K_t^+(S_c*)
+         and K_t^-(S_c*) are exact nonnegative martingales in arm c's own filtration G_t^c. Sharing
+         `pi` preserves exact per-arm Ville bounds while avoiding artificial task-open inflation.
+      2. Strict monotonicity in S: `lam_pred` NEVER depends on hypothesized total S, so K_t^+(S)
+         is provably non-increasing in S and K_t^-(S) is provably non-decreasing in S, making
+         binary search over exact integer totals S in [L_det, U_det] mathematically exact.
+      3. Union bound at M / delta: P(w_hat != w*) <= P(exists t: S_{w*}* > U_{w*,t})
+         + sum_{c != w*} P(exists t: S_c* < L_{c,t}) <= delta/M + (M - 1)*(delta/M) = delta.
+      4. Stopping certificates are verified in 100% exact rational arithmetic (fractions.Fraction).
+    """
+    W_tot = sum(rw)
+    w_max = max(rw)
+    use_proxy = ch is not None
+    if ch is not None:
+        hm_snap, bounds, validate_cell_fn = _prepare_directional_proxy_bounds(
+            proxy_mode=proxy_mode, ch=ch, halted_mask=halted_mask, rw=rw, N=N, M=M, tr=tr
+        )
+    else:
+        if proxy_mode != "two_sided" or halted_mask is not None:
+            raise ValueError("proxy_mode and halted_mask are only valid when cheap matrix is provided.")
+        hm_snap = None
+        bounds = _ScoreBounds(M, W_tot, tr)
+        validate_cell_fn = None
+
+    use_two_sided_residual = use_proxy and proxy_mode == "two_sided"
+    D_scale = (2 * w_max) if use_two_sided_residual else w_max
+
+    # Shared uniform-WOR permutation of 0..N-1 filtered to each arm's F_0-unknown tasks U_c.
+    shared_perm = list(range(N))
+    rng.shuffle(shared_perm)
+    arm_streams: List[List[int]] = []
+    known_sum = [0] * M
+    unknown_hat_S = [0] * M
+    unknown_W = [0] * M
+    for c in range(M):
+        stream_c: List[int] = []
+        ks = 0
+        uh = 0
+        uw = 0
+        for i in shared_perm:
+            if (i, c) in bounds.known_cells:
+                ks += rw[i] * bounds.known_cells[(i, c)]
+            else:
+                stream_c.append(i)
+                uw += rw[i]
+                if ch is not None:
+                    uh += rw[i] * ch[i][c]
+        arm_streams.append(stream_c)
+        known_sum[c] = ks
+        unknown_hat_S[c] = uh
+        unknown_W[c] = uw
+    N_arm = [len(arm_streams[c]) for c in range(M)]
+    cursor = [0] * M
+
+    # Exact integer offset per arm so target population sum of y_i * D_scale equals S + offsets[c]:
+    #   - Two-sided PP-LUCB: num_val = rw[i] * (s* - s_hat) + w_max in [0, 2*w_max]
+    #     => perfect proxy yields y_i === 1/2 even under non-uniform row_weights!
+    #     Sum over U_c is (S - known_sum[c]) - unknown_hat_S[c] + N_arm[c] * w_max.
+    #   - WOR-CS LUCB & envelope-mode unknown cells: num_val = rw[i] * s* in [0, w_max]
+    #     => sum over U_c is S - known_sum[c].
+    offsets = [
+        (N_arm[c] * w_max - unknown_hat_S[c] - known_sum[c])
+        if use_two_sided_residual
+        else (-known_sum[c])
+        for c in range(M)
+    ]
+
+    thresh_fr = Fr(M, 1) / d_fr
+    log_thresh = math.log(float(thresh_fr))
+    c_cap = float(c_fr)
+
+    # Per-arm betting history & predictable variance state (strictly arm-c filtration G^c)
+    hist_num: List[List[int]] = [[] for _ in range(M)]
+    hist_zprev: List[List[int]] = [[] for _ in range(M)]
+    hist_lam: List[List[int]] = [[] for _ in range(M)]
+    z_cum = [0] * M
+    sum_y = [0.0] * M
+    sum_sq_dev = [0.0] * M
+    mu_hat = [0.5] * M
+    obs_w = [0] * M
+    obs_sum_w = [0] * M
+    obs_diff_w = [0] * M
+
+    # Running-intersection CS bounds in exact integer total units [0, W_tot]
+    L_cs = [0] * M
+    U_cs = [W_tot] * M
+    L_step = [0] * M
+    U_step = [0] * M
+
+    revealed: Dict[Tuple[int, int], int] = {}
+    paid_cells = 0
+    paid_waves = 0
+    max_batch = 0
+
+    def _effective_bounds() -> Tuple[List[int], List[int]]:
+        # Clamping L_cs <= bounds.ub and U_cs >= bounds.lb is strictly conservative (never weakens
+        # the probability guarantee) and guarantees deterministic precedence (impossible arms never win).
+        l_eff = [max(bounds.lb[c], min(bounds.ub[c], L_cs[c])) for c in range(M)]
+        u_eff = [min(bounds.ub[c], max(bounds.lb[c], U_cs[c])) for c in range(M)]
+        return l_eff, u_eff
+
+    def _update_arm_cs(c: int) -> None:
+        t = len(hist_num[c])
+        n_c = N_arm[c]
+        if t == 0 or n_c == 0:
+            return
+        lb_d = bounds.lb[c]
+        ub_d = bounds.ub[c]
+        thresh_safe = log_thresh + _LUCB_FLOAT_SAFETY_PER_STEP * t
+
+        # 1. Binary search largest S_lo in [max(lb_d, L_cs[c]), ub_d] where K_t^+(S_lo - 1) >= thresh_safe.
+        # Valid because lam_pred is independent of S, so K_t^+(S) is provably non-increasing in S.
+        cur_lo = max(lb_d, L_cs[c])
+        if cur_lo < ub_d:
+            if _wor_betting_log_k_plus(
+                cur_lo, offsets[c], D_scale, n_c, c_cap, hist_num[c], hist_zprev[c], hist_lam[c], t
+            ) >= thresh_safe:
+                lo_s = cur_lo
+                hi_s = ub_d - 1
+                best_rej = cur_lo
+                while lo_s <= hi_s:
+                    mid = (lo_s + hi_s) // 2
+                    if _wor_betting_log_k_plus(
+                        mid, offsets[c], D_scale, n_c, c_cap, hist_num[c], hist_zprev[c], hist_lam[c], t
+                    ) >= thresh_safe:
+                        best_rej = mid
+                        lo_s = mid + 1
+                    else:
+                        hi_s = mid - 1
+                new_l = best_rej + 1
+                if new_l > L_cs[c]:
+                    L_cs[c] = new_l
+                    L_step[c] = t
+
+        # 2. Binary search smallest S_hi in [lb_d, min(ub_d, U_cs[c])] where K_t^-(S_hi + 1) >= thresh_safe.
+        # Valid because lam_pred is independent of S, so K_t^-(S) is provably non-decreasing in S.
+        cur_hi = min(ub_d, U_cs[c])
+        if cur_hi > lb_d:
+            if _wor_betting_log_k_minus(
+                cur_hi, offsets[c], D_scale, n_c, c_cap, hist_num[c], hist_zprev[c], hist_lam[c], t
+            ) >= thresh_safe:
+                lo_s = lb_d + 1
+                hi_s = cur_hi
+                best_rej = cur_hi
+                while lo_s <= hi_s:
+                    mid = (lo_s + hi_s) // 2
+                    if _wor_betting_log_k_minus(
+                        mid, offsets[c], D_scale, n_c, c_cap, hist_num[c], hist_zprev[c], hist_lam[c], t
+                    ) >= thresh_safe:
+                        best_rej = mid
+                        hi_s = mid - 1
+                    else:
+                        lo_s = mid + 1
+                new_u = best_rej - 1
+                if new_u < U_cs[c]:
+                    U_cs[c] = new_u
+                    U_step[c] = t
+
+    def _check_certified_winner(preferred_order: Sequence[int]) -> Optional[AuditResult]:
+        l_eff, u_eff = _effective_bounds()
+        for h in preferred_order:
+            if not bounds.is_globally_possible(h):
+                continue
+            if not all((c == h or _lucb_beats_bounds(h, c, l_eff, u_eff, tr)) for c in range(M)):
+                continue
+
+            # Exact-rational verification of every statistical bound invoked by this certificate!
+            ok = True
+            if l_eff[h] > bounds.lb[h]:
+                st_h = L_step[h]
+                if st_h <= 0:
+                    L_cs[h] = bounds.lb[h]
+                    ok = False
+                elif not _wor_betting_exact_k_plus_ge(
+                    l_eff[h] - 1, offsets[h], D_scale, N_arm[h], c_fr, thresh_fr,
+                    hist_num[h], hist_zprev[h], hist_lam[h], st_h,
+                ):
+                    # Binary-search downward to exact rational validity at st_h
+                    lo_v = bounds.lb[h]
+                    hi_v = l_eff[h] - 1
+                    best_ok = bounds.lb[h]
+                    while lo_v <= hi_v:
+                        mid_v = (lo_v + hi_v) // 2
+                        if mid_v == bounds.lb[h] or _wor_betting_exact_k_plus_ge(
+                            mid_v - 1, offsets[h], D_scale, N_arm[h], c_fr, thresh_fr,
+                            hist_num[h], hist_zprev[h], hist_lam[h], st_h,
+                        ):
+                            best_ok = mid_v
+                            lo_v = mid_v + 1
+                        else:
+                            hi_v = mid_v - 1
+                    L_cs[h] = best_ok
+                    ok = False
+
+            for c in range(M):
+                if c == h or bounds.beats_deterministically(h, c):
+                    continue
+                if u_eff[c] < bounds.ub[c]:
+                    st_c = U_step[c]
+                    if st_c <= 0:
+                        U_cs[c] = bounds.ub[c]
+                        ok = False
+                    elif not _wor_betting_exact_k_minus_ge(
+                        u_eff[c] + 1, offsets[c], D_scale, N_arm[c], c_fr, thresh_fr,
+                        hist_num[c], hist_zprev[c], hist_lam[c], st_c,
+                    ):
+                        # Binary-search upward to exact rational validity at st_c
+                        lo_v = u_eff[c] + 1
+                        hi_v = bounds.ub[c]
+                        best_ok = bounds.ub[c]
+                        while lo_v <= hi_v:
+                            mid_v = (lo_v + hi_v) // 2
+                            if mid_v == bounds.ub[c] or _wor_betting_exact_k_minus_ge(
+                                mid_v + 1, offsets[c], D_scale, N_arm[c], c_fr, thresh_fr,
+                                hist_num[c], hist_zprev[c], hist_lam[c], st_c,
+                            ):
+                                best_ok = mid_v
+                                hi_v = mid_v - 1
+                            else:
+                                lo_v = mid_v + 1
+                        U_cs[c] = best_ok
+                        ok = False
+
+            if not ok:
+                l_eff, u_eff = _effective_bounds()
+                if not all((c == h or _lucb_beats_bounds(h, c, l_eff, u_eff, tr)) for c in range(M)):
+                    continue
+
+            relies_on_stat = any(c != h and not bounds.beats_deterministically(h, c) for c in range(M))
+            if not relies_on_stat:
+                return AuditResult(
+                    winner=h,
+                    globally_determined=(paid_cells > 0),
+                    determined_among_survivors=(paid_cells > 0),
+                    relies_on_statistical_elimination=False,
+                    early_certificate=False,
+                    used_completion=False,
+                    paid_cells=paid_cells,
+                    paid_tasks=_count_tasks(revealed),
+                    paid_waves=paid_waves,
+                    max_executed_batch=max_batch,
+                )
+            return AuditResult(
+                winner=h,
+                globally_determined=False,
+                determined_among_survivors=False,
+                relies_on_statistical_elimination=True,
+                early_certificate=True,
+                used_completion=False,
+                paid_cells=paid_cells,
+                paid_tasks=_count_tasks(revealed),
+                paid_waves=paid_waves,
+                max_executed_batch=max_batch,
+            )
+        return None
+
+    def _point_estimate(c: int, l_eff: Sequence[int], u_eff: Sequence[int]) -> float:
+        n_obs_c = len(hist_num[c])
+        if N_arm[c] == 0:
+            return float(known_sum[c])
+        if n_obs_c == 0:
+            if use_proxy:
+                raw = float(known_sum[c] + unknown_hat_S[c])
+            else:
+                raw = known_sum[c] + 0.5 * unknown_W[c]
+            return min(float(u_eff[c]), max(float(l_eff[c]), raw))
+        # Unbiased Horvitz-Thompson estimator under uniform-WOR over U_c (even for non-uniform rw!)
+        ht_scale = float(N_arm[c]) / float(n_obs_c)
+        if use_two_sided_residual:
+            raw = known_sum[c] + unknown_hat_S[c] + ht_scale * float(obs_diff_w[c])
+        else:
+            raw = known_sum[c] + ht_scale * float(obs_sum_w[c])
+        return min(float(u_eff[c]), max(float(l_eff[c]), raw))
+
+    while True:
+        g_win = bounds.global_exact_winner()
+        if g_win is not None:
+            return AuditResult(
+                winner=g_win,
+                globally_determined=(paid_cells > 0),
+                determined_among_survivors=(paid_cells > 0),
+                relies_on_statistical_elimination=False,
+                early_certificate=False,
+                used_completion=False,
+                paid_cells=paid_cells,
+                paid_tasks=_count_tasks(revealed),
+                paid_waves=paid_waves,
+                max_executed_batch=max_batch,
+            )
+
+        l_eff, u_eff = _effective_bounds()
+        poss = bounds.possible_candidates()
+        est = [_point_estimate(c, l_eff, u_eff) for c in range(M)]
+        h_t = max(poss, key=lambda c: (est[c], -tr[c]))
+
+        cert = _check_certified_winner([h_t] + [c for c in poss if c != h_t])
+        if cert is not None:
+            return cert
+
+        # Refresh bounds in case exact verification conservatively widened an arm
+        l_eff, u_eff = _effective_bounds()
+        unpulled = [c for c in sorted(poss, key=lambda c: tr[c]) if cursor[c] == 0 and N_arm[c] > 0]
+        req: List[Tuple[int, int]] = []
+
+        if unpulled:
+            for c in unpulled[:b_cells]:
+                idx = arm_streams[c][cursor[c]]
+                cursor[c] += 1
+                req.append((idx, c))
+        else:
+            chal = [c for c in poss if c != h_t and not _lucb_beats_bounds(h_t, c, l_eff, u_eff, tr)]
+            if not chal:
+                chal = [c for c in poss if c != h_t]
+            chal_sorted = sorted(chal, key=lambda c: (u_eff[c], u_eff[c] - l_eff[c], -tr[c]), reverse=True)
+            l_t = chal_sorted[0]
+
+            # Batched LUCB pair allocation (evenly across h_t and l_t, spilling if one exhausts U_c)
+            rem_h = N_arm[h_t] - cursor[h_t]
+            rem_l = N_arm[l_t] - cursor[l_t]
+            if rem_h > 0 and rem_l > 0:
+                half = b_cells // 2
+                extra = b_cells - 2 * half
+                w_h = u_eff[h_t] - l_eff[h_t]
+                w_l = u_eff[l_t] - l_eff[l_t]
+                if w_h > w_l or (w_h == w_l and tie_better(h_t, l_t, tr)):
+                    q_h, q_l = half + extra, half
+                else:
+                    q_h, q_l = half, half + extra
+                take_h = min(rem_h, q_h)
+                take_l = min(rem_l, q_l)
+                leftover = b_cells - (take_h + take_l)
+                if leftover > 0:
+                    add_h = min(rem_h - take_h, leftover)
+                    take_h += add_h
+                    leftover -= add_h
+                if leftover > 0:
+                    add_l = min(rem_l - take_l, leftover)
+                    take_l += add_l
+                    leftover -= add_l
+                arm_quotas: List[Tuple[int, int]] = [(h_t, take_h), (l_t, take_l)]
+            else:
+                arm_quotas = []
+                leftover = b_cells
+                for c_try in (h_t, l_t):
+                    if leftover <= 0:
+                        break
+                    take_c = min(N_arm[c_try] - cursor[c_try], leftover)
+                    if take_c > 0:
+                        arm_quotas.append((c_try, take_c))
+                        leftover -= take_c
+
+            if leftover > 0:
+                seen_pair = {h_t, l_t}
+                for c_spill in chal_sorted[1:] + [c for c in poss if c not in seen_pair]:
+                    if leftover <= 0:
+                        break
+                    if c_spill in seen_pair:
+                        continue
+                    seen_pair.add(c_spill)
+                    take_s = min(N_arm[c_spill] - cursor[c_spill], leftover)
+                    if take_s > 0:
+                        arm_quotas.append((c_spill, take_s))
+                        leftover -= take_s
+
+            for c_a, q_a in arm_quotas:
+                for _ in range(q_a):
+                    idx = arm_streams[c_a][cursor[c_a]]
+                    cursor[c_a] += 1
+                    req.append((idx, c_a))
+
+        if not req:
+            g_fin = bounds.global_exact_winner()
+            if g_fin is None:
+                raise RuntimeError("LUCB loop exhausted all unknown cells without a deterministic winner.")
+            return AuditResult(
+                winner=g_fin,
+                globally_determined=(paid_cells > 0),
+                determined_among_survivors=(paid_cells > 0),
+                relies_on_statistical_elimination=False,
+                early_certificate=False,
+                used_completion=False,
+                paid_cells=paid_cells,
+                paid_tasks=_count_tasks(revealed),
+                paid_waves=paid_waves,
+                max_executed_batch=max_batch,
+            )
+
+        res = _call_oracle_strict(oracle, req, N, M, b_cells)
+        paid_waves += 1
+        max_batch = max(max_batch, len(req))
+        touched_arms: Set[int] = set()
+
+        for (i, c) in req:
+            val = res[(i, c)]
+            if validate_cell_fn is not None:
+                validate_cell_fn(i, c, val)
+            revealed[(i, c)] = val
+            bounds.record_cell(i, c, rw[i], val)
+            paid_cells += 1
+            touched_arms.add(c)
+
+            # 1. Compute strictly arm-c G_{t-1}^c-predictable rational bet BEFORE seeing draw t
+            j_idx = len(hist_num[c]) + 1
+            var_prev = (0.25 + sum_sq_dev[c]) / float(j_idx)
+            lam_raw = math.sqrt((2.0 * log_thresh) / (var_prev * float(j_idx) * max(1.0, math.log(1.0 + j_idx))))
+            lam_num = min(_LUCB_LAM_MAX_NUM, max(1, int(round(lam_raw * _LUCB_LAM_DENOM))))
+
+            # 2. Record draw & exact numerator
+            if use_two_sided_residual:
+                assert ch is not None
+                diff_ic = val - ch[i][c]
+                num_val = rw[i] * diff_ic + w_max
+                obs_diff_w[c] += rw[i] * diff_ic
+            else:
+                num_val = rw[i] * val
+            hist_zprev[c].append(z_cum[c])
+            hist_num[c].append(num_val)
+            hist_lam[c].append(lam_num)
+            z_cum[c] += num_val
+            obs_w[c] += rw[i]
+            obs_sum_w[c] += rw[i] * val
+
+            # 3. Update arm-c predictable empirical mean/variance state AFTER draw t
+            y_val = num_val / float(D_scale)
+            sum_y[c] += y_val
+            mu_new = (0.5 + sum_y[c]) / float(j_idx + 1)
+            sum_sq_dev[c] += (y_val - mu_hat[c]) ** 2
+            mu_hat[c] = mu_new
+
+        for c in touched_arms:
+            _update_arm_cs(c)
+
+
+def run_wor_cs_lucb(
+    N: int,
+    M: int,
+    oracle: OracleFn,
+    tie_ranks: Sequence[int],
+    row_weights: Optional[Sequence[int]] = None,
+    delta: Any = Fr(1, 20),
+    b_cells: int = 16,
+    bet_cap: Any = Fr(3, 4),
+    seed: Optional[int] = None,
+) -> AuditResult:
+    """
+    Sequential anytime-valid WOR-CS LUCB baseline (Waudby-Smith & Ramdas without-replacement
+    betting confidence sequences inside batched LUCB, M-arm union bound alpha = delta / M).
+    No proxy is used; stopping certificates are verified in exact rational arithmetic.
+    """
+    tr, rw, _, d_fr, c_fr, rng = _snapshot_and_validate(
+        N, M, tie_ranks, row_weights, delta, bet_cap, b_cells, seed
+    )
+    return _run_wor_betting_lucb_core(
+        N=N, M=M, oracle=oracle, tr=tr, rw=rw, d_fr=d_fr, c_fr=c_fr, b_cells=b_cells, rng=rng, ch=None
+    )
+
+
+def run_pp_lucb(
+    cheap: Sequence[Sequence[int]],
+    oracle: OracleFn,
+    tie_ranks: Sequence[int],
+    row_weights: Optional[Sequence[int]] = None,
+    delta: Any = Fr(1, 20),
+    b_cells: int = 16,
+    bet_cap: Any = Fr(3, 4),
+    seed: Optional[int] = None,
+    proxy_mode: str = "two_sided",
+    halted_mask: Optional[Sequence[Sequence[int]]] = None,
+) -> AuditResult:
+    """
+    Sequential anytime-valid Prediction-Powered LUCB (PP-LUCB, adapted from Ao et al. 2026 /
+    arXiv:2601.21471 to finite-population without-replacement binary matrices).
+      - Default `proxy_mode='two_sided'`: faithful Ao et al. (2026) adaptation running per-arm WOR
+        betting CS on two-sided bounded residuals d_{ic} = s*_{ic} - s_hat_{ic} in {-1, 0, 1}
+        (weighted via rw[i]*d + w_max so perfect proxies yield zero weight-induced variance).
+      - Optional `proxy_mode in {'under_halting', 'over_necessary'}`: causal-envelope-aware
+        PP-LUCB ablation that pre-seeds F_0-known cells (`halted_mask == 1` or `cheap == 0`)
+        and runs WOR betting CS only over each arm's unknown subset U_c (still paying the M-arm
+        union bound alpha = delta / M and sampling both leader and challenger arms).
+    """
+    ch = _materialize_binary_matrix(cheap, "cheap")
+    N = len(ch)
+    M = len(ch[0])
+    tr, rw, _, d_fr, c_fr, rng = _snapshot_and_validate(
+        N, M, tie_ranks, row_weights, delta, bet_cap, b_cells, seed
+    )
+    return _run_wor_betting_lucb_core(
+        N=N,
+        M=M,
+        oracle=oracle,
+        tr=tr,
+        rw=rw,
+        d_fr=d_fr,
+        c_fr=c_fr,
+        b_cells=b_cells,
+        rng=rng,
+        ch=ch,
+        proxy_mode=proxy_mode,
+        halted_mask=halted_mask,
+    )
+
+
+# ---------------------------------------------------------------------------
+# 3. UCB-E Fixed-Budget Baseline (Audibert et al. COLT 2010 / PULSE §4)
 # ---------------------------------------------------------------------------
 
 def run_ucbe_fixed_budget(

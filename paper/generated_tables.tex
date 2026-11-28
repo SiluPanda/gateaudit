@@ -1,21 +1,21 @@
 % Auto-generated LaTeX tables from SHA-256-verified JSON artifacts (DO NOT EDIT MANUALLY)
 \newcommand{\GateAuditMainBenchmarkTable}{%
-\begin{tabular}{llcccccc}
+\begin{tabular}{llccccccccc}
 \toprule
-Benchmark & $M$ & \textbf{Atom Thm~2} & Row Thm~2 & Atom Thm~1 & ALPHA & Row Poll & Uncert.\ Err @ Matched $B$ \\
- & & Cells (Err) & Cells (Err) & Cells (Err) & Cells (Err) & Cells (Err) & PULSE / P-ext / UCB-E \\
+Benchmark & $M$ & Env-Only & \textbf{Atom Thm~2} & Row Thm~2 & \textbf{PP-LUCB+Env} & Atom Thm~1 & PP-LUCB & WOR-CS LUCB & Row Poll & Fixed-Budget Point Err @ $B$ \\
+ & & (Det., 0 stat.) & (Ours) & (Ours) & (Ours, Thm~2) & (Ours) & (Ao '26) & (W-S '24) & (No Proxy) & PULSE / P-ext / UCB-E \\
 \midrule
-SWE-bench ($N{=}500$) & 4 & \textbf{46.7\%} (0.0\%) & 44.9\% (0.5\%) & 99.4\% (0.0\%) & 99.6\% (0.0\%) & 94.4\% (1.5\%) & 60.0\% / 52.0\% / 58.0\% \\
- & 8 & \textbf{41.3\%} (0.0\%) & 41.6\% (0.0\%) & 94.4\% (0.0\%) & 95.8\% (0.0\%) & 71.8\% (0.5\%) & 35.0\% / 50.0\% / 50.0\% \\
- & 12 & \textbf{43.1\%} (0.0\%) & 43.1\% (0.0\%) & 84.3\% (0.0\%) & 85.3\% (0.0\%) & 56.5\% (0.5\%) & 22.0\% / 26.0\% / 28.0\% \\
+SWE-bench ($N{=}500$) & 4 & 47.9\% (0.0\%) & 46.7\% (0.0\%) & \textbf{44.9\%} (0.5\%) & 45.9\% (0.0\%) & 99.4\% (0.0\%) & 95.9\% (0.5\%) & 97.0\% (0.0\%) & 94.4\% (1.5\%) & 60.0\% / 52.0\% / 58.0\% \\
+ & 8 & 46.2\% (0.0\%) & 41.3\% (0.0\%) & 41.6\% (0.0\%) & \textbf{38.7\%} (0.0\%) & 94.4\% (0.0\%) & 82.2\% (0.5\%) & 87.8\% (0.0\%) & 71.8\% (0.5\%) & 35.0\% / 50.0\% / 50.0\% \\
+ & 12 & 51.0\% (0.0\%) & 43.1\% (0.0\%) & 43.1\% (0.0\%) & \textbf{37.4\%} (0.0\%) & 84.3\% (0.0\%) & 72.0\% (0.0\%) & 75.8\% (0.0\%) & 56.5\% (0.5\%) & 22.0\% / 26.0\% / 28.0\% \\
 \midrule
-HumanEval+ ($N{=}164$) & 4 & \textbf{43.8\%} (0.0\%) & 50.8\% (0.0\%) & 56.3\% (0.0\%) & 58.7\% (0.0\%) & 50.4\% (0.0\%) & 16.0\% / 8.0\% / 4.0\% \\
- & 8 & \textbf{21.9\%} (0.0\%) & 28.4\% (0.0\%) & 32.5\% (0.0\%) & 34.9\% (0.0\%) & 34.2\% (0.0\%) & 15.0\% / 10.0\% / 20.0\% \\
- & 12 & \textbf{14.6\%} (0.0\%) & 19.3\% (0.0\%) & 22.6\% (0.0\%) & 25.3\% (0.0\%) & 26.8\% (0.0\%) & 18.0\% / 20.0\% / 30.0\% \\
+HumanEval+ ($N{=}164$) & 4 & 74.8\% (0.0\%) & 43.8\% (0.0\%) & 50.8\% (0.0\%) & \textbf{39.7\%} (0.0\%) & 56.3\% (0.0\%) & 54.7\% (0.0\%) & 60.8\% (0.5\%) & 50.4\% (0.0\%) & 16.0\% / 8.0\% / 4.0\% \\
+ & 8 & 57.6\% (0.0\%) & 21.9\% (0.0\%) & 28.4\% (0.0\%) & \textbf{20.5\%} (0.0\%) & 32.5\% (0.0\%) & 33.9\% (0.0\%) & 39.1\% (0.0\%) & 34.2\% (0.0\%) & 15.0\% / 10.0\% / 20.0\% \\
+ & 12 & 48.3\% (0.0\%) & 14.6\% (0.0\%) & 19.3\% (0.0\%) & \textbf{13.9\%} (0.0\%) & 22.6\% (0.0\%) & 26.2\% (0.0\%) & 29.4\% (0.0\%) & 26.8\% (0.0\%) & 18.0\% / 20.0\% / 30.0\% \\
 \midrule
-MBPP+ ($N{=}378$) & 4 & \textbf{40.0\%} (0.0\%) & 45.7\% (0.0\%) & 62.5\% (0.0\%) & 62.1\% (0.0\%) & 57.5\% (0.0\%) & 32.0\% / 20.0\% / 26.0\% \\
- & 8 & \textbf{30.3\%} (0.0\%) & 36.0\% (0.0\%) & 52.2\% (0.0\%) & 51.8\% (0.0\%) & 47.2\% (1.0\%) & 70.0\% / 45.0\% / 75.0\% \\
- & 12 & \textbf{20.2\%} (0.0\%) & 24.7\% (0.0\%) & 36.9\% (0.0\%) & 37.7\% (0.0\%) & 34.9\% (0.5\%) & 56.0\% / 58.0\% / 68.0\% \\
+MBPP+ ($N{=}378$) & 4 & 75.9\% (0.0\%) & \textbf{40.0\%} (0.0\%) & 45.7\% (0.0\%) & 42.2\% (0.0\%) & 62.5\% (0.0\%) & 58.2\% (0.0\%) & 73.6\% (0.0\%) & 57.5\% (0.0\%) & 32.0\% / 20.0\% / 26.0\% \\
+ & 8 & 72.5\% (0.0\%) & \textbf{30.3\%} (0.0\%) & 36.0\% (0.0\%) & 30.9\% (0.0\%) & 52.2\% (0.0\%) & 47.1\% (0.0\%) & 60.6\% (0.0\%) & 47.2\% (1.0\%) & 70.0\% / 45.0\% / 75.0\% \\
+ & 12 & 64.9\% (0.0\%) & \textbf{20.2\%} (0.0\%) & 24.7\% (0.0\%) & 20.7\% (0.0\%) & 36.9\% (0.0\%) & 34.5\% (0.0\%) & 45.4\% (0.0\%) & 34.9\% (0.5\%) & 56.0\% / 58.0\% / 68.0\% \\
 \bottomrule
 \end{tabular}%
 }
@@ -28,17 +28,17 @@ Live GPU Study / Trace Audit (\texttt{Qwen3-8B} BF16) & Purchased Cells & Invari
 H100 Stage C Indep.\ Cold ($I_{\mathrm{cold}}$, 24 cells) & 24 / 24 & 24/24 exact & 495.9s & Baseline cold 4-harness makespan (\texttt{sm\_90} FA3) \\
 H100 Stage C Forked Cold ($F_{\mathrm{cold}}$, 24 cells) & 24 / 24 & 24/24 exact & \textbf{396.2s} & $-$20.11\% cold Turn-1 prefix forking \\
 H100 Path D Screen (non-thinking P1, 72 cells) & 72 P1 + 72 Full & Inverted $[1,3,3,2]$ & 2025.0s & 84.62\% pairwise err $\to$ \texttt{screen\_gate\_failed} \\
-H100 Path E Cal.\ (Step-8 P1 vs Full, 72 cells) & 72 P1 + 72 Full & 0/45 viol., $[4,3,2,2]$ & \textbf{662.0s} vs 1384.8s & $-$52.2\% P1 time (62.5\% halted), gate \texttt{ok} \\
-H100 Stage E0 Disjoint Ref.\ (18 tasks, 72 cells) & 72 / 72 Full & 18/18 $C_0$ exact, $[6,5,7,6]$ & 1302.8s & Ground-truth winner $w^\star{=}R_2$ (1-task margin) \\
-H100 Stage E1 Prospective (Thm~1 Stage-0 gate) & 72 / 72 Full & 72/72 E0 exact, $R_2$ & 1264.6s & Stage-0 skips two-sided P1 ($N{=}18$) $\to$ \texttt{full\_forked} \\
-H100 Stage E2 Closed-Loop (\textbf{CPPS-HC} + Cont.) & \textbf{12 / 72 Full} (+72 P1) & 0/58 viol., 12/12 exact, $R_2$ & \textbf{1013.8s} (519+494s) & \textbf{$-$83.3\% Full cells, $-$22.2\% cold H100 time} \\
+H100 Path E Cal.\ (Step-8 P1 vs Full, 72 cells) & 72 P1 + 72 Full & 0/45 viol., $[4,3,2,2]$ & \textbf{662.0s} vs 1384.8s & $-$52.2\% P1 (62.5\% halted); no-cont.\ replay 1571.3s ($+$13.5\%) \\
+H100 Stage E0 Disjoint Ref.\ (18 tasks, 72 cells) & 72 / 72 Full & 18/18 $R_0{=}C_0$, $[6,5,7,6]$ & 1302.8s & Ground-truth winner $w^\star{=}R_2$ (1-task margin; $n{=}1$ run) \\
+H100 Stage E1 Prospective (Thm~1 Stage-0 gate) & 72 / 72 Full & 72/72 E0 exact, $R_2$ & 1264.6s & Stage-0 skips two-sided P1 ($N{=}18$) $\to$ forked \texttt{full\_forked} \\
+H100 Stage E2 Closed-Loop (\textbf{CPPS-HC} + Cont.) & \textbf{12 / 72 Full} (14 Env-Only) & 0/58 viol., 12/12 exact, $R_2$ & \textbf{1013.8s} (519.5+494.0+0.3s) & \textbf{$-$19.8\% vs E1, $-$22.2\% vs E0} ($-$83.3\% Full) \\
 \midrule
-RTX PRO 6000 Stage E0 Ref.\ (\texttt{sm\_120} Triton) & 72 / 72 Full & 13/18 vs H100, $[7,7,4,6]$ & 3181.0s & Exact top-2 tie $[7,7] \to w^\star{=}R_0$ (tie-rank) \\
-RTX PRO 6000 Stage E2 (\textbf{CPPS-HC} + Cont.) & \textbf{12 / 72 Full} (+72 P1) & 0/58 viol., 12/12 exact, $R_0$ & \textbf{3038.4s} (1492+1546s) & \textbf{$-$83.3\% Full, $-$4.5\% vs E0, $-$18.8\% vs E3 Poll} \\
-RTX PRO 6000 Stage E3 Live \textbf{Row Poll} (no proxy) & 63 / 72 Full (17 tasks) & 62/63 E0 match, $R_0$ & 3740.8s (4 waves) & $+$17.6\% vs E0 (no Turn-1 fork); 1 Triton batch drift \\
+RTX PRO 6000 Stage E0 Ref.\ (\texttt{sm\_120} Triton) & 72 / 72 Full & 13/18 $R_0$ vs H100, $[7,7,4,6]$ & 3181.0s & Exact top-2 tie $[7,7] \to w^\star{=}R_0$ (tie-rank; $n{=}1$ run) \\
+RTX PRO 6000 Stage E2 (\textbf{CPPS-HC} + Cont.) & \textbf{12 / 72 Full} (14 Env-Only) & 0/58 viol., 12/12 exact, $R_0$ & \textbf{3038.4s} (1492.5+1545.6+0.3s) & \textbf{$-$4.5\% vs E0}, $-$18.8\% vs unforked E3 ($-$83.3\% Full) \\
+RTX PRO 6000 Stage E3 Live \textbf{Row Poll} (unforked) & 63 / 72 Full (17 tasks) & 62/63 E0 match, $R_0$ & 3740.8s (4 waves) & $+$17.6\% vs E0 (no Turn-1 fork); 1 Triton batch drift \\
 \midrule
-Trace Audit: H100 Disjoint $R_0\text{--}R_3$ (200 seeds) & \textbf{12.0 / 72 Full} & 0.0\% err ($w^\star{=}R_2$) & Step-8 + Cont.\ & $-$83.3\% Full (vs 43.8 Thm~1, 70.5 Poll) \\
-Trace Audit: H100 Full Dev $C_0\text{--}C_3$ (200 seeds) & \textbf{47.0 / 228 Full} & 0.0\% err ($\hat{w}{=}C_0{\to}C_3$) & \textbf{2594.2s} vs 3908.1s & $-$79.4\% Full (13/57 tasks; vs 197.7 Thm~1) \\
+Trace Audit: H100 Disjoint $R_0\text{--}R_3$ (200 seeds) & \textbf{12.0 / 72 Full} (14 Env-Only) & 0.0\% err ($w^\star{=}R_2$) & Step-8 + Cont.\ & $-$83.3\% Full (stat.\ saves 2/14 unhalted; vs 43.8 Thm~1) \\
+Trace Audit: H100 Full Dev $C_0\text{--}C_3$ (200 seeds) & \textbf{47.0 / 228 Full} (47 Env-Only) & 0.0\% err ($\hat{w}{=}C_0{\to}C_3$) & \textbf{2594.2s} vs 3908.1s & $-$79.4\% Full (all 47 unhalted bought; 1-task margin) \\
 \bottomrule
 \end{tabular}%
 }
@@ -57,6 +57,46 @@ $b_{\text{cells}}=8$ ($\delta{=}0.05$) & 1657.1 (207.1 waves) & 0.0\% & Row-HC: 
 $b_{\text{cells}}=16$ ($\delta{=}0.05$) & 1664.7 (104.1 waves) & 0.0\% & Row-HC: 1690.7 (223.2 waves) & Tasks: 471.5 vs 460.7 \\
 $b_{\text{cells}}=32$ ($\delta{=}0.05$) & 1668.7 (52.3 waves) & 0.0\% & Row-HC: 1696.6 (110.7 waves) & Tasks: 472.1 vs 462.5 \\
 $b_{\text{cells}}=64$ ($\delta{=}0.05$) & 1689.2 (26.6 waves) & 0.0\% & Row-HC: 1708.8 (55.5 waves) & Tasks: 472.8 vs 466.4 \\
+\bottomrule
+\end{tabular}%
+}
+
+\newcommand{\GateAuditKSweepTable}{%
+\begin{tabular}{lccccc}
+\toprule
+Horizon $K$ & Halted & Cont.\ Cells (Sav.) & P1 Share (Lin / Quad) & Net USD Sav.\ (Lin / Quad) & Proxy-Free USD Sav.\ (Poll / WOR-LUCB) \\
+\midrule
+$K=15$ & 9.9\% & 5054.2 ($-$15.8\%) & 33.8\% / 16.5\% & $-$3.9\% / $-$5.0\% & $-$39.2\% / $-$17.3\% \\
+$K=20$ & 18.5\% & 4549.0 ($-$24.2\%) & 43.6\% / 25.7\% & $-$3.8\% / $-$5.0\% & $-$39.2\% / $-$17.3\% \\
+$K=25$ & 26.3\% & 4026.2 ($-$32.9\%) & 52.3\% / 34.8\% & $-$4.0\% / $-$5.5\% & $-$39.2\% / $-$17.3\% \\
+$K=30$ & 34.4\% & 3523.3 ($-$41.3\%) & 59.7\% / 43.4\% & $-$3.9\% / $-$5.5\% & $-$39.2\% / $-$17.3\% \\
+$K=35$ & 41.8\% & 3045.5 ($-$49.2\%) & 66.1\% / 51.2\% & $-$4.3\% / $-$6.2\% & $-$39.2\% / $-$17.3\% \\
+$K=40$ & 49.0\% & 2616.8 ($-$56.4\%) & 71.5\% / 58.2\% & $-$4.2\% / $-$6.1\% & $-$39.2\% / $-$17.3\% \\
+$K=50$ & 61.2\% & 1879.0 ($-$68.7\%) & 80.0\% / 69.7\% & $-$4.0\% / $-$6.0\% & $-$39.2\% / $-$17.3\% \\
+$K=60$ & 71.8\% & 1325.9 ($-$77.9\%) & 85.9\% / 78.2\% & $-$3.0\% / $-$4.7\% & $-$39.2\% / $-$17.3\% \\
+\bottomrule
+\end{tabular}%
+}
+
+\newcommand{\GateAuditProspectiveTwoTable}{%
+\begin{tabular}{lclcccc}
+\toprule
+Disjoint Multi-Split Suite ($M{=}4$, $5$ folds) & $p/m$ & Chosen Action & \textbf{Prospective} & Atom / Row / CompFull & Row Poll / Full & Split Regret vs.\ Best Fixed ($t_4$ CI) \\
+\midrule
+MBPP+ (CPPS-OC, fresh P1) & 0.05 & \texttt{atomic\_cell} & \textbf{7.7s} & 7.8s / 8.7s / 11.4s & 8.3s / 11.4s & $-0.1 \pm 0.2$s \\
+ & 0.5 & \texttt{lazy\_row} & \textbf{17.8s} & 17.8s / 18.1s / 21.5s & 17.8s / 22.0s & $+0.0 \pm 1.6$s \\
+ & 2.0 & \texttt{lazy\_row} & \textbf{50.0s} & 51.2s / 49.5s / 55.3s & 49.5s / 57.3s & $+0.5 \pm 1.3$s \\
+ & 8.0 & \texttt{lazy\_row} & \textbf{175.1s} & 184.8s / 174.9s / 190.5s & 176.2s / 198.5s & $+0.2 \pm 0.5$s \\
+\midrule
+SWE-bench (CPPS-HC, fresh P1) & 0.05 & \texttt{full\_forked\_no\_proxy} & \textbf{1746.6s} & 2020.9s / 2038.9s / 1961.7s & 1906.7s / 1746.6s & $+0.0 \pm 0.0$s \\
+ & 0.5 & \texttt{full\_forked\_no\_proxy} & \textbf{3431.4s} & 3597.2s / 3601.2s / 3541.7s & 3561.8s / 3431.4s & $+0.0 \pm 0.0$s \\
+ & 2.0 & \texttt{full\_forked\_no\_proxy} & \textbf{9013.9s} & 8851.5s / 8808.9s / 8808.2s & 9078.8s / 9047.4s & $+205.7 \pm 189.0$s \\
+ & 8.0 & \texttt{lazy\_row} & \textbf{29645.6s} & 29868.9s / 29639.7s / 29874.2s & 31146.8s / 31511.4s & $+5.9 \pm 16.4$s \\
+\midrule
+SWE-bench (CPPS-HC, prelogged P1) & 0.05 & \texttt{complete\_full} & \textbf{486.4s} & 545.5s / 563.6s / 486.4s & 1906.7s / 1746.6s & $+0.0 \pm 0.0$s \\
+ & 0.5 & \texttt{complete\_full} & \textbf{2070.9s} & 2121.9s / 2125.9s / 2066.4s & 3561.8s / 3431.4s & $+4.5 \pm 8.6$s \\
+ & 2.0 & \texttt{lazy\_row} & \textbf{7351.2s} & 7376.2s / 7333.6s / 7332.9s & 9078.8s / 9047.4s & $+18.3 \pm 43.6$s \\
+ & 8.0 & \texttt{lazy\_row} & \textbf{28170.3s} & 28393.6s / 28164.4s / 28398.9s & 31146.8s / 31511.4s & $+5.9 \pm 16.4$s \\
 \bottomrule
 \end{tabular}%
 }
