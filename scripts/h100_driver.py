@@ -3123,6 +3123,7 @@ def _run_path_e_pilot(
     enable_p1_continuation: bool = True,
     skip_stage_e1: bool = False,
     allow_cross_hardware_cal_resume: bool = False,
+    resume_eval_e0_e2_dir: Optional[pathlib.Path] = None,
 ) -> Dict[str, Any]:
     """
     Execute the precommitted `S2-R2-PATH-E` Causal Prefix-Invariant Step-K (`K=8`) Dev Pilot (`dev` ONLY):
@@ -3633,124 +3634,57 @@ def _run_path_e_pilot(
         # =====================================================================
         n_eval_cells = len(eval_tasks) * 4
         eval_tag = f"{len(eval_fams)}fam"
-        print(
-            f"[path_e] === Stage E0: Live Full Reference Cohort on {len(eval_fams)} Disjoint Families ({len(eval_tasks)} Tasks) ===",
-            flush=True,
-        )
-        t_e0 = time.monotonic()
-        flush_e0 = client.verify_flush_with_sentinel(tok)
-        rev_e0 = out_dir / "stage_e_full_forked_reveal_ledger.json"
-        chk_e0 = out_dir / "stage_e_full_forked_cells.jsonl"
-        backend_e0 = SGLangAppWorldBackend(
-            pool=pool,
-            tokenizer=tok,
-            llm_client=client,
-            regime=regime,
-            full_harnesses=r_full_h,
-            p1_harnesses=r_p1_h,
-            step_timeout_s=step_timeout_s,
-            task_timeout_s=min(task_timeout_s, max(30.0, _remaining_s() - 60.0)),
-            checkpoint_path=chk_e0,
-            reveal_ledger_path=rev_e0,
-            failed_wave_work_path=out_dir / "stage_e_full_forked_failed_work.jsonl",
-            config_sha256=config_sha,
-            expected_digest_kind=expected_digest_kind,
-            p1_halting_gated=True,
-        )
-        rec_e0 = run_sealed_cohort_policy(
-            cohort_id=f"dev_path_e_eval_{eval_tag}_full_forked",
-            tasks=eval_tasks,
-            M=len(r_full_h),
-            tie_ranks=PATH_D_TIE_RANKS,
-            regime=regime,
-            policy_arm="fixed_full_no_proxy",
-            backend=backend_e0,
-            model=None,
-            harness_roster_sha256=compute_harness_roster_sha256(r_full_h),
-            delta=0.05,
-            b_cells=PATH_D_B_CELLS,
-            selector_seed_stage0=PATH_D_SELECTOR_SEED,
-            selector_seed_stage1=PATH_D_SELECTOR_SEED + 1,
-            audit_seed_provider=lambda _route: PATH_D_AUDIT_SEED,
-            evaluate_reference=True,
-        )
-        st_e0, disk_e0, err_e0 = inspect_stage_e_reveal_commit_record_disk(rev_e0)
-        if st_e0 != "valid" or disk_e0 is None:
-            raise RuntimeError(f"Stage E0 forked full commit ledger invalid ({st_e0}): {err_e0}")
-        ref_outcomes: Dict[Tuple[int, int], int] = {}
-        eval_full_grid = [[0] * 4 for _ in range(len(eval_tasks))]
-        for w in disk_e0["waves"]:
-            for item in w:
-                i_r, c_r, v_r = int(item[0]), int(item[1]), int(item[2])
-                ref_outcomes[(i_r, c_r)] = v_r
-                eval_full_grid[i_r][c_r] = v_r
-        if len(ref_outcomes) != n_eval_cells:
-            raise RuntimeError(
-                f"Stage E0 expected {n_eval_cells} full reference cells, got {len(ref_outcomes)}."
-            )
-        eval_full_totals = [sum(eval_full_grid[i][c] for i in range(len(eval_tasks))) for c in range(4)]
-        r0_eval_anchor_checked = 0
-        r0_eval_anchor_matched = 0
-        for i_t, td in enumerate(eval_tasks):
-            if td.task_id in c0_ref_full:
-                r0_eval_anchor_checked += 1
-                if eval_full_grid[i_t][0] == int(c0_ref_full[td.task_id]["tgc_pass"]):
-                    r0_eval_anchor_matched += 1
-
-        e0_elapsed_s = time.monotonic() - t_e0
-        arm_e0 = {
-            "status": "measured",
-            "elapsed_s": round(e0_elapsed_s, 2),
-            "flush_sentinel_proof": flush_e0,
-            "policy_arm": "fixed_full_no_proxy",
-            "winner_index": rec_e0.winner,
-            "winner_name": r_full_h[rec_e0.winner].name,
-            "full_tgc_totals": eval_full_totals,
-            "paid_cells": rec_e0.paid_cells,
-            "paid_tasks": rec_e0.paid_tasks,
-            "paid_waves": rec_e0.paid_waves,
-            "execution_wall_ms": round(rec_e0.execution_reported_ms, 2),
-            "controller_wall_ms": round(rec_e0.controller_wall_ms, 2),
-            "residency_diagnostics": backend_e0.residency_diagnostics(),
-            "r0_vs_phase1b_c0_checked": r0_eval_anchor_checked,
-            "r0_vs_phase1b_c0_matched": r0_eval_anchor_matched,
-            "route_commit_sha256": rec_e0.route_commit_sha256,
-            "full_tgc_matrix": eval_full_grid,
-        }
-        _write_json(out_dir / "stage_e_arm_full_forked.json", arm_e0)
-        print(
-            f"[path_e] Stage E0 Full Reference DONE in {arm_e0['elapsed_s']}s: totals={eval_full_totals}, "
-            f"winner={arm_e0['winner_name']}, r0_anchor={r0_eval_anchor_matched}/{r0_eval_anchor_checked}",
-            flush=True,
-        )
-
-        # --- Arm E2 (Primary Theorem 2(a) Live Arm, executed immediately after E0!): `atomic_cell_cpps_hc` ---
-        cal_halted_frac = sum(cal_halted_totals) / max(1, 4 * len(cal_tasks))
-        p1_to_full_ratio = min(1.0, cal_p1_wall_s / max(1e-6, cal_full_wall_s))
-        est_eval_p1_s = e0_elapsed_s * p1_to_full_ratio
-        est_unhalted_full_s = max(150.0, (1.0 - cal_halted_frac) * e0_elapsed_s)
-        req_e2_s = max(600.0, 1.15 * est_eval_p1_s + est_unhalted_full_s + 75.0)
-        rem_before_e2 = _remaining_s()
         disjoint_eval_200seed: Optional[Dict[str, Any]] = None
-        if rem_before_e2 < req_e2_s and deadline_mono is not None:
-            arm_e2: Dict[str, Any] = {
-                "status": "not_measured",
-                "reason": (
-                    f"conservative_allocation_reserve_rem_{round(rem_before_e2, 1)}s"
-                    f"_lt_req_{round(req_e2_s, 1)}s"
-                ),
-                "required_reserve_s": round(req_e2_s, 2),
-            }
-        else:
+        if resume_eval_e0_e2_dir is not None:
+            prev_eval_prov = json.loads((resume_eval_e0_e2_dir / "path_e_provenance.json").read_text(encoding="utf-8"))
+            if prev_eval_prov.get("config_sha256") != config_sha:
+                raise RuntimeError(
+                    f"PATH E E0+E2 RESUME REFUSED: config_sha256={prev_eval_prov.get('config_sha256')!r} != {config_sha!r}"
+                )
+            for copy_fn in (
+                "stage_e_arm_full_forked.json",
+                "stage_e_full_forked_reveal_ledger.json",
+                "stage_e_arm_cpps_hc.json",
+                "stage_e_cpps_hc_cells.jsonl",
+                "stage_e_cpps_hc_reveal_ledger.json",
+            ):
+                src_cp = resume_eval_e0_e2_dir / copy_fn
+                if not src_cp.is_file():
+                    raise RuntimeError(f"PATH E E0+E2 RESUME REFUSED: missing {src_cp}")
+                (out_dir / copy_fn).write_bytes(src_cp.read_bytes())
+            st_e0, disk_e0, err_e0 = inspect_stage_e_reveal_commit_record_disk(
+                out_dir / "stage_e_full_forked_reveal_ledger.json"
+            )
+            if st_e0 != "valid" or disk_e0 is None:
+                raise RuntimeError(f"Resumed Stage E0 ledger invalid ({st_e0}): {err_e0}")
+            ref_outcomes: Dict[Tuple[int, int], int] = {}
+            for w in disk_e0["waves"]:
+                for item in w:
+                    ref_outcomes[(int(item[0]), int(item[1]))] = int(item[2])
+            if len(ref_outcomes) != n_eval_cells:
+                raise RuntimeError(f"Resumed Stage E0 expected {n_eval_cells} cells, got {len(ref_outcomes)}.")
+            arm_e0 = json.loads((out_dir / "stage_e_arm_full_forked.json").read_text(encoding="utf-8"))
+            arm_e2 = json.loads((out_dir / "stage_e_arm_cpps_hc.json").read_text(encoding="utf-8"))
+            e0_elapsed_s = float(arm_e0["elapsed_s"])
+            cal_halted_frac = sum(cal_halted_totals) / max(1, 4 * len(cal_tasks))
+            p1_to_full_ratio = min(1.0, cal_p1_wall_s / max(1e-6, cal_full_wall_s))
+            est_eval_p1_s = e0_elapsed_s * p1_to_full_ratio
+            est_unhalted_full_s = max(150.0, (1.0 - cal_halted_frac) * e0_elapsed_s)
             print(
-                f"[path_e] === Stage E2: Live Theorem 2(a) Atomic-Cell CPPS-HC on Disjoint {len(eval_tasks)}-Task Cohort ===",
+                f"[path_e] Stage E0 ({e0_elapsed_s}s) + Stage E2 ({arm_e2['elapsed_s']}s) RESUMED & VERIFIED "
+                f"(config_sha256={config_sha[:16]}...)",
                 flush=True,
             )
-            t_e2 = time.monotonic()
-            flush_e2 = client.verify_flush_with_sentinel(tok)
-            rev_e2 = out_dir / "stage_e_cpps_hc_reveal_ledger.json"
-            chk_e2 = out_dir / "stage_e_cpps_hc_cells.jsonl"
-            backend_e2 = SGLangAppWorldBackend(
+        else:
+            print(
+                f"[path_e] === Stage E0: Live Full Reference Cohort on {len(eval_fams)} Disjoint Families ({len(eval_tasks)} Tasks) ===",
+                flush=True,
+            )
+            t_e0 = time.monotonic()
+            flush_e0 = client.verify_flush_with_sentinel(tok)
+            rev_e0 = out_dir / "stage_e_full_forked_reveal_ledger.json"
+            chk_e0 = out_dir / "stage_e_full_forked_cells.jsonl"
+            backend_e0 = SGLangAppWorldBackend(
                 pool=pool,
                 tokenizer=tok,
                 llm_client=client,
@@ -3759,154 +3693,263 @@ def _run_path_e_pilot(
                 p1_harnesses=r_p1_h,
                 step_timeout_s=step_timeout_s,
                 task_timeout_s=min(task_timeout_s, max(30.0, _remaining_s() - 60.0)),
-                checkpoint_path=chk_e2,
-                reveal_ledger_path=rev_e2,
-                failed_wave_work_path=out_dir / "stage_e_cpps_hc_failed_work.jsonl",
+                checkpoint_path=chk_e0,
+                reveal_ledger_path=rev_e0,
+                failed_wave_work_path=out_dir / "stage_e_full_forked_failed_work.jsonl",
                 config_sha256=config_sha,
                 expected_digest_kind=expected_digest_kind,
-                reference_outcomes=dict(ref_outcomes),
                 p1_halting_gated=True,
-                enable_p1_continuation=enable_p1_continuation,
             )
-            backend_e2.begin_cohort_run(f"dev_path_e_eval_{eval_tag}_cpps_hc", eval_tasks, expected_num_candidates=4)
-            t_e2_ctrl0 = time.monotonic()
-            p1_mat_e2, p1_ms_e2, _ = backend_e2.run_p1_proxy(eval_tasks)
-            hm_e2 = backend_e2.last_p1_halted_mask()
-            if hm_e2 is None:
-                raise RuntimeError("Stage E2 missing last_p1_halted_mask after run_p1_proxy.")
-            audit_ms_acc = [0.0]
-
-            def _live_hc_oracle(batch_coords: List[Tuple[int, int]]) -> Dict[Tuple[int, int], int]:
-                backend_e2.task_timeout_s = min(task_timeout_s, max(30.0, _remaining_s() - 60.0))
-                res_b, b_ms = backend_e2.execute_cell_batch(eval_tasks, batch_coords)
-                audit_ms_acc[0] += b_ms
-                return res_b
-
-            res_hc = run_atomic_cell_cpps_halting(
-                p1_mat_e2,
-                hm_e2,
-                _live_hc_oracle,
-                PATH_D_TIE_RANKS,
+            rec_e0 = run_sealed_cohort_policy(
+                cohort_id=f"dev_path_e_eval_{eval_tag}_full_forked",
+                tasks=eval_tasks,
+                M=len(r_full_h),
+                tie_ranks=PATH_D_TIE_RANKS,
+                regime=regime,
+                policy_arm="fixed_full_no_proxy",
+                backend=backend_e0,
+                model=None,
+                harness_roster_sha256=compute_harness_roster_sha256(r_full_h),
                 delta=0.05,
                 b_cells=PATH_D_B_CELLS,
-                seed=PATH_D_AUDIT_SEED,
+                selector_seed_stage0=PATH_D_SELECTOR_SEED,
+                selector_seed_stage1=PATH_D_SELECTOR_SEED + 1,
+                audit_seed_provider=lambda _route: PATH_D_AUDIT_SEED,
+                evaluate_reference=True,
             )
-            e2_ctrl_ms = (time.monotonic() - t_e2_ctrl0) * 1000.0
-            st_e2, disk_e2, err_e2 = inspect_stage_e_reveal_commit_record_disk(rev_e2)
-            if st_e2 != "valid" or disk_e2 is None:
-                raise RuntimeError(f"Stage E2 authoritative disk commit invalid ({st_e2}): {err_e2}")
-            if int(disk_e2.get("committed_checkpoint_bytes", 0)) > 0:
-                verify_committed_stage_e_checkpoint_prefix(chk_e2, disk_e2)
-            waves_e2 = [list(w) for w in disk_e2["waves"]]
-            cells_e2 = [(int(it[0]), int(it[1])) for w in waves_e2 for it in w]
-            if len(waves_e2) != int(res_hc.paid_waves) or len(cells_e2) != int(res_hc.paid_cells):
+            st_e0, disk_e0, err_e0 = inspect_stage_e_reveal_commit_record_disk(rev_e0)
+            if st_e0 != "valid" or disk_e0 is None:
+                raise RuntimeError(f"Stage E0 forked full commit ledger invalid ({st_e0}): {err_e0}")
+            ref_outcomes: Dict[Tuple[int, int], int] = {}
+            eval_full_grid = [[0] * 4 for _ in range(len(eval_tasks))]
+            for w in disk_e0["waves"]:
+                for item in w:
+                    i_r, c_r, v_r = int(item[0]), int(item[1]), int(item[2])
+                    ref_outcomes[(i_r, c_r)] = v_r
+                    eval_full_grid[i_r][c_r] = v_r
+            if len(ref_outcomes) != n_eval_cells:
                 raise RuntimeError(
-                    f"Stage E2 disk waves/cells ({len(waves_e2)}, {len(cells_e2)}) != receipt "
-                    f"({res_hc.paid_waves}, {res_hc.paid_cells})."
+                    f"Stage E0 expected {n_eval_cells} full reference cells, got {len(ref_outcomes)}."
                 )
-            agree_e2 = compute_revealed_cell_reference_agreement_from_waves(waves_e2, ref_outcomes)
-            if res_hc.paid_cells > 0 and agree_e2.get("all_matched") is not True:
-                raise RuntimeError(f"Stage E2 revealed-cell reference mismatch: {agree_e2}")
-            e2_halted_checked = sum(hm_e2[i][c] for i in range(len(eval_tasks)) for c in range(4))
-            e2_halted_mismatches = sum(
-                1
-                for i in range(len(eval_tasks))
-                for c in range(4)
-                if hm_e2[i][c] == 1 and int(p1_mat_e2[i][c]) != int(ref_outcomes[(i, c)])
-            )
-            if e2_halted_mismatches > 0:
-                raise RuntimeError(
-                    f"Stage E2 halting invariance violated: {e2_halted_mismatches}/{e2_halted_checked} cells!"
-                )
-            win_tgc_e2, win_match_e2 = backend_e2.aggregate_winner_tgc_and_exact_match(
-                eval_tasks, PATH_D_TIE_RANKS, res_hc.winner
-            )
-            arm_e2 = {
+            eval_full_totals = [sum(eval_full_grid[i][c] for i in range(len(eval_tasks))) for c in range(4)]
+            r0_eval_anchor_checked = 0
+            r0_eval_anchor_matched = 0
+            for i_t, td in enumerate(eval_tasks):
+                if td.task_id in c0_ref_full:
+                    r0_eval_anchor_checked += 1
+                    if eval_full_grid[i_t][0] == int(c0_ref_full[td.task_id]["tgc_pass"]):
+                        r0_eval_anchor_matched += 1
+
+            e0_elapsed_s = time.monotonic() - t_e0
+            arm_e0 = {
                 "status": "measured",
-                "elapsed_s": round(time.monotonic() - t_e2, 2),
-                "flush_sentinel_proof": flush_e2,
-                "policy_arm": "atomic_cell_cpps_hc",
-                "winner_index": res_hc.winner,
-                "winner_name": r_full_h[res_hc.winner].name,
-                "exact_winner_match_vs_separate_reference": win_match_e2,
-                "winner_reference_tgc": win_tgc_e2,
-                "p1_tgc_totals": [sum(p1_mat_e2[i][c] for i in range(len(eval_tasks))) for c in range(4)],
-                "halted_cell_totals_by_cand": [sum(hm_e2[i][c] for i in range(len(eval_tasks))) for c in range(4)],
-                "halted_cells_total": e2_halted_checked,
-                "halting_outcome_mismatches": e2_halted_mismatches,
-                "p1_cells_purchased": n_eval_cells,
-                "full_audit_cells_purchased": res_hc.paid_cells,
-                "paid_tasks": res_hc.paid_tasks,
-                "paid_waves": res_hc.paid_waves,
-                "early_certificate": res_hc.early_certificate,
-                "globally_determined": res_hc.globally_determined,
-                "p1_wall_ms": round(p1_ms_e2, 2),
-                "audit_wall_ms": round(audit_ms_acc[0], 2),
-                "controller_wall_ms": round(e2_ctrl_ms, 2),
-                "revealed_cell_reference_agreement": agree_e2,
-                "residency_diagnostics": backend_e2.residency_diagnostics(),
-                "p1_tgc_matrix": [list(r) for r in p1_mat_e2],
-                "halted_mask_matrix": [list(r) for r in hm_e2],
+                "elapsed_s": round(e0_elapsed_s, 2),
+                "flush_sentinel_proof": flush_e0,
+                "policy_arm": "fixed_full_no_proxy",
+                "winner_index": rec_e0.winner,
+                "winner_name": r_full_h[rec_e0.winner].name,
+                "full_tgc_totals": eval_full_totals,
+                "paid_cells": rec_e0.paid_cells,
+                "paid_tasks": rec_e0.paid_tasks,
+                "paid_waves": rec_e0.paid_waves,
+                "execution_wall_ms": round(rec_e0.execution_reported_ms, 2),
+                "controller_wall_ms": round(rec_e0.controller_wall_ms, 2),
+                "residency_diagnostics": backend_e0.residency_diagnostics(),
+                "r0_vs_phase1b_c0_checked": r0_eval_anchor_checked,
+                "r0_vs_phase1b_c0_matched": r0_eval_anchor_matched,
+                "route_commit_sha256": rec_e0.route_commit_sha256,
+                "full_tgc_matrix": eval_full_grid,
             }
+            _write_json(out_dir / "stage_e_arm_full_forked.json", arm_e0)
             print(
-                f"[path_e] Stage E2 CPPS-HC DONE in {arm_e2['elapsed_s']}s: winner={arm_e2['winner_name']} "
-                f"(match={win_match_e2}), full_cells={res_hc.paid_cells}/{n_eval_cells}, halted={e2_halted_checked}/{n_eval_cells}",
+                f"[path_e] Stage E0 Full Reference DONE in {arm_e0['elapsed_s']}s: totals={eval_full_totals}, "
+                f"winner={arm_e0['winner_name']}, r0_anchor={r0_eval_anchor_matched}/{r0_eval_anchor_checked}",
                 flush=True,
             )
 
-            # Paired 200-seed offline audit comparison on the fresh live-measured disjoint `eval` matrices (<0.5s CPU)
-            from gateaudit.certifier import (
-                make_matrix_oracle,
-                run_atomic_cell_cpps,
-                run_full_row_polling,
-                run_row_cpps,
-                run_row_cpps_halting,
-            )
+            # --- Arm E2 (Primary Theorem 2(a) Live Arm, executed immediately after E0!): `atomic_cell_cpps_hc` ---
+            cal_halted_frac = sum(cal_halted_totals) / max(1, 4 * len(cal_tasks))
+            p1_to_full_ratio = min(1.0, cal_p1_wall_s / max(1e-6, cal_full_wall_s))
+            est_eval_p1_s = e0_elapsed_s * p1_to_full_ratio
+            est_unhalted_full_s = max(150.0, (1.0 - cal_halted_frac) * e0_elapsed_s)
+            req_e2_s = max(600.0, 1.15 * est_eval_p1_s + est_unhalted_full_s + 75.0)
+            rem_before_e2 = _remaining_s()
+            disjoint_eval_200seed: Optional[Dict[str, Any]] = None
+            if rem_before_e2 < req_e2_s and deadline_mono is not None:
+                arm_e2: Dict[str, Any] = {
+                    "status": "not_measured",
+                    "reason": (
+                        f"conservative_allocation_reserve_rem_{round(rem_before_e2, 1)}s"
+                        f"_lt_req_{round(req_e2_s, 1)}s"
+                    ),
+                    "required_reserve_s": round(req_e2_s, 2),
+                }
+            else:
+                print(
+                    f"[path_e] === Stage E2: Live Theorem 2(a) Atomic-Cell CPPS-HC on Disjoint {len(eval_tasks)}-Task Cohort ===",
+                    flush=True,
+                )
+                t_e2 = time.monotonic()
+                flush_e2 = client.verify_flush_with_sentinel(tok)
+                rev_e2 = out_dir / "stage_e_cpps_hc_reveal_ledger.json"
+                chk_e2 = out_dir / "stage_e_cpps_hc_cells.jsonl"
+                backend_e2 = SGLangAppWorldBackend(
+                    pool=pool,
+                    tokenizer=tok,
+                    llm_client=client,
+                    regime=regime,
+                    full_harnesses=r_full_h,
+                    p1_harnesses=r_p1_h,
+                    step_timeout_s=step_timeout_s,
+                    task_timeout_s=min(task_timeout_s, max(30.0, _remaining_s() - 60.0)),
+                    checkpoint_path=chk_e2,
+                    reveal_ledger_path=rev_e2,
+                    failed_wave_work_path=out_dir / "stage_e_cpps_hc_failed_work.jsonl",
+                    config_sha256=config_sha,
+                    expected_digest_kind=expected_digest_kind,
+                    reference_outcomes=dict(ref_outcomes),
+                    p1_halting_gated=True,
+                    enable_p1_continuation=enable_p1_continuation,
+                )
+                backend_e2.begin_cohort_run(f"dev_path_e_eval_{eval_tag}_cpps_hc", eval_tasks, expected_num_candidates=4)
+                t_e2_ctrl0 = time.monotonic()
+                p1_mat_e2, p1_ms_e2, _ = backend_e2.run_p1_proxy(eval_tasks)
+                hm_e2 = backend_e2.last_p1_halted_mask()
+                if hm_e2 is None:
+                    raise RuntimeError("Stage E2 missing last_p1_halted_mask after run_p1_proxy.")
+                audit_ms_acc = [0.0]
 
-            _eval_mem_oracle = make_matrix_oracle(eval_full_grid, len(eval_tasks), 4)
-            true_eval_w = min(range(4), key=lambda c: (-eval_full_totals[c], PATH_D_TIE_RANKS[c]))
-            rep_arms: Dict[str, List[Tuple[int, bool]]] = {
-                "atomic_cell_cpps_hc": [],
-                "row_cpps_hc": [],
-                "atomic_cell_cpps": [],
-                "row_cpps": [],
-                "row_poll": [],
-            }
-            for sd in range(1001, 1201):
-                r_ahc = run_atomic_cell_cpps_halting(
-                    p1_mat_e2, hm_e2, _eval_mem_oracle, PATH_D_TIE_RANKS, delta=0.05, b_cells=PATH_D_B_CELLS, seed=sd
+                def _live_hc_oracle(batch_coords: List[Tuple[int, int]]) -> Dict[Tuple[int, int], int]:
+                    backend_e2.task_timeout_s = min(task_timeout_s, max(30.0, _remaining_s() - 60.0))
+                    res_b, b_ms = backend_e2.execute_cell_batch(eval_tasks, batch_coords)
+                    audit_ms_acc[0] += b_ms
+                    return res_b
+
+                res_hc = run_atomic_cell_cpps_halting(
+                    p1_mat_e2,
+                    hm_e2,
+                    _live_hc_oracle,
+                    PATH_D_TIE_RANKS,
+                    delta=0.05,
+                    b_cells=PATH_D_B_CELLS,
+                    seed=PATH_D_AUDIT_SEED,
                 )
-                r_rhc = run_row_cpps_halting(
-                    p1_mat_e2, hm_e2, _eval_mem_oracle, PATH_D_TIE_RANKS, delta=0.05, b_cells=PATH_D_B_CELLS, seed=sd
+                e2_ctrl_ms = (time.monotonic() - t_e2_ctrl0) * 1000.0
+                st_e2, disk_e2, err_e2 = inspect_stage_e_reveal_commit_record_disk(rev_e2)
+                if st_e2 != "valid" or disk_e2 is None:
+                    raise RuntimeError(f"Stage E2 authoritative disk commit invalid ({st_e2}): {err_e2}")
+                if int(disk_e2.get("committed_checkpoint_bytes", 0)) > 0:
+                    verify_committed_stage_e_checkpoint_prefix(chk_e2, disk_e2)
+                waves_e2 = [list(w) for w in disk_e2["waves"]]
+                cells_e2 = [(int(it[0]), int(it[1])) for w in waves_e2 for it in w]
+                if len(waves_e2) != int(res_hc.paid_waves) or len(cells_e2) != int(res_hc.paid_cells):
+                    raise RuntimeError(
+                        f"Stage E2 disk waves/cells ({len(waves_e2)}, {len(cells_e2)}) != receipt "
+                        f"({res_hc.paid_waves}, {res_hc.paid_cells})."
+                    )
+                agree_e2 = compute_revealed_cell_reference_agreement_from_waves(waves_e2, ref_outcomes)
+                if res_hc.paid_cells > 0 and agree_e2.get("all_matched") is not True:
+                    raise RuntimeError(f"Stage E2 revealed-cell reference mismatch: {agree_e2}")
+                e2_halted_checked = sum(hm_e2[i][c] for i in range(len(eval_tasks)) for c in range(4))
+                e2_halted_mismatches = sum(
+                    1
+                    for i in range(len(eval_tasks))
+                    for c in range(4)
+                    if hm_e2[i][c] == 1 and int(p1_mat_e2[i][c]) != int(ref_outcomes[(i, c)])
                 )
-                r_a2 = run_atomic_cell_cpps(
-                    p1_mat_e2, _eval_mem_oracle, PATH_D_TIE_RANKS, delta=0.05, b_cells=PATH_D_B_CELLS, seed=sd
+                if e2_halted_mismatches > 0:
+                    raise RuntimeError(
+                        f"Stage E2 halting invariance violated: {e2_halted_mismatches}/{e2_halted_checked} cells!"
+                    )
+                win_tgc_e2, win_match_e2 = backend_e2.aggregate_winner_tgc_and_exact_match(
+                    eval_tasks, PATH_D_TIE_RANKS, res_hc.winner
                 )
-                r_r2 = run_row_cpps(
-                    p1_mat_e2, _eval_mem_oracle, PATH_D_TIE_RANKS, delta=0.05, b_cells=PATH_D_B_CELLS, seed=sd
+                arm_e2 = {
+                    "status": "measured",
+                    "elapsed_s": round(time.monotonic() - t_e2, 2),
+                    "flush_sentinel_proof": flush_e2,
+                    "policy_arm": "atomic_cell_cpps_hc",
+                    "winner_index": res_hc.winner,
+                    "winner_name": r_full_h[res_hc.winner].name,
+                    "exact_winner_match_vs_separate_reference": win_match_e2,
+                    "winner_reference_tgc": win_tgc_e2,
+                    "p1_tgc_totals": [sum(p1_mat_e2[i][c] for i in range(len(eval_tasks))) for c in range(4)],
+                    "halted_cell_totals_by_cand": [sum(hm_e2[i][c] for i in range(len(eval_tasks))) for c in range(4)],
+                    "halted_cells_total": e2_halted_checked,
+                    "halting_outcome_mismatches": e2_halted_mismatches,
+                    "p1_cells_purchased": n_eval_cells,
+                    "full_audit_cells_purchased": res_hc.paid_cells,
+                    "paid_tasks": res_hc.paid_tasks,
+                    "paid_waves": res_hc.paid_waves,
+                    "early_certificate": res_hc.early_certificate,
+                    "globally_determined": res_hc.globally_determined,
+                    "p1_wall_ms": round(p1_ms_e2, 2),
+                    "audit_wall_ms": round(audit_ms_acc[0], 2),
+                    "controller_wall_ms": round(e2_ctrl_ms, 2),
+                    "revealed_cell_reference_agreement": agree_e2,
+                    "residency_diagnostics": backend_e2.residency_diagnostics(),
+                    "p1_tgc_matrix": [list(r) for r in p1_mat_e2],
+                    "halted_mask_matrix": [list(r) for r in hm_e2],
+                }
+                print(
+                    f"[path_e] Stage E2 CPPS-HC DONE in {arm_e2['elapsed_s']}s: winner={arm_e2['winner_name']} "
+                    f"(match={win_match_e2}), full_cells={res_hc.paid_cells}/{n_eval_cells}, halted={e2_halted_checked}/{n_eval_cells}",
+                    flush=True,
                 )
-                r_rp = run_full_row_polling(
-                    len(eval_tasks), 4, _eval_mem_oracle, PATH_D_TIE_RANKS, delta=0.05, b_cells=PATH_D_B_CELLS, seed=sd
+
+                # Paired 200-seed offline audit comparison on the fresh live-measured disjoint `eval` matrices (<0.5s CPU)
+                from gateaudit.certifier import (
+                    make_matrix_oracle,
+                    run_atomic_cell_cpps,
+                    run_full_row_polling,
+                    run_row_cpps,
+                    run_row_cpps_halting,
                 )
-                rep_arms["atomic_cell_cpps_hc"].append((r_ahc.paid_cells, r_ahc.winner != true_eval_w))
-                rep_arms["row_cpps_hc"].append((r_rhc.paid_cells, r_rhc.winner != true_eval_w))
-                rep_arms["atomic_cell_cpps"].append((r_a2.paid_cells, r_a2.winner != true_eval_w))
-                rep_arms["row_cpps"].append((r_r2.paid_cells, r_r2.winner != true_eval_w))
-                rep_arms["row_poll"].append((r_rp.paid_cells, r_rp.winner != true_eval_w))
-            disjoint_eval_200seed = {
-                "n_seeds": 200,
-                "n_eval_cells": n_eval_cells,
-                "true_winner_index": true_eval_w,
-                "arms": {
-                    k: {
-                        "mean_paid_cells": round(sum(x[0] for x in vs) / len(vs), 2),
-                        "saving_frac_vs_full": round(1.0 - (sum(x[0] for x in vs) / len(vs)) / n_eval_cells, 4),
-                        "wrong_winner_rate": round(sum(1 for x in vs if x[1]) / len(vs), 4),
-                    }
-                    for k, vs in rep_arms.items()
-                },
-            }
-        _write_json(out_dir / "stage_e_arm_cpps_hc.json", arm_e2)
+
+                _eval_mem_oracle = make_matrix_oracle(eval_full_grid, len(eval_tasks), 4)
+                true_eval_w = min(range(4), key=lambda c: (-eval_full_totals[c], PATH_D_TIE_RANKS[c]))
+                rep_arms: Dict[str, List[Tuple[int, bool]]] = {
+                    "atomic_cell_cpps_hc": [],
+                    "row_cpps_hc": [],
+                    "atomic_cell_cpps": [],
+                    "row_cpps": [],
+                    "row_poll": [],
+                }
+                for sd in range(1001, 1201):
+                    r_ahc = run_atomic_cell_cpps_halting(
+                        p1_mat_e2, hm_e2, _eval_mem_oracle, PATH_D_TIE_RANKS, delta=0.05, b_cells=PATH_D_B_CELLS, seed=sd
+                    )
+                    r_rhc = run_row_cpps_halting(
+                        p1_mat_e2, hm_e2, _eval_mem_oracle, PATH_D_TIE_RANKS, delta=0.05, b_cells=PATH_D_B_CELLS, seed=sd
+                    )
+                    r_a2 = run_atomic_cell_cpps(
+                        p1_mat_e2, _eval_mem_oracle, PATH_D_TIE_RANKS, delta=0.05, b_cells=PATH_D_B_CELLS, seed=sd
+                    )
+                    r_r2 = run_row_cpps(
+                        p1_mat_e2, _eval_mem_oracle, PATH_D_TIE_RANKS, delta=0.05, b_cells=PATH_D_B_CELLS, seed=sd
+                    )
+                    r_rp = run_full_row_polling(
+                        len(eval_tasks), 4, _eval_mem_oracle, PATH_D_TIE_RANKS, delta=0.05, b_cells=PATH_D_B_CELLS, seed=sd
+                    )
+                    rep_arms["atomic_cell_cpps_hc"].append((r_ahc.paid_cells, r_ahc.winner != true_eval_w))
+                    rep_arms["row_cpps_hc"].append((r_rhc.paid_cells, r_rhc.winner != true_eval_w))
+                    rep_arms["atomic_cell_cpps"].append((r_a2.paid_cells, r_a2.winner != true_eval_w))
+                    rep_arms["row_cpps"].append((r_r2.paid_cells, r_r2.winner != true_eval_w))
+                    rep_arms["row_poll"].append((r_rp.paid_cells, r_rp.winner != true_eval_w))
+                disjoint_eval_200seed = {
+                    "n_seeds": 200,
+                    "n_eval_cells": n_eval_cells,
+                    "true_winner_index": true_eval_w,
+                    "arms": {
+                        k: {
+                            "mean_paid_cells": round(sum(x[0] for x in vs) / len(vs), 2),
+                            "saving_frac_vs_full": round(1.0 - (sum(x[0] for x in vs) / len(vs)) / n_eval_cells, 4),
+                            "wrong_winner_rate": round(sum(1 for x in vs if x[1]) / len(vs), 4),
+                        }
+                        for k, vs in rep_arms.items()
+                    },
+                }
+            _write_json(out_dir / "stage_e_arm_cpps_hc.json", arm_e2)
 
         # --- Arm E1: Disjoint-Calibrated Prospective Selector (`run_stage_e_live_smoke`, gated on empirical reserve) ---
         obs_eval_p1_s = (
@@ -3916,14 +3959,19 @@ def _run_path_e_pilot(
         req_e1_s = max(900.0, 1.15 * (obs_eval_p1_s + est_e1_audit_s) + 120.0)
         rem_before_e1 = _remaining_s()
         if skip_stage_e1:
+            from gateaudit.selector import select_stage0_pre_proxy
+
             s0_cpu_act = (
-                sel_e.select_stage0(
-                    n_tasks=len(eval_tasks),
+                select_stage0_pre_proxy(
+                    N=len(eval_tasks),
+                    M=len(r_full_h),
                     tie_ranks=PATH_D_TIE_RANKS,
+                    model=sel_e,
+                    initial_residency=0.0,
                     delta=0.05,
                     b_cells=PATH_D_B_CELLS,
-                    seed=PATH_D_SELECTOR_SEED,
-                )[0]
+                    selector_seed=PATH_D_SELECTOR_SEED,
+                ).action
                 if sel_e is not None
                 else eval_policy_arm
             )
@@ -4144,6 +4192,7 @@ def main() -> int:
     ap.add_argument("--gate-receipt", type=pathlib.Path, default=None)
     ap.add_argument("--anchor-phase1b-dir", type=pathlib.Path, default=None)
     ap.add_argument("--resume-cal-dir", type=pathlib.Path, default=None)
+    ap.add_argument("--resume-eval-e0-e2-dir", type=pathlib.Path, default=None)
     ap.add_argument("--skip-stage-e1", action="store_true")
     ap.add_argument("--amendment-id", type=str, default="")
     ap.add_argument("--pool-backend", choices=["appworld", "local_sqlite"], default="appworld")
@@ -4225,6 +4274,7 @@ def main() -> int:
             resume_cal_dir=args.resume_cal_dir,
             skip_stage_e1=bool(args.skip_stage_e1 or args.mode == "path_e_colab_a100"),
             allow_cross_hardware_cal_resume=bool(args.mode == "path_e_colab_a100"),
+            resume_eval_e0_e2_dir=args.resume_eval_e0_e2_dir,
         )
     return 0
 
