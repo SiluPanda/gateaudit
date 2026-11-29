@@ -218,7 +218,7 @@ def main() -> None:
     parser.add_argument("--repo-url", default=DEFAULT_REPO_URL)
     args = parser.parse_args()
 
-    contact_tex = args.email.strip() if args.email.strip() else f"\\url{{{args.repo_url}}}"
+    contact_tex = f"\\mbox{{{args.email.strip()}}}" if args.email.strip() else f"\\url{{{args.repo_url}}}"
 
     ARXIV_DIR.mkdir(parents=True, exist_ok=True)
     # Clean previous build artifacts in paper/arxiv
