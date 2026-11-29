@@ -1,0 +1,457 @@
+{
+  "M": 4,
+  "N": 18,
+  "comparison": {
+    "e0_controller_wall_s": 5245.14,
+    "e2_controller_wall_s": 3629.53,
+    "wall_clock_saving_pct": 30.8,
+    "wall_clock_speedup_x": 1.445
+  },
+  "config_sha256": "89486564714133778e1e45ee22dafd66ff82c06c7eb9b76c88f5cde5235d3272",
+  "e0_full_forked": {
+    "controller_wall_s": 5245.14,
+    "elapsed_s": 5245.64,
+    "execution_wall_ms": 5245139.1,
+    "flush_verified": true,
+    "full_tgc_matrix": [
+      [
+        0,
+        0,
+        0,
+        0
+      ],
+      [
+        0,
+        0,
+        0,
+        0
+      ],
+      [
+        0,
+        0,
+        0,
+        0
+      ],
+      [
+        0,
+        0,
+        0,
+        0
+      ],
+      [
+        0,
+        0,
+        0,
+        0
+      ],
+      [
+        0,
+        0,
+        0,
+        0
+      ],
+      [
+        0,
+        0,
+        0,
+        0
+      ],
+      [
+        0,
+        0,
+        0,
+        0
+      ],
+      [
+        0,
+        0,
+        0,
+        0
+      ],
+      [
+        0,
+        0,
+        0,
+        0
+      ],
+      [
+        0,
+        0,
+        0,
+        0
+      ],
+      [
+        0,
+        0,
+        0,
+        0
+      ],
+      [
+        0,
+        0,
+        0,
+        0
+      ],
+      [
+        0,
+        0,
+        0,
+        0
+      ],
+      [
+        0,
+        0,
+        0,
+        0
+      ],
+      [
+        0,
+        0,
+        0,
+        0
+      ],
+      [
+        0,
+        0,
+        0,
+        0
+      ],
+      [
+        0,
+        0,
+        0,
+        0
+      ]
+    ],
+    "full_tgc_totals": [
+      0,
+      0,
+      0,
+      0
+    ],
+    "paid_cells": 72,
+    "residency_diagnostics": {
+      "direct_full_first_touch_residency": 0.0476123118705443,
+      "p1_arrival_first_touch_residency": null,
+      "p1_committed": false,
+      "p1_executed": false,
+      "post_p1_exec_first_touch_residency": null,
+      "post_p1_watermark_probe_residency": null,
+      "post_p1_watermark_probe_succeeded": null
+    },
+    "winner_index": 0,
+    "winner_name": "R0_anchor_v3"
+  },
+  "e2_gateaudit": {
+    "audit_wall_s": 1707.72,
+    "continuation_cell_saving_pct": 48.61,
+    "continuation_cells_purchased": 37,
+    "controller_wall_s": 3629.53,
+    "early_certificate": false,
+    "elapsed_s": 3630.01,
+    "engine": "unified",
+    "exact_winner_match": true,
+    "flush_verified": true,
+    "globally_determined": true,
+    "halted_cells_total": 24,
+    "halted_mask_matrix": [
+      [
+        1,
+        0,
+        1,
+        0
+      ],
+      [
+        0,
+        0,
+        1,
+        0
+      ],
+      [
+        0,
+        1,
+        0,
+        0
+      ],
+      [
+        1,
+        0,
+        1,
+        0
+      ],
+      [
+        0,
+        0,
+        1,
+        0
+      ],
+      [
+        0,
+        0,
+        0,
+        0
+      ],
+      [
+        0,
+        0,
+        1,
+        1
+      ],
+      [
+        1,
+        1,
+        0,
+        0
+      ],
+      [
+        0,
+        1,
+        1,
+        0
+      ],
+      [
+        0,
+        0,
+        1,
+        0
+      ],
+      [
+        0,
+        0,
+        0,
+        0
+      ],
+      [
+        1,
+        1,
+        1,
+        0
+      ],
+      [
+        0,
+        0,
+        0,
+        0
+      ],
+      [
+        0,
+        0,
+        0,
+        0
+      ],
+      [
+        0,
+        0,
+        0,
+        1
+      ],
+      [
+        1,
+        1,
+        0,
+        1
+      ],
+      [
+        0,
+        1,
+        0,
+        0
+      ],
+      [
+        1,
+        0,
+        0,
+        1
+      ]
+    ],
+    "halted_totals_by_arm": [
+      6,
+      6,
+      8,
+      4
+    ],
+    "halting_outcome_mismatches": 0,
+    "p1_tgc_matrix": [
+      [
+        0,
+        0,
+        0,
+        0
+      ],
+      [
+        0,
+        0,
+        0,
+        0
+      ],
+      [
+        0,
+        0,
+        0,
+        0
+      ],
+      [
+        0,
+        0,
+        0,
+        0
+      ],
+      [
+        0,
+        0,
+        0,
+        0
+      ],
+      [
+        0,
+        0,
+        0,
+        0
+      ],
+      [
+        0,
+        0,
+        0,
+        0
+      ],
+      [
+        0,
+        0,
+        0,
+        0
+      ],
+      [
+        0,
+        0,
+        0,
+        0
+      ],
+      [
+        0,
+        0,
+        0,
+        0
+      ],
+      [
+        0,
+        0,
+        0,
+        0
+      ],
+      [
+        0,
+        0,
+        0,
+        0
+      ],
+      [
+        0,
+        0,
+        0,
+        0
+      ],
+      [
+        0,
+        0,
+        0,
+        0
+      ],
+      [
+        0,
+        0,
+        0,
+        0
+      ],
+      [
+        0,
+        0,
+        0,
+        0
+      ],
+      [
+        0,
+        0,
+        0,
+        0
+      ],
+      [
+        0,
+        0,
+        0,
+        0
+      ]
+    ],
+    "p1_tgc_totals": [
+      0,
+      0,
+      0,
+      0
+    ],
+    "p1_wall_s": 1921.8,
+    "paid_waves": 4,
+    "relies_on_statistical_elimination": false,
+    "residency_diagnostics": {
+      "direct_full_first_touch_residency": null,
+      "p1_arrival_first_touch_residency": 0.10150503564558108,
+      "p1_committed": true,
+      "p1_executed": true,
+      "post_p1_exec_first_touch_residency": 0.0004389856922020463,
+      "post_p1_watermark_probe_residency": 0.00823045267489712,
+      "post_p1_watermark_probe_succeeded": true
+    },
+    "revealed_cell_agreement": {
+      "all_matched": true,
+      "available": true,
+      "mismatched_cells": 0,
+      "revealed_cells_checked": 37,
+      "revealed_cells_matched": 37
+    },
+    "unhalted_cells_total": 48,
+    "winner_index": 0,
+    "winner_name": "R0_anchor_v3"
+  },
+  "harness_names": [
+    "R0_anchor_v3",
+    "R1_schema_first",
+    "R2_decompose_plan",
+    "R3_verify_guard"
+  ],
+  "model_id": "nvidia/Llama-3.1-Nemotron-Nano-8B-v1",
+  "model_revision": "54641c1611fcff44fa4865626462445e0a153fc7",
+  "offline_200seed_audit": {
+    "atom_cpps_hc_fixed": {
+      "cell_saving_pct": 50.0,
+      "err_rate": 0.0,
+      "mean_cells": 36.0,
+      "stat_latch_frac": 0.0
+    },
+    "atom_cpps_hc_mix": {
+      "cell_saving_pct": 50.0,
+      "err_rate": 0.0,
+      "mean_cells": 36.0,
+      "stat_latch_frac": 0.0
+    },
+    "gateaudit_unified": {
+      "cell_saving_pct": 48.97,
+      "err_rate": 0.0,
+      "mean_cells": 36.74,
+      "stat_latch_frac": 0.0
+    },
+    "wor_cs_lucb_env": {
+      "cell_saving_pct": 33.33,
+      "err_rate": 0.0,
+      "mean_cells": 48.0,
+      "stat_latch_frac": 0.0
+    },
+    "wor_cs_lucb_noproxy": {
+      "cell_saving_pct": 0.0,
+      "err_rate": 0.0,
+      "mean_cells": 72.0,
+      "stat_latch_frac": 0.0
+    }
+  },
+  "run_tag": "t2b_nemotron_llama8b",
+  "template_sha256": "072b9ab45cddddd1c821b7ccb0d4be2b7a2b2070dd927ab14ce731cf09a34300",
+  "total_cells": 72,
+  "original_raw_run_tag_note": "Renamed from driver default tag t2b_deepseek_llama8b; model_id was always nvidia/Llama-3.1-Nemotron-Nano-8B-v1 (identical underlying numbers)."
+}

@@ -54,6 +54,10 @@ OracleFn = Callable[[List[Tuple[int, int]]], Dict[Tuple[int, int], int]]
 
 VALID_PROXY_MODES: Tuple[str, ...] = ("two_sided", "under_halting", "over_necessary")
 
+# Exact-rational 4-point uniform mixture betting grid (no hyperparameter tuning; convex combination
+# of exact nonnegative supermartingales remains an exact nonnegative supermartingale).
+DEFAULT_MIXTURE_ETA_GRID: Tuple[Fr, ...] = (Fr(1, 4), Fr(1, 2), Fr(3, 4), Fr(17, 20))
+
 
 class CausalProxyViolationError(ValueError):
     """Raised fail-closed when a proxy input or revealed oracle cell violates an F_0-certified directional/halting bound."""
@@ -289,10 +293,25 @@ def pps_draw_ordered_batch(items: List[Any], weights: Dict[Any, int], k: int, rn
     return out
 
 
+def _validate_eta_grid(eta_grid: Sequence[Any]) -> Tuple[Fr, ...]:
+    """Validate a non-empty sequence of exact betting fractions strictly in (0, 1)."""
+    if isinstance(eta_grid, (str, bytes)):
+        raise ValueError("eta_grid must be a non-empty sequence of betting fractions in (0, 1).")
+    grid_snap = tuple(_to_strict_unit_fraction(e, "eta_grid entry") for e in eta_grid)
+    if not grid_snap:
+        raise ValueError("eta_grid must be non-empty.")
+    return grid_snap
+
+
 def _cpps_step_fast(
     wealth: Fr, b_val: int, w_act: int, w_i: int, D: int, eta: Fr, thresh: Fr
 ) -> Tuple[Fr, bool]:
-    """Validated hot-loop exact-rational transition (Theorem 1)."""
+    """
+    Validated hot-loop exact-rational transition (Theorem 1).
+    Edge contract: returns `crossed=True` when `D < 0` (deterministic refutation); callers MUST
+    guard statistical-latch assignments with `D_val > 0` so deterministic refutations never set
+    statistical latch flags.
+    """
     if D < 0:
         return wealth, True
     if D == 0:
@@ -300,6 +319,70 @@ def _cpps_step_fast(
     fac = (Fr(1, 1) - eta) + eta * Fr(w_act * b_val, w_i * D)
     nw = wealth * fac
     return nw, (nw >= thresh)
+
+
+def _cpps_mixture_step_fast(
+    wealths: List[Fr],
+    b_val: int,
+    w_act: int,
+    w_i: int,
+    D: int,
+    eta_grid: Tuple[Fr, ...],
+    thresh: Fr,
+) -> Tuple[List[Fr], bool]:
+    """
+    Validated hot-loop exact-rational uniform discrete mixture supermartingale transition.
+    Because each component M_s^{(eta_l)} is an exact nonnegative supermartingale with M_0 = 1,
+    their uniform average M_s^mix = (1/L) * sum_l M_s^{(eta_l)} is an exact nonnegative
+    supermartingale with M_0^mix = 1, satisfying P(exists s: M_s^mix >= thresh) <= 1 / thresh.
+    Edge contract: returns `crossed=True` when `D < 0`; callers MUST guard statistical latches
+    with `D_val > 0`.
+    """
+    if D < 0:
+        return wealths, True
+    if D == 0:
+        return wealths, (b_val > 0)
+    ratio = Fr(w_act * b_val, w_i * D)
+    new_w = [w * ((Fr(1, 1) - e) + e * ratio) for w, e in zip(wealths, eta_grid)]
+    return new_w, (sum(new_w, Fr(0, 1)) >= thresh * len(eta_grid))
+
+
+def cpps_mixture_step_exact(
+    wealths: Sequence[Fr],
+    b_val: int,
+    w_act: int,
+    w_i: int,
+    D: int,
+    eta_grid: Sequence[Fr],
+    thresh: Fr,
+) -> Tuple[Tuple[Fr, ...], bool]:
+    """
+    Canonical checked exact-rational discrete mixture supermartingale transition.
+    Accepts strict int / Fraction inputs only; preserves Theorem 1 & 2 exact Ville guarantees.
+    """
+    if isinstance(wealths, (str, bytes)) or isinstance(eta_grid, (str, bytes)):
+        raise ValueError("wealths and eta_grid must be non-empty sequences of exact Fractions.")
+    w_snap = [_to_exact_fraction(w, "wealths entry") for w in wealths]
+    e_snap = tuple(_to_exact_fraction(e, "eta_grid entry") for e in eta_grid)
+    th_fr = _to_exact_fraction(thresh, "thresh")
+    if not w_snap or len(w_snap) != len(e_snap):
+        raise ValueError("wealths and eta_grid must be non-empty sequences of identical length.")
+    if any(w <= 0 for w in w_snap):
+        raise ValueError("Every component wealth must be strictly positive.")
+    if any(not (Fr(0, 1) < e < Fr(1, 1)) for e in e_snap):
+        raise ValueError("Every eta_grid entry must lie strictly in (0, 1).")
+    if th_fr <= 0:
+        raise ValueError(f"thresh must be strictly positive, got {thresh!r}.")
+    if not _is_strict_int(b_val) or b_val < 0:
+        raise ValueError(f"b_val must be a nonnegative strict int, got {b_val!r}.")
+    if not _is_strict_int(D):
+        raise ValueError(f"D must be a strict int, got {D!r}.")
+    if not _is_strict_int(w_act) or not _is_strict_int(w_i):
+        raise ValueError(f"w_act and w_i must be strict ints, got {w_act!r}, {w_i!r}.")
+    if D > 0 and (w_act <= 0 or w_i <= 0 or w_i > w_act):
+        raise ValueError(f"Invalid active weights w_act={w_act}, w_i={w_i} for D > 0.")
+    nw, crossed = _cpps_mixture_step_fast(w_snap, b_val, w_act, w_i, D, e_snap, th_fr)
+    return tuple(nw), crossed
 
 
 def cpps_step_exact(
@@ -935,6 +1018,7 @@ def run_row_cpps(
     *,
     proxy_mode: str = "two_sided",
     halted_mask: Optional[Sequence[Sequence[int]]] = None,
+    eta_grid: Optional[Sequence[Any]] = None,
 ) -> AuditResult:
     """Lazy-Row CPPS-WOR audit (Theorems 1 & 2, exact rational wealth, no Bonferroni factor)."""
     if not _is_strict_bool(active_cond):
@@ -947,6 +1031,8 @@ def run_row_cpps(
     tr, rw, _, d_fr, e_fr, rng = _snapshot_and_validate(
         N, M, tie_ranks, row_weights, delta, eta, b_cells, seed, require_row_wave_fit=True
     )
+    e_grid: Tuple[Fr, ...] = (e_fr,) if eta_grid is None else _validate_eta_grid(eta_grid)
+    use_mixture = len(e_grid) > 1
     hm_snap, bounds, validate_cell_fn = _prepare_directional_proxy_bounds(
         proxy_mode=proxy_mode,
         ch=ch,
@@ -974,6 +1060,7 @@ def run_row_cpps(
 
     rem = list(range(N))
     w_q = {rv: Fr(1, 1) for rv in rivals}
+    w_q_mix = {rv: [Fr(1, 1)] * len(e_grid) for rv in rivals}
     latched_exact: Set[int] = set()
     latched_stat: Set[int] = set()
     cum_e = {rv: 0 for rv in rivals}
@@ -1064,11 +1151,23 @@ def run_row_cpps(
                     D_val = U_rem[rv] - rem_need
                     if active_cond:
                         if ui > 0:
-                            w_q[rv], cr = _cpps_step_fast(w_q[rv], b_val, w_act_rem[rv], Wi, D_val, e_fr, thresh)
+                            if use_mixture:
+                                w_q_mix[rv], cr = _cpps_mixture_step_fast(
+                                    w_q_mix[rv], b_val, w_act_rem[rv], Wi, D_val, e_grid, thresh
+                                )
+                            else:
+                                w_q[rv], cr = _cpps_step_fast(w_q[rv], b_val, w_act_rem[rv], Wi, D_val, e_grid[0], thresh)
                             if cr and D_val > 0 and not bounds.beats_deterministically(rv, w_hat):
                                 latched_stat.add(rv)
                     else:
-                        w_q[rv], cr = _cpps_step_fast(w_q[rv], max(0, b_val), w_all_rem, Wi, D_val, e_fr, thresh)
+                        if use_mixture:
+                            w_q_mix[rv], cr = _cpps_mixture_step_fast(
+                                w_q_mix[rv], max(0, b_val), w_all_rem, Wi, D_val, e_grid, thresh
+                            )
+                        else:
+                            w_q[rv], cr = _cpps_step_fast(
+                                w_q[rv], max(0, b_val), w_all_rem, Wi, D_val, e_grid[0], thresh
+                            )
                         if cr and D_val > 0 and not bounds.beats_deterministically(rv, w_hat):
                             latched_stat.add(rv)
                 cum_e[rv] += ei
@@ -1147,6 +1246,7 @@ def run_atomic_cell_cpps(
     *,
     proxy_mode: str = "two_sided",
     halted_mask: Optional[Sequence[Sequence[int]]] = None,
+    eta_grid: Optional[Sequence[Any]] = None,
 ) -> AuditResult:
     """Atomic-Cell CPPS-WOR audit (Theorems 1 & 2, exact rational wealth, no Bonferroni factor)."""
     ch = _materialize_binary_matrix(cheap, "cheap")
@@ -1155,6 +1255,8 @@ def run_atomic_cell_cpps(
     tr, rw, _, d_fr, e_fr, rng = _snapshot_and_validate(
         N, M, tie_ranks, row_weights, delta, eta, b_cells, seed
     )
+    e_grid: Tuple[Fr, ...] = (e_fr,) if eta_grid is None else _validate_eta_grid(eta_grid)
+    use_mixture = len(e_grid) > 1
     hm_snap, bounds, validate_cell_fn = _prepare_directional_proxy_bounds(
         proxy_mode=proxy_mode,
         ch=ch,
@@ -1168,40 +1270,42 @@ def run_atomic_cell_cpps(
     w_hat = exact_winner(tots_c, tr)
     rivals = [c for c in range(M) if c != w_hat]
     h_map = {rv: (tots_c[w_hat] - tots_c[rv]) + (0 if tie_better(rv, w_hat, tr) else 1) for rv in rivals}
-    all_cells = [(i, c) for i in range(N) for c in range(M)]
-    if proxy_mode == "under_halting":
-        assert hm_snap is not None
-        U_cell = {
-            rv: {
-                (i, c): (rw[i] * (1 - hm_snap[i][rv]) if c == rv else 0)
-                for i, c in all_cells
-            }
-            for rv in rivals
-        }
-    elif proxy_mode == "over_necessary":
-        U_cell = {
-            rv: {
-                (i, c): (rw[i] * ch[i][w_hat] if c == w_hat else 0)
-                for i, c in all_cells
-            }
-            for rv in rivals
-        }
-    else:
-        U_cell = {
-            rv: {
-                (i, c): (rw[i] * ch[i][w_hat] if c == w_hat else (rw[i] * (1 - ch[i][rv]) if c == rv else 0))
-                for i, c in all_cells
-            }
-            for rv in rivals
-        }
     thresh = Fr(1, 1) / d_fr
 
-    rem = [cell for cell in all_cells if cell not in bounds.known_cells]
+    rem = [(i, c) for i in range(N) for c in range(M) if (i, c) not in bounds.known_cells]
     w_q = {rv: Fr(1, 1) for rv in rivals}
+    w_q_mix = {rv: [Fr(1, 1)] * len(e_grid) for rv in rivals}
     latched_exact: Set[int] = set()
     latched_stat: Set[int] = set()
     cum_e = {rv: 0 for rv in rivals}
-    U_rem = {rv: sum(U_cell[rv][c] for c in rem) for rv in rivals}
+
+    # Exact O(N*M) initialization of U_rem[rv] (equivalent to summing U_cell[rv][cell] over rem),
+    # with explicit fail-closed assertions verifying the known_cells / U_rem invariants (no under-counting).
+    if proxy_mode == "under_halting":
+        assert hm_snap is not None
+        assert all(
+            (i, c) in bounds.known_cells
+            for i in range(N)
+            for c in range(M)
+            if hm_snap[i][c] == 1
+        ), "under_halting invariant violated: halted cell missing from bounds.known_cells."
+        U_rem = {rv: sum(rw[i] for i in range(N) if (i, rv) not in bounds.known_cells) for rv in rivals}
+    elif proxy_mode == "over_necessary":
+        assert all(
+            (i, c) in bounds.known_cells
+            for i in range(N)
+            for c in range(M)
+            if ch[i][c] == 0
+        ), "over_necessary invariant violated: cheap==0 cell missing from bounds.known_cells."
+        w_hat_active = sum(rw[i] for i in range(N) if (i, w_hat) not in bounds.known_cells and ch[i][w_hat] == 1)
+        U_rem = {rv: w_hat_active for rv in rivals}
+    else:
+        w_hat_active = sum(rw[i] * ch[i][w_hat] for i in range(N) if (i, w_hat) not in bounds.known_cells)
+        U_rem = {
+            rv: w_hat_active + sum(rw[i] * (1 - ch[i][rv]) for i in range(N) if (i, rv) not in bounds.known_cells)
+            for rv in rivals
+        }
+
     for rv in rivals:
         if h_map[rv] - cum_e[rv] > U_rem[rv] or not bounds.is_globally_possible(rv):
             latched_exact.add(rv)
@@ -1235,7 +1339,21 @@ def run_atomic_cell_cpps(
             )
 
         wave_survivors = [w_hat] + live
-        W_t = {cell: max(U_cell[rv][cell] for rv in live) for cell in rem}
+        live_set = set(live)
+        # Exact O(|rem|) construction of W_t[cell] = max_{rv in live} U_cell[rv][cell]
+        if proxy_mode == "under_halting":
+            W_t = {cell: (rw[cell[0]] if cell[1] in live_set else 0) for cell in rem}
+        elif proxy_mode == "over_necessary":
+            W_t = {cell: (rw[cell[0]] if cell[1] == w_hat else 0) for cell in rem}
+        else:
+            W_t = {
+                cell: (
+                    rw[cell[0]] * ch[cell[0]][w_hat]
+                    if cell[1] == w_hat
+                    else (rw[cell[0]] * (1 - ch[cell[0]][cell[1]]) if cell[1] in live_set else 0)
+                )
+                for cell in rem
+            }
         batch = pps_draw_ordered_batch(rem, W_t, b_cells, rng)
         if not batch:
             break
@@ -1245,7 +1363,9 @@ def run_atomic_cell_cpps(
         max_batch = max(max_batch, len(batch))
         latched_stat_before_wave = set(latched_stat)
 
-        w_act_rem = {rv: sum(W_t[c] for c in rem if U_cell[rv][c] > 0) for rv in live}
+        # In all three modes, W_t[cell] == U_cell[rv][cell] == rw[i] on every active cell of rv,
+        # so active remaining weight for rv equals U_rem[rv] identically before each draw.
+        w_act_rem = {rv: U_rem[rv] for rv in live}
 
         # Strict F_t-adapted logical reveal loop: reveal ONE cell at a time into `revealed` & `bounds`
         # so within-wave latch decisions NEVER peek at later cells in the same wave!
@@ -1257,10 +1377,22 @@ def run_atomic_cell_cpps(
             paid_cells += 1
 
             Wi = W_t[(i, c_draw)]
-            for rv in list(live):
+            if c_draw == w_hat:
+                affected_rivals = live
+            elif c_draw in live_set:
+                affected_rivals = [c_draw]
+            else:
+                affected_rivals = ()
+
+            for rv in affected_rivals:
                 if rv in latched_exact or rv in latched_stat:
                     continue
-                ui = U_cell[rv][(i, c_draw)]
+                if proxy_mode == "under_halting":
+                    ui = rw[i] if c_draw == rv else 0
+                elif proxy_mode == "over_necessary":
+                    ui = rw[i] * ch[i][w_hat] if c_draw == w_hat else 0
+                else:
+                    ui = rw[i] * ch[i][w_hat] if c_draw == w_hat else (rw[i] * (1 - ch[i][rv]) if c_draw == rv else 0)
                 gi = (
                     rw[i] * (ch[i][w_hat] - val)
                     if c_draw == w_hat
@@ -1272,18 +1404,24 @@ def run_atomic_cell_cpps(
                     latched_stat.discard(rv)
                 elif ui > 0:
                     D_val = U_rem[rv] - rem_need
-                    w_q[rv], cr = _cpps_step_fast(w_q[rv], ui - gi, w_act_rem[rv], Wi, D_val, e_fr, thresh)
+                    if use_mixture:
+                        w_q_mix[rv], cr = _cpps_mixture_step_fast(
+                            w_q_mix[rv], ui - gi, w_act_rem[rv], Wi, D_val, e_grid, thresh
+                        )
+                    else:
+                        w_q[rv], cr = _cpps_step_fast(w_q[rv], ui - gi, w_act_rem[rv], Wi, D_val, e_grid[0], thresh)
                     if cr and D_val > 0 and not bounds.beats_deterministically(rv, w_hat):
                         latched_stat.add(rv)
                 cum_e[rv] += gi
                 U_rem[rv] -= ui
+                if ui > 0:
+                    w_act_rem[rv] -= Wi
                 if h_map[rv] - cum_e[rv] > U_rem[rv]:
                     latched_exact.add(rv)
                     latched_stat.discard(rv)
-            rem.remove((i, c_draw))
-            for rv in live:
-                if U_cell[rv][(i, c_draw)] > 0:
-                    w_act_rem[rv] -= Wi
+
+        batch_set = set(batch)
+        rem = [cell for cell in rem if cell not in batch_set]
 
         # STRICT DETERMINISTIC PRECEDENCE AT WAVE END BEFORE RELYING ON ANY NEW STATISTICAL LATCHES:
         g_win = bounds.global_exact_winner()
@@ -1347,6 +1485,8 @@ def run_row_cpps_halting(
     b_cells: int = 16,
     eta: Any = Fr(17, 20),
     seed: Optional[int] = None,
+    *,
+    eta_grid: Optional[Sequence[Any]] = None,
 ) -> AuditResult:
     """Theorem 2(a) Halting-Conditioned Lazy-Row CPPS-WOR (`CPPS-HC`)."""
     return run_row_cpps(
@@ -1362,6 +1502,7 @@ def run_row_cpps_halting(
         seed=seed,
         proxy_mode="under_halting",
         halted_mask=halted_mask,
+        eta_grid=eta_grid,
     )
 
 
@@ -1375,6 +1516,8 @@ def run_atomic_cell_cpps_halting(
     b_cells: int = 16,
     eta: Any = Fr(17, 20),
     seed: Optional[int] = None,
+    *,
+    eta_grid: Optional[Sequence[Any]] = None,
 ) -> AuditResult:
     """Theorem 2(a) Halting-Conditioned Atomic-Cell CPPS-WOR (`CPPS-HC`)."""
     return run_atomic_cell_cpps(
@@ -1388,6 +1531,7 @@ def run_atomic_cell_cpps_halting(
         seed=seed,
         proxy_mode="under_halting",
         halted_mask=halted_mask,
+        eta_grid=eta_grid,
     )
 
 
@@ -1400,6 +1544,8 @@ def run_row_cpps_overapprox(
     b_cells: int = 16,
     eta: Any = Fr(17, 20),
     seed: Optional[int] = None,
+    *,
+    eta_grid: Optional[Sequence[Any]] = None,
 ) -> AuditResult:
     """Theorem 2(b) Over-Approximating Necessary-Condition Lazy-Row CPPS-WOR (`CPPS-OC`)."""
     return run_row_cpps(
@@ -1414,6 +1560,7 @@ def run_row_cpps_overapprox(
         unclipped=True,
         seed=seed,
         proxy_mode="over_necessary",
+        eta_grid=eta_grid,
     )
 
 
@@ -1426,6 +1573,8 @@ def run_atomic_cell_cpps_overapprox(
     b_cells: int = 16,
     eta: Any = Fr(17, 20),
     seed: Optional[int] = None,
+    *,
+    eta_grid: Optional[Sequence[Any]] = None,
 ) -> AuditResult:
     """Theorem 2(b) Over-Approximating Necessary-Condition Atomic-Cell CPPS-WOR (`CPPS-OC`)."""
     return run_atomic_cell_cpps(
@@ -1438,6 +1587,7 @@ def run_atomic_cell_cpps_overapprox(
         eta=eta,
         seed=seed,
         proxy_mode="over_necessary",
+        eta_grid=eta_grid,
     )
 
 

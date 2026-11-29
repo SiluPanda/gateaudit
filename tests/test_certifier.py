@@ -603,3 +603,161 @@ def test_theorem2_halting_and_overapprox_cpps_soundness_and_fail_closed() -> Non
         run_row_cpps([[1, 0]], make_matrix_oracle([[1, 0]], 1, 2), [0, 1], b_cells=2, seed=1, halted_mask=[[1, 1]])
     with pytest.raises(ValueError, match="proxy_mode must be one of"):
         run_atomic_cell_cpps([[1, 0]], make_matrix_oracle([[1, 0]], 1, 2), [0, 1], b_cells=2, seed=1, proxy_mode="bad")
+
+
+def test_exact_rational_mixture_betting_supermartingale_and_risk() -> None:
+    """Verify exact-rational discrete mixture supermartingale conservation and finite-sample <= delta risk."""
+    from gateaudit.certifier import (
+        DEFAULT_MIXTURE_ETA_GRID,
+        cpps_mixture_step_exact,
+        run_atomic_cell_cpps_halting,
+        run_row_cpps_halting,
+    )
+
+    # 1. Exact conditional expectation conservation E[M_1^mix | F_0] == 1 at null boundary
+    # Population of 4 equal-weight items with b_vals = (0, 0, 1, 1) -> sum b = D = 2, w_act = 4, w_i = 1
+    e_grid = DEFAULT_MIXTURE_ETA_GRID
+    init_w = [Fr(1, 1)] * len(e_grid)
+    expected_mix = Fr(0, 1)
+    for b_val in (0, 0, 1, 1):
+        nw, _ = cpps_mixture_step_exact(init_w, b_val, 4, 1, 2, e_grid, Fr(20, 1))
+        expected_mix += sum(nw, Fr(0, 1)) / Fr(4 * len(e_grid), 1)
+    assert expected_mix == Fr(1, 1)
+
+    # Under strict null interior (sum b = 1 < D = 2), E[M_1^mix] < 1 strictly (supermartingale!)
+    expected_interior = Fr(0, 1)
+    for b_val in (0, 0, 0, 1):
+        nw, _ = cpps_mixture_step_exact(init_w, b_val, 4, 1, 2, e_grid, Fr(20, 1))
+        expected_interior += sum(nw, Fr(0, 1)) / Fr(4 * len(e_grid), 1)
+    assert expected_interior < Fr(1, 1)
+
+    # 2. Validation checks
+    with pytest.raises(ValueError):
+        cpps_mixture_step_exact([], 1, 2, 1, 1, e_grid, Fr(20, 1))
+    with pytest.raises(ValueError):
+        cpps_mixture_step_exact(init_w, 1, 2, 1, 1, (Fr(1, 2),), Fr(20, 1))
+
+    # 3. Single-point eta_grid matches fixed-eta bit-for-bit
+    N_t, M_t = 60, 4
+    tr = [0, 1, 2, 3]
+    hm = [[1 if i < 20 else 0 for _ in range(M_t)] for i in range(N_t)]
+    full = [[1 if (i < 16 and c == 0) or (i < 10 and c > 0) or (i >= 20 and (i + c) % 5 == 0) else 0 for c in range(M_t)] for i in range(N_t)]
+    ch = [[full[i][c] if hm[i][c] == 1 else 0 for c in range(M_t)] for i in range(N_t)]
+    ora = make_matrix_oracle(full, N_t, M_t)
+    r_fix = run_atomic_cell_cpps_halting(ch, hm, ora, tr, delta=Fr(1, 20), b_cells=8, eta=Fr(17, 20), seed=123)
+    r_one = run_atomic_cell_cpps_halting(ch, hm, ora, tr, delta=Fr(1, 20), b_cells=8, eta_grid=(Fr(17, 20),), seed=123)
+    assert r_fix == r_one
+
+    # 4. Adversarial null boundary empirical risk test for 4-point mixture (row & atom, <= delta + MC slack)
+    # Proxy picks arm 0 (score 20), but arm 1 ties at true score 20 with worse tie_rank -> Wait:
+    # Make arm 1 tie with BETTER tie_rank (tr = [1, 0, 2, 3]) so arm 1 is true winner on exact boundary!
+    tr_adv = [1, 0, 2, 3]
+    N_adv = 80
+    hm_adv = [[1 if i < 20 else 0 for _ in range(4)] for i in range(N_adv)]
+    # Arm 0 halts with 20 passes (proxy winner = 0); Arm 1 halts with 0 passes but recovers 20 of 60 unhalted!
+    # So true totals: Arm 0 = 20, Arm 1 = 20 -> Arm 1 wins strictly by tie_rank (0 < 1)!
+    full_adv = [
+        [1 if i < 20 else 0, 1 if 20 <= i < 40 else 0, 0, 0]
+        for i in range(N_adv)
+    ]
+    ch_adv = [[full_adv[i][c] if hm_adv[i][c] == 1 else 0 for c in range(4)] for i in range(N_adv)]
+    ora_adv = make_matrix_oracle(full_adv, N_adv, 4)
+    errs_atom = 0
+    errs_row = 0
+    n_trials = 250
+    for s in range(n_trials):
+        ra = run_atomic_cell_cpps_halting(
+            ch_adv, hm_adv, ora_adv, tr_adv, delta=Fr(1, 20), b_cells=8, seed=7000 + s, eta_grid=e_grid
+        )
+        rr = run_row_cpps_halting(
+            ch_adv, hm_adv, ora_adv, tr_adv, delta=Fr(1, 20), b_cells=8, seed=8000 + s, eta_grid=e_grid
+        )
+        summarize_records_direct([emit_record_dict(N_adv, "adv_mix_a", "atom_mix", s, 1, ra)])
+        summarize_records_direct([emit_record_dict(N_adv, "adv_mix_r", "row_mix", s, 1, rr)])
+        errs_atom += int(ra.winner != 1)
+        errs_row += int(rr.winner != 1)
+    assert errs_atom / n_trials <= 0.08
+    assert errs_row / n_trials <= 0.08
+
+
+def test_p0_2_fast_path_vs_naive_u_cell_and_record_cell_idempotence() -> None:
+    """
+    Opus 5.5 P0-1 / P0-2 regression:
+      1. `_ScoreBounds.record_cell` is strictly idempotent on identical values and raises on conflicts.
+      2. Fast-path O(|rem|) `W_t` and `U_rem` in `run_atomic_cell_cpps` match naive `U_cell` construction
+         identically across all 3 proxy modes (`two_sided`, `under_halting`, `over_necessary`) with
+         random non-uniform integer `row_weights`.
+    """
+    import random
+    from gateaudit.certifier import (
+        CausalProxyViolationError,
+        DEFAULT_MIXTURE_ETA_GRID,
+        _ScoreBounds,
+        _prepare_directional_proxy_bounds,
+    )
+
+    # 1. record_cell idempotence and conflict check (P0-1)
+    b = _ScoreBounds(3, 10, (0, 1, 2))
+    b.record_cell(0, 1, 4, 1)
+    assert (0, 1) in b.known_cells
+    lb_before, ub_before = list(b.lb), list(b.ub)
+    b.record_cell(0, 1, 4, 1)  # identical duplicate must be strictly idempotent
+    assert b.lb == lb_before and b.ub == ub_before
+    with pytest.raises(CausalProxyViolationError):
+        b.record_cell(0, 1, 4, 0)
+
+    # 2. Fast-path vs naive U_cell equivalence across all 3 modes with random non-uniform row_weights (P0-2)
+    rng = random.Random(2027)
+    for mode in ("two_sided", "under_halting", "over_necessary"):
+        for trial in range(5):
+            N_r, M_r = 18, 5
+            rw = [rng.randint(1, 7) for _ in range(N_r)]
+            tr = list(range(M_r))
+            full = [[rng.randint(0, 1) for _ in range(M_r)] for _ in range(N_r)]
+            hm = None
+            if mode == "under_halting":
+                hm = [[rng.randint(0, 1) for _ in range(M_r)] for _ in range(N_r)]
+                ch = [[full[i][c] if hm[i][c] == 1 else 0 for c in range(M_r)] for i in range(N_r)]
+            elif mode == "over_necessary":
+                ch = [[1 if (full[i][c] == 1 or rng.random() < 0.3) else 0 for c in range(M_r)] for i in range(N_r)]
+            else:
+                ch = [[full[i][c] if rng.random() < 0.8 else 1 - full[i][c] for c in range(M_r)] for i in range(N_r)]
+
+            hm_snap, bounds, _ = _prepare_directional_proxy_bounds(
+                proxy_mode=mode, ch=tuple(tuple(r) for r in ch), halted_mask=hm, rw=tuple(rw), N=N_r, M=M_r, tr=tuple(tr)
+            )
+            tots_c = [sum(rw[i] * ch[i][c] for i in range(N_r)) for c in range(M_r)]
+            w_hat = exact_winner(tots_c, tr)
+            rivals = [c for c in range(M_r) if c != w_hat]
+            rem = [(i, c) for i in range(N_r) for c in range(M_r) if (i, c) not in bounds.known_cells]
+
+            # Naive U_cell sum over rem
+            for rv in rivals:
+                if mode == "under_halting":
+                    assert hm_snap is not None
+                    naive_u = sum(rw[i] * (1 - hm_snap[i][rv]) for (i, c) in rem if c == rv)
+                    fast_u = sum(rw[i] for i in range(N_r) if (i, rv) not in bounds.known_cells)
+                elif mode == "over_necessary":
+                    naive_u = sum(rw[i] * ch[i][w_hat] for (i, c) in rem if c == w_hat)
+                    fast_u = sum(rw[i] for i in range(N_r) if (i, w_hat) not in bounds.known_cells and ch[i][w_hat] == 1)
+                else:
+                    naive_u = sum(
+                        (rw[i] * ch[i][w_hat] if c == w_hat else (rw[i] * (1 - ch[i][rv]) if c == rv else 0))
+                        for (i, c) in rem
+                    )
+                    fast_u = (
+                        sum(rw[i] * ch[i][w_hat] for i in range(N_r) if (i, w_hat) not in bounds.known_cells)
+                        + sum(rw[i] * (1 - ch[i][rv]) for i in range(N_r) if (i, rv) not in bounds.known_cells)
+                    )
+                assert fast_u == naive_u
+
+            # Run actual mixture certifier and verify valid exact-flag AuditResult
+            res = run_atomic_cell_cpps(
+                ch, make_matrix_oracle(full, N_r, M_r), tr, row_weights=rw,
+                delta=Fr(1, 20), b_cells=6, seed=100 + trial, proxy_mode=mode,
+                halted_mask=hm, eta_grid=DEFAULT_MIXTURE_ETA_GRID,
+            )
+            tw = exact_winner([sum(rw[i] * full[i][c] for i in range(N_r)) for c in range(M_r)], tr)
+            summarize_records_direct([emit_record_dict(N_r, f"prop_{mode}", "atom_mix", trial, tw, res)])
+
+

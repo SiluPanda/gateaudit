@@ -1,0 +1,456 @@
+{
+  "M": 4,
+  "N": 18,
+  "comparison": {
+    "e0_controller_wall_s": 1960.31,
+    "e2_controller_wall_s": 1761.71,
+    "wall_clock_saving_pct": 10.13,
+    "wall_clock_speedup_x": 1.113
+  },
+  "config_sha256": "cded9e9c824be335b824db0b2c83df82e037de7402d735582852fad5646f0538",
+  "e0_full_forked": {
+    "controller_wall_s": 1960.31,
+    "elapsed_s": 1961.01,
+    "execution_wall_ms": 1960310.38,
+    "flush_verified": true,
+    "full_tgc_matrix": [
+      [
+        0,
+        0,
+        0,
+        0
+      ],
+      [
+        0,
+        0,
+        0,
+        0
+      ],
+      [
+        0,
+        0,
+        0,
+        0
+      ],
+      [
+        0,
+        0,
+        0,
+        0
+      ],
+      [
+        0,
+        0,
+        0,
+        0
+      ],
+      [
+        0,
+        0,
+        0,
+        0
+      ],
+      [
+        0,
+        0,
+        0,
+        0
+      ],
+      [
+        0,
+        0,
+        0,
+        0
+      ],
+      [
+        0,
+        0,
+        0,
+        0
+      ],
+      [
+        0,
+        0,
+        0,
+        0
+      ],
+      [
+        0,
+        0,
+        0,
+        0
+      ],
+      [
+        0,
+        0,
+        0,
+        0
+      ],
+      [
+        0,
+        0,
+        0,
+        0
+      ],
+      [
+        0,
+        0,
+        0,
+        0
+      ],
+      [
+        0,
+        0,
+        0,
+        0
+      ],
+      [
+        0,
+        0,
+        0,
+        0
+      ],
+      [
+        0,
+        0,
+        0,
+        0
+      ],
+      [
+        0,
+        0,
+        0,
+        0
+      ]
+    ],
+    "full_tgc_totals": [
+      0,
+      0,
+      0,
+      0
+    ],
+    "paid_cells": 72,
+    "residency_diagnostics": {
+      "direct_full_first_touch_residency": 0.10147125524435877,
+      "p1_arrival_first_touch_residency": null,
+      "p1_committed": false,
+      "p1_executed": false,
+      "post_p1_exec_first_touch_residency": null,
+      "post_p1_watermark_probe_residency": null,
+      "post_p1_watermark_probe_succeeded": null
+    },
+    "winner_index": 0,
+    "winner_name": "R0_anchor_v3"
+  },
+  "e2_gateaudit": {
+    "audit_wall_s": 0.0,
+    "continuation_cell_saving_pct": 100.0,
+    "continuation_cells_purchased": 0,
+    "controller_wall_s": 1761.71,
+    "early_certificate": false,
+    "elapsed_s": 1762.38,
+    "engine": "unified",
+    "exact_winner_match": true,
+    "flush_verified": true,
+    "globally_determined": false,
+    "halted_cells_total": 72,
+    "halted_mask_matrix": [
+      [
+        1,
+        1,
+        1,
+        1
+      ],
+      [
+        1,
+        1,
+        1,
+        1
+      ],
+      [
+        1,
+        1,
+        1,
+        1
+      ],
+      [
+        1,
+        1,
+        1,
+        1
+      ],
+      [
+        1,
+        1,
+        1,
+        1
+      ],
+      [
+        1,
+        1,
+        1,
+        1
+      ],
+      [
+        1,
+        1,
+        1,
+        1
+      ],
+      [
+        1,
+        1,
+        1,
+        1
+      ],
+      [
+        1,
+        1,
+        1,
+        1
+      ],
+      [
+        1,
+        1,
+        1,
+        1
+      ],
+      [
+        1,
+        1,
+        1,
+        1
+      ],
+      [
+        1,
+        1,
+        1,
+        1
+      ],
+      [
+        1,
+        1,
+        1,
+        1
+      ],
+      [
+        1,
+        1,
+        1,
+        1
+      ],
+      [
+        1,
+        1,
+        1,
+        1
+      ],
+      [
+        1,
+        1,
+        1,
+        1
+      ],
+      [
+        1,
+        1,
+        1,
+        1
+      ],
+      [
+        1,
+        1,
+        1,
+        1
+      ]
+    ],
+    "halted_totals_by_arm": [
+      18,
+      18,
+      18,
+      18
+    ],
+    "halting_outcome_mismatches": 0,
+    "p1_tgc_matrix": [
+      [
+        0,
+        0,
+        0,
+        0
+      ],
+      [
+        0,
+        0,
+        0,
+        0
+      ],
+      [
+        0,
+        0,
+        0,
+        0
+      ],
+      [
+        0,
+        0,
+        0,
+        0
+      ],
+      [
+        0,
+        0,
+        0,
+        0
+      ],
+      [
+        0,
+        0,
+        0,
+        0
+      ],
+      [
+        0,
+        0,
+        0,
+        0
+      ],
+      [
+        0,
+        0,
+        0,
+        0
+      ],
+      [
+        0,
+        0,
+        0,
+        0
+      ],
+      [
+        0,
+        0,
+        0,
+        0
+      ],
+      [
+        0,
+        0,
+        0,
+        0
+      ],
+      [
+        0,
+        0,
+        0,
+        0
+      ],
+      [
+        0,
+        0,
+        0,
+        0
+      ],
+      [
+        0,
+        0,
+        0,
+        0
+      ],
+      [
+        0,
+        0,
+        0,
+        0
+      ],
+      [
+        0,
+        0,
+        0,
+        0
+      ],
+      [
+        0,
+        0,
+        0,
+        0
+      ],
+      [
+        0,
+        0,
+        0,
+        0
+      ]
+    ],
+    "p1_tgc_totals": [
+      0,
+      0,
+      0,
+      0
+    ],
+    "p1_wall_s": 1761.71,
+    "paid_waves": 0,
+    "relies_on_statistical_elimination": false,
+    "residency_diagnostics": {
+      "direct_full_first_touch_residency": null,
+      "p1_arrival_first_touch_residency": 0.11526250141739426,
+      "p1_committed": true,
+      "p1_executed": true,
+      "post_p1_exec_first_touch_residency": null,
+      "post_p1_watermark_probe_residency": 0.008247422680412371,
+      "post_p1_watermark_probe_succeeded": true
+    },
+    "revealed_cell_agreement": {
+      "all_matched": null,
+      "available": true,
+      "mismatched_cells": 0,
+      "revealed_cells_checked": 0,
+      "revealed_cells_matched": 0
+    },
+    "unhalted_cells_total": 0,
+    "winner_index": 0,
+    "winner_name": "R0_anchor_v3"
+  },
+  "harness_names": [
+    "R0_anchor_v3",
+    "R1_schema_first",
+    "R2_decompose_plan",
+    "R3_verify_guard"
+  ],
+  "model_id": "deepseek-ai/DeepSeek-R1-Distill-Llama-8B",
+  "model_revision": "6a6f4aa4197940add57724a7707d069478df56b1",
+  "offline_200seed_audit": {
+    "atom_cpps_hc_fixed": {
+      "cell_saving_pct": 100.0,
+      "err_rate": 0.0,
+      "mean_cells": 0.0,
+      "stat_latch_frac": 0.0
+    },
+    "atom_cpps_hc_mix": {
+      "cell_saving_pct": 100.0,
+      "err_rate": 0.0,
+      "mean_cells": 0.0,
+      "stat_latch_frac": 0.0
+    },
+    "gateaudit_unified": {
+      "cell_saving_pct": 100.0,
+      "err_rate": 0.0,
+      "mean_cells": 0.0,
+      "stat_latch_frac": 0.0
+    },
+    "wor_cs_lucb_env": {
+      "cell_saving_pct": 100.0,
+      "err_rate": 0.0,
+      "mean_cells": 0.0,
+      "stat_latch_frac": 0.0
+    },
+    "wor_cs_lucb_noproxy": {
+      "cell_saving_pct": 0.0,
+      "err_rate": 0.0,
+      "mean_cells": 72.0,
+      "stat_latch_frac": 0.0
+    }
+  },
+  "run_tag": "t2b_deepseek_llama8b",
+  "template_sha256": "56a1447ad31926fdc21fb07e56e5642bd9c850c4f52d8c8af7bbe5f079a84f5f",
+  "total_cells": 72
+}

@@ -25,18 +25,22 @@ import functools
 import hashlib
 import math
 import random
+import secrets
+import statistics
 import struct
 from typing import Any, Callable, Dict, List, Optional, Sequence, Set, Tuple
 
 from gateaudit.certifier import (
     AuditResult,
     CausalProxyViolationError,
+    DEFAULT_MIXTURE_ETA_GRID,
     OracleFn,
     VALID_PROXY_MODES,
     _ScoreBounds,
     _call_oracle_strict,
     _chunked_survivor_completion,
     _count_tasks,
+    _cpps_mixture_step_fast,
     _cpps_step_fast,
     _is_strict_binary,
     _is_strict_bool,
@@ -45,6 +49,7 @@ from gateaudit.certifier import (
     _prepare_directional_proxy_bounds,
     _snapshot_and_validate,
     _to_strict_unit_fraction,
+    _validate_eta_grid,
     exact_winner,
     pps_draw_ordered_batch,
     tie_better,
@@ -4985,6 +4990,14 @@ def _run_wor_betting_lucb_core(
     ch: Optional[Tuple[Tuple[int, ...], ...]] = None,
     proxy_mode: str = "two_sided",
     halted_mask: Optional[Sequence[Sequence[int]]] = None,
+    initial_revealed: Optional[Dict[Tuple[int, int], int]] = None,
+    initial_bounds: Optional[_ScoreBounds] = None,
+    initial_validate_cell_fn: Optional[Callable[[int, int, int], None]] = None,
+    active_candidates: Optional[Sequence[int]] = None,
+    pre_paid_cells: int = 0,
+    pre_paid_waves: int = 0,
+    pre_max_batch: int = 0,
+    pre_used_stat_elim: bool = False,
 ) -> AuditResult:
     """
     Unified exact-safe finite-population without-replacement betting LUCB core:
@@ -4995,38 +5008,40 @@ def _run_wor_betting_lucb_core(
       - ch provided, proxy_mode in {'under_halting', 'over_necessary'} -> Envelope-aware PP-LUCB
         pre-seeding F_0-known cells (halted_mask == 1 or cheap == 0) via `_prepare_directional_proxy_bounds`
         and sampling only each arm's unknown subset U_c with unit-width [0, 1] payoffs.
-
-    Martingale & monotonicity invariants (verified by peer audit):
-      1. Shared task permutation: all arms draw in order along a single uniform-WOR permutation `pi`
-         (filtered to each arm's F_0-unknown subset U_c). Because arm c's predictable bet `lam_pred`
-         depends ONLY on arm c's own earlier draws (never on other arms), each arm's K_t^+(S_c*)
-         and K_t^-(S_c*) are exact nonnegative martingales in arm c's own filtration G_t^c. Sharing
-         `pi` preserves exact per-arm Ville bounds while avoiding artificial task-open inflation.
-      2. Strict monotonicity in S: `lam_pred` NEVER depends on hypothesized total S, so K_t^+(S)
-         is provably non-increasing in S and K_t^-(S) is provably non-decreasing in S, making
-         binary search over exact integer totals S in [L_det, U_det] mathematically exact.
-      3. Union bound at M / delta: P(w_hat != w*) <= P(exists t: S_{w*}* > U_{w*,t})
-         + sum_{c != w*} P(exists t: S_c* < L_{c,t}) <= delta/M + (M - 1)*(delta/M) = delta.
-      4. Stopping certificates are verified in 100% exact rational arithmetic (fractions.Fraction).
+      - Optional conditional-continuation inputs (`initial_revealed`, `initial_bounds`,
+        `active_candidates`, `pre_*`) allow Phase B of `run_gateaudit_unified` to resume cleanly
+        from an F_tau-measurable survivor set S_tau using a fresh independent WOR permutation over
+        still-unrevealed cells with exact union-bound threshold |S_tau| / delta_2.
     """
     W_tot = sum(rw)
     w_max = max(rw)
     use_proxy = ch is not None
-    if ch is not None:
-        hm_snap, bounds, validate_cell_fn = _prepare_directional_proxy_bounds(
+    if initial_bounds is not None:
+        bounds = initial_bounds
+        validate_cell_fn = initial_validate_cell_fn
+    elif ch is not None:
+        _, bounds, validate_cell_fn = _prepare_directional_proxy_bounds(
             proxy_mode=proxy_mode, ch=ch, halted_mask=halted_mask, rw=rw, N=N, M=M, tr=tr
         )
     else:
         if proxy_mode != "two_sided" or halted_mask is not None:
             raise ValueError("proxy_mode and halted_mask are only valid when cheap matrix is provided.")
-        hm_snap = None
         bounds = _ScoreBounds(M, W_tot, tr)
         validate_cell_fn = None
+
+    if active_candidates is None:
+        active_set: Tuple[int, ...] = tuple(range(M))
+    else:
+        active_set = tuple(dict.fromkeys(int(c) for c in active_candidates))
+        if not active_set:
+            raise ValueError("active_candidates must be non-empty.")
+    active_lookup = set(active_set)
+    is_subset_mode = len(active_set) < M
 
     use_two_sided_residual = use_proxy and proxy_mode == "two_sided"
     D_scale = (2 * w_max) if use_two_sided_residual else w_max
 
-    # Shared uniform-WOR permutation of 0..N-1 filtered to each arm's F_0-unknown tasks U_c.
+    # Shared uniform-WOR permutation of 0..N-1 filtered to each arm's still-unknown tasks U_c.
     shared_perm = list(range(N))
     rng.shuffle(shared_perm)
     arm_streams: List[List[int]] = []
@@ -5042,7 +5057,8 @@ def _run_wor_betting_lucb_core(
             if (i, c) in bounds.known_cells:
                 ks += rw[i] * bounds.known_cells[(i, c)]
             else:
-                stream_c.append(i)
+                if c in active_lookup:
+                    stream_c.append(i)
                 uw += rw[i]
                 if ch is not None:
                     uh += rw[i] * ch[i][c]
@@ -5053,12 +5069,6 @@ def _run_wor_betting_lucb_core(
     N_arm = [len(arm_streams[c]) for c in range(M)]
     cursor = [0] * M
 
-    # Exact integer offset per arm so target population sum of y_i * D_scale equals S + offsets[c]:
-    #   - Two-sided PP-LUCB: num_val = rw[i] * (s* - s_hat) + w_max in [0, 2*w_max]
-    #     => perfect proxy yields y_i === 1/2 even under non-uniform row_weights!
-    #     Sum over U_c is (S - known_sum[c]) - unknown_hat_S[c] + N_arm[c] * w_max.
-    #   - WOR-CS LUCB & envelope-mode unknown cells: num_val = rw[i] * s* in [0, w_max]
-    #     => sum over U_c is S - known_sum[c].
     offsets = [
         (N_arm[c] * w_max - unknown_hat_S[c] - known_sum[c])
         if use_two_sided_residual
@@ -5066,7 +5076,7 @@ def _run_wor_betting_lucb_core(
         for c in range(M)
     ]
 
-    thresh_fr = Fr(M, 1) / d_fr
+    thresh_fr = Fr(len(active_set), 1) / d_fr
     log_thresh = math.log(float(thresh_fr))
     c_cap = float(c_fr)
 
@@ -5088,10 +5098,10 @@ def _run_wor_betting_lucb_core(
     L_step = [0] * M
     U_step = [0] * M
 
-    revealed: Dict[Tuple[int, int], int] = {}
-    paid_cells = 0
-    paid_waves = 0
-    max_batch = 0
+    revealed: Dict[Tuple[int, int], int] = dict(initial_revealed) if initial_revealed is not None else {}
+    paid_cells = pre_paid_cells
+    paid_waves = pre_paid_waves
+    max_batch = pre_max_batch
 
     def _effective_bounds() -> Tuple[List[int], List[int]]:
         # Clamping L_cs <= bounds.ub and U_cs >= bounds.lb is strictly conservative (never weakens
@@ -5162,7 +5172,7 @@ def _run_wor_betting_lucb_core(
         for h in preferred_order:
             if not bounds.is_globally_possible(h):
                 continue
-            if not all((c == h or _lucb_beats_bounds(h, c, l_eff, u_eff, tr)) for c in range(M)):
+            if not all((c == h or _lucb_beats_bounds(h, c, l_eff, u_eff, tr)) for c in active_set):
                 continue
 
             # Exact-rational verification of every statistical bound invoked by this certificate!
@@ -5176,7 +5186,6 @@ def _run_wor_betting_lucb_core(
                     l_eff[h] - 1, offsets[h], D_scale, N_arm[h], c_fr, thresh_fr,
                     hist_num[h], hist_zprev[h], hist_lam[h], st_h,
                 ):
-                    # Binary-search downward to exact rational validity at st_h
                     lo_v = bounds.lb[h]
                     hi_v = l_eff[h] - 1
                     best_ok = bounds.lb[h]
@@ -5193,7 +5202,7 @@ def _run_wor_betting_lucb_core(
                     L_cs[h] = best_ok
                     ok = False
 
-            for c in range(M):
+            for c in active_set:
                 if c == h or bounds.beats_deterministically(h, c):
                     continue
                 if u_eff[c] < bounds.ub[c]:
@@ -5205,7 +5214,6 @@ def _run_wor_betting_lucb_core(
                         u_eff[c] + 1, offsets[c], D_scale, N_arm[c], c_fr, thresh_fr,
                         hist_num[c], hist_zprev[c], hist_lam[c], st_c,
                     ):
-                        # Binary-search upward to exact rational validity at st_c
                         lo_v = u_eff[c] + 1
                         hi_v = bounds.ub[c]
                         best_ok = bounds.ub[c]
@@ -5224,16 +5232,31 @@ def _run_wor_betting_lucb_core(
 
             if not ok:
                 l_eff, u_eff = _effective_bounds()
-                if not all((c == h or _lucb_beats_bounds(h, c, l_eff, u_eff, tr)) for c in range(M)):
+                if not all((c == h or _lucb_beats_bounds(h, c, l_eff, u_eff, tr)) for c in active_set):
                     continue
 
-            relies_on_stat = any(c != h and not bounds.beats_deterministically(h, c) for c in range(M))
-            if not relies_on_stat:
+            relies_local = any(c != h and not bounds.beats_deterministically(h, c) for c in active_set)
+            if not relies_local and not (is_subset_mode and pre_used_stat_elim):
                 return AuditResult(
                     winner=h,
                     globally_determined=(paid_cells > 0),
                     determined_among_survivors=(paid_cells > 0),
                     relies_on_statistical_elimination=False,
+                    early_certificate=False,
+                    used_completion=False,
+                    paid_cells=paid_cells,
+                    paid_tasks=_count_tasks(revealed),
+                    paid_waves=paid_waves,
+                    max_executed_batch=max_batch,
+                )
+            if not relies_local and is_subset_mode and pre_used_stat_elim:
+                if paid_cells == 0:
+                    return AuditResult(h, False, False, False, False, False, 0, 0, 0, 0)
+                return AuditResult(
+                    winner=h,
+                    globally_determined=False,
+                    determined_among_survivors=True,
+                    relies_on_statistical_elimination=True,
                     early_certificate=False,
                     used_completion=False,
                     paid_cells=paid_cells,
@@ -5290,7 +5313,55 @@ def _run_wor_betting_lucb_core(
             )
 
         l_eff, u_eff = _effective_bounds()
-        poss = bounds.possible_candidates()
+        poss = [c for c in active_set if bounds.is_globally_possible(c)]
+        if not poss:
+            # All arms in active_set became globally impossible (only possible if a Phase-A
+            # statistical latch dropped the true winner on the <= delta_1 error event);
+            # fall back deterministically to all globally possible candidates.
+            return _chunked_survivor_completion(
+                oracle, revealed, bounds, N, M, rw, tr,
+                bounds.possible_candidates(), b_cells, paid_cells, paid_waves, max_batch, False,
+                validate_cell_fn=validate_cell_fn,
+            )
+        if len(poss) == 1:
+            h_only = poss[0]
+            if paid_cells == 0:
+                return AuditResult(h_only, False, False, False, False, False, 0, 0, 0, 0)
+            if not pre_used_stat_elim:
+                return _chunked_survivor_completion(
+                    oracle, revealed, bounds, N, M, rw, tr,
+                    bounds.possible_candidates(), b_cells, paid_cells, paid_waves, max_batch, False,
+                    validate_cell_fn=validate_cell_fn,
+                )
+            return AuditResult(
+                winner=h_only,
+                globally_determined=False,
+                determined_among_survivors=False,
+                relies_on_statistical_elimination=True,
+                early_certificate=True,
+                used_completion=False,
+                paid_cells=paid_cells,
+                paid_tasks=_count_tasks(revealed),
+                paid_waves=paid_waves,
+                max_executed_batch=max_batch,
+            )
+        if is_subset_mode:
+            s_win = bounds.exact_winner_among(poss)
+            if s_win is not None:
+                if paid_cells == 0:
+                    return AuditResult(s_win, False, False, False, False, False, 0, 0, 0, 0)
+                return AuditResult(
+                    winner=s_win,
+                    globally_determined=False,
+                    determined_among_survivors=True,
+                    relies_on_statistical_elimination=pre_used_stat_elim,
+                    early_certificate=False,
+                    used_completion=False,
+                    paid_cells=paid_cells,
+                    paid_tasks=_count_tasks(revealed),
+                    paid_waves=paid_waves,
+                    max_executed_batch=max_batch,
+                )
         est = [_point_estimate(c, l_eff, u_eff) for c in range(M)]
         h_t = max(poss, key=lambda c: (est[c], -tr[c]))
 
@@ -5371,20 +5442,35 @@ def _run_wor_betting_lucb_core(
 
         if not req:
             g_fin = bounds.global_exact_winner()
-            if g_fin is None:
-                raise RuntimeError("LUCB loop exhausted all unknown cells without a deterministic winner.")
-            return AuditResult(
-                winner=g_fin,
-                globally_determined=(paid_cells > 0),
-                determined_among_survivors=(paid_cells > 0),
-                relies_on_statistical_elimination=False,
-                early_certificate=False,
-                used_completion=False,
-                paid_cells=paid_cells,
-                paid_tasks=_count_tasks(revealed),
-                paid_waves=paid_waves,
-                max_executed_batch=max_batch,
-            )
+            if g_fin is not None:
+                return AuditResult(
+                    winner=g_fin,
+                    globally_determined=(paid_cells > 0),
+                    determined_among_survivors=(paid_cells > 0),
+                    relies_on_statistical_elimination=False,
+                    early_certificate=False,
+                    used_completion=False,
+                    paid_cells=paid_cells,
+                    paid_tasks=_count_tasks(revealed),
+                    paid_waves=paid_waves,
+                    max_executed_batch=max_batch,
+                )
+            if is_subset_mode:
+                s_fin = bounds.exact_winner_among(poss)
+                if s_fin is not None:
+                    return AuditResult(
+                        winner=s_fin,
+                        globally_determined=False,
+                        determined_among_survivors=(paid_cells > 0),
+                        relies_on_statistical_elimination=pre_used_stat_elim,
+                        early_certificate=False,
+                        used_completion=False,
+                        paid_cells=paid_cells,
+                        paid_tasks=_count_tasks(revealed),
+                        paid_waves=paid_waves,
+                        max_executed_batch=max_batch,
+                    )
+            raise RuntimeError("LUCB loop exhausted all unknown cells without a deterministic winner.")
 
         res = _call_oracle_strict(oracle, req, N, M, b_cells)
         paid_waves += 1
@@ -5501,6 +5587,835 @@ def run_pp_lucb(
     )
 
 
+def run_gateaudit_unified(
+    cheap: Sequence[Sequence[int]],
+    oracle: OracleFn,
+    tie_ranks: Sequence[int],
+    row_weights: Optional[Sequence[int]] = None,
+    delta: Any = Fr(1, 20),
+    b_cells: int = 16,
+    eta_grid: Sequence[Any] = DEFAULT_MIXTURE_ETA_GRID,
+    phase1_delta_frac: Any = Fr(4, 5),
+    suspect_wealth_thresh: Any = Fr(1, 4),
+    min_suspect_obs: int = 4,
+    bet_cap: Any = Fr(3, 4),
+    seed: Optional[int] = None,
+    *,
+    proxy_mode: str = "two_sided",
+    halted_mask: Optional[Sequence[Sequence[int]]] = None,
+) -> AuditResult:
+    """
+    Unified Adaptive-Anchor Exact-Rational GateAudit (`GateAudit-Unified`):
+      Splits the error budget delta = delta_1 + delta_2 in exact Fraction arithmetic:
+      - Phase A (multiplicity-free at delta_1 = phase1_delta_frac * delta): runs active-conditioned
+        discrete-mixture Atomic-Cell CPPS anchored at proxy winner w_hat (threshold 1 / delta_1,
+        ZERO M-multiplicity penalty). If a rival rv accumulates strong inversion evidence
+        (obs_active >= min_suspect_obs and mixture wealth <= suspect_wealth_thresh), rv is marked
+        `suspect` (an F_{t-1}-predictable stopping event that pauses rv's Phase-A martingale without
+        latching it) so Phase A rapidly finishes eliminating non-suspect weak rivals at 1 / delta_1.
+      - Phase B (conditional survivor re-anchoring at delta_2 = delta - delta_1): entered if
+        suspect rivals remain, w_hat becomes globally impossible, or Phase A exhausts active cells
+        (e.g., all w_hat active cells in over_necessary mode) while live rivals remain. Runs
+        exact-rational WOR betting LUCB over the F_tau-measurable survivor subset S_tau using a
+        FRESH independent WOR permutation over still-unrevealed cells with exact union-bound
+        threshold |S_tau| / delta_2.
+
+    Exact finite-sample risk guarantee (<= delta for every deterministic matrix S* consistent with
+    the F_0 causal envelope under an idealized RNG model):
+      Let E_1 = {Phase A statistically latches w*}. By Ville's inequality on the single exact
+      nonnegative mixture supermartingale M_s^mix(w*), P(E_1) <= delta_1 (ZERO Bonferroni factor).
+      On E_1^c, either Phase A terminates with a deterministic exact winner (= w*), or it hands
+      off to Phase B with w* in S_tau guaranteed. Conditioned on F_tau on {w* in S_tau}, Phase B's
+      fresh independent WOR permutation satisfies P(Phase B errs | F_tau) <= delta_2.
+      Hence P(w_out != w*) <= delta_1 + delta_2 = delta identically.
+    """
+    ch = _materialize_binary_matrix(cheap, "cheap")
+    N = len(ch)
+    M = len(ch[0])
+    tr, rw, _, d_fr, c_fr, rng = _snapshot_and_validate(
+        N, M, tie_ranks, row_weights, delta, bet_cap, b_cells, seed
+    )
+    e_grid = _validate_eta_grid(eta_grid)
+    p1_fr = _to_strict_unit_fraction(phase1_delta_frac, "phase1_delta_frac")
+    susp_fr = _to_strict_unit_fraction(suspect_wealth_thresh, "suspect_wealth_thresh")
+    if not _is_strict_int(min_suspect_obs) or min_suspect_obs < 1:
+        raise ValueError(f"min_suspect_obs must be positive strict int, got {min_suspect_obs!r}.")
+
+    d1_fr = d_fr * p1_fr
+    d2_fr = d_fr - d1_fr
+    assert d1_fr > 0 and d2_fr > 0 and (d1_fr + d2_fr == d_fr)
+
+    hm_snap, bounds, validate_cell_fn = _prepare_directional_proxy_bounds(
+        proxy_mode=proxy_mode, ch=ch, halted_mask=halted_mask, rw=rw, N=N, M=M, tr=tr
+    )
+    tots_c = [sum(rw[i] * ch[i][c] for i in range(N)) for c in range(M)]
+    w_hat = exact_winner(tots_c, tr)
+    rivals = [c for c in range(M) if c != w_hat]
+    h_map = {rv: (tots_c[w_hat] - tots_c[rv]) + (0 if tie_better(rv, w_hat, tr) else 1) for rv in rivals}
+    thresh1 = Fr(1, 1) / d1_fr
+    L_grid = len(e_grid)
+    susp_sum_thresh = susp_fr * L_grid
+
+    rem = [(i, c) for i in range(N) for c in range(M) if (i, c) not in bounds.known_cells]
+    w_q_mix = {rv: [Fr(1, 1)] * L_grid for rv in rivals}
+    obs_active_cnt = {rv: 0 for rv in rivals}
+    latched_exact: Set[int] = set()
+    latched_stat: Set[int] = set()
+    suspect: Set[int] = set()
+    cum_e = {rv: 0 for rv in rivals}
+
+    if proxy_mode == "under_halting":
+        assert hm_snap is not None
+        assert all(
+            (i, c) in bounds.known_cells
+            for i in range(N)
+            for c in range(M)
+            if hm_snap[i][c] == 1
+        ), "under_halting invariant violated: halted cell missing from bounds.known_cells."
+        U_rem = {rv: sum(rw[i] for i in range(N) if (i, rv) not in bounds.known_cells) for rv in rivals}
+    elif proxy_mode == "over_necessary":
+        assert all(
+            (i, c) in bounds.known_cells
+            for i in range(N)
+            for c in range(M)
+            if ch[i][c] == 0
+        ), "over_necessary invariant violated: cheap==0 cell missing from bounds.known_cells."
+        w_hat_active = sum(rw[i] for i in range(N) if (i, w_hat) not in bounds.known_cells and ch[i][w_hat] == 1)
+        U_rem = {rv: w_hat_active for rv in rivals}
+    else:
+        w_hat_active = sum(rw[i] * ch[i][w_hat] for i in range(N) if (i, w_hat) not in bounds.known_cells)
+        U_rem = {
+            rv: w_hat_active + sum(rw[i] * (1 - ch[i][rv]) for i in range(N) if (i, rv) not in bounds.known_cells)
+            for rv in rivals
+        }
+
+    for rv in rivals:
+        if h_map[rv] - cum_e[rv] > U_rem[rv] or not bounds.is_globally_possible(rv):
+            latched_exact.add(rv)
+
+    revealed: Dict[Tuple[int, int], int] = {}
+    paid_cells = 0
+    paid_waves = 0
+    max_batch = 0
+
+    def _handoff_phase_b() -> AuditResult:
+        assert set(revealed).issubset(bounds.known_cells), (
+            "Phase-B handoff invariant violated: revealed cell missing from bounds.known_cells."
+        )
+        s_tau = [
+            c
+            for c in range(M)
+            if c not in latched_exact and c not in latched_stat and bounds.is_globally_possible(c)
+        ]
+        if not s_tau:
+            return _chunked_survivor_completion(
+                oracle, revealed, bounds, N, M, rw, tr,
+                bounds.possible_candidates(), b_cells, paid_cells, paid_waves, max_batch, False,
+                validate_cell_fn=validate_cell_fn,
+            )
+        if len(s_tau) == 1:
+            h_only = s_tau[0]
+            if paid_cells == 0:
+                return AuditResult(h_only, False, False, False, False, False, 0, 0, 0, 0)
+            if len(latched_stat) == 0 and bounds.global_exact_winner() == h_only:
+                return AuditResult(
+                    h_only, True, True, False, False, False,
+                    paid_cells, _count_tasks(revealed), paid_waves, max_batch,
+                )
+            return AuditResult(
+                h_only, False, False, len(latched_stat) > 0, True, False,
+                paid_cells, _count_tasks(revealed), paid_waves, max_batch,
+            )
+        # Fresh independent RNG conditioned on F_tau:
+        rng_b: random.Random = secrets.SystemRandom() if seed is None else random.Random(rng.getrandbits(128))
+        return _run_wor_betting_lucb_core(
+            N=N,
+            M=M,
+            oracle=oracle,
+            tr=tr,
+            rw=rw,
+            d_fr=d2_fr,
+            c_fr=c_fr,
+            b_cells=b_cells,
+            rng=rng_b,
+            ch=ch,
+            proxy_mode=proxy_mode,
+            halted_mask=halted_mask,
+            initial_revealed=revealed,
+            initial_bounds=bounds,
+            initial_validate_cell_fn=validate_cell_fn,
+            active_candidates=s_tau,
+            pre_paid_cells=paid_cells,
+            pre_paid_waves=paid_waves,
+            pre_max_batch=max_batch,
+            pre_used_stat_elim=(len(latched_stat) > 0),
+        )
+
+    while True:
+        g_win = bounds.global_exact_winner()
+        if g_win is not None:
+            if paid_cells == 0:
+                return AuditResult(g_win, False, False, False, False, False, 0, 0, 0, 0)
+            return AuditResult(
+                g_win, True, True, False, False, False,
+                paid_cells, _count_tasks(revealed), paid_waves, max_batch,
+            )
+
+        for rv in rivals:
+            if rv not in latched_exact and not bounds.is_globally_possible(rv):
+                latched_exact.add(rv)
+                latched_stat.discard(rv)
+                suspect.discard(rv)
+
+        if not bounds.is_globally_possible(w_hat):
+            return _handoff_phase_b()
+
+        live_unpaused = [
+            rv for rv in rivals
+            if rv not in latched_exact and rv not in latched_stat and rv not in suspect
+        ]
+        live_suspect = [
+            rv for rv in rivals
+            if rv in suspect and rv not in latched_exact and rv not in latched_stat
+        ]
+
+        if not live_unpaused:
+            if not live_suspect:
+                if paid_cells == 0:
+                    return AuditResult(w_hat, False, False, False, False, False, 0, 0, 0, 0)
+                return AuditResult(
+                    w_hat, False, False, len(latched_stat) > 0, True, False,
+                    paid_cells, _count_tasks(revealed), paid_waves, max_batch,
+                )
+            return _handoff_phase_b()
+
+        if not rem:
+            return _handoff_phase_b()
+
+        wave_all_surv = [w_hat] + live_unpaused + live_suspect
+        live_set = set(live_unpaused)
+        if proxy_mode == "under_halting":
+            W_t = {cell: (rw[cell[0]] if cell[1] in live_set else 0) for cell in rem}
+        elif proxy_mode == "over_necessary":
+            W_t = {cell: (rw[cell[0]] if cell[1] == w_hat else 0) for cell in rem}
+        else:
+            W_t = {
+                cell: (
+                    rw[cell[0]] * ch[cell[0]][w_hat]
+                    if cell[1] == w_hat
+                    else (rw[cell[0]] * (1 - ch[cell[0]][cell[1]]) if cell[1] in live_set else 0)
+                )
+                for cell in rem
+            }
+        batch = pps_draw_ordered_batch(rem, W_t, b_cells, rng)
+        if not batch:
+            return _handoff_phase_b()
+
+        wave_res = _call_oracle_strict(oracle, batch, N, M, b_cells)
+        paid_waves += 1
+        max_batch = max(max_batch, len(batch))
+        latched_stat_before_wave = set(latched_stat)
+        w_act_rem = {rv: U_rem[rv] for rv in live_unpaused}
+
+        for (i, c_draw) in batch:
+            val = wave_res[(i, c_draw)]
+            validate_cell_fn(i, c_draw, val)
+            revealed[(i, c_draw)] = val
+            bounds.record_cell(i, c_draw, rw[i], val)
+            paid_cells += 1
+
+            Wi = W_t[(i, c_draw)]
+            if c_draw == w_hat:
+                affected_rivals = live_unpaused
+            elif c_draw in live_set:
+                affected_rivals = [c_draw]
+            else:
+                affected_rivals = ()
+
+            for rv in affected_rivals:
+                if rv in latched_exact or rv in latched_stat:
+                    continue
+                if proxy_mode == "under_halting":
+                    ui = rw[i] if c_draw == rv else 0
+                elif proxy_mode == "over_necessary":
+                    ui = rw[i] * ch[i][w_hat] if c_draw == w_hat else 0
+                else:
+                    ui = rw[i] * ch[i][w_hat] if c_draw == w_hat else (rw[i] * (1 - ch[i][rv]) if c_draw == rv else 0)
+                gi = (
+                    rw[i] * (ch[i][w_hat] - val)
+                    if c_draw == w_hat
+                    else (-rw[i] * (ch[i][rv] - val) if c_draw == rv else 0)
+                )
+                rem_need = h_map[rv] - cum_e[rv]
+                if rem_need > U_rem[rv]:
+                    latched_exact.add(rv)
+                    latched_stat.discard(rv)
+                elif ui > 0:
+                    D_val = U_rem[rv] - rem_need
+                    obs_active_cnt[rv] += 1
+                    w_q_mix[rv], cr = _cpps_mixture_step_fast(
+                        w_q_mix[rv], ui - gi, w_act_rem[rv], Wi, D_val, e_grid, thresh1
+                    )
+                    if cr and D_val > 0 and not bounds.beats_deterministically(rv, w_hat):
+                        latched_stat.add(rv)
+                cum_e[rv] += gi
+                U_rem[rv] -= ui
+                if ui > 0:
+                    w_act_rem[rv] -= Wi
+                if h_map[rv] - cum_e[rv] > U_rem[rv]:
+                    latched_exact.add(rv)
+                    latched_stat.discard(rv)
+
+            # Update exact U_rem / cum_e bookkeeping for paused suspect rivals if c_draw == w_hat
+            if c_draw == w_hat and live_suspect:
+                for rv in live_suspect:
+                    if rv in latched_exact:
+                        continue
+                    ui_s = rw[i] * ch[i][w_hat] if proxy_mode in ("over_necessary", "two_sided") else 0
+                    gi_s = rw[i] * (ch[i][w_hat] - val)
+                    cum_e[rv] += gi_s
+                    U_rem[rv] -= ui_s
+                    if h_map[rv] - cum_e[rv] > U_rem[rv]:
+                        latched_exact.add(rv)
+                        suspect.discard(rv)
+
+        batch_set = set(batch)
+        rem = [cell for cell in rem if cell not in batch_set]
+
+        # Strict deterministic precedence before statistical latches
+        g_win = bounds.global_exact_winner()
+        if g_win is not None:
+            return AuditResult(
+                g_win, True, True, False, False, False,
+                paid_cells, _count_tasks(revealed), paid_waves, max_batch,
+            )
+        s_win_pre = bounds.exact_winner_among(wave_all_surv)
+        if s_win_pre is not None:
+            return AuditResult(
+                s_win_pre, False, True, len(latched_stat_before_wave) > 0, False, False,
+                paid_cells, _count_tasks(revealed), paid_waves, max_batch,
+            )
+
+        # F_t-predictable suspect pausing for next wave:
+        for rv in live_unpaused:
+            if rv in latched_exact or rv in latched_stat:
+                continue
+            if not bounds.is_globally_possible(rv):
+                latched_exact.add(rv)
+                continue
+            rem_need_rv = h_map[rv] - cum_e[rv]
+            d_rv = U_rem[rv] - rem_need_rv
+            if (
+                bounds.beats_deterministically(rv, w_hat)
+                or d_rv <= 0
+                or (obs_active_cnt[rv] >= min_suspect_obs and sum(w_q_mix[rv], Fr(0, 1)) <= susp_sum_thresh)
+            ):
+                suspect.add(rv)
+
+
+@dataclass(frozen=True)
+class SequentialHalvingResult:
+    method: str
+    winner: int
+    paid_cells: int
+    paid_tasks: int
+    paid_waves: int
+    max_executed_batch: int
+    requested_budget_cells: int
+    effective_budget_cells: int
+    estimated_scores: Tuple[float, ...]
+    final_survivors: Tuple[int, ...]
+    seed: int
+    n_tasks: int
+
+
+@dataclass(frozen=True)
+class CertifiedSpotcheckResult:
+    result: AuditResult
+    spotcheck_cells_queried: int
+    spotcheck_violations_found: int
+    spotcheck_passed: bool
+    fallback_used: bool
+    certified_max_violation_count_upper: Optional[int]
+    certified_max_violation_rate_upper: Optional[float]
+    spotcheck_delta: float
+    audit_delta: float
+    violation_message: str
+
+
+@dataclass(frozen=True)
+class PulseCIStopResult:
+    method: str
+    winner: int
+    paid_cells: int
+    paid_tasks: int
+    paid_waves: int
+    max_executed_batch: int
+    stopped_early_by_ci: bool
+    ci_stop_delta: float
+    ci_bonferroni: bool
+    estimated_scores: Tuple[float, ...]
+    is_external_adaptation: bool
+    zero_denom_fallbacks: int
+    seed: int
+    n_tasks: int
+
+
+@dataclass(frozen=True)
+class FlakyFallbackResult:
+    result: AuditResult
+    violation_detected: bool
+    fallback_used: bool
+    pre_fallback_cells: int
+    violation_message: str
+
+
+def run_audit_with_flaky_fallback(
+    cheap: Sequence[Sequence[int]],
+    oracle: OracleFn,
+    tie_ranks: Sequence[int],
+    *,
+    proxy_mode: str = "under_halting",
+    halted_mask: Optional[Sequence[Sequence[int]]] = None,
+    row_weights: Optional[Sequence[int]] = None,
+    delta: Any = Fr(1, 20),
+    b_cells: int = 16,
+    engine: str = "unified",
+    fallback_mode: str = "wor_cs_lucb",
+    seed: Optional[int] = None,
+) -> FlakyFallbackResult:
+    """
+    Fail-closed wrapper for flaky-test / envelope-violation robustness:
+    Runs the requested directional GateAudit engine; if `CausalProxyViolationError` is raised on
+    any revealed cell (or F_0 precondition), immediately discards all directional proxy assumptions,
+    retains ONLY genuinely observed oracle cells, and falls back to an exact-safe non-directional
+    method (`wor_cs_lucb` at level delta using fresh independent WOR draws, or exact `full`
+    completion with zero error).
+    """
+    ch = _materialize_binary_matrix(cheap, "cheap")
+    N = len(ch)
+    M = len(ch[0])
+    tr, rw, _, d_fr, c_fr, rng = _snapshot_and_validate(
+        N, M, tie_ranks, row_weights, delta, Fr(3, 4), b_cells, seed
+    )
+    if engine not in ("unified", "cpps_mix", "cpps", "pp_lucb_env"):
+        raise ValueError(f"Unsupported engine={engine!r}.")
+    if fallback_mode not in ("wor_cs_lucb", "full"):
+        raise ValueError(f"Unsupported fallback_mode={fallback_mode!r}.")
+
+    observed: Dict[Tuple[int, int], int] = {}
+    wave_counter = [0]
+    max_b = [0]
+
+    def recording_oracle(req: List[Tuple[int, int]]) -> Dict[Tuple[int, int], int]:
+        clean = _call_oracle_strict(oracle, req, N, M, b_cells)
+        wave_counter[0] += 1
+        max_b[0] = max(max_b[0], len(req))
+        for k, v in clean.items():
+            observed[k] = v
+        return clean
+
+    inner_seed = None if seed is None else int(rng.getrandbits(64))
+    try:
+        if engine == "unified":
+            res = run_gateaudit_unified(
+                ch, recording_oracle, tr, row_weights=rw, delta=d_fr, b_cells=b_cells,
+                seed=inner_seed, proxy_mode=proxy_mode, halted_mask=halted_mask,
+            )
+        elif engine == "cpps_mix":
+            from gateaudit.certifier import run_atomic_cell_cpps
+            res = run_atomic_cell_cpps(
+                ch, recording_oracle, tr, row_weights=rw, delta=d_fr, b_cells=b_cells,
+                seed=inner_seed, proxy_mode=proxy_mode, halted_mask=halted_mask,
+                eta_grid=DEFAULT_MIXTURE_ETA_GRID,
+            )
+        elif engine == "cpps":
+            from gateaudit.certifier import run_atomic_cell_cpps
+            res = run_atomic_cell_cpps(
+                ch, recording_oracle, tr, row_weights=rw, delta=d_fr, b_cells=b_cells,
+                seed=inner_seed, proxy_mode=proxy_mode, halted_mask=halted_mask,
+            )
+        else:
+            res = run_pp_lucb(
+                ch, recording_oracle, tr, row_weights=rw, delta=d_fr, b_cells=b_cells,
+                seed=inner_seed, proxy_mode=proxy_mode, halted_mask=halted_mask,
+            )
+        return FlakyFallbackResult(
+            result=res,
+            violation_detected=False,
+            fallback_used=False,
+            pre_fallback_cells=res.paid_cells,
+            violation_message="",
+        )
+    except CausalProxyViolationError as exc:
+        pre_cells = len(observed)
+        clean_bounds = _ScoreBounds(M, sum(rw), tr)
+        for (i, c), v in observed.items():
+            clean_bounds.record_cell(i, c, rw[i], v)
+        assert set(observed).issubset(clean_bounds.known_cells), (
+            "Fallback invariant violated: observed cell missing from clean_bounds.known_cells."
+        )
+        if fallback_mode == "full":
+            fb_res = _chunked_survivor_completion(
+                oracle, dict(observed), clean_bounds, N, M, rw, tr,
+                clean_bounds.possible_candidates(), b_cells, pre_cells, wave_counter[0], max_b[0],
+                False,
+            )
+        else:
+            rng_fb: random.Random = secrets.SystemRandom() if seed is None else random.Random(rng.getrandbits(128))
+            fb_res = _run_wor_betting_lucb_core(
+                N=N,
+                M=M,
+                oracle=oracle,
+                tr=tr,
+                rw=rw,
+                d_fr=d_fr,
+                c_fr=c_fr,
+                b_cells=b_cells,
+                rng=rng_fb,
+                ch=None,
+                initial_revealed=observed,
+                initial_bounds=clean_bounds,
+                pre_paid_cells=pre_cells,
+                pre_paid_waves=wave_counter[0],
+                pre_max_batch=max_b[0],
+                pre_used_stat_elim=False,
+            )
+        return FlakyFallbackResult(
+            result=fb_res,
+            violation_detected=True,
+            fallback_used=True,
+            pre_fallback_cells=pre_cells,
+            violation_message=str(exc),
+        )
+
+
+def _exact_hypergeom_zero_violation_upper(pop_size: int, sample_size: int, delta_spot: Fr) -> int:
+    """
+    Exact finite-population without-replacement upper confidence bound V_upper on the number of
+    violated cells in a population of size `pop_size` after observing 0 violations in `sample_size`
+    uniform-WOR draws: returns the smallest integer V in 0..pop_size such that
+    P(0 violations in sample_size | V violations in pop_size) = C(pop_size - V, sample_size) / C(pop_size, sample_size) <= delta_spot.
+    """
+    if sample_size <= 0 or pop_size <= 0:
+        return pop_size
+    if sample_size >= pop_size:
+        return 0
+    total_comb = math.comb(pop_size, sample_size)
+    # Binary search smallest V such that comb(pop_size - V, sample_size) * delta_spot.denominator <= total_comb * delta_spot.numerator
+    lo, hi = 1, pop_size - sample_size + 1
+    rhs = total_comb * delta_spot.numerator
+    den = delta_spot.denominator
+    ans = pop_size - sample_size + 1
+    while lo <= hi:
+        mid = (lo + hi) // 2
+        if math.comb(pop_size - mid, sample_size) * den <= rhs:
+            ans = mid
+            hi = mid - 1
+        else:
+            lo = mid + 1
+    return min(pop_size, ans)
+
+
+def run_certified_spotcheck_audit(
+    cheap: Sequence[Sequence[int]],
+    oracle: OracleFn,
+    tie_ranks: Sequence[int],
+    *,
+    proxy_mode: str = "under_halting",
+    halted_mask: Optional[Sequence[Sequence[int]]] = None,
+    row_weights: Optional[Sequence[int]] = None,
+    delta: Any = Fr(1, 20),
+    spotcheck_cells: int = 100,
+    spotcheck_delta_frac: Any = Fr(1, 5),
+    b_cells: int = 16,
+    engine: str = "unified",
+    seed: Optional[int] = None,
+) -> CertifiedSpotcheckResult:
+    """
+    Certified Envelope Spot-Check Audit (addresses silent F_0-skipped cell flakiness):
+      1. Draws `K_spot = min(spotcheck_cells, |F_0_known|)` uniform-WOR cells from the F_0-known
+         envelope cells (`halted_mask == 1` in under_halting, `cheap == 0` in over_necessary) and
+         re-verifies them against the oracle.
+      2. If ANY spot-checked cell violates its F_0 directional bound (or F_0 preconditions fail),
+         aborts fail-closed IMMEDIATELY, discards ALL directional assumptions while retaining all
+         genuinely observed oracle cells, and completes via fresh conditional WOR-CS LUCB at full
+         level `delta` (exact risk <= delta with zero directional assumption!).
+      3. If ALL `K_spot` spot-checked cells pass, computes the exact finite-population
+         hypergeometric upper confidence bound on undetected F_0 violations at level
+         `delta_spot = spotcheck_delta_frac * delta`, and runs the directional audit at
+         `delta_audit = delta - delta_spot` (counting the spot-check queries in `paid_cells` and
+         skipping re-querying any spot-checked cells).
+    """
+    ch = _materialize_binary_matrix(cheap, "cheap")
+    N = len(ch)
+    M = len(ch[0])
+    tr, rw, _, d_fr, c_fr, rng = _snapshot_and_validate(
+        N, M, tie_ranks, row_weights, delta, Fr(3, 4), b_cells, seed
+    )
+    if proxy_mode not in ("under_halting", "over_necessary"):
+        raise ValueError("run_certified_spotcheck_audit requires directional proxy_mode ('under_halting' or 'over_necessary').")
+    if not _is_strict_int(spotcheck_cells) or spotcheck_cells < 1:
+        raise ValueError(f"spotcheck_cells must be positive strict int, got {spotcheck_cells!r}.")
+    sp_frac = _to_strict_unit_fraction(spotcheck_delta_frac, "spotcheck_delta_frac")
+    d_spot = d_fr * sp_frac
+    d_audit = d_fr - d_spot
+
+    observed: Dict[Tuple[int, int], int] = {}
+    spot_waves = 0
+    spot_max_b = 0
+    violations = 0
+    viol_msg = ""
+
+    try:
+        _, f0_bounds, validate_f0 = _prepare_directional_proxy_bounds(
+            proxy_mode=proxy_mode, ch=ch, halted_mask=halted_mask, rw=rw, N=N, M=M, tr=tr
+        )
+        f0_cells = sorted(f0_bounds.known_cells.keys())
+        k_pop = len(f0_cells)
+        k_draw = min(spotcheck_cells, k_pop)
+        if k_draw > 0:
+            perm = list(f0_cells)
+            rng.shuffle(perm)
+            spot_list = perm[:k_draw]
+            pos = 0
+            while pos < len(spot_list):
+                chunk = spot_list[pos : pos + b_cells]
+                pos += len(chunk)
+                res_s = _call_oracle_strict(oracle, chunk, N, M, b_cells)
+                spot_waves += 1
+                spot_max_b = max(spot_max_b, len(chunk))
+                for (i, c), val in res_s.items():
+                    observed[(i, c)] = val
+                    expected_v = f0_bounds.known_cells[(i, c)]
+                    if val != expected_v:
+                        violations += 1
+                        viol_msg = (
+                            f"Spot-check envelope violation at cell ({i}, {c}): "
+                            f"F_0 claimed {expected_v}, oracle returned {val}."
+                        )
+                    else:
+                        validate_f0(i, c, val)
+                if violations > 0:
+                    raise CausalProxyViolationError(viol_msg)
+    except CausalProxyViolationError as exc:
+        viol_msg = str(exc)
+        pre_cells = len(observed)
+        clean_bounds = _ScoreBounds(M, sum(rw), tr)
+        for (i, c), v in observed.items():
+            clean_bounds.record_cell(i, c, rw[i], v)
+        assert set(observed).issubset(clean_bounds.known_cells)
+        rng_fb: random.Random = secrets.SystemRandom() if seed is None else random.Random(rng.getrandbits(128))
+        fb_res = _run_wor_betting_lucb_core(
+            N=N,
+            M=M,
+            oracle=oracle,
+            tr=tr,
+            rw=rw,
+            d_fr=d_fr,
+            c_fr=c_fr,
+            b_cells=b_cells,
+            rng=rng_fb,
+            ch=None,
+            initial_revealed=observed,
+            initial_bounds=clean_bounds,
+            pre_paid_cells=pre_cells,
+            pre_paid_waves=spot_waves,
+            pre_max_batch=spot_max_b,
+            pre_used_stat_elim=False,
+        )
+        return CertifiedSpotcheckResult(
+            result=fb_res,
+            spotcheck_cells_queried=pre_cells,
+            spotcheck_violations_found=max(1, violations),
+            spotcheck_passed=False,
+            fallback_used=True,
+            certified_max_violation_count_upper=None,
+            certified_max_violation_rate_upper=None,
+            spotcheck_delta=float(d_spot),
+            audit_delta=float(d_audit),
+            violation_message=viol_msg,
+        )
+
+    # All K_spot F_0-known cells matched oracle -> run directional audit at d_audit
+    v_upper = _exact_hypergeom_zero_violation_upper(k_pop, k_draw, d_spot) if k_pop > 0 else 0
+    rate_upper = (v_upper / float(k_pop)) if k_pop > 0 else 0.0
+    audit_seed = None if seed is None else int(rng.getrandbits(64))
+    audit_fb = run_audit_with_flaky_fallback(
+        ch, oracle, tr, proxy_mode=proxy_mode, halted_mask=halted_mask, row_weights=rw,
+        delta=d_audit, b_cells=b_cells, engine=engine, fallback_mode="wor_cs_lucb", seed=audit_seed,
+    )
+    a_res = audit_fb.result
+    # Charge total paid_cells including the spot-check queries accurately.
+    combined = AuditResult(
+        winner=a_res.winner,
+        globally_determined=a_res.globally_determined,
+        determined_among_survivors=a_res.determined_among_survivors,
+        relies_on_statistical_elimination=a_res.relies_on_statistical_elimination,
+        early_certificate=a_res.early_certificate,
+        used_completion=a_res.used_completion,
+        paid_cells=len(observed) + a_res.paid_cells,
+        paid_tasks=min(N, len({i for (i, _) in observed}) + a_res.paid_tasks),
+        paid_waves=spot_waves + a_res.paid_waves,
+        max_executed_batch=max(spot_max_b, a_res.max_executed_batch),
+    )
+    return CertifiedSpotcheckResult(
+        result=combined,
+        spotcheck_cells_queried=len(observed),
+        spotcheck_violations_found=0 if not audit_fb.violation_detected else 1,
+        spotcheck_passed=(not audit_fb.violation_detected),
+        fallback_used=audit_fb.fallback_used,
+        certified_max_violation_count_upper=v_upper,
+        certified_max_violation_rate_upper=round(rate_upper, 6),
+        spotcheck_delta=float(d_spot),
+        audit_delta=float(d_audit),
+        violation_message=audit_fb.violation_message,
+    )
+
+
+def run_sequential_halving(
+    N: int,
+    M: int,
+    oracle: OracleFn,
+    tie_ranks: Sequence[int],
+    budget_cells: int,
+    b_cells: int = 16,
+    seed: int = 0,
+    *,
+    cheap: Optional[Sequence[Sequence[int]]] = None,
+    proxy_mode: str = "two_sided",
+    halted_mask: Optional[Sequence[Sequence[int]]] = None,
+) -> SequentialHalvingResult:
+    """
+    Without-replacement Sequential Halving (Karnin, Koren & Somekh, ICML 2013) fixed-budget
+    best-arm identification baseline (budget-recycling + cumulative-sample-reuse variant, strictly
+    disclosed):
+      - Winner is selected strictly from the final Sequential-Halving survivor set (NEVER from
+        previously eliminated arms).
+      - Once surviving arms exhaust their available pools, sampling stops without leaking budget
+        to eliminated arms.
+      - Optional directional envelope pre-seeding (`cheap` + `proxy_mode in {'under_halting',
+        'over_necessary'}` + `halted_mask`) pre-seeds F_0-known cells and samples only unknown
+        subsets U_c (`SH+Env`) for apples-to-apples algorithmic comparisons against GateAudit.
+    """
+    if not _is_strict_int(N) or N < 1 or not _is_strict_int(M) or M < 2:
+        raise ValueError(f"Invalid dimensions N={N!r}, M={M!r}.")
+    tr_snap = _validate_tie_ranks(tie_ranks, M)
+    if not _is_strict_int(budget_cells) or budget_cells < 1:
+        raise ValueError(f"budget_cells must be positive strict int, got {budget_cells!r}.")
+    if not _is_strict_int(b_cells) or b_cells < 1:
+        raise ValueError(f"b_cells must be positive strict int, got {b_cells!r}.")
+    if not _is_strict_int(seed):
+        raise ValueError("Explicit strict int seed is mandatory.")
+
+    use_env = cheap is not None and proxy_mode in ("under_halting", "over_necessary")
+    known_sum = [0] * M
+    known_cnt = [0] * M
+    validate_cell_fn: Optional[Callable[[int, int, int], None]] = None
+    rem_lists: List[List[int]] = []
+    if use_env:
+        ch_mat = _materialize_binary_matrix(cheap, "cheap", expected_N=N, expected_M=M)
+        _, env_bounds, validate_cell_fn = _prepare_directional_proxy_bounds(
+            proxy_mode=proxy_mode, ch=ch_mat, halted_mask=halted_mask,
+            rw=tuple(1 for _ in range(N)), N=N, M=M, tr=tr_snap,
+        )
+        for c in range(M):
+            pool_c = _LazyArmPool(N, seed, c)
+            seq_c: List[int] = []
+            for _ in range(N):
+                i_t = pool_c.pop()
+                if (i_t, c) in env_bounds.known_cells:
+                    known_cnt[c] += 1
+                    known_sum[c] += env_bounds.known_cells[(i_t, c)]
+                else:
+                    seq_c.append(i_t)
+            seq_c.reverse()
+            rem_lists.append(seq_c)
+    else:
+        for c in range(M):
+            pool_c = _LazyArmPool(N, seed, c)
+            seq_c = [pool_c.pop() for _ in range(N)]
+            seq_c.reverse()
+            rem_lists.append(seq_c)
+
+    unknown_N = [len(rem_lists[c]) for c in range(M)]
+    revealed: Dict[Tuple[int, int], int] = {}
+    obs_cnt = [0] * M
+    obs_sum = [0] * M
+    paid_cells = 0
+    paid_waves = 0
+    max_batch = 0
+    eff_budget = min(budget_cells, sum(unknown_N))
+
+    def _arm_score_frac(c: int) -> Fr:
+        if unknown_N[c] == 0:
+            return Fr(known_sum[c], N)
+        if obs_cnt[c] == 0:
+            return Fr(known_sum[c], N)
+        return (Fr(known_sum[c], 1) + Fr(unknown_N[c] * obs_sum[c], obs_cnt[c])) / Fr(N, 1)
+
+    survivors = sorted(range(M), key=lambda c: tr_snap[c])
+    total_rounds = max(1, math.ceil(math.log2(M)))
+
+    for r_idx in range(total_rounds):
+        if len(survivors) <= 1 or paid_cells >= eff_budget:
+            break
+        rem_rounds = total_rounds - r_idx
+        rem_budget = eff_budget - paid_cells
+        if len(survivors) == 2 or rem_rounds == 1:
+            per_arm_target = math.ceil(rem_budget / len(survivors))
+        else:
+            per_arm_target = max(1, rem_budget // (len(survivors) * rem_rounds))
+        round_cells: List[Tuple[int, int]] = []
+        for _ in range(per_arm_target):
+            progressed = False
+            for c in survivors:
+                if len(round_cells) >= rem_budget:
+                    break
+                if rem_lists[c]:
+                    round_cells.append((rem_lists[c].pop(), c))
+                    progressed = True
+            if not progressed or len(round_cells) >= rem_budget:
+                break
+        if not round_cells:
+            break
+        pos = 0
+        while pos < len(round_cells):
+            chunk = round_cells[pos : pos + b_cells]
+            pos += len(chunk)
+            res = _call_oracle_strict(oracle, chunk, N, M, b_cells)
+            paid_waves += 1
+            max_batch = max(max_batch, len(chunk))
+            for (i, c) in chunk:
+                y = res[(i, c)]
+                if validate_cell_fn is not None:
+                    validate_cell_fn(i, c, y)
+                revealed[(i, c)] = y
+                obs_cnt[c] += 1
+                obs_sum[c] += y
+                paid_cells += 1
+        keep_n = max(1, math.ceil(len(survivors) / 2))
+        survivors.sort(key=lambda c: (_arm_score_frac(c), -tr_snap[c]), reverse=True)
+        survivors = survivors[:keep_n]
+
+    final_ests = [float(_arm_score_frac(c)) for c in range(M)]
+    winner = max(survivors, key=lambda c: (_arm_score_frac(c), -tr_snap[c]))
+    return SequentialHalvingResult(
+        method="Sequential-Halving+Env" if use_env else "Sequential-Halving",
+        winner=winner,
+        paid_cells=paid_cells,
+        paid_tasks=_count_tasks(revealed),
+        paid_waves=paid_waves,
+        max_executed_batch=max_batch,
+        requested_budget_cells=budget_cells,
+        effective_budget_cells=paid_cells,
+        estimated_scores=tuple(final_ests),
+        final_survivors=tuple(survivors),
+        seed=seed,
+        n_tasks=N,
+    )
+
+
 # ---------------------------------------------------------------------------
 # 3. UCB-E Fixed-Budget Baseline (Audibert et al. COLT 2010 / PULSE §4)
 # ---------------------------------------------------------------------------
@@ -5514,13 +6429,17 @@ def run_ucbe_fixed_budget(
     b_cells: int = 16,
     ucb_a: float = 2.0,
     seed: int = 0,
+    *,
+    cheap: Optional[Sequence[Sequence[int]]] = None,
+    proxy_mode: str = "two_sided",
+    halted_mask: Optional[Sequence[Sequence[int]]] = None,
 ) -> FixedBudgetResult:
     """
     Faithful without-replacement UCB-E (Audibert et al., COLT 2010; PULSE §4):
-      - Pure empirical sample means (no proxy / no pseudo-observations).
-      - Index B_c = mean_c + sqrt(ucb_a / n_c) (+inf if n_c == 0).
-      - Each wave pulls unpulled arms first, then allocates the wave to the available arm
-        maximizing B_c (preserving strict tie_ranks on equal indices, honoring exploration even at b_cells=1).
+      - Default (cheap=None): pure empirical sample means (no proxy / no pseudo-observations).
+      - Optional directional envelope pre-seeding (`cheap` + `proxy_mode in {'under_halting',
+        'over_necessary'}` + `halted_mask`): pre-seeds F_0-known cells and runs UCB-E strictly
+        over each arm's unknown subset U_c (`UCB-E+Env`) for apples-to-apples comparisons.
     """
     if not _is_strict_int(N) or N < 1 or not _is_strict_int(M) or M < 2:
         raise ValueError(f"Invalid dimensions N={N!r}, M={M!r}.")
@@ -5533,7 +6452,35 @@ def run_ucbe_fixed_budget(
     if not _is_strict_int(seed):
         raise ValueError("Explicit strict int seed is mandatory.")
 
-    rem_by_col: List[_LazyArmPool] = [_LazyArmPool(N, seed, c) for c in range(M)]
+    use_env = cheap is not None and proxy_mode in ("under_halting", "over_necessary")
+    known_sum = [0] * M
+    validate_cell_fn: Optional[Callable[[int, int, int], None]] = None
+    rem_lists: Optional[List[List[int]]] = None
+    rem_by_col: Optional[List[_LazyArmPool]] = None
+    if use_env:
+        ch_mat = _materialize_binary_matrix(cheap, "cheap", expected_N=N, expected_M=M)
+        _, env_bounds, validate_cell_fn = _prepare_directional_proxy_bounds(
+            proxy_mode=proxy_mode, ch=ch_mat, halted_mask=halted_mask,
+            rw=tuple(1 for _ in range(N)), N=N, M=M, tr=tr_snap,
+        )
+        rem_lists = []
+        for c in range(M):
+            pool_c = _LazyArmPool(N, seed, c)
+            seq_c: List[int] = []
+            for _ in range(N):
+                i_t = pool_c.pop()
+                if (i_t, c) in env_bounds.known_cells:
+                    known_sum[c] += env_bounds.known_cells[(i_t, c)]
+                else:
+                    seq_c.append(i_t)
+            seq_c.reverse()
+            rem_lists.append(seq_c)
+        unknown_N = [len(rem_lists[c]) for c in range(M)]
+        eff_budget = min(budget_cells, sum(unknown_N))
+    else:
+        rem_by_col = [_LazyArmPool(N, seed, c) for c in range(M)]
+        unknown_N = [N] * M
+        eff_budget = min(budget_cells, N * M)
 
     revealed: Dict[Tuple[int, int], int] = {}
     obs_cnt = [0] * M
@@ -5541,62 +6488,83 @@ def run_ucbe_fixed_budget(
     paid_cells = 0
     paid_waves = 0
     max_batch = 0
-    eff_budget = min(budget_cells, N * M)
+
+    def _has_rem(c: int) -> bool:
+        return bool(rem_lists[c]) if rem_lists is not None else bool(rem_by_col[c])  # type: ignore[index]
+
+    def _rem_len(c: int) -> int:
+        return len(rem_lists[c]) if rem_lists is not None else rem_by_col[c].remaining  # type: ignore[index]
+
+    def _pop_rem(c: int) -> int:
+        return rem_lists[c].pop() if rem_lists is not None else rem_by_col[c].pop()  # type: ignore[index]
+
+    def _arm_mean_est(c: int) -> float:
+        if not use_env:
+            return (obs_sum[c] / obs_cnt[c]) if obs_cnt[c] > 0 else 0.0
+        if unknown_N[c] == 0:
+            return known_sum[c] / N
+        if obs_cnt[c] == 0:
+            return known_sum[c] / N
+        return (known_sum[c] + unknown_N[c] * (obs_sum[c] / obs_cnt[c])) / N
+
+    def _arm_ucb_idx(c: int) -> float:
+        if unknown_N[c] == 0:
+            return known_sum[c] / N
+        if obs_cnt[c] == 0:
+            return float("inf")
+        if not use_env:
+            return obs_sum[c] / obs_cnt[c] + math.sqrt(a_val / obs_cnt[c])
+        return _arm_mean_est(c) + (unknown_N[c] / N) * math.sqrt(a_val / obs_cnt[c])
 
     while paid_cells < eff_budget:
-        avail = [c for c in range(M) if rem_by_col[c]]
+        avail = [c for c in range(M) if _has_rem(c)]
         if not avail:
             break
         wave_size = min(b_cells, eff_budget - paid_cells)
         req: List[Tuple[int, int]] = []
 
-        # Pull unpulled arms round-robin in tie-rank order so initial waves allocate equally
-        # before any empirical outcomes exist (avoiding tie-rank bias on wave 1).
         unpulled = sorted([c for c in avail if obs_cnt[c] == 0], key=lambda c: tr_snap[c])
         if unpulled:
             idx_u = 0
-            while len(req) < wave_size and any(rem_by_col[c] for c in unpulled):
+            while len(req) < wave_size and any(_has_rem(c) for c in unpulled):
                 c = unpulled[idx_u % len(unpulled)]
-                if rem_by_col[c]:
-                    req.append((rem_by_col[c].pop(), c))
+                if _has_rem(c):
+                    req.append((_pop_rem(c), c))
                 idx_u += 1
 
         if len(req) < wave_size:
-            # Select the available arm maximizing UCB-E index B_c = mean_c + sqrt(a / n_c)
-            # and fill the rest of the wave from that arm (spilling over only if that arm exhausts N).
             while len(req) < wave_size:
-                avail_now = [c for c in range(M) if rem_by_col[c]]
+                avail_now = [c for c in range(M) if _has_rem(c)]
                 if not avail_now:
                     break
-                best_arm = max(
-                    avail_now,
-                    key=lambda c: (
-                        float("inf") if obs_cnt[c] == 0 else (obs_sum[c] / obs_cnt[c] + math.sqrt(a_val / obs_cnt[c])),
-                        -tr_snap[c],
-                    ),
-                )
-                take = min(wave_size - len(req), rem_by_col[best_arm].remaining)
+                best_arm = max(avail_now, key=lambda c: (_arm_ucb_idx(c), -tr_snap[c]))
+                take = min(wave_size - len(req), _rem_len(best_arm))
                 for _ in range(take):
-                    req.append((rem_by_col[best_arm].pop(), best_arm))
+                    req.append((_pop_rem(best_arm), best_arm))
 
         res = _call_oracle_strict(oracle, req, N, M, b_cells)
         paid_waves += 1
         max_batch = max(max_batch, len(req))
         for (i, c) in req:
             y = res[(i, c)]
+            if validate_cell_fn is not None:
+                validate_cell_fn(i, c, y)
             revealed[(i, c)] = y
             obs_cnt[c] += 1
             obs_sum[c] += y
             paid_cells += 1
 
-    final_ests = [obs_sum[c] / obs_cnt[c] if obs_cnt[c] > 0 else 0.0 for c in range(M)]
+    final_ests = [_arm_mean_est(c) for c in range(M)]
     winner = max(
         range(M),
-        key=lambda c: (Fr(obs_sum[c], obs_cnt[c]) if obs_cnt[c] > 0 else Fr(0, 1), -tr_snap[c]),
+        key=lambda c: (
+            (Fr(known_sum[c], 1) + (Fr(unknown_N[c] * obs_sum[c], obs_cnt[c]) if obs_cnt[c] > 0 else Fr(0, 1))) / Fr(N, 1),
+            -tr_snap[c],
+        ),
     )
 
     return FixedBudgetResult(
-        method="UCB-E",
+        method="UCB-E+Env" if use_env else "UCB-E",
         winner=winner,
         paid_cells=paid_cells,
         paid_tasks=_count_tasks(revealed),
@@ -5889,7 +6857,13 @@ def _run_pulse_core(
     warmup_per_candidate: int = 0,
     reg: float = 0.5,
     lr: float = 0.25,
-) -> FixedBudgetResult:
+    ci_stop_delta: Optional[float] = None,
+    ci_bonferroni: bool = True,
+    min_ci_samples: int = 20,
+    env_cheap: Optional[Sequence[Sequence[int]]] = None,
+    proxy_mode: str = "two_sided",
+    halted_mask: Optional[Sequence[Sequence[int]]] = None,
+) -> Any:
     """
     Shared PULSE Lemma-1 exact finite-population WOR core with maximum-UCB arm selection:
       - In PULSE-ext mode (static_preds provided): external frozen S_hat with O(1) predictable beta.
@@ -5897,14 +6871,45 @@ def _run_pulse_core(
         periodic wave-start candidate-factor refitting strictly from F_{t-1} observations, so the
         wave predictor p^{(t-1)} is 100% F_{t-1}-predictable on the remaining pool P_{t-1} and
         every draw satisfies E[Z_t | F_{t-1}] == mu_R EXACTLY.
+      - Optional directional envelope pre-seeding (`env_cheap` + `proxy_mode in {'under_halting',
+        'over_necessary'}` + `halted_mask`): pre-seeds F_0-known cells as free known counts and
+        runs Lemma-1 WOR sampling strictly over each arm's unknown pool U_c (`PULSE+Env`).
+      - When `ci_stop_delta` is set: uses Welford online variance of Lemma-1 martingale draws Z_t
+        (WITHOUT double-applying a finite-population factor, since Z_t already incorporates k_t/r)
+        with a Jeffreys add-1/2 variance floor to prevent zero-variance collapse on short streaks.
     """
     rng = random.Random(seed)
-    eff_budget = min(requested_budget, N * M)
+    use_env = env_cheap is not None and proxy_mode in ("under_halting", "over_necessary")
+    validate_cell_fn: Optional[Callable[[int, int, int], None]] = None
+    env_known_cells: Dict[Tuple[int, int], int] = {}
+    if use_env:
+        ch_env = _materialize_binary_matrix(env_cheap, "env_cheap", expected_N=N, expected_M=M)
+        _, env_bounds, validate_cell_fn = _prepare_directional_proxy_bounds(
+            proxy_mode=proxy_mode, ch=ch_env, halted_mask=halted_mask,
+            rw=tuple(1 for _ in range(N)), N=N, M=M, tr=tr_snap,
+        )
+        env_known_cells = dict(env_bounds.known_cells)
 
-    rem_by_col: List[List[int]] = [
-        list(reversed([pool.pop() for _ in range(N)]))
-        for pool in (_LazyArmPool(N, seed, c) for c in range(M))
-    ]
+    rem_by_col: List[List[int]] = []
+    warmup_count = [0] * M
+    warmup_y_sum = [0] * M
+    env_known_cnt = [0] * M
+    for c in range(M):
+        pool_c = _LazyArmPool(N, seed, c)
+        seq_c: List[int] = []
+        for _ in range(N):
+            i_t = pool_c.pop()
+            if (i_t, c) in env_known_cells:
+                warmup_count[c] += 1
+                warmup_y_sum[c] += env_known_cells[(i_t, c)]
+                env_known_cnt[c] += 1
+            else:
+                seq_c.append(i_t)
+        seq_c.reverse()
+        rem_by_col.append(seq_c)
+
+    total_unknown = sum(len(rem_by_col[c]) for c in range(M))
+    eff_budget = min(requested_budget, total_unknown)
 
     revealed: Dict[Tuple[int, int], int] = {}
     paid_cells = 0
@@ -5912,43 +6917,45 @@ def _run_pulse_core(
     max_batch = 0
     zero_denom_fallbacks = 0
 
-    warmup_count = [0] * M
-    warmup_y_sum = [0] * M
-
     # Equal per-candidate charged warm-up for Native PULSE:
-    if embeddings is not None and warmup_per_candidate > 0:
-        eff_warm_per_cand = min(warmup_per_candidate, N, eff_budget // M)
-        if eff_warm_per_cand < 1:
+    if embeddings is not None and warmup_per_candidate > 0 and eff_budget > 0:
+        max_rem_arm = max((len(rem_by_col[c]) for c in range(M)), default=0)
+        eff_warm_per_cand = min(warmup_per_candidate, max_rem_arm, eff_budget // M)
+        if not use_env and eff_warm_per_cand < 1:
             raise ValueError(
                 f"budget_cells={requested_budget} is too small for equal warm-up across M={M} candidates."
             )
-        warm_cells: List[Tuple[int, int]] = []
-        for _ in range(eff_warm_per_cand):
-            for c in range(M):
-                warm_cells.append((rem_by_col[c].pop(), c))
-        pos = 0
-        while pos < len(warm_cells):
-            chunk = warm_cells[pos : pos + b_cells]
-            pos += len(chunk)
-            res = _call_oracle_strict(oracle, chunk, N, M, b_cells)
-            paid_waves += 1
-            max_batch = max(max_batch, len(chunk))
-            for (i, c) in chunk:
-                y = res[(i, c)]
-                revealed[(i, c)] = y
-                warmup_count[c] += 1
-                warmup_y_sum[c] += y
-                paid_cells += 1
+        if eff_warm_per_cand >= 1:
+            warm_cells: List[Tuple[int, int]] = []
+            for _ in range(eff_warm_per_cand):
+                for c in range(M):
+                    if rem_by_col[c] and len(warm_cells) < eff_budget:
+                        warm_cells.append((rem_by_col[c].pop(), c))
+            pos = 0
+            while pos < len(warm_cells):
+                chunk = warm_cells[pos : pos + b_cells]
+                pos += len(chunk)
+                res = _call_oracle_strict(oracle, chunk, N, M, b_cells)
+                paid_waves += 1
+                max_batch = max(max_batch, len(chunk))
+                for (i, c) in chunk:
+                    y = res[(i, c)]
+                    if validate_cell_fn is not None:
+                        validate_cell_fn(i, c, y)
+                    revealed[(i, c)] = y
+                    warmup_count[c] += 1
+                    warmup_y_sum[c] += y
+                    paid_cells += 1
 
     init_rem_size = [len(rem_by_col[c]) for c in range(M)]
     obs_post_indices: List[List[int]] = [[] for _ in range(M)]
     obs_post_y: List[List[int]] = [[] for _ in range(M)]
     post_y_sum = [0] * M
     z_sum = [0.0] * M
-    z_sq_sum = [0.0] * M
+    z_mean = [0.0] * M
+    z_m2 = [0.0] * M
     beta_trackers = [_RunningBetaTracker() for _ in range(M)]
 
-    # Current frozen wave predictions per candidate (N-length float list):
     cur_preds: List[List[float]] = [
         [static_preds[i][c] for i in range(N)] if static_preds is not None else [0.5] * N
         for c in range(M)
@@ -5958,8 +6965,16 @@ def _run_pulse_core(
         if embeddings is None:
             return
         for c in range(M):
-            obs_idx = [i for (i, col) in revealed if col == c]
-            obs_y = [revealed[(i, c)] for i in obs_idx]
+            obs_idx: List[int] = []
+            obs_y: List[int] = []
+            for (i_k, col_k), v_k in env_known_cells.items():
+                if col_k == c:
+                    obs_idx.append(i_k)
+                    obs_y.append(v_k)
+            for (i_r, col_r), v_r in revealed.items():
+                if col_r == c:
+                    obs_idx.append(i_r)
+                    obs_y.append(v_r)
             u_c, b_c = _fit_candidate_logit_vec(
                 embeddings.item_vecs, embeddings.item_bias, obs_idx, obs_y, reg=reg, lr=lr
             )
@@ -5995,41 +7010,85 @@ def _run_pulse_core(
                 ests.append(pred_r_mean)
                 ucbs.append(float("inf"))
             elif m_c == 0:
-                # Warm-up observations already exist (n_tot_c = w_c >= 1): use finite reference UCB index
-                # est + sqrt(ucb_alpha / n_tot_c) rather than +inf so arm selection matches reference UCB!
                 pred_r_mean = sum(cur_preds[c][i] for i in rem_by_col[c]) / r_tot
                 est = (warmup_y_sum[c] + r_tot * pred_r_mean) / N
-                rad = math.sqrt(ucb_alpha / n_tot_c)
+                rad = (r_tot / N) * math.sqrt(ucb_alpha / max(1, n_tot_c - env_known_cnt[c] if use_env else n_tot_c))
                 ests.append(est)
                 ucbs.append(est + rad)
             else:
                 mu_r_hat = z_sum[c] / m_c
                 est = (warmup_y_sum[c] + r_tot * mu_r_hat) / N
-                rad = math.sqrt(ucb_alpha / n_tot_c)
+                rad = (r_tot / N if use_env else 1.0) * math.sqrt(ucb_alpha / (m_c if use_env else n_tot_c))
                 ests.append(est)
                 ucbs.append(est + rad)
         return ests, ucbs
 
+    z_crit: Optional[float] = None
+    if ci_stop_delta is not None:
+        alpha_ci = (ci_stop_delta / float(M)) if ci_bonferroni else ci_stop_delta
+        z_crit = statistics.NormalDist().inv_cdf(1.0 - alpha_ci / 2.0)
+
+    def ci_separated_winner(ests_cur: Sequence[float]) -> Optional[int]:
+        if z_crit is None:
+            return None
+        for c in range(M):
+            m_c = len(obs_post_indices[c])
+            r_tot = init_rem_size[c]
+            if r_tot > 0 and m_c < r_tot and m_c < min_ci_samples:
+                return None
+        se = [0.0] * M
+        for c in range(M):
+            m_c = len(obs_post_indices[c])
+            r_tot = init_rem_size[c]
+            if r_tot > 0 and m_c < r_tot:
+                # Welford unbiased sample variance of Lemma-1 martingale draws Z_t.
+                # Note: Z_t - mu = (k_t / r_tot) * (Y_t - E[Y_t | F_{t-1}]) already incorporates
+                # the finite-population shrinkage k_t / r_tot, so we do NOT multiply by an extra
+                # (1 - m_c / r_tot) factor. A Jeffreys add-1/2 variance floor prevents degenerate
+                # se = 0 collapse on homogeneous short streaks.
+                var_z = (z_m2[c] / max(1, m_c - 1)) if m_c > 1 else 0.25
+                p_tilde = (post_y_sum[c] + 0.5) / (m_c + 1.0)
+                avg_k_ratio_sq = ((r_tot - 0.5 * (m_c - 1)) / float(r_tot)) ** 2
+                var_floor = p_tilde * (1.0 - p_tilde) * avg_k_ratio_sq
+                eff_var = max(var_z, var_floor)
+                se[c] = (float(r_tot) / float(N)) * math.sqrt(eff_var / float(m_c))
+        h = _tie_broken_argmax_float(ests_cur, tr_snap)
+        lcb_h = ests_cur[h] - z_crit * se[h]
+        for c in range(M):
+            if c == h:
+                continue
+            ucb_c = ests_cur[c] + z_crit * se[c]
+            if lcb_h < ucb_c:
+                return None
+            if lcb_h == ucb_c and not (se[h] == 0.0 and se[c] == 0.0 and tie_better(h, c, tr_snap)):
+                return None
+        return h
+
+    stopped_early_ci = False
     while paid_cells < eff_budget:
-        # Refit Native PULSE candidate factors strictly from F_{t-1} only when new observations arrived.
         if embeddings is not None and paid_cells > last_refit_paid_cells:
             refit_native_wave_predictions()
             last_refit_paid_cells = paid_cells
 
         ests, ucbs = current_estimates()
+        if z_crit is not None and ci_separated_winner(ests) is not None:
+            stopped_early_ci = True
+            break
         avail = [c for c in range(M) if rem_by_col[c]]
         if not avail:
             break
         wave_size = min(b_cells, eff_budget - paid_cells)
 
-        # Snapshot remaining-pool sizes & prediction sums strictly BEFORE wave t draws:
         rem_k_pre = [len(rem_by_col[c]) for c in range(M)]
         rem_p_sum_pre = [sum(cur_preds[c][i] for i in rem_by_col[c]) for c in range(M)]
 
-        # Maximum-UCB wave allocation: round-robin ONLY over arms with ZERO total observations (warmup + post == 0)!
         req: List[Tuple[int, int]] = []
         unpulled = sorted(
-            [c for c in avail if (warmup_count[c] + len(obs_post_indices[c])) == 0],
+            [
+                c
+                for c in avail
+                if ((len(obs_post_indices[c]) == 0 and (warmup_count[c] - env_known_cnt[c]) == 0) if use_env else (warmup_count[c] + len(obs_post_indices[c]) == 0))
+            ],
             key=lambda c: tr_snap[c],
         )
         if unpulled:
@@ -6053,10 +7112,10 @@ def _run_pulse_core(
         paid_waves += 1
         max_batch = max(max_batch, len(req))
 
-        # Replay sequential Lemma-1 updates in pre-drawn order using strictly prefix quantities:
-        # Both PULSE-ext and Native PULSE compute strictly predictable beta_{t-1} (with zero-denom fallback).
         for (i, c) in req:
             y_val = res[(i, c)]
+            if validate_cell_fn is not None:
+                validate_cell_fn(i, c, y_val)
             revealed[(i, c)] = y_val
             paid_cells += 1
             p_val = cur_preds[c][i]
@@ -6067,7 +7126,10 @@ def _run_pulse_core(
             mean_p_prev = rem_p_sum_pre[c] / k_prev
             z_t = (post_y_sum[c] + k_prev * (y_val + beta_t * (mean_p_prev - p_val))) / init_rem_size[c]
             z_sum[c] += z_t
-            z_sq_sum[c] += z_t * z_t
+            m_new = len(obs_post_indices[c]) + 1
+            delta_w = z_t - z_mean[c]
+            z_mean[c] += delta_w / m_new
+            z_m2[c] += delta_w * (z_t - z_mean[c])
             rem_k_pre[c] -= 1
             rem_p_sum_pre[c] -= p_val
             post_y_sum[c] += y_val
@@ -6080,6 +7142,24 @@ def _run_pulse_core(
         winner = exact_winner([warmup_y_sum[c] + post_y_sum[c] for c in range(M)], tr_snap)
     else:
         winner = _tie_broken_argmax_float(final_ests, tr_snap)
+
+    if ci_stop_delta is not None:
+        return PulseCIStopResult(
+            method=method_name,
+            winner=winner,
+            paid_cells=paid_cells,
+            paid_tasks=_count_tasks(revealed),
+            paid_waves=paid_waves,
+            max_executed_batch=max_batch,
+            stopped_early_by_ci=stopped_early_ci,
+            ci_stop_delta=ci_stop_delta,
+            ci_bonferroni=ci_bonferroni,
+            estimated_scores=tuple(final_ests),
+            is_external_adaptation=is_external_adaptation,
+            zero_denom_fallbacks=zero_denom_fallbacks,
+            seed=seed,
+            n_tasks=N,
+        )
 
     return FixedBudgetResult(
         method=method_name,
@@ -6106,10 +7186,14 @@ def run_pulse_ext(
     b_cells: int = 16,
     ucb_alpha: float = 1.0,
     seed: int = 0,
+    *,
+    proxy_mode: str = "two_sided",
+    halted_mask: Optional[Sequence[Sequence[int]]] = None,
 ) -> FixedBudgetResult:
     """
     PULSE-ext adaptation: receives the exact same external binary S_hat as GateAudit and runs
     Lemma-1 predictable residual-corrected WOR allocation with max-UCB arm selection.
+    Optional directional `proxy_mode` + `halted_mask` enables envelope-seeded `PULSE-ext+Env`.
     """
     ch = _materialize_binary_matrix(cheap, "cheap")
     N = len(ch)
@@ -6123,6 +7207,7 @@ def run_pulse_ext(
     if not _is_strict_int(seed):
         raise ValueError("Explicit strict int seed is mandatory.")
     preds = tuple(tuple(float(v) for v in row) for row in ch)
+    use_env = proxy_mode in ("under_halting", "over_necessary")
     return _run_pulse_core(
         N=N,
         M=M,
@@ -6132,9 +7217,12 @@ def run_pulse_ext(
         b_cells=b_cells,
         ucb_alpha=alpha_f,
         seed=seed,
-        method_name="PULSE-ext",
+        method_name="PULSE-ext+Env" if use_env else "PULSE-ext",
         is_external_adaptation=True,
         static_preds=preds,
+        env_cheap=ch if use_env else None,
+        proxy_mode=proxy_mode,
+        halted_mask=halted_mask,
     )
 
 
@@ -6152,6 +7240,10 @@ def run_native_pulse(
     lr: float = 0.25,
     min_hist_models: int = 2,
     seed: int = 0,
+    *,
+    env_cheap: Optional[Sequence[Sequence[int]]] = None,
+    proxy_mode: str = "two_sided",
+    halted_mask: Optional[Sequence[Sequence[int]]] = None,
 ) -> FixedBudgetResult:
     """
     Faithful Native PULSE comparator:
@@ -6160,6 +7252,7 @@ def run_native_pulse(
         the EXACT SAME task_ids (raises NativePulseUnavailableError if unavailable/mismatched).
       - Runs equal per-arm charged warm-up (requires budget_cells >= M), then periodically refits
         candidate factors at each wave start from F_{t-1} observations under max-UCB WOR selection.
+      - Optional directional `env_cheap` + `proxy_mode` + `halted_mask` enables `Native-PULSE+Env`.
     """
     if isinstance(task_ids, (str, bytes)):
         raise ValueError("task_ids must be a sequence of unique non-empty strings.")
@@ -6183,7 +7276,8 @@ def run_native_pulse(
     if not _is_strict_int(seed):
         raise ValueError("Explicit strict int seed is mandatory.")
     emb_snap = _validate_embeddings_strict(embeddings, tids, min_hist_models=min_hist_models)
-    if budget_cells < M:
+    use_env = env_cheap is not None and proxy_mode in ("under_halting", "over_necessary")
+    if not use_env and budget_cells < M:
         raise ValueError(
             f"Native PULSE equal per-arm warm-up requires budget_cells >= M ({M}), got {budget_cells}."
         )
@@ -6197,12 +7291,143 @@ def run_native_pulse(
         b_cells=b_cells,
         ucb_alpha=alpha_f,
         seed=seed,
-        method_name="Native-PULSE-adapted",
+        method_name="Native-PULSE+Env" if use_env else "Native-PULSE-adapted",
         is_external_adaptation=False,
         embeddings=emb_snap,
         warmup_per_candidate=warmup_per_candidate,
         reg=reg_f,
         lr=lr_f,
+        env_cheap=env_cheap if use_env else None,
+        proxy_mode=proxy_mode,
+        halted_mask=halted_mask,
+    )
+
+
+def run_native_pulse_ci_stopped(
+    task_ids: Sequence[str],
+    M: int,
+    oracle: OracleFn,
+    tie_ranks: Sequence[int],
+    embeddings: Optional[FrozenItemEmbeddings],
+    *,
+    delta: float = 0.05,
+    bonferroni: bool = True,
+    min_ci_samples: int = 20,
+    warmup_per_candidate: int = 4,
+    b_cells: int = 16,
+    ucb_alpha: float = 1.0,
+    reg: float = 0.5,
+    lr: float = 0.25,
+    min_hist_models: int = 2,
+    seed: int = 0,
+    env_cheap: Optional[Sequence[Sequence[int]]] = None,
+    proxy_mode: str = "two_sided",
+    halted_mask: Optional[Sequence[Sequence[int]]] = None,
+) -> PulseCIStopResult:
+    """
+    Native PULSE stopped by its own doubly robust asymptotic CLT confidence-interval separation
+    rule (Welford variance + Jeffreys add-1/2 variance floor + no double FPC + default
+    min_ci_samples=20; budget uncapped at N*M). Optional `env_cheap` + `proxy_mode` + `halted_mask`
+    enables envelope-seeded `Native-PULSE-CI-stop+Env`.
+    """
+    if isinstance(task_ids, (str, bytes)):
+        raise ValueError("task_ids must be a sequence of unique non-empty strings.")
+    tids = tuple(task_ids)
+    if not tids or any(type(t) is not str or not t for t in tids) or len(set(tids)) != len(tids):
+        raise ValueError("task_ids must be a non-empty sequence of unique non-empty strings.")
+    if not _is_strict_int(M) or M < 2:
+        raise ValueError(f"M must be strict int >= 2, got {M!r}.")
+    tr_snap = _validate_tie_ranks(tie_ranks, M)
+    d_val = float(_to_strict_unit_fraction(delta, "delta"))
+    if not _is_strict_bool(bonferroni):
+        raise ValueError("bonferroni must be strict bool.")
+    if not _is_strict_int(min_ci_samples) or min_ci_samples < 2:
+        raise ValueError("min_ci_samples must be strict int >= 2.")
+    if not _is_strict_int(warmup_per_candidate) or warmup_per_candidate < 1:
+        raise ValueError("warmup_per_candidate must be positive strict int.")
+    if not _is_strict_int(b_cells) or b_cells < 1:
+        raise ValueError("b_cells must be positive strict int.")
+    alpha_f = _validate_finite_nonneg(ucb_alpha, "ucb_alpha")
+    reg_f = _validate_finite_nonneg(reg, "reg")
+    lr_f = _validate_finite_pos(lr, "lr")
+    if not _is_strict_int(seed):
+        raise ValueError("Explicit strict int seed is mandatory.")
+    emb_snap = _validate_embeddings_strict(embeddings, tids, min_hist_models=min_hist_models)
+    use_env = env_cheap is not None and proxy_mode in ("under_halting", "over_necessary")
+
+    return _run_pulse_core(
+        N=len(tids),
+        M=M,
+        oracle=oracle,
+        tr_snap=tr_snap,
+        requested_budget=len(tids) * M,
+        b_cells=b_cells,
+        ucb_alpha=alpha_f,
+        seed=seed,
+        method_name="Native-PULSE-CI-stop+Env" if use_env else "Native-PULSE-CI-stop",
+        is_external_adaptation=False,
+        embeddings=emb_snap,
+        warmup_per_candidate=warmup_per_candidate,
+        reg=reg_f,
+        lr=lr_f,
+        ci_stop_delta=d_val,
+        ci_bonferroni=bonferroni,
+        min_ci_samples=min_ci_samples,
+        env_cheap=env_cheap if use_env else None,
+        proxy_mode=proxy_mode,
+        halted_mask=halted_mask,
+    )
+
+
+def run_pulse_ext_ci_stopped(
+    cheap: Sequence[Sequence[int]],
+    oracle: OracleFn,
+    tie_ranks: Sequence[int],
+    *,
+    delta: float = 0.05,
+    bonferroni: bool = True,
+    min_ci_samples: int = 20,
+    b_cells: int = 16,
+    ucb_alpha: float = 1.0,
+    seed: int = 0,
+    proxy_mode: str = "two_sided",
+    halted_mask: Optional[Sequence[Sequence[int]]] = None,
+) -> PulseCIStopResult:
+    """PULSE-ext stopped by its own asymptotic CLT CI-separation rule (optional envelope seeding)."""
+    ch = _materialize_binary_matrix(cheap, "cheap")
+    N = len(ch)
+    M = len(ch[0])
+    tr_snap = _validate_tie_ranks(tie_ranks, M)
+    d_val = float(_to_strict_unit_fraction(delta, "delta"))
+    if not _is_strict_bool(bonferroni):
+        raise ValueError("bonferroni must be strict bool.")
+    if not _is_strict_int(min_ci_samples) or min_ci_samples < 2:
+        raise ValueError("min_ci_samples must be strict int >= 2.")
+    if not _is_strict_int(b_cells) or b_cells < 1:
+        raise ValueError("b_cells must be positive strict int.")
+    alpha_f = _validate_finite_nonneg(ucb_alpha, "ucb_alpha")
+    if not _is_strict_int(seed):
+        raise ValueError("Explicit strict int seed is mandatory.")
+    preds = tuple(tuple(float(v) for v in row) for row in ch)
+    use_env = proxy_mode in ("under_halting", "over_necessary")
+    return _run_pulse_core(
+        N=N,
+        M=M,
+        oracle=oracle,
+        tr_snap=tr_snap,
+        requested_budget=N * M,
+        b_cells=b_cells,
+        ucb_alpha=alpha_f,
+        seed=seed,
+        method_name="PULSE-ext-CI-stop+Env" if use_env else "PULSE-ext-CI-stop",
+        is_external_adaptation=True,
+        static_preds=preds,
+        ci_stop_delta=d_val,
+        ci_bonferroni=bonferroni,
+        min_ci_samples=min_ci_samples,
+        env_cheap=ch if use_env else None,
+        proxy_mode=proxy_mode,
+        halted_mask=halted_mask,
     )
 
 

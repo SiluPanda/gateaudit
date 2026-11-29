@@ -1,0 +1,299 @@
+{
+  "run_tag": "t2c_qwen3_m8",
+  "model_id": "Qwen/Qwen3-8B",
+  "model_revision": "b968826d9c46dd6066d109eabc6255188de91218",
+  "N": 18,
+  "M": 8,
+  "total_cells": 144,
+  "harness_names": [
+    "R0_anchor_v3",
+    "R1_schema_first",
+    "R2_decompose_plan",
+    "R3_verify_guard",
+    "R4_concise_batch",
+    "R5_error_recovery",
+    "R6_minimal_direct",
+    "R7_audit_checklist"
+  ],
+  "timing_source": "sglang_qwen3_log_verified_flush_boundaries",
+  "e0_full_forked": {
+    "controller_wall_s": 10130.0,
+    "flush_verified": true,
+    "winner_index": 1,
+    "winner_name": "R1_schema_first",
+    "full_tgc_totals": [
+      7,
+      8,
+      6,
+      2,
+      8,
+      8,
+      7,
+      7
+    ],
+    "paid_cells": 144,
+    "full_tgc_matrix": [
+      [
+        0,
+        0,
+        0,
+        1,
+        0,
+        1,
+        0,
+        0
+      ],
+      [
+        0,
+        1,
+        1,
+        0,
+        1,
+        0,
+        0,
+        0
+      ],
+      [
+        0,
+        0,
+        1,
+        0,
+        0,
+        0,
+        1,
+        0
+      ],
+      [
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0
+      ],
+      [
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0
+      ],
+      [
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0
+      ],
+      [
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0
+      ],
+      [
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0
+      ],
+      [
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0
+      ],
+      [
+        0,
+        0,
+        0,
+        0,
+        0,
+        1,
+        1,
+        1
+      ],
+      [
+        0,
+        1,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0
+      ],
+      [
+        1,
+        1,
+        1,
+        0,
+        1,
+        1,
+        0,
+        1
+      ],
+      [
+        1,
+        1,
+        1,
+        0,
+        1,
+        1,
+        1,
+        1
+      ],
+      [
+        1,
+        0,
+        0,
+        0,
+        1,
+        0,
+        0,
+        1
+      ],
+      [
+        1,
+        1,
+        0,
+        1,
+        1,
+        1,
+        1,
+        0
+      ],
+      [
+        1,
+        1,
+        1,
+        0,
+        1,
+        1,
+        1,
+        1
+      ],
+      [
+        1,
+        1,
+        1,
+        0,
+        1,
+        1,
+        1,
+        1
+      ],
+      [
+        1,
+        1,
+        0,
+        0,
+        1,
+        1,
+        1,
+        1
+      ]
+    ]
+  },
+  "e2_gateaudit": {
+    "engine": "unified",
+    "controller_wall_s": 6665.0,
+    "p1_wall_s": 3136.0,
+    "audit_wall_s": 3529.0,
+    "flush_verified": true,
+    "winner_index": 1,
+    "winner_name": "R1_schema_first",
+    "exact_winner_match": true,
+    "p1_tgc_totals": [
+      6,
+      9,
+      5,
+      2,
+      7,
+      7,
+      7,
+      5
+    ],
+    "halted_totals_by_arm": [
+      11,
+      17,
+      12,
+      13,
+      17,
+      11,
+      15,
+      11
+    ],
+    "halted_cells_total": 107,
+    "unhalted_cells_total": 37,
+    "halting_outcome_mismatches": 1,
+    "continuation_cells_purchased": 26,
+    "continuation_cell_saving_pct": 81.94,
+    "paid_waves": 5,
+    "relies_on_statistical_elimination": false,
+    "revealed_cell_agreement": {
+      "checked": 26,
+      "matched": 23,
+      "mismatched": 3,
+      "all_matched": false
+    }
+  },
+  "comparison": {
+    "wall_clock_saving_pct": 34.21,
+    "wall_clock_speedup_x": 1.52,
+    "e0_controller_wall_s": 10130.0,
+    "e2_controller_wall_s": 6665.0
+  },
+  "offline_200seed_audit": {
+    "atom_cpps_hc_fixed": {
+      "mean_cells": 26.12,
+      "cell_saving_pct": 81.86,
+      "err_rate": 0.0,
+      "stat_latch_frac": 0.165
+    },
+    "atom_cpps_hc_mix": {
+      "mean_cells": 26.48,
+      "cell_saving_pct": 81.61,
+      "err_rate": 0.0,
+      "stat_latch_frac": 0.0
+    },
+    "gateaudit_unified": {
+      "mean_cells": 26.64,
+      "cell_saving_pct": 81.5,
+      "err_rate": 0.0,
+      "stat_latch_frac": 0.0
+    },
+    "wor_cs_lucb_env": {
+      "mean_cells": 29.3,
+      "cell_saving_pct": 79.66,
+      "err_rate": 0.0,
+      "stat_latch_frac": 0.0
+    },
+    "wor_cs_lucb_noproxy": {
+      "mean_cells": 135.53,
+      "cell_saving_pct": 5.88,
+      "err_rate": 0.005,
+      "stat_latch_frac": 0.02
+    }
+  }
+}

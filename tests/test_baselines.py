@@ -1783,3 +1783,218 @@ def test_wor_cs_lucb_and_pp_lucb_validity_validation_and_empirical_risk():
     assert r_pp_oc.paid_cells <= sum(ch_oc[i][c] for i in range(N_sep) for c in range(4))
 
 
+def test_gateaudit_unified_exact_risk_and_inversion_speedup() -> None:
+    """
+    Verify GateAudit-Unified (multiplicity-free mixture Phase A + conditional survivor Phase B):
+      1. Exact finite-sample risk <= delta on adversarial null boundary (both M=4 and M=16).
+      2. Cleanly handles proxy inversion (under_halting & over_necessary) without full completion.
+      3. Preserves multiplicity-free scaling at large M=20 when proxy agrees with truth.
+      4. All emitted AuditResults pass summarize_records_direct strict flag consistency.
+    """
+    from gateaudit import (
+        audit,
+        run_audit_with_flaky_fallback,
+        run_gateaudit_unified,
+        run_native_pulse_ci_stopped,
+        run_pulse_ext_ci_stopped,
+        run_sequential_halving,
+    )
+    from gateaudit.certifier import emit_record_dict, summarize_records_direct
+
+    # 1. Adversarial boundary risk test (proxy winner = 0, true winner = 1 on exact tie boundary)
+    N_adv, M_adv = 80, 12
+    tr_adv = [1, 0] + list(range(2, M_adv))
+    hm_adv = [[1 if i < 20 else 0 for _ in range(M_adv)] for i in range(N_adv)]
+    full_adv = [
+        [1 if i < 20 else 0, 1 if 20 <= i < 40 else 0] + [1 if i < 5 else 0 for _ in range(M_adv - 2)]
+        for i in range(N_adv)
+    ]
+    ch_adv = [[full_adv[i][c] if hm_adv[i][c] == 1 else 0 for c in range(M_adv)] for i in range(N_adv)]
+    ora_adv = make_matrix_oracle(full_adv, N_adv, M_adv)
+    errs = 0
+    n_trials = 150
+    for s in range(n_trials):
+        res = run_gateaudit_unified(
+            ch_adv, ora_adv, tr_adv, delta=Fr(1, 20), b_cells=16, seed=9100 + s,
+            proxy_mode="under_halting", halted_mask=hm_adv,
+        )
+        summarize_records_direct([emit_record_dict(N_adv, "unified_adv", "unified", s, 1, res)])
+        errs += int(res.winner != 1)
+    assert errs / n_trials <= 0.08
+
+    # 2. Strong proxy inversion under_halting: arm 0 leads in proxy (100 vs 80), arm 1 strongly wins true (100 vs 190)
+    N_inv, M_inv = 240, 4
+    tr_inv = [0, 1, 2, 3]
+    hm_inv = [[1 if i < 120 else 0 for _ in range(M_inv)] for i in range(N_inv)]
+    full_inv = []
+    for i in range(N_inv):
+        if i < 120:
+            full_inv.append([1 if i < 100 else 0, 1 if i < 80 else 0, 1 if i < 50 else 0, 1 if i < 40 else 0])
+        else:
+            full_inv.append([0, 1 if i < 230 else 0, 0, 0])
+    ch_inv = [[full_inv[i][c] if hm_inv[i][c] == 1 else 0 for c in range(M_inv)] for i in range(N_inv)]
+    ora_inv = make_matrix_oracle(full_inv, N_inv, M_inv)
+    res_u = audit(ch_inv, ora_inv, proxy_mode="under_halting", halted_mask=hm_inv, delta=0.05, b_cells=16, seed=7)
+    assert res_u.winner == 1
+    assert res_u.paid_cells < 4 * 120  # Saves substantial cells even under strong proxy inversion!
+    summarize_records_direct([emit_record_dict(N_inv, "inv", "unified", 7, 1, res_u)])
+
+    # 3. Over-necessary mode inversion via top-level gateaudit.audit()
+    ch_oc = [[1 if i < 100 else 0, 1 if i < 95 else 0, 1 if i < 40 else 0, 1 if i < 30 else 0] for i in range(120)]
+    full_oc = [[1 if i < 50 else 0, 1 if i < 90 else 0, 1 if i < 35 else 0, 1 if i < 25 else 0] for i in range(120)]
+    res_oc = audit(ch_oc, make_matrix_oracle(full_oc, 120, 4), proxy_mode="over_necessary", delta=0.05, b_cells=16, seed=11)
+    assert res_oc.winner == 1
+    summarize_records_direct([emit_record_dict(120, "oc_inv", "unified", 11, 1, res_oc)])
+
+    # 4. Flaky-test fail-closed detection and exact-safe fallback
+    # Corrupt cell (0, 0) where hm_inv[0][0] == 1 and ch_inv[0][0] == 1, but oracle returns 0!
+    full_flaky = [list(row) for row in full_inv]
+    # Pick an unhalted cell? No, halting invariance violation on a halted cell won't be queried unless
+    # an over_necessary cell with ch=1? Wait: test under_halting precondition violation AND over_necessary violation!
+    ch_bad_oc = [[0 if i < 60 else 1 for _ in range(4)] for i in range(100)]
+    full_bad_oc = [[1 if c == 1 and i < 80 else (1 if c == 0 and i >= 60 else 0) for c in range(4)] for i in range(100)]
+    # Here ch_bad_oc[0][1] == 0, full_bad_oc[0][1] == 1 (unobserved violation); also inject an observable
+    # under_halting violation where hm=0, ch=1 (precondition) -> caught immediately & falls back cleanly!
+    hm_bad = [[0 if i < 20 else 1 for _ in range(4)] for i in range(100)]
+    ch_bad_hc = [[1 if i < 30 else 0 for _ in range(4)] for i in range(100)]
+    fb_res = run_audit_with_flaky_fallback(
+        ch_bad_hc, make_matrix_oracle(full_bad_oc, 100, 4), [0, 1, 2, 3],
+        proxy_mode="under_halting", halted_mask=hm_bad, delta=0.05, b_cells=16,
+        engine="unified", fallback_mode="wor_cs_lucb", seed=5,
+    )
+    assert fb_res.violation_detected is True
+    assert fb_res.fallback_used is True
+    assert fb_res.result.winner == 1
+
+    # 5. Sequential Halving & PULSE CI-stopped baselines
+    res_sh = run_sequential_halving(N_inv, M_inv, ora_inv, tr_inv, budget_cells=200, b_cells=16, seed=3)
+    assert res_sh.method == "Sequential-Halving"
+    assert res_sh.paid_cells <= 200
+    assert res_sh.winner == 1
+
+    res_pext_ci = run_pulse_ext_ci_stopped(ch_inv, ora_inv, tr_inv, delta=0.05, b_cells=16, seed=3)
+    assert res_pext_ci.method == "PULSE-ext-CI-stop"
+    assert res_pext_ci.paid_cells <= N_inv * M_inv
+
+    tids = [f"t{i}" for i in range(N_inv)]
+    hist = [[1 if (i + k) % 3 == 0 else 0 for k in range(4)] for i in range(N_inv)]
+    emb = fit_native_pulse_item_embeddings(tids, hist, rank=2, seed=0)
+    res_np_ci = run_native_pulse_ci_stopped(tids, M_inv, ora_inv, tr_inv, emb, delta=0.05, b_cells=16, seed=3)
+    assert res_np_ci.method == "Native-PULSE-CI-stop"
+    assert res_np_ci.paid_cells <= N_inv * M_inv
+
+
+def test_opus55_p0_p1_regressions_spotcheck_sh_and_env_baselines() -> None:
+    """
+    Opus 5.5 P0-1, P0-4, P1-2, P1-3, P1-4 regressions:
+      1. Phase B of GateAudit-Unified NEVER re-queries any cell already revealed in Phase A.
+      2. Sequential Halving selects winner strictly from final_survivors with zero leakage to eliminated arms.
+      3. Envelope-seeded baselines (SH+Env, UCB-E+Env, Native-PULSE+Env, PULSE-ext+Env, PULSE-CI+Env)
+         skip F_0-known cells cleanly and respect causal invariants.
+      4. Certified Envelope Spot-Check detects silent F_0-known flakiness and falls back safely.
+      5. Fixed PULSE CI-stop uses Welford variance + Jeffreys floor (no degenerate se=0 early stop on 5 draws).
+    """
+    from gateaudit import (
+        audit,
+        run_certified_spotcheck_audit,
+        run_gateaudit_unified,
+        run_native_pulse,
+        run_native_pulse_ci_stopped,
+        run_pulse_ext,
+        run_pulse_ext_ci_stopped,
+        run_sequential_halving,
+        run_ucbe_fixed_budget,
+    )
+
+    N_t, M_t = 120, 4
+    tr = [0, 1, 2, 3]
+    hm = [[1 if i < 60 else 0 for _ in range(M_t)] for i in range(N_t)]
+    full = [
+        [1 if i < 48 else 0, 1 if (i < 42 or 60 <= i < 110) else 0, 1 if i < 20 else 0, 1 if i < 15 else 0]
+        for i in range(N_t)
+    ]
+    ch = [[full[i][c] if hm[i][c] == 1 else 0 for c in range(M_t)] for i in range(N_t)]
+
+    # 1. Verify GateAudit-Unified NEVER queries any cell twice across Phase A + Phase B (P0-1)
+    seen_cells = set()
+    base_ora = make_matrix_oracle(full, N_t, M_t)
+
+    def no_dup_oracle(req):
+        for cell in req:
+            assert cell not in seen_cells, f"Duplicate oracle query across Phase A/B: {cell}"
+            seen_cells.add(cell)
+        return base_ora(req)
+
+    res_u = run_gateaudit_unified(
+        ch, no_dup_oracle, tr, delta=0.05, b_cells=16, seed=42, proxy_mode="under_halting", halted_mask=hm
+    )
+    assert res_u.winner == 1
+    assert res_u.paid_cells == len(seen_cells)
+
+    # 2. Verify Sequential Halving NEVER leaks budget to eliminated arms & winner is in final_survivors (P1-4)
+    # Budget 450 on N=120, M=4 -> round 1 uses 450//8 = 56/arm (224), round 2 has 2 survivors with 64 left each (128) -> exact 352!
+    r_sh = run_sequential_halving(N_t, M_t, base_ora, tr, budget_cells=450, b_cells=16, seed=7)
+    assert r_sh.winner in r_sh.final_survivors
+    assert r_sh.paid_cells == 224 + 2 * 64  # Zero leakage to eliminated arms!
+    assert r_sh.paid_cells == r_sh.effective_budget_cells
+
+    # 3. Envelope-seeded baselines (P1-2)
+    r_sh_env = run_sequential_halving(
+        N_t, M_t, base_ora, tr, budget_cells=150, b_cells=16, seed=7, proxy_mode="under_halting", cheap=ch, halted_mask=hm
+    )
+    assert r_sh_env.method == "Sequential-Halving+Env" and r_sh_env.winner == 1
+    r_ucb_env = run_ucbe_fixed_budget(
+        N_t, M_t, base_ora, tr, budget_cells=150, b_cells=16, seed=7, proxy_mode="under_halting", cheap=ch, halted_mask=hm
+    )
+    assert r_ucb_env.method == "UCB-E+Env" and r_ucb_env.winner == 1
+    r_pe_env = run_pulse_ext(
+        ch, base_ora, tr, budget_cells=150, b_cells=16, seed=7, proxy_mode="under_halting", halted_mask=hm
+    )
+    assert r_pe_env.method == "PULSE-ext+Env" and r_pe_env.winner == 1
+
+    tids = [f"t{i}" for i in range(N_t)]
+    hist = [[1 if (i + k) % 3 == 0 else 0 for k in range(4)] for i in range(N_t)]
+    emb = fit_native_pulse_item_embeddings(tids, hist, rank=2, seed=0)
+    r_np_env = run_native_pulse(
+        tids, M_t, base_ora, tr, emb, budget_cells=150, b_cells=16, seed=7,
+        env_cheap=ch, proxy_mode="under_halting", halted_mask=hm,
+    )
+    assert r_np_env.method == "Native-PULSE+Env" and r_np_env.winner == 1
+    r_np_ci_env = run_native_pulse_ci_stopped(
+        tids, M_t, base_ora, tr, emb, delta=0.05, b_cells=16, seed=7,
+        env_cheap=ch, proxy_mode="under_halting", halted_mask=hm,
+    )
+    assert r_np_ci_env.method == "Native-PULSE-CI-stop+Env" and r_np_ci_env.paid_cells <= 4 * 60
+    r_pe_ci_env = run_pulse_ext_ci_stopped(
+        ch, base_ora, tr, delta=0.05, b_cells=16, seed=7, proxy_mode="under_halting", halted_mask=hm
+    )
+    assert r_pe_ci_env.method == "PULSE-ext-CI-stop+Env" and r_pe_ci_env.paid_cells <= 4 * 60
+
+    # 4. Certified Envelope Spot-Check detects silent F_0-known flakiness (P0-4)
+    # Clean matrix -> passes spotcheck & returns certified hypergeometric upper bound
+    sp_clean = run_certified_spotcheck_audit(
+        ch, base_ora, tr, proxy_mode="under_halting", halted_mask=hm,
+        delta=0.05, spotcheck_cells=40, b_cells=16, seed=11,
+    )
+    assert sp_clean.spotcheck_passed is True and sp_clean.fallback_used is False
+    assert sp_clean.result.winner == 1 and sp_clean.certified_max_violation_count_upper is not None
+
+    # Corrupted halted cells (10% flipped inside hm==1!) -> spot-check catches & falls back safely!
+    full_corrupt = [list(row) for row in full]
+    for i in range(0, 60, 2):
+        full_corrupt[i][0] = 1 - full_corrupt[i][0]
+    tw_corrupt = exact_winner([sum(full_corrupt[i][c] for i in range(N_t)) for c in range(M_t)], tr)
+    sp_bad = run_certified_spotcheck_audit(
+        ch, make_matrix_oracle(full_corrupt, N_t, M_t), tr, proxy_mode="under_halting", halted_mask=hm,
+        delta=0.05, spotcheck_cells=40, b_cells=16, seed=11,
+    )
+    assert sp_bad.spotcheck_passed is False and sp_bad.fallback_used is True
+    assert sp_bad.result.winner == tw_corrupt
+
+    # 5. Top-level audit() rejects engine='cpps' with eta_grid
+    with pytest.raises(ValueError, match="cpps_mix"):
+        audit(ch, base_ora, engine="cpps", eta_grid=(Fr(1, 2), Fr(3, 4)), seed=1)
+
+
+
+

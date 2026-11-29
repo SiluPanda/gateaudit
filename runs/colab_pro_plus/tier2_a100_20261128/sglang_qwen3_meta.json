@@ -1,0 +1,7 @@
+{
+  "gpu": "NVIDIA A100-SXM4-40GB",
+  "mem_mib": 40960,
+  "sm": "8.0",
+  "backend": "triton",
+  "model_dir": "/content/cache/hf/qwen3-8b-b968826"
+}

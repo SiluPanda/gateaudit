@@ -1,0 +1,66 @@
+{
+  "generator_script": "scripts/generate_verification_receipt.py",
+  "controller_benchmark_swebench_m40": {
+    "n_tasks": 500,
+    "m_candidates": 40,
+    "total_cells": 20000,
+    "n_runs": 5,
+    "unified_wall_ms_runs": [
+      118.35,
+      127.42,
+      131.28,
+      133.57,
+      109.84
+    ],
+    "unified_wall_ms_mean": 124.1,
+    "unified_paid_cells_runs": [
+      3265,
+      3299,
+      3315,
+      3331,
+      2833
+    ],
+    "cpps_mix_wall_ms_runs": [
+      406.47,
+      407.52,
+      409.2,
+      411.93,
+      392.44
+    ],
+    "cpps_mix_wall_ms_mean": 405.5,
+    "cpps_mix_paid_cells_runs": [
+      3664,
+      3712,
+      3808,
+      3680,
+      3632
+    ],
+    "peak_fraction_bits_unified_seed0": {
+      "max_numerator_bits": 2676,
+      "max_denominator_bits": 2665,
+      "paid_cells": 3265
+    },
+    "peak_fraction_bits_cpps_mix_seed0": {
+      "max_numerator_bits": 2046,
+      "max_denominator_bits": 2092,
+      "paid_cells": 3664
+    }
+  },
+  "cpps_fix_vs_mix_distinct_codepath_check_swe_m40_seed0": {
+    "cpps_fix_paid_cells": 4256,
+    "cpps_mix_paid_cells": 3664,
+    "distinct_paid_cells": true,
+    "note": "Confirms engine='cpps' (fixed eta=17/20) and engine='cpps_mix' (4-point grid) execute distinct paths on Frontier M=40; on inverted SWE M=4, early latching is rare (stat_latch_frac=0.005) so both engines terminate deterministically with identical paid cells under matched seeds."
+  },
+  "adversarial_exact_rational_verification": {
+    "synthetic_randomized_trials": 2000,
+    "synthetic_empirical_err_count": 0,
+    "synthetic_empirical_err_rate": 0.0,
+    "target_delta": 0.05,
+    "exact_tree_enumerated_fixtures": 18,
+    "exact_tree_terminal_paths": 892,
+    "exact_tree_risk_violations": 0,
+    "pytest_suite_passed": 97,
+    "pytest_suite_total": 97
+  }
+}

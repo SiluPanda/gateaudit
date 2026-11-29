@@ -1,5 +1,8 @@
 """GateAudit: Active-conditioned exact-rational risk-limiting audits for executable agent harness selection."""
 
+from fractions import Fraction as Fr
+from typing import Any, Optional, Sequence
+
 from gateaudit.analysis import (
     BestFixedComparisonResult,
     CANONICAL_REQUIRED_FIXED_ARMS,
@@ -33,23 +36,35 @@ from gateaudit.appworld_pool import (
     partition_families_into_cohorts,
 )
 from gateaudit.baselines import (
+    CertifiedSpotcheckResult,
     FixedBudgetResult,
+    FlakyFallbackResult,
     FrozenItemEmbeddings,
     NativePulseUnavailableError,
+    PulseCIStopResult,
+    SequentialHalvingResult,
     evaluate_fixed_budget_curve,
     fit_native_pulse_item_embeddings,
     run_atomic_cell_alpha_adaptive,
+    run_audit_with_flaky_fallback,
+    run_certified_spotcheck_audit,
+    run_gateaudit_unified,
     run_native_pulse,
+    run_native_pulse_ci_stopped,
     run_pp_lucb,
     run_pulse_ext,
+    run_pulse_ext_ci_stopped,
     run_row_alpha_adaptive,
+    run_sequential_halving,
     run_ucbe_fixed_budget,
     run_wor_cs_lucb,
 )
 from gateaudit.certifier import (
     AuditResult,
     CausalProxyViolationError,
+    DEFAULT_MIXTURE_ETA_GRID,
     OracleFn,
+    cpps_mixture_step_exact,
     cpps_step_exact,
     exact_winner,
     make_matrix_oracle,
@@ -118,6 +133,114 @@ from gateaudit.selector import (
     select_stage1_post_proxy,
 )
 
+def audit(
+    cheap: Sequence[Sequence[int]],
+    oracle: OracleFn,
+    *,
+    proxy_mode: str = "two_sided",
+    halted_mask: Optional[Sequence[Sequence[int]]] = None,
+    tie_ranks: Optional[Sequence[int]] = None,
+    row_weights: Optional[Sequence[int]] = None,
+    delta: Any = Fr(1, 20),
+    b_cells: int = 16,
+    engine: str = "unified",
+    eta: Any = Fr(17, 20),
+    eta_grid: Optional[Sequence[Any]] = None,
+    seed: Optional[int] = None,
+) -> AuditResult:
+    """
+    High-level certified GateAudit entry point for executable agent harness selection.
+
+    Engines (all exact-rational, finite-sample <= delta wrong-winner risk):
+      - 'unified' (default): Adaptive-Anchor Mixture CPPS + conditional survivor re-anchoring
+        (multiplicity-free Phase A at 4/5*delta + conditional PP-LUCB+Env Phase B at 1/5*delta).
+      - 'cpps_mix': Pure multiplicity-free Atomic-Cell CPPS with 4-point uniform mixture betting.
+      - 'cpps': Pure multiplicity-free Atomic-Cell CPPS with fixed betting fraction `eta`.
+      - 'row_cpps': Lazy-Row CPPS (optional `eta_grid` for mixture betting).
+      - 'pp_lucb_env': Envelope-aware Prediction-Powered WOR betting LUCB (alpha = delta / M).
+    """
+    if len(cheap) == 0 or len(cheap[0]) == 0:
+        raise ValueError("cheap must be a non-empty 2D binary matrix.")
+    M = len(cheap[0])
+    tr = tuple(range(M)) if tie_ranks is None else tie_ranks
+    if engine == "unified":
+        eff_grid = DEFAULT_MIXTURE_ETA_GRID if eta_grid is None else eta_grid
+        return run_gateaudit_unified(
+            cheap,
+            oracle,
+            tr,
+            row_weights=row_weights,
+            delta=delta,
+            b_cells=b_cells,
+            eta_grid=eff_grid,
+            seed=seed,
+            proxy_mode=proxy_mode,
+            halted_mask=halted_mask,
+        )
+    if engine == "cpps_mix":
+        eff_grid = DEFAULT_MIXTURE_ETA_GRID if eta_grid is None else eta_grid
+        return run_atomic_cell_cpps(
+            cheap,
+            oracle,
+            tr,
+            row_weights=row_weights,
+            delta=delta,
+            b_cells=b_cells,
+            eta=eta,
+            seed=seed,
+            proxy_mode=proxy_mode,
+            halted_mask=halted_mask,
+            eta_grid=eff_grid,
+        )
+    if engine == "cpps":
+        if eta_grid is not None:
+            raise ValueError("Use engine='cpps_mix' when passing eta_grid (engine='cpps' is fixed-eta).")
+        return run_atomic_cell_cpps(
+            cheap,
+            oracle,
+            tr,
+            row_weights=row_weights,
+            delta=delta,
+            b_cells=b_cells,
+            eta=eta,
+            seed=seed,
+            proxy_mode=proxy_mode,
+            halted_mask=halted_mask,
+            eta_grid=None,
+        )
+    if engine == "row_cpps":
+        return run_row_cpps(
+            cheap,
+            oracle,
+            tr,
+            row_weights=row_weights,
+            delta=delta,
+            b_cells=b_cells,
+            eta=eta,
+            seed=seed,
+            proxy_mode=proxy_mode,
+            halted_mask=halted_mask,
+            eta_grid=eta_grid,
+        )
+    if engine in ("pp_lucb_env", "wor_cs_env"):
+        return run_pp_lucb(
+            cheap,
+            oracle,
+            tr,
+            row_weights=row_weights,
+            delta=delta,
+            b_cells=b_cells,
+            seed=seed,
+            proxy_mode=proxy_mode,
+            halted_mask=halted_mask,
+        )
+    raise ValueError(
+        f"Unsupported engine={engine!r}. Expected one of 'unified', 'cpps_mix', 'cpps', 'row_cpps', 'wor_cs_env', 'pp_lucb_env'."
+    )
+
+run_hypergeometric_spotcheck_audit = run_certified_spotcheck_audit
+
+
 __all__ = [
     "AuditResult",
     "BackendCapabilityError",
@@ -126,11 +249,15 @@ __all__ = [
     "CANONICAL_REQUIRED_FIXED_ARMS",
     "CacheResidencySnapshot",
     "CausalProxyViolationError",
+    "CertifiedSpotcheckResult",
+    "run_hypergeometric_spotcheck_audit",
     "CohortExecutionBackend",
     "CommittedRouteRecord",
     "ConditionalBitTransitionModel",
     "ConfirmatoryStudyBundle",
+    "DEFAULT_MIXTURE_ETA_GRID",
     "FixedBudgetResult",
+    "FlakyFallbackResult",
     "ForkEquivalenceReport",
     "ForkExecutionError",
     "ForkExecutionPartialReceipt",
@@ -156,9 +283,11 @@ __all__ = [
     "ProtectedSplitComplianceError",
     "ProxyFallbackTracker",
     "ProxyPolicyConfig",
+    "PulseCIStopResult",
     "RegimeBConfig",
     "ResidencyInterventionResult",
     "SealedCohortRecord",
+    "SequentialHalvingResult",
     "ServingCostModel",
     "SimulatedServingBackend",
     "Stage0Decision",
@@ -168,10 +297,12 @@ __all__ = [
     "UtilityNoninferiorityResult",
     "WorldEvalResult",
     "WorldTimingBreakdown",
+    "audit",
     "check_regime_b_utility_noninferiority",
     "compare_stage1_selectors_paired",
     "compute_harness_roster_sha256",
     "compute_x_sign_plan_sha256",
+    "cpps_mixture_step_exact",
     "cpps_step_exact",
     "evaluate_confirmatory_preregistered_decision",
     "evaluate_decision_precedence",
@@ -197,19 +328,25 @@ __all__ = [
     "run_atomic_cell_cpps",
     "run_atomic_cell_cpps_halting",
     "run_atomic_cell_cpps_overapprox",
+    "run_audit_with_flaky_fallback",
+    "run_certified_spotcheck_audit",
     "run_forked_full_task",
     "run_full_cell_polling",
     "run_full_row_polling",
+    "run_gateaudit_unified",
     "run_independent_full_task",
     "run_native_pulse",
+    "run_native_pulse_ci_stopped",
     "run_pp_lucb",
     "run_pulse_ext",
+    "run_pulse_ext_ci_stopped",
     "run_row_alpha_adaptive",
     "run_row_cpps",
     "run_row_cpps_halting",
     "run_row_cpps_overapprox",
     "run_same_matrix_residency_intervention",
     "run_sealed_cohort_policy",
+    "run_sequential_halving",
     "run_ucbe_fixed_budget",
     "run_wor_cs_lucb",
     "select_stage0_pre_proxy",
